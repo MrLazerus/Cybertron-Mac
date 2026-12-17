@@ -1,0 +1,287 @@
+{
+  "schema": 1,
+  "checked": "2026-12-11",
+  "source": "https://ollama.com/library/<model> and https://ollama.com/library/<model>/tags (tag exists, download size, context window, 'tools' badge), read on the date in 'checked'",
+  "how_to_update": "Before changing a tag: open its library page, confirm the 'tools' badge and copy the size and context window from the tags page. Then update 'checked'. tests/test_windows_local_llm.py checks the invariants of this file.",
+  "memory_model": "est_memory_gb = download size (the weights) + the attention cache (f16) for context_tokens + 1.0 GB for the GPU runtime and Ollama's compute graph (both about 0.5 GB at these sizes). The cache is computed from the published architecture where it is known (qwen3, llama3.x, gpt-oss, mistral-small3.2; tests/test_windows_local_llm.py repeats the calculation) and with a pessimistic rule of thumb (0.3 to 0.4 GB per 1000 tokens) where it is not (gemma4, qwen3.8). It is an estimate: Setup-LocalLLM.ps1 shows 'ollama ps' after the test, which says how much really went to the GPU.",
+  "desktop_reserve_gb": 1.0,
+  "floor": {
+    "min_usable_gpu_gb": 7,
+    "message": "Below about 8 GB of dedicated GPU memory a local model is too slow or too unreliable for agent work: Cybertron programs make many tool calls in a row, and small models lose the thread, call tools with broken arguments or stop half way. Use a cloud provider (DeepSeek, Claude, OpenAI) or your company's LLM gateway for real work (Settings > LLM Providers). You can still set a small local model up to try it."
+  },
+  "ollama": {
+    "winget_id": "Ollama.Ollama",
+    "download_url": "https://ollama.com/download/windows",
+    "port": 11434
+  },
+  "tiers": [
+    {
+      "id": "cpu",
+      "label": "No usable graphics card (the model runs on the processor)",
+      "min_usable_gpu_gb": 0,
+      "min_ram_gb": 16,
+      "below_floor": true,
+      "summary": "Expect minutes per step. For a look at how it works, not for real tasks.",
+      "models": [
+        {
+          "tag": "qwen3:4b",
+          "library_url": "https://ollama.com/library/qwen3",
+          "download_gb": 2.5,
+          "context_tokens": 8192,
+          "max_context_tokens": 256000,
+          "max_output_tokens": 2048,
+          "est_memory_gb": 4.8,
+          "tools": true,
+          "vision": false,
+          "note": "About the smallest model whose tool calls are usable. On a processor it is very slow, and with 8k of context long tasks are cut short."
+        },
+        {
+          "tag": "llama3.2:3b",
+          "library_url": "https://ollama.com/library/llama3.2",
+          "download_gb": 2.0,
+          "context_tokens": 8192,
+          "max_context_tokens": 128000,
+          "max_output_tokens": 2048,
+          "est_memory_gb": 4.0,
+          "tools": true,
+          "vision": false,
+          "note": "A little faster than qwen3:4b and weaker at multi-step work. Often answers in text where it should call a tool."
+        }
+      ]
+    },
+    {
+      "id": "gpu-6",
+      "label": "About 6 GB of GPU memory",
+      "min_usable_gpu_gb": 5,
+      "below_floor": true,
+      "summary": "Fast enough to watch, not dependable enough to leave alone.",
+      "models": [
+        {
+          "tag": "qwen3:4b",
+          "library_url": "https://ollama.com/library/qwen3",
+          "download_gb": 2.5,
+          "context_tokens": 8192,
+          "max_context_tokens": 256000,
+          "max_output_tokens": 2048,
+          "est_memory_gb": 4.8,
+          "tools": true,
+          "vision": false,
+          "note": "Runs fully on the card with 8k of context; more context would not fit next to it. Handles short, simple tasks; gets lost in long ones."
+        },
+        {
+          "tag": "llama3.2:3b",
+          "library_url": "https://ollama.com/library/llama3.2",
+          "download_gb": 2.0,
+          "context_tokens": 12288,
+          "max_context_tokens": 128000,
+          "max_output_tokens": 4096,
+          "est_memory_gb": 4.5,
+          "tools": true,
+          "vision": false,
+          "note": "Alternative to qwen3:4b with 12k of context. Weaker at tool calling."
+        }
+      ]
+    },
+    {
+      "id": "gpu-8",
+      "label": "About 8 GB of GPU memory",
+      "min_usable_gpu_gb": 7,
+      "below_floor": false,
+      "summary": "The least that is worth using: simple tasks work, long browsing sessions are compacted often and sometimes go wrong.",
+      "models": [
+        {
+          "tag": "qwen3:4b",
+          "library_url": "https://ollama.com/library/qwen3",
+          "download_gb": 2.5,
+          "context_tokens": 16384,
+          "max_context_tokens": 256000,
+          "max_output_tokens": 4096,
+          "est_memory_gb": 6.0,
+          "tools": true,
+          "vision": false,
+          "note": "Fits the card completely with 16k of context. An 8B model fits an 8 GB card only with too little context for agent work (qwen3:8b with 8k needs about 7.5 GB)."
+        },
+        {
+          "tag": "llama3.1:8b",
+          "library_url": "https://ollama.com/library/llama3.1",
+          "download_gb": 4.9,
+          "context_tokens": 8192,
+          "max_context_tokens": 128000,
+          "max_output_tokens": 2048,
+          "est_memory_gb": 7.0,
+          "tools": true,
+          "vision": false,
+          "note": "A larger model with only 8k of context, and it fills the card: close other apps that use the GPU. Calls tools, but less carefully than the qwen3 models."
+        }
+      ]
+    },
+    {
+      "id": "gpu-12",
+      "label": "About 12 GB of GPU memory",
+      "min_usable_gpu_gb": 11,
+      "below_floor": false,
+      "summary": "Usable for everyday small tasks. Still clearly behind a cloud model on anything with many steps.",
+      "models": [
+        {
+          "tag": "qwen3:8b",
+          "library_url": "https://ollama.com/library/qwen3",
+          "download_gb": 5.2,
+          "context_tokens": 24576,
+          "max_context_tokens": 40000,
+          "max_output_tokens": 4096,
+          "est_memory_gb": 9.9,
+          "tools": true,
+          "vision": false,
+          "note": "An 8B model with 24k of context: the balanced choice here. A 14B model would fit only with a context too small for agent work."
+        },
+        {
+          "tag": "qwen3:4b",
+          "library_url": "https://ollama.com/library/qwen3",
+          "download_gb": 2.5,
+          "context_tokens": 32768,
+          "max_context_tokens": 256000,
+          "max_output_tokens": 4096,
+          "est_memory_gb": 8.4,
+          "tools": true,
+          "vision": false,
+          "note": "A smaller model with 32k of context. Choose it when tasks are long (many pages, many steps) rather than hard."
+        }
+      ]
+    },
+    {
+      "id": "gpu-16",
+      "label": "About 16 GB of GPU memory",
+      "min_usable_gpu_gb": 15,
+      "below_floor": false,
+      "summary": "Solid for routine tasks. Expect the occasional wrong turn on long ones.",
+      "models": [
+        {
+          "tag": "qwen3:14b",
+          "library_url": "https://ollama.com/library/qwen3",
+          "download_gb": 9.3,
+          "context_tokens": 24576,
+          "max_context_tokens": 40000,
+          "max_output_tokens": 4096,
+          "est_memory_gb": 14.4,
+          "tools": true,
+          "vision": false,
+          "note": "Noticeably steadier at tool calling than the 8B models, with 24k of context."
+        },
+        {
+          "tag": "gemma4:12b-it-qat",
+          "library_url": "https://ollama.com/library/gemma4",
+          "download_gb": 7.2,
+          "context_tokens": 16384,
+          "max_context_tokens": 256000,
+          "max_output_tokens": 4096,
+          "est_memory_gb": 14.6,
+          "tools": true,
+          "vision": true,
+          "note": "Sees screenshots (vision). A 2026 release: listed on the strength of its library page, not of experience with Cybertron; the memory figure is a cautious guess."
+        },
+        {
+          "tag": "qwen3:8b",
+          "library_url": "https://ollama.com/library/qwen3",
+          "download_gb": 5.2,
+          "context_tokens": 32768,
+          "max_context_tokens": 40000,
+          "max_output_tokens": 4096,
+          "est_memory_gb": 11.1,
+          "tools": true,
+          "vision": false,
+          "note": "Leaves several GB of the card free for other apps. Faster and weaker than qwen3:14b."
+        }
+      ]
+    },
+    {
+      "id": "gpu-24",
+      "label": "About 24 GB of GPU memory",
+      "min_usable_gpu_gb": 23,
+      "below_floor": false,
+      "summary": "Good local agent work. The best cloud models are still better at long, open-ended tasks.",
+      "models": [
+        {
+          "tag": "gpt-oss:20b",
+          "library_url": "https://ollama.com/library/gpt-oss",
+          "download_gb": 14,
+          "context_tokens": 65536,
+          "max_context_tokens": 128000,
+          "max_output_tokens": 8192,
+          "est_memory_gb": 18.3,
+          "tools": true,
+          "vision": false,
+          "note": "Built for tool use, and small enough to leave room for the 64k of context that Ollama recommends for agents. The default choice."
+        },
+        {
+          "tag": "qwen3:30b",
+          "library_url": "https://ollama.com/library/qwen3",
+          "download_gb": 19,
+          "context_tokens": 24576,
+          "max_context_tokens": 256000,
+          "max_output_tokens": 8192,
+          "est_memory_gb": 22.5,
+          "tools": true,
+          "vision": false,
+          "note": "A larger model with 24k of context. Fills the card: close other apps that use the GPU."
+        },
+        {
+          "tag": "mistral-small3.2:24b",
+          "library_url": "https://ollama.com/library/mistral-small3.2",
+          "download_gb": 15,
+          "context_tokens": 32768,
+          "max_context_tokens": 128000,
+          "max_output_tokens": 8192,
+          "est_memory_gb": 21.4,
+          "tools": true,
+          "vision": true,
+          "note": "Sees screenshots (vision) and calls tools. Choose it when the program has to look at pages rather than read their text."
+        }
+      ]
+    },
+    {
+      "id": "gpu-32",
+      "label": "32 GB of GPU memory or more",
+      "min_usable_gpu_gb": 31,
+      "below_floor": false,
+      "summary": "As good as a single consumer card gets. Fine for most agent work.",
+      "models": [
+        {
+          "tag": "qwen3:30b",
+          "library_url": "https://ollama.com/library/qwen3",
+          "download_gb": 19,
+          "context_tokens": 65536,
+          "max_context_tokens": 256000,
+          "max_output_tokens": 8192,
+          "est_memory_gb": 26.5,
+          "tools": true,
+          "vision": false,
+          "note": "A 30B model with the 64k of context that Ollama recommends for agents."
+        },
+        {
+          "tag": "qwen3.8:27b",
+          "library_url": "https://ollama.com/library/qwen3.8",
+          "download_gb": 18,
+          "context_tokens": 32768,
+          "max_context_tokens": 256000,
+          "max_output_tokens": 8192,
+          "est_memory_gb": 28.8,
+          "tools": true,
+          "vision": true,
+          "note": "Sees screenshots (vision). A 2026 release: listed on the strength of its library page (tools and vision badges), not of experience with Cybertron; the memory figure is a cautious guess."
+        },
+        {
+          "tag": "gpt-oss:20b",
+          "library_url": "https://ollama.com/library/gpt-oss",
+          "download_gb": 14,
+          "context_tokens": 98304,
+          "max_context_tokens": 128000,
+          "max_output_tokens": 8192,
+          "est_memory_gb": 19.9,
+          "tools": true,
+          "vision": false,
+          "note": "Most of the context window of the model (96k). For very long sessions."
+        }
+      ]
+    }
+  ]
+}

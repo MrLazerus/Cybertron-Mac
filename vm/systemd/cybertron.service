@@ -1,0 +1,39 @@
+[Unit]
+Description=Cybertron control server
+Documentation=file:///opt/cybertron/README.md
+After=network.target cybertron-firewall.service
+Wants=cybertron-firewall.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=cybertron
+Group=cybertron
+EnvironmentFile=/etc/cybertron/cybertron.env
+Environment=PYTHONPATH=/opt/cybertron/common:/opt/cybertron/server:/opt/cybertron/programd
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/cybertron
+ExecStart=/usr/bin/python3 -m cybertron
+Restart=always
+RestartSec=2
+TimeoutStopSec=20
+UMask=0027
+LimitNOFILE=65536
+# Backstop only: every reply read from a program's socket is size-capped in the
+# server, and the model transcript is bounded. A leak or a hostile program that
+# finds a gap gets the service restarted instead of taking the VM down.
+# (gridctl runs inside this cgroup too; it needs a few MB.)
+MemoryHigh=1536M
+MemoryMax=2G
+# Hardening is deliberately limited: this service calls
+# `sudo -n /opt/cybertron/vm/gridctl`, and sudo needs setuid to work, so
+# NoNewPrivileges= and every option that implies it for a non-root service
+# (ProtectKernel*=, RestrictNamespaces=, SystemCallFilter=, PrivateDevices=...)
+# must stay off. ProtectSystem=/ProtectHome= are off too: gridctl inherits this
+# unit's mount namespace and has to create users and homes on the real system.
+# The server itself is unprivileged; root is only reachable through gridctl,
+# which validates every argument.
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,137 @@
+// Presentation helpers for program tool calls (names from SPEC §3 and §4.7).
+
+import { truncate } from './dom.js';
+
+const str = (value) => (value == null ? '' : String(value));
+
+/**
+ * A tool of an MCP server is called mcp__<server-slug>__<tool> (SPEC §4.7). The slug never
+ * contains a double underscore, so the first one after the prefix ends it.
+ */
+export function mcpTool(name) {
+  const match = /^mcp__(.+?)__(.+)$/.exec(str(name));
+  return match ? { server: match[1], tool: match[2] } : null;
+}
+
+export function toolIcon(name) {
+  const tool = str(name);
+  if (tool.startsWith('mcp__')) return 'plug';
+  if (tool.startsWith('shell_')) return 'terminal';
+  if (tool.startsWith('file_')) return 'file';
+  if (tool === 'image_view') return 'image';
+  if (tool.startsWith('browser_')) return 'globe';
+  if (tool.startsWith('desktop_')) return 'cursor';
+  if (tool.startsWith('brain_') || tool === 'memory_write') return 'brain';
+  if (tool === 'ask_user') return 'question';
+  if (tool === 'request_human') return 'hand';
+  return 'bolt';
+}
+
+export function toolLabel(name) {
+  const mcp = mcpTool(name);
+  // The server reads like the other tool names; the tool keeps the spelling its server gave it.
+  if (mcp) return `MCP ${mcp.server.replace(/_/g, ' ').toUpperCase()} · ${mcp.tool}`;
+  return str(name).replace(/_/g, ' ').toUpperCase() || 'TOOL';
+}
+
+/** One-line, human-readable summary of a call's arguments. */
+export function toolSummary(name, args) {
+  const a = args && typeof args === 'object' ? args : {};
+  let text;
+  switch (name) {
+    case 'shell_exec':
+    case 'shell_background':
+    case 'desktop_launch':
+      text = str(a.command);
+      break;
+    case 'shell_job':
+      text = `${str(a.action || 'read')} ${str(a.job_id)}`;
+      break;
+    case 'file_read':
+    case 'file_write':
+    case 'file_edit':
+    case 'file_list':
+    case 'image_view':
+      text = str(a.path || '~');
+      break;
+    case 'browser_navigate':
+      text = str(a.url);
+      break;
+    case 'browser_click':
+      text = `element [${str(a.ref)}]`;
+      break;
+    case 'browser_type':
+      text = `[${str(a.ref)}] “${str(a.text)}”${a.submit ? ' ⏎' : ''}`;
+      break;
+    case 'browser_press':
+      text = str(a.key);
+      break;
+    case 'browser_scroll':
+      text = `${str(a.direction || 'down')}${a.amount != null ? ` ${a.amount}` : ''}`;
+      break;
+    case 'browser_tabs':
+      text = [a.action || 'list', a.index != null ? `#${a.index}` : '', str(a.url)].filter(Boolean).join(' ');
+      break;
+    case 'browser_eval':
+      text = str(a.js);
+      break;
+    case 'browser_wait':
+      text = a.text ? `for “${str(a.text)}”` : `${str(a.seconds ?? '')} s`;
+      break;
+    case 'desktop_click':
+      text = `${a.double ? 'double ' : ''}${str(a.button || 'left')} @ ${str(a.x)}, ${str(a.y)}`;
+      break;
+    case 'desktop_type':
+      text = `“${str(a.text)}”`;
+      break;
+    case 'desktop_key':
+      text = str(a.keys);
+      break;
+    case 'desktop_windows':
+      text = [a.action || 'list', str(a.id)].filter(Boolean).join(' ');
+      break;
+    case 'brain_read':
+      text = str(a.name);
+      break;
+    case 'brain_search':
+      text = str(a.query);
+      break;
+    case 'memory_write':
+      text = `${str(a.mode || 'append')} · ${str(a.content).length} chars`;
+      break;
+    case 'ask_user':
+      text = str(a.question);
+      break;
+    case 'request_human':
+      text = str(a.reason);
+      break;
+    default: {
+      // Unknown tools and every MCP tool: the arguments as key=value.
+      const keys = Object.keys(a);
+      text = keys.length ? keys.map((k) => `${k}=${a[k] !== null && typeof a[k] === 'object' ? JSON.stringify(a[k]) : a[k]}`).join(' ') : '';
+    }
+  }
+  return truncate(text.replace(/\s+/g, ' ').trim(), 160);
+}
+
+/** What the picture a tool call returned is: a screenshot, or (image_view) an image file. */
+export const toolImageNoun = (name) => (name === 'image_view' ? 'Image' : 'Screenshot');
+
+export function prettyArgs(args) {
+  try {
+    return JSON.stringify(args ?? {}, null, 2);
+  } catch {
+    return String(args);
+  }
+}
+
+const TOOL_STATUS = {
+  awaiting_approval: 'NEEDS APPROVAL',
+  running: 'RUNNING',
+  ok: 'DONE',
+  error: 'FAILED',
+  denied: 'DENIED',
+  cancelled: 'CANCELLED',
+};
+
+export const toolStatusLabel = (status) => TOOL_STATUS[status] || str(status).toUpperCase();

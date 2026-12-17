@@ -1,0 +1,15 @@
+[Unit]
+Description=Cybertron firewall watchdog (reload the isolation rules if they are gone)
+Documentation=file:///opt/cybertron/README.md
+After=cybertron-firewall.service
+
+[Service]
+Type=oneshot
+# Verifies that the live nft table still carries every program's rules and that the
+# resolver sockets are still closed for INTERNET=off programs; reloads on a miss.
+ExecStart=/opt/cybertron/vm/gridctl firewall-check
+# Runs every minute: only problems are logged.
+StandardOutput=null
+StandardError=journal
+SyslogLevel=warning
+LogLevelMax=warning

@@ -1,0 +1,13 @@
+# Everything that runs on the Linux VM must keep LF line endings, even when the
+# repository is checked out on Windows (a CRLF shebang line breaks the script).
+*.sh        text eol=lf
+*.py        text eol=lf
+*.service   text eol=lf
+*.timer     text eol=lf
+*.nft       text eol=lf
+*.svg       text eol=lf
+vm/gridctl  text eol=lf
+Makefile    text eol=lf
+*.ps1       text eol=crlf
+*.ico       binary
+*.png       binary

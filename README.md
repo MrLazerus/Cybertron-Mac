@@ -1,0 +1,821 @@
+# CYBERTRON
+
+Self-hosted AI programs that each own a live Linux desktop.
+
+Cybertron runs entirely on your own machine. A Mac or a Windows PC shows the interface; one
+Ubuntu 24.04 virtual machine holds everything else (on a Mac a private Lima VM that the launcher
+creates; on Windows WSL2, Hyper-V, VMware, VirtualBox or Parallels; or any Ubuntu 24.04 machine you
+already have). You create programs, each one powered by the AI model you choose and each one a
+separate Linux account with its own XFCE desktop, browser and terminal. You watch each program's
+desktop live, take control of it when a human is needed, chat with your programs, feed them
+markdown "brain" files, and point them at any OpenAI-compatible LLM endpoint or at the
+Anthropic API.
+
+No cloud service, no account, no build step: Python 3.12 from Ubuntu's own packages and a
+vanilla-JS web UI.
+
+## Screenshots
+
+Captured from a running grid (Ubuntu 24.04 VM, two programs, a local Ollama model).
+
+**A program at work: chat and tool calls on the left, its live desktop on the right**
+
+![Chat with a live desktop](docs/screenshots/01-program-chat-live-desktop.png)
+
+**Take control: your mouse and keyboard drive the desktop, the program's screen tools pause**
+
+![Take control](docs/screenshots/08-take-control.png)
+
+**Grid view: every desktop at once**
+
+![Grid view](docs/screenshots/02-grid-view.png)
+
+**Brain: markdown files that shape each program**
+
+![Brain editor](docs/screenshots/03-brain-editor.png)
+
+**Talk to text: hold Ctrl+Space and speak; the words land in the message box**
+
+![Talk to text](docs/screenshots/13-talk-to-text.png)
+
+| | |
+|---|---|
+| ![New program wizard](docs/screenshots/09-new-program.png) New program wizard | ![LLM providers](docs/screenshots/10-global-settings.png) LLM providers |
+| ![Resources](docs/screenshots/04-resources.png) Resources, secrets and MCP servers | ![Routines](docs/screenshots/05-routines.png) Scheduled routines |
+| ![Files](docs/screenshots/06-files.png) Files | ![Program settings](docs/screenshots/07-program-settings.png) Program settings |
+| ![Shared resources](docs/screenshots/11-shared-resources.png) Shared resources (Settings) | ![Speech to text settings](docs/screenshots/12-speech-settings.png) Speech to text (Settings) |
+
+## Architecture
+
+```
+ Windows host                         Ubuntu 24.04 VM  ("THE GRID")
+┌──────────────────────┐   HTTP/WS   ┌───────────────────────────────────────────────────────────┐
+│ Cybertron app window │────────────▶│ cybertron.service   user "cybertron"   port 7717          │
+│ (Edge/Chrome --app)  │   :7717     │  control server: web UI, API, SSE, agent loop, scheduler  │
+│                      │             │  SQLite /var/lib/cybertron/grid.db  + brain files         │
+│ Start-Cybertron.ps1  │             │  holds the LLM API keys ──────────────▶ LLM endpoint      │
+│  keeps the VM alive  │             │        │ sudo gridctl (root helper, validated arguments)  │
+└──────────────────────┘             │        ▼                                                  │
+                                     │  per program  "program-<slug>"  (own Linux user and home) │
+                                     │ ┌───────────────────────────────────────────────────────┐ │
+                                     │ │ cybertron-desktop@<slug>   Xtigervnc :N + XFCE        │ │
+                                     │ │    └ /run/cybertron/<slug>/vnc.sock  ◀─ live view     │ │
+                                     │ │ cybertron-programd@<slug>  tool daemon (shell, files, │ │
+                                     │ │    └ /run/cybertron/<slug>/programd.sock              │ │
+                                     │ │                            browser, GUI)              │ │
+                                     │ │ Chrome/Chromium  (DevTools port 9300+N, loopback)     │ │
+                                     │ └───────────────────────────────────────────────────────┘ │
+                                     │  nft table "inet cybertron": programs cannot reach the    │
+                                     │  server, each other's browser ports, or (optionally) the  │
+                                     │  internet; port 7717 only answers this PC (no login)      │
+                                     └───────────────────────────────────────────────────────────┘
+```
+
+- The **agent loop runs in the control server**, not in the program's account. The program has a shell,
+  so anything in its account is readable by it; the LLM API key therefore never leaves the server.
+- The **program daemon** (`programd`) only executes tools (shell, files, browser over CDP,
+  mouse/keyboard) as the program's user.
+- The **live desktop** is the program's real X display. The browser connects to
+  `/api/programs/<id>/vnc` (a WebSocket that only the UI's own origin may open) and the server relays
+  to the program's VNC unix socket. There is no VNC TCP port.
+- **There is no login.** The UI opens straight into the grid. The PC it runs on is protected by
+  your own sign-in; what protects Cybertron is that its port only answers that PC (see
+  [Security model](#security-model-and-its-limits)).
+- **gridctl** is the only code that runs as root. The server reaches it through one sudoers rule.
+
+On a Mac the picture is the same with the Mac in the place of the Windows host: the VM is a
+private [Lima](https://lima-vm.io) VM, and the UI port is forwarded to the Mac's `127.0.0.1` and
+nowhere else (see [`mac/README.md`](mac/README.md)).
+
+Repository layout: `server/` control server, `programd/` tool daemon, `common/` shared constants and
+tool schemas, `web/` UI, `vm/` provisioning + root helper + systemd units, `windows/` installer and
+launcher, `mac/` macOS launcher, `scripts/` dev helpers, `tests/`. [`SPEC.md`](SPEC.md) is the interface contract.
+
+## Install
+
+Pick the one for the computer you sit at. All three end with the same grid; the differences are
+only in how the Ubuntu VM is made and how the UI window is opened.
+
+### macOS (Apple silicon)
+
+Requirements: macOS 13 or newer (tested on macOS 26 with Lima 2.3.0), an Apple silicon Mac, about 8 GB of free
+disk, 16 GB of memory or more for more than one or two programs at a time, and
+[Lima](https://lima-vm.io) 2.3 or newer (`brew install lima`; without it the installer downloads
+the pinned Lima release and checks its checksum - it never runs Homebrew for you). Intel Macs are
+best effort and untested.
+
+1. Put this folder anywhere, for example `~/Cybertron`.
+2. Open **Terminal** in that folder and run:
+
+   ```bash
+   bash mac/cybertron install
+   ```
+
+   Run it with `bash` exactly like this: it also works when the folder came from a zip that a
+   browser downloaded (macOS does not let you double-click such a script). It creates the grid VM
+   (`cybertron`, in its own Lima home under `~/.cybertron`; anything you run with Lima yourself is
+   not touched), copies this folder into it, provisions it (5-15 minutes the first time) and adds
+   **Cybertron.app** to `~/Applications`.
+3. The UI opens at `http://127.0.0.1:7717/`, straight into the grid. Afterwards, open the app, or
+   use `~/.cybertron/bin/cybertron start | stop | status | resources | local-llm | help`.
+
+Closing the window does not stop the programs; `cybertron stop` does. `install --browser-profile
+own` opens the UI in a browser profile of its own, which your extensions never see (it runs as a
+second copy of the browser); the default is your normal profile. Everything about the Mac
+launcher - what it changes on the Mac, its security model, resizing the VM, a local model with
+Ollama, uninstalling - is in [`mac/README.md`](mac/README.md).
+
+### Windows (WSL2)
+
+Requirements: Windows 10 2004+ or Windows 11, virtualization enabled, about 6 GB of free disk,
+8 GB RAM or more (each running program's desktop with its browser uses roughly 0.5-1 GB).
+
+1. Put this folder on a local drive, for example `C:\Cybertron`.
+2. Open **Windows PowerShell** in that folder and run:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\windows\Install-Cybertron.ps1
+   ```
+
+   It creates a dedicated WSL distribution called `Cybertron` (Ubuntu 24.04; an Ubuntu you already
+   have is not touched), provisions it (5-15 minutes the
+   first time) and creates a **Cybertron** shortcut on the Desktop and in the Start menu.
+   If WSL itself was never installed, the script tells you the one command that needs an
+   administrator PowerShell and a reboot.
+3. The Cybertron window opens, straight into the grid. There is nothing to type: no password, no
+   setup token, on the first run or later. (A password login still exists as an opt-in for people
+   who open the UI to a network: `--auth password`, see the security section.)
+
+Using a "real" VM instead (Hyper-V, VMware, VirtualBox, Parallels), or installing by hand:
+see [`windows/README.md`](windows/README.md).
+
+### Linux (any Ubuntu 24.04 machine or VM)
+
+On any Ubuntu 24.04 machine the whole Linux side is:
+
+```bash
+sudo bash vm/provision.sh        # idempotent; prints the URL and who can reach it
+```
+
+Run over ssh, it lets the machine you are connecting from open the UI (and nothing else); run at
+the VM's console, the VM's private subnets. `--allow-from <ip[,ip/cidr...]>` sets the list
+explicitly. `--bind 127.0.0.1` keeps the UI on the machine itself (what WSL and the Mac launcher
+use). The options are listed at the top of `vm/provision.sh`.
+
+## Connecting an LLM
+
+**SETTINGS → LLM providers → add.** Any endpoint that speaks the OpenAI Chat Completions API
+with streaming and tool calls works, and so does the Anthropic Messages API (Claude models).
+Which of the two a provider speaks is its **protocol**: `openai` (the default) or `anthropic`.
+Press **TEST** after saving: it checks a plain reply and a tool call.
+
+The form starts from a preset. **Cloud** presets only need an API key pasted: **DeepSeek**,
+**Claude**, **OpenAI**. **Your own** presets need the address of your server: **Corporate** and
+**Local**. A preset fills in the protocol, base URL and sensible limits; everything stays
+editable. **LIST MODELS** saves the form and asks the endpoint what it offers, so it also works
+before a model is chosen. A provider added that way has no model yet (it is stored as
+`choose-a-model`, shown as "no model"): pick one and press **Save**, otherwise programs that use
+the provider's default model stop with "No model is chosen for this provider yet". On a provider
+that already has a model, LIST MODELS with an empty model field leaves the stored model alone.
+
+| Provider | Base URL | Model (example) | Notes |
+|---|---|---|---|
+| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` or `deepseek-reasoner` | API key from the DeepSeek console. Reasoning text is shown as a collapsible "thinking" block. |
+| Corporate: an OpenAI-compatible server or gateway in your network (vLLM, TGI, LiteLLM, ...) | `https://llm.example.internal/v1` | whatever the server lists | Use **LIST MODELS**. Extra headers and a "verify TLS" switch are available for internal gateways with private certificates. The model must support tool/function calling. |
+| Local: Ollama, LM Studio, vLLM on your own machine | `http://<host>:11434/v1` (Ollama's port) | e.g. `qwen2.5:14b` | No API key. Pick a model with tool support. |
+| OpenAI | `https://api.openai.com/v1` | whatever **LIST MODELS** shows | Protocol `openai`. Models that want `max_completion_tokens` instead of `max_tokens`, or accept only their default temperature, are detected from the first refusal and handled from then on. |
+| Claude (Anthropic) | `https://api.anthropic.com` | e.g. `claude-opus-5-5`, `claude-fable-5-2`, `claude-sonnet-5-5`, `claude-haiku-5-5` | Protocol `anthropic`. API key from the Claude Console. `/v1` at the end of the URL is accepted too. Tick **vision**; set the context size to the model's window (1 000 000 for the models named here). |
+
+Notes for the `anthropic` protocol:
+
+- **Max output tokens** is always sent (the API requires it) and includes the model's thinking.
+  8192 is fine for everyday work; raise it if replies or large file writes are cut off.
+- **Temperature** is not sent: the current API version refuses it on every model (the same goes
+  for `temperature`, `top_p` and `top_k` in the extra body, which are left out too). To use it
+  with an older model, add the header `anthropic-version: 2023-06-01` to the provider; it is then
+  sent limited to 0–1, the range that API accepts.
+- **Extra body** is merged into the Messages request as it is. Fields of the OpenAI dialect
+  (`reasoning_effort`, `max_completion_tokens`, ...) left over from a provider that was switched
+  to this protocol are refused by the API ("Extra inputs are not permitted"): remove them.
+- **Context tokens** must not be higher than the model's real window. If a reply stops because the
+  window is full, the grid condenses the conversation and says so; it does not help to raise max
+  output tokens in that case.
+- **Thinking**: current Claude models think on their own, but return no thinking text unless
+  asked. To see it in the "thinking" block, put
+  `{"thinking": {"type": "adaptive", "display": "summarized"}}` into the provider's *extra body*.
+  `{"output_config": {"effort": "low"}}` (or `medium`, `high`, `xhigh`, `max`) sets how hard the
+  model works. Cybertron shows thinking but does not send it back to the model on later steps.
+- **Prompt caching** of the system prompt and tool list is on (cheaper, faster steps within a
+  run). `{"cache_control": false}` in the extra body turns it off.
+- Gateways that speak the Anthropic API (LiteLLM, a company proxy) work the same way: their URL
+  as base URL, and custom headers if they want `Authorization: Bearer ...` instead of `x-api-key`.
+
+Reaching an LLM server that runs **on the Windows host** from inside the VM (for the Mac, see
+the next sections): `localhost` inside
+the VM is the VM itself. For Ollama on a WSL installation, the guide below does all of it. By
+hand (or for a VM): use the Windows machine's address as the VM sees it, make the LLM server
+listen beyond `127.0.0.1` (for Ollama: set `OLLAMA_HOST=0.0.0.0`) and allow **only the VM's
+address** through the Windows firewall, so the model server is not open to your whole network.
+
+### A local model on your Windows PC (guided)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\Setup-LocalLLM.ps1 -DryRun   # look and recommend only
+powershell -ExecutionPolicy Bypass -File .\windows\Setup-LocalLLM.ps1           # do it, asking before each change
+```
+
+(`Install-Cybertron.ps1 -LocalLLM` starts the same guide after the installation.) It goes from
+the hardware check to a tested provider:
+
+1. **Hardware.** Graphics card and its own memory, system memory, free disk space.
+2. **Recommendation** from `windows/local-llm-models.json`: one to three Ollama models that fit
+   the card *together with their context window*, all of them able to call tools (programs cannot
+   work without tool calls). The table says when it was last checked against the Ollama library.
+   Be realistic: below about 8 GB of GPU memory the guide says plainly that local models are too
+   slow or unreliable for agent work and recommends a cloud or company provider; even a 24 GB
+   card does not match the large cloud models on long tasks. You can continue anyway.
+3. **Ollama.** Uses the one you have, or offers `winget install --id Ollama.Ollama -e --source winget`.
+4. **Model.** `ollama pull`, then a small alias model `cybertron-<name>` that only sets the
+   context window (Ollama's OpenAI-compatible API cannot set it per request; without this every
+   model runs with a few thousand tokens and "forgets" mid-task).
+5. **Reachability, without opening Ollama to your network.** The Cybertron distribution reaches
+   the PC under the fixed name `windows-host.cybertron.internal`. With WSL's default (NAT)
+   networking Ollama has to listen beyond `127.0.0.1` (`OLLAMA_HOST=0.0.0.0`), so the guide first
+   adds three Windows firewall rules - allow port 11434 from the WSL virtual network only, block it
+   from every other address and on every other address of the PC, IPv6 included - and only then
+   changes Ollama. That step needs administrator rights once (one UAC question), and the guide
+   refuses if Windows Defender Firewall is off. Other WSL distributions can reach Ollama too;
+   Cybertron's programs cannot (its own firewall rejects their connections to port 11434). With
+   mirrored WSL networking nothing has to be opened at all.
+6. **Provider and proof.** The provider "Local (Ollama on this PC)" is created through the API
+   (never twice) and tested with the same TEST as in the UI: a reply and a tool call, made from
+   inside the distribution. With the password login switched on, the guide asks for no password:
+   it prints the three values to paste into **SETTINGS → LLM providers → Local**.
+
+Undo everything the guide changed with `Setup-LocalLLM.ps1 -Remove` (Ollama and the downloaded
+models stay; it prints the commands to remove those). Details, the list of what is changed on
+the PC, and what is not automated for VM installations: [`windows/README.md`](windows/README.md#local-llm-ollama-on-this-pc).
+
+### A local model on your Mac (guided)
+
+```bash
+~/.cybertron/bin/cybertron local-llm --dry-run    # look and recommend only
+~/.cybertron/bin/cybertron local-llm              # do it, asking before each change
+```
+
+(`bash mac/cybertron install --local-llm` starts the same guide after the installation.) Apple
+silicon shares one memory between macOS, the grid VM and the model, so the guide works out what
+is left: the smaller of 70 % of the memory and the memory minus the grid VM's ceiling minus 6 GB
+for macOS (a 64 GB Mac with a 16 GB VM: about 42 GB). It recommends models for that budget from
+`mac/local-llm-models.json`, uses the [Ollama](https://ollama.com) you have (it never installs it:
+`brew install --cask ollama` or the download from ollama.com), downloads a model only after you
+say yes, makes the same `cybertron-<name>` alias with the context window as on Windows, and
+creates and tests the provider "Local (Ollama on this Mac)" through the grid (never twice).
+
+Ollama keeps listening on the Mac's `127.0.0.1` only; nothing about it is changed and nothing is
+opened to your network. The VM reaches exactly that one port through a forward on Lima's own ssh
+connection (VM `127.0.0.1:11434` to Mac `127.0.0.1:11434`), and the VM's firewall keeps the
+programs' accounts away from it. `cybertron start` re-makes the link, also while Ollama is not
+running, so that inside the VM the port always belongs to the link and never to a program;
+`cybertron status` says "linked" or "linked, Ollama is not running". While Ollama is closed, a
+program's model request fails with "Cannot reach the model endpoint … Server disconnected": start
+the Ollama app. `cybertron local-llm --remove` undoes it (Ollama and downloaded models stay). Details:
+[`mac/README.md`](mac/README.md#a-local-model-ollama-on-the-mac).
+
+Set the provider's **context size** honestly: Cybertron compacts old conversation turns when the
+history passes 75 % of it. Tick **vision** only for models that accept images; screenshots are
+then sent to the model, otherwise the program works from text snapshots of the page.
+
+### Giving a program pictures
+
+In the chat, attach images with the picture button next to the text box, paste one from the
+clipboard, or drop files onto the chat. Thumbnails appear above the text box (each with a remove
+button); Send posts your text and the pictures together, and a message may be pictures only.
+Limits: PNG, JPEG, GIF and WebP (checked by the file's content, not its name; SVG is refused), up
+to 8 per message, 10 MB each. With an Anthropic provider that has vision on the limit is 7.2 MB
+(7,500,000 bytes, which is 10 MB once encoded for the Claude API) and 8000x8000 px per picture;
+Cybertron has no image library and cannot shrink a picture for you, so a larger one is refused
+with that explanation. A file that is cut off or damaged is refused too.
+
+Pictures may take up to a quarter of the model's context window. When the pictures of one
+message need more (four large photos on a model with 64,000 tokens, for example), the model gets
+the first ones that fit, the chat tells you so when you send, and the program can still open the
+rest from its inbox one at a time. If the model's API refuses a request because of a new
+picture, that picture is left out from then on and a notice says so; the conversation goes on.
+
+Every attached picture is also saved in the program's inbox (`~/.cybertron/inbox/chat-...png`) and
+the program is told the paths, so its tools and scripts can use the files. If the desktop is not
+running the message still goes through and a notice says the files were not saved.
+
+- **Vision on**: the model sees the pictures. To save context only the most recent ones are sent
+  with each request (up to 8, and never more than a quarter of the context size); older ones
+  stay in the chat and in the inbox, and the program can look again with its `image_view` tool.
+- **Vision off**: the chat shows a warning before you send. The model is told how many pictures
+  there are, where they are saved, and that it cannot see them.
+
+`image_view` also lets a program look at any image file on its own computer: a download, a chart it
+drew, a photo you uploaded through the Files tab.
+
+### Talk to text
+
+In a program's view, hold **Ctrl+Space** (or hold the microphone button next to SEND) and talk;
+let go and what you said is put into the message box at the cursor. It is never sent by itself:
+read it, fix it if needed, press Enter. While you talk a pulsing *Listening…* line sits above the
+box (with the words as they are recognised, for the browser engine). A press shorter than a
+quarter of a second does nothing; switching window, tab or view while talking stops and keeps
+what was heard; one hold lasts at most 2 minutes.
+
+Choose the engine in **Settings → Speech to text** (it applies to every browser of the grid):
+
+- **Browser** (default): the browser's own speech recognition. Chrome sends the audio to Google,
+  Edge to Microsoft, Safari to Apple, for transcription. Firefox has none; there the button is greyed out.
+- **Model provider**: the browser records, the grid sends the recording to one of your
+  OpenAI-compatible providers (`/audio/transcriptions`, model `whisper-1` by default; Claude
+  providers have no such API) and returns the text. The API key never reaches the browser, and
+  the grid does not keep the audio. A provider without that endpoint answers "This provider does
+  not offer speech to text".
+
+**Language** is optional (`en-US`, `de`, ...); empty means the browser's language or automatic
+detection. The browser asks once for the microphone. It only gives it to pages opened at
+`http://127.0.0.1` / `localhost` or over HTTPS; on any other plain-HTTP address the microphone
+button says so. On a Mac, Ctrl+Space is often the system shortcut "Select the previous input
+source": turn it off in System Settings → Keyboard → Keyboard Shortcuts → Input Sources, or the
+browser never sees the keys.
+
+## Creating a program
+
+**+ NEW PROGRAM** → name, role, colour, provider, optional starting identity → create. The server
+allocates a display, `gridctl` creates the Linux user `program-<slug>` and starts its desktop; the
+live view appears on the right after a few seconds. Then just type in the chat.
+
+- **Approval mode** `auto` lets the program act freely; `ask` makes every state-changing tool call
+  (shell, file writes, changes to its own memory, clicks, typing) wait for APPROVE / DENY /
+  ALWAYS ALLOW.
+- **Internet access** (on by default) can be switched off in the wizard already, so the program's
+  desktop never starts with a way out. It can be changed later on the program's **RESOURCES** tab.
+- Sending a message while the program is working **steers** it at its next step. **STOP** cancels the
+  current run, **PAUSE** holds the program, **KILL** (top right) stops every program and refuses new runs.
+- The window titled **PROGRAM TERMINAL** on each desktop is a live transcript of every shell command
+  the program runs.
+- **Order of the programs**: drag a program in the sidebar list to another place (a glowing line
+  shows where it lands), or focus it and press **Alt+Up** / **Alt+Down**. The order is saved on
+  the server and used everywhere, the Grid view included; new programs go last. Reordering is
+  off while the search box filters the list.
+- **Picture of a program**: the program's **SETTINGS** tab → Identity → **UPLOAD PICTURE**. Any
+  photo works: the browser crops the centre square and stores it at 128×128 px. It replaces the
+  two letters in the sidebar, the chat, the Grid view and the approvals, inside the same
+  coloured frame; **REMOVE** brings the letters back. The server keeps it in its database
+  (PNG, JPEG or WebP, at most 200 KB and 512×512 px) and deletes it with the program; the
+  program itself never sees it.
+- **Routines** run a prompt on a schedule (`every 30m`, or cron such as `0 9 * * 1-5`).
+- **Resources** tell a program about systems it may use (URLs, shares, hosts) and can carry secret
+  environment variables that are exported into the program's shell. The program can read those values.
+
+### MCP servers
+
+A resource of kind **MCP server** connects a program to a [Model Context Protocol](https://modelcontextprotocol.io)
+server; its tools appear to the program as extra functions named `mcp__<server>__<tool>`.
+
+- **HTTP server**: choose transport *HTTP*, enter the URL (for example `https://mcp.example.com/mcp`)
+  and, if the server wants a token, a header such as `Authorization` = `Bearer …`. **TEST CONNECTION**
+  saves the list and connects: the server's tools are listed and each can be switched off (save
+  again to keep the switches). The control server makes
+  the connection, so the header values never reach the program's desktop, the model or the logs, and
+  they are never shown again (leave a value empty to keep it; after changing the address to
+  another host they must be entered again).
+- **Command server**: choose transport *Command* and give the command and its arguments one per
+  line, exactly as you would type them without a shell, e.g. `npx` with `-y` and
+  `@modelcontextprotocol/server-filesystem` and `/home/program-scout/projects`. It runs inside the
+  VM as the program's own Linux user, with the program's permissions and network policy, at most 8 per
+  program. What the command needs (`node`, `uvx`, …) must be installed for that user. Variables
+  entered here are given to this process only.
+- **Shared resources** (Settings, next to Shared brain; the same editor) apply to the programs they
+  are shared with and show read-only under *Shared* in those programs' Resources tab. To test a
+  shared command server, pick the program to run it as (only programs it is shared with are
+  offered). They work like this: an MCP server added there is available to those programs, notes and
+  locations appear in their prompts, and secret variables are exported into their shells (a
+  program's own resource wins when both define the same name).
+- **Shared with.** Every shared resource and every shared brain file is shared with *All
+  programs* by default (everything that existed before this setting keeps doing that). Its
+  "Shared with" control lets you untick *All programs* and pick programs instead; the list shows
+  the result compactly (*All programs*, *3 programs*, *No programs*). Programs created later
+  receive *All programs* items only. This is enforced by the control server, not just hidden in
+  the UI: a program outside the list does not get the item in its prompt, cannot open or search
+  the file, is not offered the MCP server's tools and cannot call them (a change applies to its
+  very next call, also mid-run), and its shell no longer gets the resource's secret variables
+  (an env file that could not be rewritten is retried with the next change and after a restart
+  of the control server, and a command server it was running is stopped even if it was started
+  before such a restart).
+  Deleting a program removes it from every list. What a program already read before it was
+  removed stays in that conversation.
+
+Security notes: an MCP server is third-party code and text. Tool descriptions and results are
+treated as untrusted content, but a server you add can still mislead a program or receive whatever
+the program passes to it, so add only servers you trust. In approval mode `ask` every MCP tool call
+waits for approval (ALWAYS ALLOW is per tool of one server: it ends when that resource is
+renamed or removed, or when another server takes over its name). KILL, STOP and PAUSE cancel
+running MCP calls and stop command servers.
+
+- **Tool definitions are pinned.** The first time a server's tools are listed, Cybertron remembers
+  each tool's name, title, description and argument schema. If the server later describes a tool
+  differently, that tool is marked **Definition changed** on the Resources tab, its ALWAYS ALLOW
+  is removed from every program, and no program gets it until you read the new description and
+  argument schema and click **ACCEPT** (both are in the audit log). A tool the server did not list
+  before is marked **New tool** and waits for you the same way, so renaming a tool does not get
+  around the check. If the definition changes again while you are reading it, ACCEPT is refused
+  and you are shown the newer one. Changing the server's address, headers, command or variables
+  keeps what you accepted: whatever the server lists next is compared with it. This stops a
+  server you approved from quietly turning a harmless tool into a different one.
+
+- **A local HTTP server must hold its port.** The control server sends the configured headers
+  to whoever answers at the URL. On the VM any program can listen on a free port of 1024 or above
+  (the firewall cannot tell who owns a listening socket), so for a URL such as
+  `http://127.0.0.1:8098/mcp` a program could take the port while your server is down and would be
+  handed the headers at the next run or TEST CONNECTION. Run such a server as a service that
+  starts before the programs and stays up, or give it a port below 1024. The editor warns about
+  such addresses.
+- **HTTP MCP servers work for programs with Internet off.** They are contacted by the control
+  server, not from the program's desktop, so the program's firewall is not involved: a program with Internet
+  off is still offered the tools of its own and of every shared HTTP MCP server and can pass
+  data to them as tool arguments. Do not share an external MCP server if one of your programs must
+  stay offline; use per-program MCP resources for the others instead. (Command servers do follow
+  the program's network policy.)
+- **Command servers are per program.** A shared command server runs once per program, as that program's
+  user, and each program is offered only what its own instance lists; one program cannot change the
+  tools another program sees. Variables given to a command server can be read by that program; they are
+  masked (`***`) in tool results and error messages, like header values.
+- A server whose tool list cannot be read is left out of the run and tried again after a pause
+  (1 minute, growing to 5); TEST CONNECTION tries at once and, for a command server, always
+  starts a fresh process. A command server that stops answering is stopped and started again at
+  the next use. Tool schemas a model provider would refuse (for example `anyOf` at the top
+  level) are replaced by "any arguments" and marked in the tool list.
+
+Supported: protocol revision 2025-11-25 (and 2025-06-18, 2025-03-26,
+2024-11-05 servers) over Streamable HTTP and stdio; the old HTTP+SSE transport, OAuth sign-in,
+sampling and MCP resources/prompts are not supported. To try it without a real server:
+`python3 scripts/mock_mcp.py --http --port 8098` and add `http://127.0.0.1:8098/mcp`.
+
+## Brain files
+
+A program's long-term context is a set of markdown files (tab **BRAIN**): drag and drop `.md` files or
+edit them in place.
+
+- `IDENTITY.md` - who the program is and how it should work. Always first.
+- `MEMORY.md` - written by the program itself (`memory_write`); what it wants to remember.
+- Anything else you add: procedures, glossaries, project notes.
+- **ALWAYS** files are put into the system prompt in full on every run (budget 48 000 characters;
+  what does not fit is demoted for that run). **REFERENCE** files are only listed, and the program
+  opens them on demand.
+- **Shared brain** (Settings) applies to every program, or only to the programs chosen under *Shared
+  with* (see Shared resources above; the same rule).
+
+### Zip import and structure review
+
+Drop a `.zip` (up to 50 MB, 2000 entries, 200 MB unpacked) into the brain step of the New Program
+wizard or into the **BRAIN** tab. The grid reads it without unpacking it to disk: every `.md`,
+`.markdown`, `.mdown` or `.txt` file inside becomes a **REFERENCE** brain file named after its
+path (`guides/deploy/rollback.md` becomes `guides - deploy - rollback.md`). Nothing you already
+have is replaced: a clashing name gets a number, and an `IDENTITY.md` or `MEMORY.md` from the
+archive arrives as `Imported IDENTITY.md` / `Imported MEMORY.md`. Everything else (images, PDFs,
+oversized or non-UTF-8 files, symlinks, hidden files) is listed as skipped with the reason.
+Encrypted archives are refused.
+
+For a program (not the shared brain) the original archive is also placed in its home as
+`~/brain-import/<name>.zip`, so it can unpack and inspect the parts that did not become brain
+files.
+
+With **Review brain structure on first start** ticked in the wizard (the default), the program's
+first run, as soon as its desktop is up, is a read-only audit of its brain: it reads every file,
+unpacks the archives, checks for one topic per file, clear titles, duplicated or contradicting
+instructions, files that are too large for **ALWAYS**, secrets that belong in Resources, and so
+on. It writes `~/brain-review/REPORT.md`, puts proposed restructured files in
+`~/brain-review/proposed/`, and ends with a summary in chat. It never changes the brain itself;
+you apply what you agree with. **Review structure** in the BRAIN tab runs the same audit at any
+time.
+
+## Take control
+
+The desktop pane is view-only until you press **TAKE CONTROL**. From then on your mouse and
+keyboard drive the program's desktop and the program's screen tools are refused (shell and file tools
+keep working), so you can sign in to a site, solve a CAPTCHA or fix something by hand. **HAND
+BACK** returns control; the program is told a human used the desktop and re-inspects it. A program can
+also ask for this itself ("request human"). Fullscreen gives the desktop the whole window; the
+paste button sends your clipboard text into the desktop.
+
+Logins you perform stay in that program's browser profile (`~/.cybertron/chrome-profile`).
+
+## Security model and its limits
+
+What Cybertron enforces:
+
+- **One Linux account per program.** Homes are `0750`; a program cannot read another program's files or the
+  server's data directory. Each program has its own private `/tmp` (so files you want to hand to a program
+  go into its home, not into `/tmp`).
+- **A program only runs inside its two systemd units** (`cybertron-desktop@<slug>`, `cybertron-programd@<slug>`).
+  There is no login session and no `systemd --user` manager for program accounts, cron and `at` are
+  denied (`/etc/cron.deny`), lingering and every other polkit action are refused for the group
+  `cybertron-programs`. Inside the units a program does not see other accounts' processes
+  (`ProtectProc=invisible`). **Stopping a desktop ends every process of that account**, wherever
+  it was started.
+- **Browser sandbox stays on.** On Ubuntu 24.04 Chromium only gets its sandbox through an AppArmor
+  profile, which `provision.sh` installs (`/etc/apparmor.d/cybertron-chromium`). If the sandbox
+  cannot start, the program's browser does not start either; running it with `--no-sandbox` is an
+  explicit operator decision (`provision.sh --allow-no-sandbox`, undo by deleting
+  `/etc/cybertron/allow-no-sandbox`).
+- **Keys stay in the server.** LLM API keys live in the server's SQLite database
+  (`/var/lib/cybertron`, mode `0750`, owner `cybertron`). Programs never receive them.
+- **No exposed desktops.** VNC is a unix socket per program (`0660`, group `cybertron`) and each X
+  display requires that program's X authority cookie.
+- **No login - the network is the lock** (`CYBERTRON_AUTH=none`, the default). The UI asks for
+  nothing; it is as protected as the PC it runs on, which you already sign in to. What Cybertron
+  enforces instead is *who can connect to port 7717 at all*:
+  - **WSL:** the server listens on `127.0.0.1` inside the distribution (`CYBERTRON_BIND`). Windows
+    reaches it through WSL's localhost forwarding; no other machine can.
+  - **Mac (Lima):** the same: `127.0.0.1` inside the VM, and Lima forwards that one port to the
+    Mac's `127.0.0.1` - not to the network, not to IPv6.
+  - **Any other VM:** the server listens on `0.0.0.0`, and everything except the VM itself and the
+    addresses in `CYBERTRON_ALLOW_FROM` (`/etc/cybertron/cybertron.env`, comma separated IPs/CIDRs)
+    is dropped - twice: by the firewall (`nft` table `inet cybertron`, chain `input`, rebuilt by
+    `gridctl firewall-sync` and checked every minute) and again by the server itself, so a
+    flushed ruleset does not open the UI. The list is written once, when Cybertron is first
+    installed: the address the installer's ssh connection came from (your Windows PC), or, when
+    provisioned at the console, the VM's directly connected private subnets. Re-provisioning
+    never changes it; only `--allow-from` does. IPv6 is loopback-only unless you list addresses.
+    `sudo /opt/cybertron/vm/gridctl access` shows the policy in force, and so does
+    Settings > About in the UI.
+  - **Programs stay locked out** of the port by their own firewall rule, wherever the server listens.
+- **Web pages cannot drive the UI.** With no login, these checks are the only thing between a
+  page open in your browser (including one served by a program) and the grid, and they apply to every
+  request: the server only answers to its own host names (IP addresses, `localhost`, the machine
+  name; `CYBERTRON_ALLOWED_HOSTS` adds more - this is what stops DNS rebinding); every `/api`
+  request whose `Origin` is not the UI's own address is refused, as is anything the browser
+  itself marks as coming from another site (`Sec-Fetch-Site`); the live-desktop WebSocket must
+  carry the UI's own `Origin`; every state-changing request must carry the `X-Cybertron: 1`
+  header, which a foreign page cannot add.
+- **Firewall** (`nft list table inet cybertron`): programs cannot connect to the control server port
+  (on any address of the VM, nor to that port number anywhere else),
+  a browser DevTools port is reachable only by its own program, and programs with internet access switched
+  off can only reach loopback.
+- **Programs cannot reach your home or office network.** Every private, link-local, shared
+  (CGNAT) and multicast address range (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`,
+  `169.254/16`, `224/4`, `240/4`, `fc00::/7`, `fe80::/10`, `ff00::/8`, and NAT64 addresses that
+  lead to them) is refused to program accounts (chain `program_lan`), and so is every network the VM is
+  attached to directly. That last part matters where the VM shares your home network's IPv6
+  (WSL mirrored networking, a bridged VM): there the router and the NAS have public IPv6
+  addresses. So a program cannot probe your router, printer, NAS or the cloud metadata
+  address. The internet, the VM's own addresses and the DNS server the VM uses stay reachable.
+  To let one program reach one device, add it on that program's **RESOURCES** tab under
+  **Local network access**: an address, a network or `address:port` (`192.168.1.20:631` allows
+  only that port), at most 16 entries. Entries must be private, link-local or similar addresses;
+  a device on a directly attached public IPv6 network is reached through its private IPv4 address
+  instead. Each change is audited. The control server itself is not
+  limited, so model servers and HTTP MCP servers on your network keep working.
+  Changes reach running desktops at once; nothing needs restarting.
+- **The local model port is checked before use.** Before every request to a model server on
+  the VM's loopback (`127.0.0.1:11434` and any other port), the server looks up who is
+  listening there and refuses to send anything if it is a program account. (systemd's
+  `SocketBindDeny=` would do nothing here: Ubuntu 24.04's systemd is built without BPF support.)
+  Program accounts cannot log in over
+  ssh (`DenyGroups cybertron-programs`). For those programs DNS is closed too, including the system resolver's
+  own API (systemd-resolved over D-Bus and its varlink socket), which would otherwise look names
+  up on the program's behalf.
+- **Fail closed.** A desktop does not start unless that program's rules are present in the live
+  ruleset, and a program is not created when they cannot be loaded. A restart of `nftables.service`
+  reloads the table; a watchdog timer (`cybertron-firewall-check.timer`, every minute) reloads it
+  if anything else flushed it.
+- **One audited root entry point.** The server is unprivileged; `gridctl` validates every
+  argument and never evaluates config files. Tool calls, approvals and control changes are in the
+  audit log.
+
+What it does **not** protect against - read this before giving a program real credentials:
+
+- **Whoever can reach the UI owns the programs.** There is no password in front of it. That means
+  **any local process and any user account on the Windows PC** (through `localhost` in WSL mode,
+  from the PC's address in VM mode - including other WSL distributions, which share Cybertron's
+  network stack), **and every machine or address listed in `CYBERTRON_ALLOW_FROM`**, has full
+  control: it can read every chat and file, drive every desktop, read the secrets you gave the
+  programs, and run commands as any program. Malware on the PC needs no further step. A whole subnet in
+  the list (the default when provisioning at the VM's console) means every device on that
+  network. The traffic is plain HTTP and addresses can be spoofed on a hostile LAN: keep the VM
+  on a host-only/NAT network. If that is not the trust you want, **turn the password back on**:
+
+  ```bash
+  sudo bash /opt/cybertron/vm/provision.sh --skip-packages --auth password
+  ```
+
+  This sets `CYBERTRON_AUTH=password` and `CYBERTRON_SESSION_KEY=required` and prints the **setup
+  token** (`/etc/cybertron/setup-token`) with which the admin password is chosen in the browser on
+  the next visit. Sessions are then an HttpOnly/SameSite=Strict cookie plus a session key kept in
+  the browser's storage for exactly this address and port. `CYBERTRON_ALLOW_FROM` keeps applying
+  if it is set; remove the line (and run `sudo /opt/cybertron/vm/gridctl firewall-sync && sudo
+  systemctl restart cybertron`) to open a password-protected UI to a whole LAN. `--auth none`
+  switches back.
+- **The firewall is the only thing between a program and the UI.** A program is a local process: it
+  connects over loopback like you do, and the server cannot tell the two apart. What keeps programs
+  out is the nft rule on their user ids, nothing else.
+  If root or another tool flushes the nft ruleset (`nft flush ruleset`, a firewall manager, a
+  program with `allow sudo`), every program can drive the whole grid until the watchdog reloads the
+  table (within a minute). For other machines the server's own check of the client address
+  stays in force meanwhile; for programs it does not. If programs must stay locked out even then, use
+  `--auth password`.
+- **Do not forward the UI port on the host.** A port forward on the PC (VirtualBox/VMware NAT
+  port forwarding, `netsh interface portproxy`, an ssh `-R`/`-L` listener, a reverse proxy) that
+  a program can reach hands the program's connection back to Cybertron with the PC's own, allowed address.
+  The firewall stops programs from connecting to the UI port *number* on any address, which covers
+  a forward on the same port; a forward listening on a **different** port cannot be recognised.
+  Reach the VM by its own address instead, or use `--auth password` behind a forward or proxy.
+- **A program is untrusted code with a shell.** Whatever it can reach (the internet, your LAN,
+  the secrets you put in its Resources, sites you signed in to on its desktop) it can use or leak,
+  including under the influence of a web page it reads (prompt injection). Use `ask` mode and
+  dedicated low-privilege accounts for anything that matters.
+- **`allow sudo` is root on the VM.** A program with sudo can read the server's database (API keys),
+  rewrite the firewall and reach other programs. Treat it as "this program owns the VM".
+- **The VM is the trust boundary, not the program account.** Programs share a kernel; a local privilege
+  escalation in Ubuntu breaks the separation between programs. Do not put anything in the VM that no
+  program may ever see.
+- **WSL2 is a thinner wall than a real VM.** By default a WSL distribution can start Windows
+  apps as you ("interop": `powershell.exe`, or `wsl.exe -u root` straight back in as root) and
+  mounts your Windows drives readable *and writable* (`/mnt/c`). `provision.sh` therefore writes
+  `[interop] enabled=false`, `appendWindowsPath=false` and `[automount] enabled=false` to
+  `/etc/wsl.conf`, and hides WSLg (`/mnt/wslg`, the X/Wayland server that draws on your Windows
+  desktop) from the programs. **This applies after the distribution restarts** (`wsl --terminate
+  <distro>` or `wsl --shutdown`; the Windows installer does it for you); until then program desktops
+  refuse to start. `--wsl-keep-windows-drives` (Windows installer: `-KeepWindowsDrives`) keeps the Windows access - for every program. A program
+  with `allow sudo` can undo all of it. For a machine that only runs Cybertron in WSL, also set
+  `guiApplications=false` under `[wsl2]` in `%USERPROFILE%\.wslconfig`. A normal VM
+  (Hyper-V/VMware/VirtualBox) isolates better.
+- **Loopback services of other programs.** The firewall cannot tell who owns a listening socket: if
+  program A starts a web server on `127.0.0.1:3000`, program B can connect to it.
+- **An allowed local address is open to that program on every protocol you allowed.** An entry
+  without a port opens every port of that device (or network); one with a port opens it for both
+  TCP and UDP. A program with `allow sudo` can rewrite the firewall and reach the whole LAN.
+- **Internet "off" does not cover HTTP MCP servers.** They are reached through the control
+  server (see MCP servers above), so a program with Internet off can still use them.
+- **Internet "off" is network-level only.** It blocks sockets, not ideas: such a program still talks
+  to the LLM through the server (its messages and tool results go to your LLM provider), can use
+  services on loopback, including ones another program runs, and can be given `allow sudo`, which
+  removes every limit.
+- **Display names are not private.** Another program cannot read or draw on a desktop (X authority
+  cookie, private `/tmp`), but X also uses a machine-wide socket *name* per display. A program that
+  grabs the name of another program's display keeps that desktop from starting; Cybertron detects this
+  at the next start of the victim, kills every process of the offending program and logs it
+  (`journalctl -u 'cybertron-desktop@*' | grep SECURITY`).
+- **Plain HTTP.** The UI is served without TLS on port 7717. Never expose it to the internet,
+  with or without the password. To bind differently: `sudo bash /opt/cybertron/vm/provision.sh
+  --skip-packages --bind <address>`.
+
+### On a Mac
+
+What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-model)):
+
+- **The VM sees nothing of the Mac.** No shared folders of any kind, no ssh agent or keys, no
+  proxy settings, no Rosetta; the Mac user's full name is not copied into the VM. The VM cannot
+  reach services on the Mac's `127.0.0.1` (Lima's `hostLoopback` is off), with one exception that
+  you switch on yourself: after `cybertron local-llm`, Ollama's port. Programs are kept from that
+  port by the VM's firewall; a program with `allow sudo` is root in the VM and can reach Ollama
+  (and pull or delete models), not anything else on the Mac's loopback.
+- **Programs cannot reach your LAN** (see the firewall above), including services on the Mac
+  that listen on all addresses (file sharing, AirPlay receiver, an Ollama you set to `0.0.0.0`),
+  unless you allow an address under **Local network access**. The VM itself (the control server,
+  and a program with `allow sudo`) can still reach them, like any VM behind NAT.
+- **Every local process and every user account on the Mac** can open `http://127.0.0.1:7717/`
+  and so has full control of the grid while there is no login. On a Mac with more than one user
+  account the installer says so; `bash mac/cybertron install --auth password` turns the login on.
+- **Port squatting.** The UI forward and the local-model link exist only while the server and the
+  link hold their ports inside the VM. If the server is down, a program could listen on its port
+  and be shown on the Mac as a fake UI; WSL has the same exposure for the UI. The local-model
+  link is made at every `cybertron start`, whether Ollama runs or not, so it holds
+  `127.0.0.1:11434` inside the VM from a few seconds after the start on. A program that takes the
+  port before that is named by `cybertron status`, the link is refused, and the control server
+  does not send model requests to a loopback port that a program's account listens on.
+
+## Updating
+
+- **Updating a grid in place**: run the installer of the same build again (Mac launcher, Windows
+  installer, or `sudo bash vm/provision.sh` in the VM). It keeps your programs, their desktops and
+  data. Every grid carries a small record, `/etc/cybertron/layout`, that updates check before they
+  change anything.
+
+## Operating it
+
+| Task | Command (inside the VM) |
+|---|---|
+| Server log | `journalctl -u cybertron -f` |
+| A program's desktop / tool daemon log | `journalctl -u cybertron-desktop@<slug> -u cybertron-programd@<slug> -f` |
+| List programs and unit states | `sudo /opt/cybertron/vm/gridctl list` |
+| Restart one desktop | `sudo /opt/cybertron/vm/gridctl desktop-restart <slug>` |
+| Show the firewall | `sudo nft list table inet cybertron` |
+| Reload the firewall and all program isolation rules | `sudo /opt/cybertron/vm/gridctl firewall-sync` |
+| Update after changing the code | `sudo bash vm/provision.sh --skip-packages` - restarts the server and the tool daemons of running programs; desktops and browsers keep running. Add `--restart-programs` when provision.sh says the desktop units changed (it closes the programs' browsers). |
+| Remove Cybertron from the VM | `sudo bash /opt/cybertron/vm/provision.sh --uninstall` (programs, their homes and the server data are deleted) |
+| Who can reach the UI | `sudo /opt/cybertron/vm/gridctl access` (and `grep -E 'AUTH|BIND|ALLOW_FROM' /etc/cybertron/cybertron.env`) |
+| Let another address in / change the list | `sudo bash /opt/cybertron/vm/provision.sh --skip-packages --allow-from <ip[,ip/cidr...]>` - or edit `CYBERTRON_ALLOW_FROM` in `/etc/cybertron/cybertron.env`, then `sudo /opt/cybertron/vm/gridctl firewall-sync && sudo systemctl restart cybertron` |
+| Turn the password login on / off | `sudo bash /opt/cybertron/vm/provision.sh --skip-packages --auth password` / `--auth none` |
+| Lost admin password (password mode only) | stop the server, `sudo sqlite3 /var/lib/cybertron/grid.db "DELETE FROM settings WHERE key='admin_pw'"`, start it, set up again with the setup token |
+
+On a Mac (from Terminal, `~/.cybertron/bin/cybertron ...`): `status`, `stop`, `start`,
+`restart` (also hands the VM's memory back to macOS), `resources` (show or change CPUs, memory
+and disk), `logs --server -f`, `shell` (a shell inside the VM, where the commands in this table
+work), `upgrade` (from the updated Cybertron folder), `uninstall`. See
+[`mac/README.md`](mac/README.md#commands).
+
+On Windows: `Start-Cybertron.ps1 -Stop` shuts the WSL distribution down. `Install-Cybertron.ps1
+-AllowFrom auto` (ssh mode) lets this PC in again after its address changed.
+
+Development without a VM (macOS/Linux): `make test` runs the unit tests (`make test-mac-live`,
+opt-in, installs and removes a real throw-away grid on an Apple silicon Mac), `make run-fake` starts
+the server with simulated desktops against the mock LLM (no login; `make run-fake AUTH=password`
+for the password mode). `scripts/dev-parallels.sh user@vm`
+syncs the repository to a VM over ssh and re-provisions it.
+
+## Troubleshooting
+
+**The Cybertron window says it cannot connect / the launcher times out.**
+In the VM: `systemctl status cybertron` and `journalctl -u cybertron -n 50`. Under WSL, check that
+systemd is running (`wsl -d Cybertron -u root systemctl is-system-running`; use the distribution name from `wsl -l -v` if yours differs); if not, run
+`wsl --update`, `wsl --shutdown`, and start Cybertron again. Re-running the installer is always safe.
+
+**The desktop pane stays on "starting" or shows a stopped desktop.**
+`journalctl -u cybertron-desktop@<slug> -n 80`. Typical causes:
+- *Xtigervnc refuses an option* (different TigerVNC build): the one invocation is in
+  `/opt/cybertron/vm/session/desktop-session.sh`; the TCP-listener flags can be replaced without
+  editing it by writing them to `/etc/cybertron/xvnc-tcp-flags` (for example `-localhost`).
+- *`gridctl session-prep` fails* (it runs as root before every start and is the safety gate;
+  its message is in `systemctl status cybertron-desktop@<slug>`):
+  - "firewall rules ... refusing to start": `sudo /opt/cybertron/vm/gridctl firewall-sync` shows
+    why the rules do not load (the kernel must support nftables: `sudo nft list ruleset`).
+  - "Windows interop is enabled" / "Windows drive mounted" (WSL): restart the distribution once
+    from Windows, `wsl --terminate <distro>` or `wsl --shutdown`, then start Cybertron again.
+  - "X display :N is in use by ...": something other than a Cybertron program occupies that display number.
+- *Status `226/NAMESPACE`*: the program's private `/tmp` directory is missing;
+  `sudo /opt/cybertron/vm/gridctl firewall-sync` recreates it.
+- The unit hit its restart limit: `sudo /opt/cybertron/vm/gridctl desktop-restart <slug>`.
+
+**The program says the browser will not start.**
+`cat /etc/cybertron/browser` must name an existing binary; try it by hand on the program's desktop
+(TAKE CONTROL → the browser icon). On arm64 the browser is Chromium from `ppa:xtradeb/apps`;
+on amd64 it is Google Chrome. Re-run `sudo bash vm/provision.sh` if the download failed.
+"No usable sandbox": the AppArmor profile is missing or was refused; `sudo bash
+/opt/cybertron/vm/provision.sh --skip-packages` installs it and tests the sandbox (look for
+"browser sandbox: ok"), `sudo dmesg | grep -i apparmor` shows denials. Only if the sandbox cannot
+be made to work on your kernel: `--allow-no-sandbox`.
+
+**Provider TEST fails.**
+The error text is the endpoint's own answer. Check the base URL ends in `/v1` (protocol
+`openai`; for `anthropic` it is just `https://api.anthropic.com`), that the protocol matches the
+endpoint, the model name exists (LIST MODELS), and that the VM can reach the host
+(inside the VM: `curl -v <base_url>/models` for protocol `openai`, `curl -v <base_url>/v1/models`
+for `anthropic`, e.g. `https://api.anthropic.com/v1/models`; any HTTP answer, even 401 without a
+key, means the host is reachable). "tools_ok: false" means the model answered but did not produce a tool call: pick a model
+with function-calling support.
+
+**A program cannot reach the internet / can reach it although switched off.**
+`grep INTERNET /etc/cybertron/programs/<slug>.conf` and `sudo nft list table inet cybertron`. If the
+table is missing: `sudo systemctl restart cybertron-firewall` and read its log; the kernel must
+support nftables (`nft list ruleset` must work). `gridctl program-status <slug>` reports
+`"firewall": "missing"` while a program's rules are not live.
+
+**The UI does not load from my PC (VM mode), but `curl http://127.0.0.1:7717/api/auth` works inside the VM.**
+The VM only accepts the addresses in `CYBERTRON_ALLOW_FROM`, and your PC is not (or no longer) one
+of them - typically after its address changed. `sudo /opt/cybertron/vm/gridctl access` shows the
+list; the server log (`journalctl -u cybertron`) names the refused address. Fix it from Windows with
+`Install-Cybertron.ps1 -AllowFrom auto`, or in the VM with `sudo bash /opt/cybertron/vm/provision.sh
+--skip-packages --allow-from <address of the PC>`.
+
+**WSL: the window stays empty / "did not answer".**
+In WSL the server listens on `127.0.0.1` and relies on WSL's localhost forwarding. Make sure
+`localhostForwarding=false` is not set in `%UserProfile%\.wslconfig` (then `wsl --shutdown`).
+
+**WSL: programs stop when I close the window.**
+WSL shuts idle distributions down. The launcher keeps one hidden `wsl.exe` process alive for this;
+start Cybertron through the shortcut (or install with `-Autostart` to start it at sign-in).
+
+**Mac: the app or `cybertron start` says the port is in use.**
+Another app on the Mac listens on 7717; the message names it. Stop it, or move Cybertron:
+`bash mac/cybertron install --port 7727` (from the Cybertron folder; the VM and its programs stay).
+
+**Mac: the grid uses a lot of memory although the programs are idle.**
+The VM's memory setting is a ceiling: the VM takes memory as programs need it and only gives it
+back when it restarts. `~/.cybertron/bin/cybertron restart` hands it back; `cybertron resources`
+shows the numbers and changes the ceiling. Settings > About in the UI shows memory, CPU load and
+disk inside the VM.
+
+**Mac: the local model stops answering after the Mac slept, or Ollama was quit.**
+`~/.cybertron/bin/cybertron status` says whether the VM reaches Ollama ("linked, Ollama is not
+running": start the Ollama app); `cybertron start` starts Ollama if needed and makes the link
+again. `cybertron logs --server` shows the provider errors.
+
+**Something is stuck after an experiment.**
+Deleting a program in the UI removes its Linux user, home, desktop and firewall rules. Removing
+Cybertron entirely under WSL: `powershell -ExecutionPolicy Bypass -File .\windows\Install-Cybertron.ps1
+-Uninstall` removes Cybertron from the distribution, the launcher and the shortcuts; add
+`-RemoveDistro` to delete the dedicated `Cybertron` distribution as well (a distribution the
+installer did not create is never unregistered). In a VM: `sudo bash /opt/cybertron/vm/provision.sh
+--uninstall`. On a Mac: `~/.cybertron/bin/cybertron uninstall` (`--keep-vm` keeps the programs
+for a later install).
+
+## License
+
+MIT. See [LICENSE](LICENSE). The Mac launcher uses [Lima](https://github.com/lima-vm/lima)
+(Apache-2.0), which is installed by you or downloaded from its official releases; it is not
+part of this repository.

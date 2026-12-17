@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex">
+  <title>CYBERTRON</title>
+  <link rel="icon" href="/img/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/css/tron.css">
+  <link rel="stylesheet" href="/css/app.css">
+  <link rel="stylesheet" href="/css/chat.css">
+  <link rel="stylesheet" href="/css/views.css">
+  <link rel="modulepreload" href="/js/app.js">
+</head>
+<body class="app-loading">
+  <a class="skip" href="#centre">Skip to content</a>
+  <div class="app pane-closed" id="app">
+    <header class="topbar">
+      <a class="brand" href="#/" aria-label="CYBERTRON home"><span class="logo" aria-hidden="true"></span>CYBERTRON</a>
+      <div class="grid-status" role="status">
+        <span class="light" id="conn-light" aria-hidden="true"></span>
+        <span id="grid-status-text">Connecting to the grid…</span>
+      </div>
+      <span class="spacer"></span>
+      <button type="button" id="btn-approvals" class="approvals-btn" hidden></button>
+      <button type="button" id="btn-grid" class="ghost" aria-pressed="false" title="All programs at a glance">Grid view</button>
+      <button type="button" id="btn-settings" class="ghost" title="Providers, shared brain, audit log, account">Settings</button>
+      <button type="button" id="btn-kill" class="kill" aria-pressed="false">Kill</button>
+    </header>
+    <aside class="sidebar" id="sidebar" aria-label="Programs"></aside>
+    <main class="centre" id="centre" tabindex="-1"></main>
+    <aside class="computer" id="computer" aria-label="Program computer" hidden></aside>
+  </div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+  <noscript><p class="noscript">CYBERTRON needs JavaScript.</p></noscript>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

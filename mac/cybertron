@@ -1,0 +1,2226 @@
+#!/bin/bash
+# Cybertron on macOS: runs the grid in a private Lima VM and opens its UI.
+#
+#     bash mac/cybertron install            (from the Cybertron folder)
+#     ~/.cybertron/bin/cybertron <command>  (afterwards, from anywhere)
+#
+# Commands
+#   install    [--port N] [--cpus N] [--memory GB] [--disk GB] [--with-node]
+#              [--auth none|password] [--browser auto|chrome|chromium|none]
+#              [--browser-profile own|shared] [--private-lima] [--local-llm]
+#              [--no-open] [--verbose] [--yes]
+#              Create (or repair) the grid VM, copy this checkout into it,
+#              provision it and add Cybertron.app. Safe to re-run.
+#              --browser-profile own: the UI gets a browser profile of its own
+#              (Chrome, Edge, Brave, Chromium): your extensions never see it, but
+#              it runs as a second copy of the browser. shared (default): yours.
+#   start      [--no-open] [--quiet]   Start the VM if needed and open the UI.
+#   stop       [--force]               Stop the VM (all programs stop).
+#   restart                            Stop, then start (hands memory back to macOS).
+#   status     [--json]                VM state, sizes, UI health, memory use.
+#   open       [--print]               Open the UI in a browser window.
+#   upgrade    [--fast] [--restart-programs] [--verbose] [--yes]
+#              Copy this checkout into the VM again and re-provision.
+#              --fast skips apt. Programs, data and settings are kept.
+#   resources  [--cpus N] [--memory GB] [--disk GB] [--suggest [--programs N]]
+#              [--force] [--yes]
+#              Show or change the VM's size (restarts the grid; the disk only grows).
+#   local-llm  [--dry-run] [--model TAG] [--context N] [--remove] [--yes]
+#              A model on this Mac (Ollama) for the programs: checks the memory,
+#              recommends a model, links the VM to Ollama's port and nothing else,
+#              adds the provider and tests it. Ollama is never installed for you.
+#   autostart  on|off|status           Start the grid when you log in (off by default).
+#   logs       [--server|--vm|--install|--launcher] [-f]
+#   shell      [command...]            A shell (or one command) inside the VM.
+#   uninstall  [--keep-vm] [--yes]     Remove Cybertron from this Mac.
+#              --keep-vm keeps the VM disk (programs and their data) for a
+#              later install; without it EVERYTHING in the grid is deleted.
+#   version | help
+#
+# Environment
+#   CYBERTRON_HOME   where everything is kept (default ~/.cybertron). With another
+#                    value the app goes to $CYBERTRON_HOME/Applications and the
+#                    LaunchAgent to $CYBERTRON_HOME/LaunchAgents with its own label,
+#                    so a second (developer) copy never touches the real one.
+#   CYBERTRON_NO_OPEN=1  never open a browser (same as --no-open everywhere).
+#
+# Exit codes: 0 ok, 1 error, 2 usage, 3 prerequisite missing, 4 port busy,
+# 5 provisioning failed, 6 not installed, 7 the UI did not answer in time,
+# 8 refused by a guard rail, 130 cancelled at a prompt.
+#
+# Runs on the stock macOS /bin/bash 3.2 with BSD tools only; no Python on the Mac.
+set -u -o pipefail
+umask 077
+
+PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+unset LIMA_INSTANCE LIMA_SHELL LIMA_WORKDIR LIMA_SHELLENV_ALLOW LIMA_SHELLENV_BLOCK 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# Pinned versions. Refresh them together, on each release.
+# ---------------------------------------------------------------------------
+LIMA_MIN_VERSION="2.3.0"            # networkOpts.hostLoopback needs 2.3
+LIMA_PIN_VERSION="2.3.0"            # the release downloaded when no usable Lima is found
+# sha256 of lima-<ver>-Darwin-<arch>.tar.gz (the release's SHA256SUMS file).
+LIMA_SHA256_ARM64="b7af444bd8f91d3c307477e562f2cf3bd7595d62b9429185e4fa841563578cfc"
+LIMA_SHA256_X86_64="d58bc7d6b8158d638720d8c8fdb17eb58527dfead6a29a5b60f48a35ee4a65a6"
+# Ubuntu 24.04 cloud image. Copy the date and both digests from Lima's
+# templates/_images/ubuntu-24.04.yaml of the pinned Lima release.
+UBUNTU_IMAGE_DATE="20261017"
+UBUNTU_DIGEST_ARM64="sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
+UBUNTU_DIGEST_AMD64="sha256:04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+
+ID_PREFIX="io.github.mrlazerus.cybertron"
+INSTANCE="cybertron"
+DEFAULT_PORT=7717
+GUEST_SRC="/opt/cybertron-src"
+MIN_FREE_GB=8
+UI_WAIT_INSTALL=150
+UI_WAIT_START=120
+
+# ---------------------------------------------------------------------------
+# Locations. Everything Cybertron writes on the Mac is derived from CT_HOME.
+# ---------------------------------------------------------------------------
+# clean_path PATH: squeeze repeated slashes and drop a trailing one.
+clean_path() { printf '%s' "$1" | sed -e 's#//*#/#g' -e 's#\(.\)/$#\1#'; }
+DEFAULT_HOME="$(clean_path "$HOME")/.cybertron"
+CT_HOME="${CYBERTRON_HOME:-$DEFAULT_HOME}"
+case "$CT_HOME" in
+    /*) ;;
+    *) printf 'Error: CYBERTRON_HOME must be an absolute path (got "%s").\n' "$CT_HOME" >&2; exit 2 ;;
+esac
+CT_HOME="$(clean_path "$CT_HOME")"
+case "$CT_HOME/" in
+    /|*/./*|*/../*) printf 'Error: CYBERTRON_HOME must be a folder below / without "." or ".." parts (got "%s").\n' "$CYBERTRON_HOME" >&2; exit 2 ;;
+esac
+# The private Lima home. The user's own ~/.lima is never read or written.
+LIMA_HOME="$CT_HOME/lima"
+export LIMA_HOME
+CONFIG="$CT_HOME/config"
+LOG_DIR="$CT_HOME/logs"
+BIN_DIR="$CT_HOME/bin"
+SHARE_DIR="$CT_HOME/share"
+LIMA_DIST="$CT_HOME/lima-dist"
+LLM_STATE="$CT_HOME/local-llm"
+# Written first by install; uninstall deletes only folders that carry it (or our config/VM).
+HOME_MARKER=".cybertron-home"
+INSTANCE_DIR="$LIMA_HOME/$INSTANCE"
+
+if [ "$CT_HOME" = "$DEFAULT_HOME" ]; then
+    APP_DIR="$HOME/Applications"
+    AGENT_DIR="$HOME/Library/LaunchAgents"
+    ID_SUFFIX=""
+else
+    APP_DIR="$CT_HOME/Applications"
+    AGENT_DIR="$CT_HOME/LaunchAgents"
+    ID_SUFFIX=".$(basename "$CT_HOME" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C tr -c 'a-z0-9-\n' '-' | sed 's/^-*//')"
+    [ "$ID_SUFFIX" = "." ] && ID_SUFFIX=".dev"
+fi
+APP_PATH="$APP_DIR/Cybertron.app"
+BUNDLE_ID="$ID_PREFIX.launcher$ID_SUFFIX"
+AGENT_LABEL="$ID_PREFIX.grid$ID_SUFFIX"
+AGENT_PLIST="$AGENT_DIR/$AGENT_LABEL.plist"
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd -P)"
+
+LIMACTL=""
+FIRST_PROVISION=0
+OPT_YES=0
+OPT_QUIET=0
+OPT_VERBOSE=0
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+if [ -t 1 ]; then
+    C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'; C_RED=$'\033[1;31m'; C_YEL=$'\033[1;33m'
+    C_GRN=$'\033[1;32m'; C_CYN=$'\033[1;36m'; C_OFF=$'\033[0m'
+else
+    C_BOLD=""; C_DIM=""; C_RED=""; C_YEL=""; C_GRN=""; C_CYN=""; C_OFF=""
+fi
+if [ -t 2 ]; then E_RED=$'\033[1;31m'; E_YEL=$'\033[1;33m'; E_OFF=$'\033[0m'; else E_RED=""; E_YEL=""; E_OFF=""; fi
+
+step() { [ "$OPT_QUIET" -eq 1 ] && return 0; printf '%s==>%s %s%s%s\n' "$C_CYN" "$C_OFF" "$C_BOLD" "$*" "$C_OFF"; }
+info() { [ "$OPT_QUIET" -eq 1 ] && return 0; printf '    %s\n' "$*"; }
+ok()   { [ "$OPT_QUIET" -eq 1 ] && return 0; printf '%s==>%s %s\n' "$C_GRN" "$C_OFF" "$*"; }
+say()  { printf '%s\n' "$*"; }
+warn() { printf '%sWarning:%s %s\n' "$E_YEL" "$E_OFF" "$*" >&2; }
+err()  { printf '%sError:%s %s\n' "$E_RED" "$E_OFF" "$*" >&2; }
+# die CODE MESSAGE...
+die()  { local code="$1"; shift; err "$*"; exit "$code"; }
+
+# Shorten paths under $HOME for display.
+tildify() { case "$1" in "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac; }
+
+# shell_word PATH: PATH shortened to ~/... when it needs no quoting, else in single quotes.
+shell_word() {
+    case "$1" in
+        *[!A-Za-z0-9_./+@%=:,-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+        *) tildify "$1" ;;
+    esac
+}
+
+# The command a user types to reach this installation: the installed copy once it exists,
+# else this very script (during a first install, or one that stopped half way).
+cli_hint() {
+    local cmd
+    if [ -x "$BIN_DIR/cybertron" ]; then
+        cmd="$(shell_word "$BIN_DIR/cybertron")"
+    else
+        cmd="bash $(shell_word "$SCRIPT_DIR/$(basename "$SCRIPT_PATH")")"
+    fi
+    if [ "$CT_HOME" = "$DEFAULT_HOME" ]; then
+        printf '%s' "$cmd"
+    else
+        printf 'CYBERTRON_HOME=%s %s' "$(shell_word "$CT_HOME")" "$cmd"
+    fi
+}
+
+# confirm QUESTION RERUN-HINT: returns 0 on yes, exits 130 otherwise.
+confirm() {
+    [ "$OPT_YES" -eq 1 ] && return 0
+    if [ ! -t 0 ]; then
+        err "this needs a yes and there is no terminal to ask in. Re-run with --yes: $2"
+        exit 130
+    fi
+    local answer=""
+    printf '%s [y/N] ' "$1"
+    if ! read -r answer; then echo; exit 130; fi
+    case "$answer" in
+        y|Y|yes|Yes|YES) return 0 ;;
+    esac
+    say "Cancelled; nothing was changed."
+    exit 130
+}
+
+# At most 9 digits: bash's `[ -gt ]` and $(( )) fail (or wrap) on numbers past 2^63, and a
+# failed test inside `if` reads as false, which would let a guard rail pass.
+is_uint() { case "${1:-}" in ''|*[!0-9]*|??????????*) return 1 ;; esac; return 0; }
+# need_uint OPTION VALUE: usage error unless VALUE is a plain whole number of at most 6
+# digits without leading zeros (08 would be octal in $(( ))).
+need_uint() {
+    case "${2:-}" in
+        0|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9][0-9]) return 0 ;;
+    esac
+    die 2 "$1 needs a whole number of at most 6 digits (got '${2:-}')."
+}
+clamp() { local v="$1" lo="$2" hi="$3"; [ "$v" -lt "$lo" ] && v="$lo"; [ "$v" -gt "$hi" ] && v="$hi"; printf '%s' "$v"; }
+
+# version_ge A B: true when version A >= B (numeric, dot separated, suffixes ignored).
+version_ge() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        sub(/[^0-9.].*$/, "", a); sub(/[^0-9.].*$/, "", b)
+        na = split(a, x, "."); nb = split(b, y, ".")
+        n = na > nb ? na : nb
+        for (i = 1; i <= n; i++) { p = (i <= na) ? x[i] + 0 : 0; q = (i <= nb) ? y[i] + 0 : 0
+            if (p > q) exit 0; if (p < q) exit 1 }
+        exit 0 }'
+}
+
+# ---------------------------------------------------------------------------
+# Config: KEY=value lines, parsed (never sourced).
+# ---------------------------------------------------------------------------
+cfg_get() {
+    [ -f "$CONFIG" ] || return 0
+    awk -v k="$1" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { if (v != "") print v }' "$CONFIG"
+}
+
+cfg_set() {
+    local key="$1" value="$2" tmp
+    case "$value" in *$'\n'*) die 1 "internal: newline in config value for $key" ;; esac
+    mkdir -p "$CT_HOME"
+    tmp="$CONFIG.tmp.$$"
+    if [ -f "$CONFIG" ]; then
+        awk -v k="$key" 'index($0, k "=") != 1' "$CONFIG" > "$tmp"
+    else
+        : > "$tmp"
+    fi
+    printf '%s=%s\n' "$key" "$value" >> "$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$CONFIG"
+}
+
+is_installed() { [ -f "$CONFIG" ] && [ -f "$INSTANCE_DIR/lima.yaml" ]; }
+
+require_installed() {
+    if ! is_installed; then
+        if [ -f "$INSTANCE_DIR/lima.yaml" ]; then
+            die 6 "Cybertron's VM exists but the launcher is not set up. Run: bash mac/cybertron install (from the Cybertron folder)"
+        fi
+        die 6 "Cybertron is not installed$( [ "$CT_HOME" != "$DEFAULT_HOME" ] && printf ' in %s' "$(tildify "$CT_HOME")"). Install it from the Cybertron folder with: bash mac/cybertron install"
+    fi
+}
+
+# For start and upgrade: an install that stopped half way (provisioning failed or was
+# interrupted) has a config and a VM but no INSTALLED_AT; only the install finishes it.
+require_finished() {
+    require_installed
+    [ -n "$(cfg_get INSTALLED_AT)" ] && return 0
+    die 6 "the install did not finish. Finish it from the Cybertron folder with: bash mac/cybertron install$( [ "$CT_HOME" != "$DEFAULT_HOME" ] && printf ' (with CYBERTRON_HOME=%s)' "$(tildify "$CT_HOME")")"
+}
+
+port() { local p; p="$(cfg_get PORT)"; is_uint "$p" && printf '%s' "$p" || printf '%s' "$DEFAULT_PORT"; }
+# Always the IPv4 literal: Lima forwards only 127.0.0.1:<P>, and "localhost" tries [::1] first,
+# where any other app (or another account) on this Mac could listen and pose as the UI.
+ui_url() { printf 'http://127.0.0.1:%s/' "$(port)"; }
+
+# ---------------------------------------------------------------------------
+# Lima: discovery, the pinned download, and the one wrapper every call uses.
+# ---------------------------------------------------------------------------
+host_arch() {
+    case "$(uname -m)" in
+        arm64) printf 'arm64' ;;
+        x86_64) printf 'x86_64' ;;
+        *) printf 'unknown' ;;
+    esac
+}
+
+limactl_version_of() { "$1" --version 2>/dev/null | awk 'NR == 1 { print $NF }'; }
+
+# usable_limactl PATH: executable and new enough.
+usable_limactl() {
+    local v
+    [ -n "$1" ] && [ -x "$1" ] || return 1
+    v="$(limactl_version_of "$1")"
+    [ -n "$v" ] && version_ge "$v" "$LIMA_MIN_VERSION"
+}
+
+lima_url() {
+    if [ -n "${CYBERTRON_LIMA_URL:-}" ]; then printf '%s' "$CYBERTRON_LIMA_URL"; return; fi
+    printf 'https://github.com/lima-vm/lima/releases/download/v%s/lima-%s-Darwin-%s.tar.gz' \
+        "$LIMA_PIN_VERSION" "$LIMA_PIN_VERSION" "$1"
+}
+
+lima_sha256() {
+    case "$1" in
+        arm64) printf '%s' "$LIMA_SHA256_ARM64" ;;
+        x86_64) printf '%s' "$LIMA_SHA256_X86_64" ;;
+    esac
+}
+
+lima_manual_help() {
+    say "  Get Lima $LIMA_MIN_VERSION or newer in one of these ways, then run this again:" >&2
+    say "    brew install lima" >&2
+    say "    or download $(lima_url "$(host_arch)")" >&2
+    say "    and unpack it so that $(tildify "$LIMA_DIST")/bin/limactl exists." >&2
+}
+
+# fetch_lima DEST: download the pinned release, verify its sha256 and unpack it to DEST.
+fetch_lima() {
+    local dest="$1" arch url want got work
+    arch="$(host_arch)"
+    want="$(lima_sha256 "$arch")"
+    [ -n "$want" ] || { err "no pinned Lima download for this Mac's architecture ($(uname -m))."; return 3; }
+    url="$(lima_url "$arch")"
+    mkdir -p "$(dirname "$dest")" || return 1
+    work="$(mktemp -d "$(dirname "$dest")/.lima-download.XXXXXX")" || return 1
+    step "Downloading Lima $LIMA_PIN_VERSION"
+    info "$url"
+    if [ -n "${CYBERTRON_LIMA_URL:-}" ]; then
+        curl -fL --retry 2 -sS -o "$work/lima.tar.gz" "$url"
+    else
+        curl -fL --proto '=https' --retry 2 -sS -o "$work/lima.tar.gz" "$url"
+    fi
+    if [ $? -ne 0 ] || [ ! -s "$work/lima.tar.gz" ]; then
+        rm -rf "$work"; err "downloading Lima failed."; lima_manual_help; return 3
+    fi
+    got="$(shasum -a 256 "$work/lima.tar.gz" | awk '{ print $1 }')"
+    if [ "$got" != "$want" ]; then
+        rm -rf "$work"
+        err "the Lima download does not match its pinned checksum (expected $want, got $got). Nothing was installed."
+        lima_manual_help
+        return 3
+    fi
+    info "checksum ok (sha256 $want)"
+    mkdir "$work/unpacked" && tar -C "$work/unpacked" -xzf "$work/lima.tar.gz"
+    if [ $? -ne 0 ] || ! usable_limactl "$work/unpacked/bin/limactl"; then
+        rm -rf "$work"; err "the Lima download could not be unpacked or does not run."; lima_manual_help; return 3
+    fi
+    rm -rf "$dest" && mv "$work/unpacked" "$dest" && rm -rf "$work" || return 1
+    info "Lima $(limactl_version_of "$dest/bin/limactl") unpacked to $(tildify "$dest")"
+    return 0
+}
+
+# Where to look for an existing Lima, in order: the one recorded at install, our own
+# download, PATH, then the usual Homebrew locations (PATH is minimal when the app or the
+# LaunchAgent runs us).
+LIMA_FALLBACKS="${CYBERTRON_LIMA_FALLBACKS-/opt/homebrew/bin/limactl /usr/local/bin/limactl}"
+lima_candidates() {
+    local c
+    printf '%s\n' "$(cfg_get LIMACTL)" "$LIMA_DIST/bin/limactl" "$(command -v limactl 2>/dev/null || true)"
+    for c in $LIMA_FALLBACKS; do printf '%s\n' "$c"; done
+}
+
+# find_usable_lima: set LIMACTL to the first usable candidate.
+find_usable_lima() {
+    local candidate
+    while IFS= read -r candidate; do
+        if usable_limactl "$candidate"; then LIMACTL="$candidate"; return 0; fi
+    done < <(lima_candidates)
+    return 1
+}
+
+# resolve_lima [private]: set LIMACTL, downloading the pinned copy if nothing usable exists.
+resolve_lima() {
+    local force_private="${1:-0}" candidate rc
+    if [ "$force_private" -eq 0 ]; then
+        find_usable_lima && return 0
+        candidate="$(command -v limactl 2>/dev/null || true)"
+        if [ -n "$candidate" ]; then
+            warn "$candidate is Lima $(limactl_version_of "$candidate"); Cybertron needs $LIMA_MIN_VERSION or newer, so it uses its own copy."
+        fi
+    elif usable_limactl "$LIMA_DIST/bin/limactl" && [ "$(limactl_version_of "$LIMA_DIST/bin/limactl")" = "$LIMA_PIN_VERSION" ]; then
+        LIMACTL="$LIMA_DIST/bin/limactl"; return 0
+    fi
+    fetch_lima "$LIMA_DIST"; rc=$?
+    [ $rc -eq 0 ] || exit 3
+    LIMACTL="$LIMA_DIST/bin/limactl"
+}
+
+# For commands that need an existing installation: the recorded Lima, else discovery
+# without downloading.
+resolve_lima_installed() {
+    find_usable_lima && return 0
+    err "Lima ($LIMA_MIN_VERSION or newer) is no longer found on this Mac."
+    lima_manual_help
+    exit 3
+}
+
+# The one wrapper for every Lima call (LIMA_HOME is exported above).
+lima_() { "$LIMACTL" "$@"; }
+
+guest() { lima_ shell --workdir / "$INSTANCE" "$@"; }
+
+vm_state() {
+    [ -f "$INSTANCE_DIR/lima.yaml" ] || { printf 'Absent'; return; }
+    local s
+    s="$(lima_ list --format '{{.Status}}' "$INSTANCE" 2>/dev/null | head -n 1)"
+    printf '%s' "${s:-Unknown}"
+}
+
+# vm_unfinished: the instance exists but never got a disk (Lima writes "disk", older
+# releases "basedisk"/"diffdisk", once the image is in place).
+vm_unfinished() {
+    [ -f "$INSTANCE_DIR/lima.yaml" ] || return 1
+    [ ! -e "$INSTANCE_DIR/disk" ] && [ ! -e "$INSTANCE_DIR/diffdisk" ] && [ ! -e "$INSTANCE_DIR/basedisk" ]
+}
+
+# The Mac port of the UI forward in the instance definition.
+vm_ui_port() { lima_ list --format '{{ (index .Config.PortForwards 0).HostPort }}' "$INSTANCE" 2>/dev/null | head -n 1; }
+
+# Prints "cpus memory_gib disk_gib" of the instance.
+vm_sizes() {
+    lima_ list --format '{{.CPUs}} {{.Memory}} {{.Disk}}' "$INSTANCE" 2>/dev/null | head -n 1 |
+        awk '{ printf "%d %d %d\n", $1, $2 / 1073741824 + 0.5, $3 / 1073741824 + 0.5 }'
+}
+
+# ---------------------------------------------------------------------------
+# The Mac
+# ---------------------------------------------------------------------------
+HW_NCPU=""; HW_RAM_GB=""
+hw_read() {
+    [ -n "$HW_NCPU" ] && return 0
+    HW_NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 2)"
+    HW_RAM_GB="$(( $(sysctl -n hw.memsize 2>/dev/null || echo 8589934592) / 1073741824 ))"
+}
+
+free_gb() { df -k "$HOME" 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1048576 }'; }
+
+preflight() {
+    local major hv free
+    major="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)"
+    if ! is_uint "$major" || [ "$major" -lt 13 ]; then
+        die 3 "Cybertron needs macOS 13 (Ventura) or newer; this Mac has $(sw_vers -productVersion 2>/dev/null || echo unknown)."
+    fi
+    case "$(host_arch)" in
+        arm64) ;;
+        x86_64) warn "Intel Macs are supported on a best-effort basis (not tested)." ;;
+        *) die 3 "unsupported processor: $(uname -m)" ;;
+    esac
+    hv="$(sysctl -n kern.hv_support 2>/dev/null || echo 0)"
+    [ "$hv" = "1" ] || die 3 "this Mac does not offer hardware virtualization (kern.hv_support is not 1)."
+    free="$(free_gb)"
+    if is_uint "$free" && [ "$free" -lt "$MIN_FREE_GB" ]; then
+        die 3 "only $free GB is free on the disk; Cybertron needs about $MIN_FREE_GB GB."
+    fi
+}
+
+# pid of our Lima host agent, if it runs (a stale pid file whose number now belongs to another
+# process does not count).
+hostagent_pid() {
+    local pid
+    pid="$(cat "$INSTANCE_DIR/ha.pid" 2>/dev/null || true)"
+    is_uint "$pid" && kill -0 "$pid" 2>/dev/null || return 0
+    case "$(ps -o command= -p "$pid" 2>/dev/null)" in
+        *hostagent*) printf '%s' "$pid" ;;
+    esac
+    return 0
+}
+
+# check_port PORT: exit 4 if anything but our own host agent listens on it.
+check_port() {
+    local p="$1" line pid cmd ours
+    ours="$(hostagent_pid)"
+    line="$(lsof -nP -iTCP:"$p" -sTCP:LISTEN -Fpc 2>/dev/null |
+            awk -v ours="$ours" '/^p/ { pid = substr($0, 2) } /^c/ { if (pid != ours) { print pid " " substr($0, 2); exit } }')"
+    if [ -n "$line" ]; then
+        pid="${line%% *}"; cmd="${line#* }"
+        err "port $p on this Mac is already in use by '$cmd' (pid $pid), so the grid's UI could not be reached there."
+        say "  Stop that app, or move Cybertron to another port: $(cli_hint) install --port <N>" >&2
+        exit 4
+    fi
+    if [ -z "$ours" ] && nc -z -G 1 127.0.0.1 "$p" >/dev/null 2>&1; then
+        err "port $p on this Mac is already in use by an app this account cannot see."
+        say "  Move Cybertron to another port: $(cli_hint) install --port <N>" >&2
+        exit 4
+    fi
+}
+
+ui_up() { curl -fsS -m 3 --noproxy "*" -o /dev/null "http://127.0.0.1:$1/api/auth" 2>/dev/null; }
+
+# wait_ui PORT SECONDS
+wait_ui() {
+    local p="$1" limit="$2" waited=0
+    while [ "$waited" -lt "$limit" ]; do
+        ui_up "$p" && return 0
+        sleep 2; waited=$((waited + 2))
+    done
+    ui_up "$p"
+}
+
+# ---------------------------------------------------------------------------
+# Sizes and guard rails
+# ---------------------------------------------------------------------------
+llm_reserve_gb() {
+    local v=""
+    [ -f "$LLM_STATE" ] && v="$(awk 'index($0, "EST_MEMORY_GB=") == 1 { v = substr($0, 15) } END { print v }' "$LLM_STATE")"
+    v="${v%%.*}"
+    is_uint "$v" && printf '%s' "$v" || printf '0'
+}
+
+# Highest memory (GB) the rails accept without --force.
+mem_soft_max() {
+    hw_read
+    local reserve=$(( HW_RAM_GB / 8 ))
+    [ "$reserve" -lt 4 ] && reserve=4
+    printf '%s' $(( HW_RAM_GB - reserve - $(llm_reserve_gb) ))
+}
+
+default_cpus() { hw_read; clamp $(( HW_NCPU / 2 )) 2 8; }
+default_memory() {
+    hw_read
+    local m s
+    m="$(clamp $(( HW_RAM_GB / 4 )) 4 16)"; s="$(mem_soft_max)"
+    [ "$s" -ge 2 ] && [ "$m" -gt "$s" ] && m="$s"
+    printf '%s' "$m"
+}
+default_disk() { local f; f="$(free_gb)"; if is_uint "$f" && [ "$f" -lt 60 ]; then printf '20'; else printf '40'; fi; }
+
+# check_sizes CPUS MEMORY DISK CURRENT_DISK FORCE: prints problems; returns 8 when refused.
+check_sizes() {
+    local cpus="$1" mem="$2" disk="$3" cur_disk="$4" force="$5" refused=0 soft free
+    hw_read
+    # Every test below must be able to run: a value it cannot compare is a refusal, not a pass.
+    if ! is_uint "$cpus" || ! is_uint "$mem" || ! is_uint "$disk" || ! is_uint "$cur_disk"; then
+        err "the sizes must be whole numbers (cpus '$cpus', memory '$mem', disk '$disk', current disk '$cur_disk')."
+        return 8
+    fi
+    if [ "$cpus" -lt 1 ] || [ "$cpus" -gt "$HW_NCPU" ]; then
+        err "cpus must be between 1 and $HW_NCPU (this Mac's cores); got $cpus."; refused=1
+    elif [ "$cpus" -gt $(( HW_NCPU - 2 )) ]; then
+        warn "$cpus of $HW_NCPU cores leaves macOS little room when the grid is busy."
+    fi
+    if [ "$mem" -gt "$HW_RAM_GB" ]; then
+        err "memory cannot exceed this Mac's $HW_RAM_GB GB; got $mem GB."; refused=1
+    elif [ "$mem" -lt 2 ]; then
+        err "memory must be at least 2 GB; got $mem GB."; refused=1
+    else
+        soft="$(mem_soft_max)"
+        if [ "$mem" -gt "$soft" ]; then
+            if [ "$force" -eq 1 ]; then
+                warn "$mem GB is above the safe maximum of $soft GB for this Mac (--force given)."
+            else
+                err "$mem GB is more than this Mac can spare: the safe maximum is $soft GB (RAM minus room for macOS$( [ "$(llm_reserve_gb)" -gt 0 ] && printf ' and the local model')). Use --force to go higher."
+                refused=1
+            fi
+        fi
+    fi
+    if [ "$disk" -lt "$cur_disk" ]; then
+        err "the disk can only grow: it is $cur_disk GB now, so $disk GB is not possible."; refused=1
+    elif [ "$disk" -lt 10 ]; then
+        err "the disk must be at least 10 GB; got $disk GB."; refused=1
+    else
+        free="$(free_gb)"
+        if is_uint "$free" && [ "$disk" -gt "$cur_disk" ] && [ $(( disk - cur_disk )) -gt $(( free - 10 )) ]; then
+            warn "the disk may grow to $disk GB but only $free GB is free on this Mac (the file only uses what the grid writes)."
+        fi
+    fi
+    [ "$refused" -eq 0 ] || return 8
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Repository checkout
+# ---------------------------------------------------------------------------
+is_checkout() { [ -n "$1" ] && [ -f "$1/vm/provision.sh" ] && [ -f "$1/mac/lima.yaml.in" ] && [ -f "$1/mac/cybertron" ]; }
+
+# Sets REPO: this script's checkout, else the one recorded at install time.
+find_repo() {
+    REPO="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+    is_checkout "$REPO" && return 0
+    REPO="$(cfg_get REPO)"
+    if is_checkout "$REPO"; then
+        info "using the Cybertron folder recorded at install: $(tildify "$REPO")"
+        return 0
+    fi
+    die 1 "run this from the Cybertron folder: bash mac/cybertron $1"
+}
+
+repo_version() {
+    sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' "$1/server/cybertron/__init__.py" 2>/dev/null | head -n 1
+}
+
+# ---------------------------------------------------------------------------
+# Creating the VM, copying the code, provisioning
+# ---------------------------------------------------------------------------
+image_url() {
+    local iarch=amd64
+    [ "$(host_arch)" = arm64 ] && iarch=arm64
+    printf 'https://cloud-images.ubuntu.com/releases/noble/release-%s/ubuntu-24.04-server-cloudimg-%s.img' "$UBUNTU_IMAGE_DATE" "$iarch"
+}
+
+image_digest() {
+    if [ "$(host_arch)" = arm64 ]; then printf '%s' "$UBUNTU_DIGEST_ARM64"; else printf '%s' "$UBUNTU_DIGEST_AMD64"; fi
+}
+
+# render_yaml OUT CPUS MEM DISK PORT [LOCAL_IMAGE]: LOCAL_IMAGE (an absolute path to the pinned
+# image, already checked against its digest) replaces the dated download URL.
+render_yaml() {
+    local out="$1" cpus="$2" mem="$3" disk="$4" p="$5" local_image="${6:-}" larch iarch digest url
+    case "$(host_arch)" in
+        arm64) larch=aarch64; iarch=arm64 ;;
+        *) larch=x86_64; iarch=amd64 ;;
+    esac
+    digest="$(image_digest)"; url="$(image_url)"
+    if [ -n "$local_image" ]; then
+        case "$local_image" in
+            /*) ;;
+            *) err "internal: the local image path must be absolute"; return 1 ;;
+        esac
+        case "$local_image" in
+            *'|'*|*'"'*|*'\\'*) err "the local image path contains a character Lima's file cannot hold: $local_image"; return 1 ;;
+        esac
+        url="$local_image"
+    fi
+    sed -e "s|@ARCH@|$larch|g" \
+        -e "s|@IMAGE_URL@|$url|g" \
+        -e "s|@IMAGE_DIGEST@|$digest|g" \
+        -e "s|@IMAGE_FALLBACK@|https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-$iarch.img|g" \
+        -e "s|@CPUS@|$cpus|g" -e "s|@MEMORY@|$mem|g" -e "s|@DISK@|$disk|g" -e "s|@PORT@|$p|g" \
+        "$REPO/mac/lima.yaml.in" > "$out" || return 1
+    if grep -q '@[A-Z_]*@' "$out"; then err "internal: unfilled placeholder in $out"; return 1; fi
+    return 0
+}
+
+# fetch_image: download the pinned Ubuntu image with curl and check it against its digest.
+# Used when Lima's own downloader fails while curl works (seen on networks whose security
+# software stalls Go's TLS handshakes). Prints the image's path.
+IMAGE_CACHE_DIR="$CT_HOME/cache"
+fetch_image() {
+    local url want file got
+    url="$(image_url)"; want="$(image_digest)"; want="${want#sha256:}"
+    file="$IMAGE_CACHE_DIR/$(basename "$url")"
+    mkdir -p "$IMAGE_CACHE_DIR" || return 1
+    if [ -f "$file" ]; then
+        got="$(shasum -a 256 "$file" | awk '{ print $1 }')"
+        if [ "$got" = "$want" ]; then printf '%s' "$file"; return 0; fi
+    fi
+    # -C - resumes a partial file from an earlier attempt; a corrupt one fails the checksum
+    # below and is removed, so the next run starts over.
+    local show=--progress-bar
+    [ "$OPT_QUIET" -eq 1 ] && show=-sS
+    if ! curl -fL --proto '=https' --retry 3 --retry-delay 5 --connect-timeout 30 -C - "$show" \
+            -o "$file" "$url" >&2; then
+        err "downloading the Ubuntu image with curl failed too: $url"
+        return 3
+    fi
+    got="$(shasum -a 256 "$file" | awk '{ print $1 }')"
+    if [ "$got" != "$want" ]; then
+        rm -f "$file"
+        err "the Ubuntu image does not match its pinned checksum (expected $want, got $got). It was removed."
+        return 3
+    fi
+    printf '%s' "$file"
+}
+
+# create_vm CPUS MEM DISK PORT: create and start the instance from $CT_HOME/lima.yaml. When
+# Lima cannot download the image itself, fetch it with curl and create the VM from that file.
+create_vm() {
+    local cpus="$1" mem="$2" disk="$3" p="$4" mark image rc
+    mkdir -p "$LOG_DIR"; touch "$LOG_DIR/lima.log"
+    mark=$(wc -l < "$LOG_DIR/lima.log" | tr -d ' ')
+    LIMA_QUIET_FAIL=1 lima_logged lima.log start --tty=false --name="$INSTANCE" "$CT_HOME/lima.yaml" && return 0
+    if ! tail -n +"$((mark + 1))" "$LOG_DIR/lima.log" | grep -q 'failed to download'; then
+        err "limactl start failed. Last lines of $(tildify "$LOG_DIR/lima.log"):"
+        tail -n 15 "$LOG_DIR/lima.log" | sed 's/^/    /' >&2
+        return 1
+    fi
+    info "Lima could not download the Ubuntu image itself; downloading it with curl instead"
+    lima_ delete --force "$INSTANCE" >> "$LOG_DIR/lima.log" 2>&1
+    image="$(fetch_image)"; rc=$?
+    [ $rc -eq 0 ] && [ -n "$image" ] || return 1
+    info "image ok ($(image_digest))"
+    render_yaml "$CT_HOME/lima.yaml" "$cpus" "$mem" "$disk" "$p" "$image" || return 1
+    lima_ validate "$CT_HOME/lima.yaml" >> "$LOG_DIR/lima.log" 2>&1 || { err "Lima rejected the VM definition (see $(tildify "$LOG_DIR/lima.log"))."; return 1; }
+    lima_logged lima.log start --tty=false --name="$INSTANCE" "$CT_HOME/lima.yaml"; rc=$?
+    # Lima copied the image into the VM; ours is not needed any more, and the definition goes
+    # back to the download URLs so that nothing points at a file that is gone.
+    if [ $rc -eq 0 ]; then
+        rm -f "$image"; rmdir "$IMAGE_CACHE_DIR" 2>/dev/null
+        render_yaml "$CT_HOME/lima.yaml" "$cpus" "$mem" "$disk" "$p" || true
+    fi
+    return $rc
+}
+
+# lima_logged LOGNAME ARGS...: run limactl with its chatter in a log, show the tail on failure.
+lima_logged() {
+    local name="$1" rc; shift
+    mkdir -p "$LOG_DIR"
+    { printf '=== %s limactl %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; } >> "$LOG_DIR/$name"
+    if [ "$OPT_VERBOSE" -eq 1 ]; then
+        lima_ "$@" 2>&1 | tee -a "$LOG_DIR/$name"; rc=${PIPESTATUS[0]}
+    else
+        lima_ "$@" >> "$LOG_DIR/$name" 2>&1; rc=$?
+    fi
+    if [ $rc -ne 0 ] && [ "${LIMA_QUIET_FAIL:-0}" != 1 ]; then
+        err "limactl $1 failed (exit $rc). Last lines of $(tildify "$LOG_DIR/$name"):"
+        tail -n 15 "$LOG_DIR/$name" | sed 's/^/    /' >&2
+    fi
+    return $rc
+}
+
+# vm_boot: start a stopped VM (port check first).
+vm_boot() {
+    check_port "$(port)"
+    lima_logged lima.log start --tty=false "$INSTANCE" || die 1 "the grid VM did not start. See: $(cli_hint) logs --vm"
+}
+
+copy_code() {
+    local rc
+    step "Copying Cybertron into the VM"
+    # Root-owned, no macOS metadata (._ files, xattrs), nothing from the Mac's user ids, and
+    # none of the files .gitignore keeps out because they hold secrets or data (.env, *.db,
+    # *.log): programs can read /opt. The copy itself is root-only (mode 0700) inside the VM.
+    COPYFILE_DISABLE=1 /usr/bin/tar -C "$REPO" --no-xattrs --no-mac-metadata --uid 0 --gid 0 \
+        --exclude ./.git --exclude .git --exclude .venv --exclude venv --exclude node_modules \
+        --exclude __pycache__ --exclude .pytest_cache --exclude '*.pyc' --exclude .DS_Store \
+        --exclude ./.dev --exclude ./docs/screenshots \
+        --exclude .env --exclude '.env.*' --exclude '*.db' --exclude '*.db-wal' --exclude '*.db-shm' \
+        --exclude '*.log' \
+        -cf - . |
+        guest sudo bash -c "set -e; rm -rf '$GUEST_SRC.new'; mkdir -m 0700 -p '$GUEST_SRC.new';
+            tar -C '$GUEST_SRC.new' --no-same-owner -xf -; chmod 0700 '$GUEST_SRC.new';
+            rm -rf '$GUEST_SRC'; mv '$GUEST_SRC.new' '$GUEST_SRC'"
+    rc=$?
+    [ $rc -eq 0 ] || die 1 "copying the code into the VM failed (exit $rc)."
+}
+
+# sed expression that hides the value on provision.sh's "Setup token:" line.
+TOKEN_MASK='s/\([Ss]etup token:[[:space:]]*\)[A-Za-z0-9_-]\{8,\}/\1(hidden; it is in \/etc\/cybertron\/setup-token inside the VM)/'
+
+# provision ARGS...: run vm/provision.sh in the guest; exit 5 on failure.
+provision() {
+    local log="$LOG_DIR/install.log" rc esc
+    mkdir -p "$LOG_DIR"
+    [ -f "$log" ] && mv -f "$log" "$log.1"
+    if [ "${FIRST_PROVISION:-0}" -eq 1 ]; then
+        step "Setting up the grid inside the VM (this takes several minutes)"
+    else
+        step "Updating the grid inside the VM"
+    fi
+    { printf '=== %s provision.sh --bind 127.0.0.1 --port %s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$(port)" "$*"; } > "$log"
+    esc="$(printf '\033')"
+    # The UI is bound to the guest's loopback: Lima's forward is the only way in.
+    # The setup token (password login) never reaches the log or the screen: the summary says
+    # how to read it in the VM.
+    guest sudo bash "$GUEST_SRC/vm/provision.sh" --bind 127.0.0.1 --port "$(port)" "$@" 2>&1 |
+        sed -u -e "s/${esc}\[[0-9;]*m//g" -e "$TOKEN_MASK" | tee -a "$log" |
+        while IFS= read -r line; do
+            if [ "$OPT_VERBOSE" -eq 1 ]; then
+                printf '    %s\n' "$line"
+            else
+                case "$line" in
+                    "[cybertron] WARNING:"*) [ "$OPT_QUIET" -eq 1 ] || printf '    %s%s%s\n' "$C_YEL" "${line#\[cybertron\] }" "$C_OFF" ;;
+                    "[cybertron] "*) [ "$OPT_QUIET" -eq 1 ] || printf '    %s%s%s\n' "$C_DIM" "${line#\[cybertron\] }" "$C_OFF" ;;
+                esac
+            fi
+        done
+    rc=${PIPESTATUS[0]}
+    if [ "$rc" -ne 0 ]; then
+        err "provisioning failed (exit $rc). Last lines:"
+        tail -n 30 "$log" | sed 's/^/    /' >&2
+        say "  Full output: $(cli_hint) logs --install" >&2
+        exit 5
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Launcher files on the Mac: CLI copy, app bundle, LaunchAgent
+# ---------------------------------------------------------------------------
+xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
+
+install_cli() {
+    mkdir -p "$BIN_DIR" "$SHARE_DIR" "$LOG_DIR" || die 1 "cannot create $CT_HOME"
+    if [ "$REPO/mac/cybertron" != "$BIN_DIR/cybertron" ]; then
+        cp -f "$REPO/mac/cybertron" "$BIN_DIR/cybertron.new" && chmod 755 "$BIN_DIR/cybertron.new" &&
+            mv -f "$BIN_DIR/cybertron.new" "$BIN_DIR/cybertron" || die 1 "cannot install the CLI to $BIN_DIR"
+    fi
+    local f
+    for f in lima.yaml.in cybertron.icns local-llm-models.json register-provider.py; do
+        [ -f "$REPO/mac/$f" ] && cp -f "$REPO/mac/$f" "$SHARE_DIR/$f"
+    done
+    return 0
+}
+
+# write_app_files BUNDLE VERSION: the launcher bundle's contents.
+write_app_files() {
+    local bundle="$1" version="$2" home_q
+    mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" || return 1
+    cat > "$bundle/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Cybertron</string>
+	<key>CFBundleExecutable</key>
+	<string>Cybertron</string>
+	<key>CFBundleIconFile</key>
+	<string>cybertron</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(xml_escape "$BUNDLE_ID")</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Cybertron</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(xml_escape "$version")</string>
+	<key>CFBundleVersion</key>
+	<string>$(xml_escape "$version")</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>
+EOF
+    home_q="$(printf '%q' "$CT_HOME")"
+    cat > "$bundle/Contents/MacOS/Cybertron" <<EOF
+#!/bin/bash
+# Generated by \`cybertron install\`: starts the grid if needed and opens its UI.
+# Closing the browser window does not stop the programs; \`cybertron stop\` does.
+CYBERTRON_HOME=$home_q
+export CYBERTRON_HOME
+EOF
+    cat >> "$bundle/Contents/MacOS/Cybertron" <<'EOF'
+log="$CYBERTRON_HOME/logs/launcher.log"
+mkdir -p "$CYBERTRON_HOME/logs"
+printf '=== %s app start\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$log"
+/bin/bash "$CYBERTRON_HOME/bin/cybertron" start --quiet >> "$log" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && exit 0
+case "$rc" in
+    3) msg="Something Cybertron needs is missing on this Mac." ;;
+    4) msg="Another app is using Cybertron's port, so the grid cannot be opened." ;;
+    6) msg="Cybertron is not installed. Run 'bash mac/cybertron install' from the Cybertron folder." ;;
+    7) msg="The grid started but its UI did not answer in time. Try again in a minute." ;;
+    *) msg="Cybertron could not start (exit code $rc)." ;;
+esac
+detail="$(grep '^Error:' "$log" 2>/dev/null | tail -n 1 | sed 's/^Error: //')"
+[ -n "$detail" ] && msg="$msg
+
+$detail"
+choice="$(/usr/bin/osascript -e 'on run argv' \
+    -e 'display dialog (item 1 of argv) with title "Cybertron" buttons {"Show log", "OK"} default button "OK" with icon caution' \
+    -e 'return button returned of result' -e 'end run' "$msg" 2>/dev/null)"
+[ "$choice" = "Show log" ] && /usr/bin/open -e "$log"
+exit "$rc"
+EOF
+    chmod 755 "$bundle/Contents/MacOS/Cybertron"
+    if [ -f "$SHARE_DIR/cybertron.icns" ]; then
+        cp -f "$SHARE_DIR/cybertron.icns" "$bundle/Contents/Resources/cybertron.icns"
+    fi
+    printf 'APPL????' > "$bundle/Contents/PkgInfo"
+    plutil -lint -s "$bundle/Contents/Info.plist" >/dev/null || return 1
+    return 0
+}
+
+install_app() {
+    local version="$1" tmp
+    mkdir -p "$APP_DIR" || die 1 "cannot create $APP_DIR"
+    tmp="$APP_DIR/.Cybertron.app.new.$$"
+    rm -rf "$tmp"
+    write_app_files "$tmp" "$version" || { rm -rf "$tmp"; die 1 "could not build $APP_PATH"; }
+    rm -rf "$APP_PATH" && mv "$tmp" "$APP_PATH" || die 1 "could not install $APP_PATH"
+    touch "$APP_PATH"
+}
+
+# write_agent_plist PATH
+write_agent_plist() {
+    local env_block=""
+    if [ "$CT_HOME" != "$DEFAULT_HOME" ]; then
+        env_block="	<key>EnvironmentVariables</key>
+	<dict>
+		<key>CYBERTRON_HOME</key>
+		<string>$(xml_escape "$CT_HOME")</string>
+	</dict>
+"
+    fi
+    cat > "$1" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$(xml_escape "$AGENT_LABEL")</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>$(xml_escape "$BIN_DIR/cybertron")</string>
+		<string>start</string>
+		<string>--no-open</string>
+		<string>--quiet</string>
+	</array>
+${env_block}	<key>RunAtLoad</key>
+	<true/>
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>$(xml_escape "$LOG_DIR/autostart.log")</string>
+	<key>StandardErrorPath</key>
+	<string>$(xml_escape "$LOG_DIR/autostart.log")</string>
+</dict>
+</plist>
+EOF
+    plutil -lint -s "$1" >/dev/null
+}
+
+agent_loaded() { launchctl print "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1; }
+
+# ---------------------------------------------------------------------------
+# Browser
+# ---------------------------------------------------------------------------
+# The UI's own browser profile (install --browser-profile own); only Chromium-family browsers.
+BROWSER_PROFILE_DIR="$CT_HOME/browser-profile"
+browser_profile() { [ "$(cfg_get BROWSER_PROFILE)" = own ] && printf 'own' || printf 'shared'; }
+
+# Prints the command `open` runs, one argument per line.
+open_command() {
+    local url="$1" name dir
+    for name in "Google Chrome" "Microsoft Edge" "Brave Browser" "Chromium"; do
+        for dir in /Applications "$HOME/Applications"; do
+            if [ -d "$dir/$name.app" ]; then
+                printf '%s\n' open -na "$dir/$name.app" --args "--app=$url"
+                if [ "$(browser_profile)" = own ]; then
+                    printf '%s\n' "--user-data-dir=$BROWSER_PROFILE_DIR" --no-first-run --no-default-browser-check
+                fi
+                return 0
+            fi
+        done
+    done
+    printf '%s\n' open "$url"
+}
+
+open_ui() {
+    local url args=() line
+    url="$(ui_url)"
+    while IFS= read -r line; do args+=("$line"); done < <(open_command "$url")
+    "${args[@]}" >/dev/null 2>&1 || open "$url"
+}
+
+# ---------------------------------------------------------------------------
+# Local model: Ollama stays on the Mac's 127.0.0.1. The VM reaches exactly that one
+# port through an ssh reverse forward on Lima's control connection (VM 127.0.0.1:11434
+# -> Mac 127.0.0.1:11434); host loopback stays closed for everything else.
+# ---------------------------------------------------------------------------
+OLLAMA_PORT=11434
+# CYBERTRON_OLLAMA_URL is a test hook: it only moves the Mac-side checks (version, model list,
+# capabilities) to another address. The link always targets the Mac's 127.0.0.1:11434.
+OLLAMA_URL="${CYBERTRON_OLLAMA_URL:-http://127.0.0.1:$OLLAMA_PORT}"
+OLLAMA_FALLBACKS="${CYBERTRON_OLLAMA_FALLBACKS-/opt/homebrew/bin/ollama /usr/local/bin/ollama /Applications/Ollama.app/Contents/Resources/ollama}"
+LLM_PROVIDER_NAME="Local (Ollama on this Mac)"
+LLM_ALIAS_PREFIX="cybertron-"
+LLM_BASE_URL="http://127.0.0.1:$OLLAMA_PORT/v1"      # as the control server in the VM sees it
+LLM_FORWARD="127.0.0.1:$OLLAMA_PORT:127.0.0.1:$OLLAMA_PORT"
+LLM_TAG_RE='^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?$'
+OLLAMA=""
+
+llm_get() {
+    [ -f "$LLM_STATE" ] || return 0
+    awk -v k="$1" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { if (v != "") print v }' "$LLM_STATE"
+}
+
+llm_set() {
+    local key="$1" value="$2" tmp
+    case "$value" in *$'\n'*) die 1 "internal: newline in local-llm value for $key" ;; esac
+    mkdir -p "$CT_HOME"
+    tmp="$LLM_STATE.tmp.$$"
+    if [ -f "$LLM_STATE" ]; then awk -v k="$key" 'index($0, k "=") != 1' "$LLM_STATE" > "$tmp"; else : > "$tmp"; fi
+    printf '%s=%s\n' "$key" "$value" >> "$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$LLM_STATE"
+}
+
+# A file shipped next to the CLI: the checkout's mac/ folder, else the installed share/.
+share_file() {
+    if [ -f "$SCRIPT_DIR/$1" ]; then printf '%s' "$SCRIPT_DIR/$1"; else printf '%s' "$SHARE_DIR/$1"; fi
+}
+
+# tbl KEYPATH: one value of the model table (plutil reads JSON on every macOS).
+LLM_TABLE=""
+tbl() { plutil -extract "$1" raw -o - "$LLM_TABLE" 2>/dev/null; }
+num() { awk -v v="${1:-0}" 'BEGIN { printf "%g", v + 0 }'; }
+num_ge() { awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { exit !(a + 0 >= b + 0) }'; }
+
+# llm_usable RAM_GB VM_GB FRACTION RESERVE_GB: memory a model may use on this Mac.
+# min(fraction x RAM, RAM - VM - reserve); one decimal; never negative.
+llm_usable() {
+    awk -v r="$1" -v v="$2" -v f="$3" -v s="$4" 'BEGIN {
+        a = f * r; b = r - v - s; u = (a < b) ? a : b; if (u < 0) u = 0; printf "%.1f", u }'
+}
+
+# llm_tier USABLE: index of the highest tier this budget reaches (a quarter GB of slack),
+# or -1 when it is below every tier.
+llm_tier() {
+    local n i best=-1 min
+    n="$(tbl tiers)"; is_uint "$n" || { printf '%s' -1; return; }
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        min="$(tbl "tiers.$i.min_usable_gpu_gb")"
+        if awk -v u="$1" -v m="$min" 'BEGIN { exit !(u + 0.25 >= m + 0) }'; then best="$i"; fi
+        i=$((i + 1))
+    done
+    printf '%s' "$best"
+}
+
+# llm_load_model TIER INDEX: sets M_* from the table.
+llm_load_model() {
+    local p="tiers.$1.models.$2"
+    M_TAG="$(tbl "$p.tag")"; M_DL="$(tbl "$p.download_gb")"; M_CTX="$(tbl "$p.context_tokens")"
+    M_MAXCTX="$(tbl "$p.max_context_tokens")"; M_OUT="$(tbl "$p.max_output_tokens")"
+    M_EST="$(tbl "$p.est_memory_gb")"; M_TOOLS="$(tbl "$p.tools")"; M_VISION="$(tbl "$p.vision")"
+    M_NOTE="$(tbl "$p.note")"
+    [ -n "$M_TAG" ]
+}
+
+# llm_find_model TIER TAG: the table entry for TAG (this tier, then lower, then higher).
+llm_find_model() {
+    local tier="$1" tag="$2" n order="" i j m
+    n="$(tbl tiers)"; is_uint "$n" || return 1
+    [ "$tier" -lt 0 ] && tier=0
+    i="$tier"; while [ "$i" -ge 0 ]; do order="$order $i"; i=$((i - 1)); done
+    i=$((tier + 1)); while [ "$i" -lt "$n" ]; do order="$order $i"; i=$((i + 1)); done
+    for i in $order; do
+        m="$(tbl "tiers.$i.models")"; is_uint "$m" || continue
+        j=0
+        while [ "$j" -lt "$m" ]; do
+            if [ "$(tbl "tiers.$i.models.$j.tag")" = "$tag" ]; then llm_load_model "$i" "$j"; return 0; fi
+            j=$((j + 1))
+        done
+    done
+    return 1
+}
+
+llm_custom_model() {
+    M_TAG="$1"; M_DL=0; M_CTX=8192; M_MAXCTX=0; M_OUT=2048; M_EST=0; M_TOOLS=unknown; M_VISION=false
+    M_NOTE="Not in the Cybertron model table: tool calling and memory use were not checked."
+}
+
+llm_print_model() {
+    local size="size unknown" mem=""
+    num_ge "$M_DL" 0.01 && size="$(num "$M_DL") GB download"
+    num_ge "$M_EST" 0.01 && mem=", about $(num "$M_EST") GB of memory in use"
+    say "   $1${C_BOLD}$M_TAG${C_OFF}"
+    say "      $size, context $M_CTX tokens$mem, sees pictures: $( [ "$M_VISION" = true ] && printf yes || printf no)"
+    say "      ${C_DIM}$M_NOTE${C_OFF}"
+}
+
+llm_alias_for() {
+    printf '%s%s' "$LLM_ALIAS_PREFIX" "$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z' | sed -e 's#[:/]#-#g' -e 's/[^a-z0-9._-]//g')"
+}
+
+# Ollama on the Mac: the CLI, its API, the models it has.
+find_ollama() {
+    local c
+    OLLAMA=""
+    for c in "$(command -v ollama 2>/dev/null || true)" $OLLAMA_FALLBACKS; do
+        if [ -n "$c" ] && [ -x "$c" ]; then OLLAMA="$c"; return 0; fi
+    done
+    return 1
+}
+
+# Every ollama command goes to the Mac's loopback Ollama, whatever OLLAMA_HOST says.
+ollama_() { OLLAMA_HOST="${OLLAMA_URL#http://}" "$OLLAMA" "$@"; }
+
+ollama_version() {
+    curl -fsS -m 3 --noproxy '*' "$OLLAMA_URL/api/version" 2>/dev/null | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p'
+}
+
+# Start the Ollama app when its server does not answer (it stays in the menu bar).
+ollama_wake() {
+    local waited=0
+    [ -n "$(ollama_version)" ] && return 0
+    # The app serves only the default address: with the test hook set, starting it cannot help.
+    [ "$OLLAMA_URL" = "http://127.0.0.1:$OLLAMA_PORT" ] || return 1
+    [ -d /Applications/Ollama.app ] || return 1
+    open -ga Ollama >/dev/null 2>&1 || return 1
+    while [ "$waited" -lt 30 ]; do
+        sleep 1; waited=$((waited + 1))
+        [ -n "$(ollama_version)" ] && return 0
+    done
+    return 1
+}
+
+# ollama_has TAG: is the model downloaded ("name" equals "name:latest")?
+ollama_has() {
+    local want="$1"
+    case "$want" in *:*) ;; *) want="$want:latest" ;; esac
+    ollama_ list 2>/dev/null | awk -v w="$want" 'NR > 1 { n = $1; if (n !~ /:/) n = n ":latest"; if (n == w) f = 1 } END { exit !f }'
+}
+
+# ollama_tools TAG: "yes", "no" or "unknown" (Ollama's own capability list).
+ollama_tools() {
+    local caps
+    caps="$(curl -fsS -m 20 --noproxy '*' -H 'Content-Type: application/json' \
+        -d "{\"model\": \"$1\"}" "$OLLAMA_URL/api/show" 2>/dev/null | tr -d '\n' |
+        sed -n 's/.*"capabilities" *: *\[\([^]]*\)\].*/\1/p')"
+    if [ -z "$caps" ]; then printf 'unknown'
+    elif printf '%s' "$caps" | grep -q '"tools"'; then printf 'yes'
+    else printf 'no'; fi
+}
+
+# The link. Lima keeps an ssh control master per instance; the forward rides on it.
+llm_ssh() { ssh -F "$INSTANCE_DIR/ssh.config" "$@" "lima-$INSTANCE"; }
+
+# Who listens on the VM's 127.0.0.1:11434 (empty: nobody).
+llm_guest_listeners() { guest sudo ss -Hltnp "sport = :$OLLAMA_PORT" 2>/dev/null; }
+
+# llm_link: apply the reverse forward and make sure it is ours (sshd), not a squatter's.
+llm_link() {
+    local who
+    [ -f "$INSTANCE_DIR/ssh.config" ] || { err "Lima's ssh settings for the VM are missing (is it running?)."; return 1; }
+    if ! llm_ssh -O check >/dev/null 2>&1; then
+        # no control master (unusual): start one in the background; it lives until the VM stops
+        llm_ssh -o ControlMaster=yes -o ControlPersist=yes -f -N >/dev/null 2>&1 || { err "could not open Lima's ssh connection to the VM."; return 1; }
+    fi
+    if ! llm_ssh -O forward -R "$LLM_FORWARD" >/dev/null 2>&1; then
+        who="$(llm_guest_listeners | sed -n 's/.*users:((\("[^"]*"\).*/\1/p' | head -n 1)"
+        err "could not link the VM to Ollama: inside the VM, 127.0.0.1:$OLLAMA_PORT is taken${who:+ by $who}."
+        return 1
+    fi
+    who="$(llm_guest_listeners)"
+    if [ -z "$who" ] || printf '%s\n' "$who" | grep -qv '"sshd"'; then
+        llm_ssh -O cancel -R "$LLM_FORWARD" >/dev/null 2>&1
+        err "inside the VM, 127.0.0.1:$OLLAMA_PORT is held by something other than the link: $(printf '%s' "$who" | tr '\n' ' ')"
+        return 1
+    fi
+    return 0
+}
+
+llm_unlink() { llm_ssh -O cancel -R "$LLM_FORWARD" >/dev/null 2>&1; }
+
+# Ollama's version as the VM sees it through the link (empty when not linked).
+llm_guest_version() {
+    guest curl -fsS -m 3 --noproxy '*' "http://127.0.0.1:$OLLAMA_PORT/api/version" 2>/dev/null |
+        sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p'
+}
+
+# Re-applied by start (the link ends with the VM). Never fails start.
+# The link is made first and whether Ollama answers does not matter for it: the forward needs no
+# Ollama, and while it exists sshd holds the VM's 127.0.0.1:11434, so no program can take that
+# port and pose as the local model while Ollama is not running.
+llm_relink() {
+    [ -f "$LLM_STATE" ] || return 0
+    if ! llm_link; then
+        warn "the grid runs, but its local model is not reachable. Try: $(cli_hint) local-llm"
+        return 0
+    fi
+    if ollama_wake; then
+        info "local model linked ($(llm_get ALIAS))"
+    else
+        warn "local model linked ($(llm_get ALIAS)), but Ollama does not answer on this Mac, so the model will not work until it runs. Start Ollama (the link stays)."
+    fi
+    return 0
+}
+
+# register-provider.py inside the VM (python3 there; the Mac needs none).
+guest_provider() {
+    local script
+    script="$(share_file register-provider.py)"
+    [ -f "$script" ] || { err "register-provider.py is missing ($(tildify "$script"))."; return 1; }
+    guest python3 - "$@" < "$script"
+}
+
+# The provider id remembered from an earlier run (0 = none).
+llm_provider_id() { local v; v="$(llm_get PROVIDER_ID)"; is_uint "$v" && printf '%s' "$v" || printf '0'; }
+
+llm_print_values() {
+    say "       Base URL:      $LLM_BASE_URL"
+    say "       Model:         $1"
+    say "       Context size:  $2"
+    say "       API key:       (leave empty)"
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+cmd_install() {
+    local opt_port="" opt_cpus="" opt_mem="" opt_disk="" opt_node=0 opt_auth="" opt_browser="" opt_profile="" opt_private=0 opt_open=1 opt_llm=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --port) need_uint "$1" "${2:-}"; opt_port="$2"; shift 2 ;;
+            --cpus) need_uint "$1" "${2:-}"; opt_cpus="$2"; shift 2 ;;
+            --memory) need_uint "$1" "${2:-}"; opt_mem="$2"; shift 2 ;;
+            --disk) need_uint "$1" "${2:-}"; opt_disk="$2"; shift 2 ;;
+            --with-node) opt_node=1; shift ;;
+            --auth) case "${2:-}" in none|password) opt_auth="$2" ;; *) die 2 "--auth is none or password" ;; esac; shift 2 ;;
+            --browser) case "${2:-}" in auto|chrome|chromium|none) opt_browser="$2" ;; *) die 2 "--browser is auto, chrome, chromium or none" ;; esac; shift 2 ;;
+            --browser-profile) case "${2:-}" in own|shared) opt_profile="$2" ;; *) die 2 "--browser-profile is own or shared" ;; esac; shift 2 ;;
+            --private-lima) opt_private=1; shift ;;
+            --local-llm) opt_llm=1; shift ;;
+            --no-open) opt_open=0; shift ;;
+            --verbose) OPT_VERBOSE=1; shift ;;
+            --yes|-y) OPT_YES=1; shift ;;
+            *) die 2 "unknown option for install: $1 (see: cybertron help)" ;;
+        esac
+    done
+    [ "${CYBERTRON_NO_OPEN:-0}" = "1" ] && opt_open=0
+
+    find_repo install
+    step "Checking this Mac"
+    preflight
+    hw_read
+    if [ -e "$CT_HOME" ] && [ -n "$(ls -A "$CT_HOME" 2>/dev/null)" ] && ! safe_home; then
+        die 1 "$CT_HOME already exists and is not a Cybertron folder; choose another CYBERTRON_HOME."
+    fi
+    mkdir -p "$CT_HOME" "$LOG_DIR" && chmod 700 "$CT_HOME" || die 1 "cannot create $CT_HOME"
+    [ -f "$CT_HOME/$HOME_MARKER" ] || printf 'Cybertron home: "cybertron uninstall" deletes this folder.\n' > "$CT_HOME/$HOME_MARKER"
+    if [ -n "$opt_profile" ]; then
+        cfg_set BROWSER_PROFILE "$opt_profile"
+        # back to the shared profile: the UI's own one is of no further use
+        if [ "$opt_profile" = shared ] && [ -d "$BROWSER_PROFILE_DIR" ]; then rm -rf "$BROWSER_PROFILE_DIR"; fi
+    fi
+    resolve_lima "$opt_private"
+    info "macOS $(sw_vers -productVersion), $(host_arch), $HW_NCPU cores, $HW_RAM_GB GB memory, $(free_gb) GB free disk"
+    info "Lima $(limactl_version_of "$LIMACTL") ($(tildify "$LIMACTL"))"
+
+    local old_port new_port state sizes cur_cpus cur_mem cur_disk version
+    state="$(vm_state)"
+    # A first install whose image download failed leaves a "Stopped" VM without a disk. It
+    # holds nothing; remove it so that it is created again (with the curl fallback).
+    if [ "$state" = Stopped ] && vm_unfinished; then
+        info "removing a grid VM that was never finished (its first start failed)"
+        lima_ delete --force "$INSTANCE" >> "$LOG_DIR/lima.log" 2>&1 || die 1 "could not remove the unfinished VM; see $(tildify "$LOG_DIR/lima.log")"
+        state="$(vm_state)"
+    fi
+    old_port="$(cfg_get PORT)"; is_uint "$old_port" || old_port=""
+    # No config (after `uninstall --keep-vm`): keep the port the kept VM already forwards.
+    if [ -z "$old_port" ] && [ "$state" != "Absent" ]; then
+        old_port="$(vm_ui_port)"; is_uint "$old_port" || old_port=""
+    fi
+    new_port="${opt_port:-${old_port:-$DEFAULT_PORT}}"
+    if [ "$new_port" -lt 1024 ] || [ "$new_port" -gt 65535 ]; then die 2 "--port must be between 1024 and 65535"; fi
+    if [ "$new_port" -eq 11434 ]; then die 2 "port 11434 is reserved for a local model server; pick another --port"; fi
+    version="$(repo_version "$REPO")"
+
+    if [ "$state" = "Absent" ]; then
+        local cpus mem disk rc
+        cpus="${opt_cpus:-$(default_cpus)}"; mem="${opt_mem:-$(default_memory)}"; disk="${opt_disk:-$(default_disk)}"
+        check_sizes "$cpus" "$mem" "$disk" 0 0; rc=$?
+        [ $rc -eq 0 ] || exit $rc
+        [ "$HW_RAM_GB" -le 8 ] && warn "with $HW_RAM_GB GB of memory only one or two programs fit at a time."
+        cfg_set PORT "$new_port"
+        check_port "$new_port"
+        render_yaml "$CT_HOME/lima.yaml" "$cpus" "$mem" "$disk" "$new_port" || die 1 "could not write the VM definition"
+        lima_ validate "$CT_HOME/lima.yaml" >> "$LOG_DIR/lima.log" 2>&1 || die 1 "Lima rejected the VM definition (see $(tildify "$LOG_DIR/lima.log"))."
+        step "Creating the grid VM ($cpus CPUs, $mem GB memory, $disk GB disk)"
+        info "downloads Ubuntu 24.04 the first time (about 600 MB)"
+        create_vm "$cpus" "$mem" "$disk" "$new_port" || die 1 "creating the VM failed."
+        FIRST_PROVISION=1
+    else
+        case "$state" in
+            Running|Stopped) ;;
+            *) die 1 "the grid VM is in state '$state'. See $(cli_hint) logs --vm. Clear it with $(cli_hint) stop --force, then run the install again." ;;
+        esac
+        sizes="$(vm_sizes)"; cur_cpus="${sizes%% *}"; cur_mem="$(echo "$sizes" | awk '{print $2}')"; cur_disk="${sizes##* }"
+        step "Using the existing grid VM ($cur_cpus CPUs, $cur_mem GB memory, $cur_disk GB disk)"
+        if [ -n "$opt_cpus$opt_mem$opt_disk" ]; then
+            warn "the VM already exists, so --cpus/--memory/--disk are ignored. Change the size with: $(cli_hint) resources"
+        fi
+        if [ "$(vm_ui_port)" != "$new_port" ]; then
+            check_port "$new_port"      # before touching the VM: a busy port changes nothing
+            step "Moving the UI to port $new_port"
+            if [ "$state" = "Running" ]; then
+                lima_logged lima.log stop "$INSTANCE" || die 1 "could not stop the VM to change the port."
+                state=Stopped
+            fi
+            lima_logged lima.log edit --tty=false \
+                --set ".portForwards[0].guestPort = $new_port" --set ".portForwards[0].hostPort = $new_port" "$INSTANCE" ||
+                die 1 "could not change the port in the VM definition."
+        fi
+        cfg_set PORT "$new_port"
+        if [ "$state" = "Stopped" ]; then
+            step "Starting the grid VM"
+            vm_boot
+        fi
+    fi
+    cfg_set LIMACTL "$LIMACTL"
+    cfg_set LIMA_VERSION "$(limactl_version_of "$LIMACTL")"
+    cfg_set REPO "$REPO"
+
+    copy_code
+    local pargs=()
+    [ "$opt_node" -eq 1 ] && { pargs+=(--with-node); cfg_set WITH_NODE 1; }
+    [ -n "$opt_auth" ] && pargs+=(--auth "$opt_auth")
+    [ -n "$opt_browser" ] && pargs+=(--browser "$opt_browser")
+    provision ${pargs[@]+"${pargs[@]}"}
+
+    step "Waiting for the UI"
+    wait_ui "$new_port" "$UI_WAIT_INSTALL" || die 7 "the grid is installed but its UI did not answer on $(ui_url) within $UI_WAIT_INSTALL s. See: $(cli_hint) logs --server"
+
+    step "Installing the launcher"
+    install_cli
+    install_app "${version:-0}"
+    [ -n "$(cfg_get INSTALLED_AT)" ] || cfg_set INSTALLED_AT "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    cfg_set VERSION "${version:-unknown}"
+    cfg_set AUTH "$(guest_auth_mode)"
+    print_summary
+    # a local model linked earlier (re-install, port change) comes back with the VM
+    [ -f "$LLM_STATE" ] && [ "$opt_llm" -eq 0 ] && llm_relink
+    if [ "$opt_llm" -eq 1 ]; then
+        say ""
+        # Its own questions: --yes answers the install's, not a download of many GB. A subshell,
+        # so stopping there (no, no terminal, no Ollama) does not undo a finished install.
+        ( OPT_YES=0; cmd_local_llm ) || warn "the local model was not set up. Later: $(cli_hint) local-llm"
+    elif [ ! -f "$LLM_STATE" ] && [ "$(host_arch)" = arm64 ] && [ "$HW_RAM_GB" -ge 24 ]; then
+        say "  A model on this Mac instead of a cloud provider: $(cli_hint) local-llm --dry-run"
+    fi
+    [ "$opt_open" -eq 1 ] && open_ui
+    return 0
+}
+
+guest_auth_mode() {
+    local json
+    json="$(curl -fsS -m 3 --noproxy "*" "http://127.0.0.1:$(port)/api/auth" 2>/dev/null || true)"
+    case "$json" in
+        *'"auth": "password"'*|*'"auth":"password"'*) printf 'password' ;;
+        *) printf 'none' ;;
+    esac
+}
+
+human_accounts() { dscl . list /Users UniqueID 2>/dev/null | awk '$2 >= 501 && $2 < 60000' | wc -l | tr -d ' '; }
+
+print_summary() {
+    local sizes auth
+    sizes="$(vm_sizes)"
+    auth="$(cfg_get AUTH)"
+    [ "$OPT_QUIET" -eq 1 ] && return 0
+    say ""
+    say "${C_GRN}Cybertron is ready.${C_OFF}"
+    say "  URL:        $(ui_url)"
+    say "  Reachable:  only from this Mac (127.0.0.1), not from the network"
+    if [ "$auth" = "password" ]; then
+        say "  Login:      admin password. The one-time setup token:"
+        say "              $(cli_hint) shell sudo cat /etc/cybertron/setup-token"
+    else
+        say "  Login:      none; anything running on this Mac can open the grid"
+        if [ "$(human_accounts)" -gt 1 ]; then
+            warn "this Mac has more than one user account, and all of them could open the grid. Consider: $(cli_hint) install --auth password"
+        fi
+    fi
+    say "  Grid VM:    $(echo "$sizes" | awk '{ printf "%s CPUs, %s GB memory (a ceiling), %s GB disk", $1, $2, $3 }')"
+    say "  App:        $(tildify "$APP_PATH")"
+    say "  Data:       $(tildify "$CT_HOME")"
+    say ""
+    say "  Commands:   $(cli_hint) status | open | stop | resources | help"
+    say "  Closing the browser window does not stop the programs. To stop them: $(cli_hint) stop"
+}
+
+cmd_start() {
+    local opt_open=1
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --no-open) opt_open=0; shift ;;
+            --quiet) OPT_QUIET=1; shift ;;
+            *) die 2 "unknown option for start: $1" ;;
+        esac
+    done
+    [ "${CYBERTRON_NO_OPEN:-0}" = "1" ] && opt_open=0
+    require_finished
+    resolve_lima_installed
+    local state p
+    p="$(port)"
+    state="$(vm_state)"
+    case "$state" in
+        Running)
+            if ! ui_up "$p"; then
+                step "The VM runs but the UI does not answer; starting the server"
+                guest sudo systemctl start cybertron >/dev/null 2>&1
+                if ! wait_ui "$p" 60; then
+                    err "the UI did not answer on $(ui_url). Server log:"
+                    guest sudo journalctl -u cybertron -n 30 --no-pager 2>/dev/null | sed 's/^/    /' >&2
+                    exit 7
+                fi
+            fi
+            ;;
+        Stopped)
+            step "Starting the grid VM"
+            vm_boot
+            step "Waiting for the UI"
+            wait_ui "$p" "$UI_WAIT_START" || die 7 "the VM started but the UI did not answer on $(ui_url) within $UI_WAIT_START s. See: $(cli_hint) logs --server"
+            ;;
+        *) die 1 "the grid VM is in state '$state'. See: $(cli_hint) logs --vm. Clear it with: $(cli_hint) stop --force, then start again." ;;
+    esac
+    llm_relink
+    ok "Cybertron is running at $(ui_url)"
+    [ "$opt_open" -eq 1 ] && open_ui
+    return 0
+}
+
+cmd_stop() {
+    local force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --force|-f) force=1; shift ;;
+            *) die 2 "unknown option for stop: $1" ;;
+        esac
+    done
+    # Works on a kept or half-installed VM too (no config): stop --force is the way out of "Broken".
+    [ -f "$INSTANCE_DIR/lima.yaml" ] || require_installed
+    resolve_lima_installed
+    local state; state="$(vm_state)"
+    case "$state" in
+        Stopped|Absent) ok "The grid is already stopped."; return 0 ;;
+        Running) ;;
+        *)
+            # Broken, Unknown, a half-started VM: only a forced stop clears it.
+            if [ "$force" -eq 0 ]; then
+                die 1 "the grid VM is in state '$state'. Clear it with: $(cli_hint) stop --force (then: $(cli_hint) start)"
+            fi
+            ;;
+    esac
+    step "Stopping the grid (programs stop working until the next start)"
+    if [ "$force" -eq 1 ]; then
+        lima_logged lima.log stop --force "$INSTANCE" || die 1 "could not stop the VM."
+    else
+        lima_logged lima.log stop "$INSTANCE" || die 1 "could not stop the VM; try: $(cli_hint) stop --force"
+    fi
+    ok "Stopped. Start it again with: $(cli_hint) start"
+}
+
+cmd_restart() {
+    [ $# -eq 0 ] || die 2 "restart takes no options"
+    cmd_stop
+    cmd_start --no-open
+}
+
+# Host memory used by our VM right now, in MB (best effort; empty when unknown).
+vm_host_memory_mb() {
+    local pid fp
+    for pid in $(pgrep -f 'com.apple.Virtualization.VirtualMachine' 2>/dev/null); do
+        if lsof -p "$pid" -Fn 2>/dev/null | grep -qF "n$INSTANCE_DIR/"; then
+            fp="$(footprint -p "$pid" 2>/dev/null | awk '/phys_footprint:/ { v = $2; u = $3 } END { if (v != "") { if (u ~ /^G/) v *= 1024; else if (u ~ /^K/) v /= 1024; printf "%d", v } }')"
+            if [ -z "$fp" ]; then fp="$(ps -o rss= -p "$pid" 2>/dev/null | awk '{ printf "%d", $1 / 1024 }')"; fi
+            printf '%s' "$fp"
+            return 0
+        fi
+    done
+}
+
+json_str() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
+json_num() { is_uint "${1:-}" && printf '%s' "$1" || printf 'null'; }
+
+cmd_status() {
+    local as_json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) as_json=1; shift ;;
+            *) die 2 "unknown option for status: $1" ;;
+        esac
+    done
+    local installed=false state="Absent" cpus="" mem="" disk="" ui=false hostmem="" autostart=off lv="" p
+    local llm_alias="" llm_link=null llm_ollama=null llm_ver="" llm_who=""
+    p="$(port)"
+    if is_installed; then
+        installed=true
+        resolve_lima_installed
+        lv="$(limactl_version_of "$LIMACTL")"
+        state="$(vm_state)"
+        local sizes; sizes="$(vm_sizes)"
+        cpus="$(echo "$sizes" | awk '{print $1}')"; mem="$(echo "$sizes" | awk '{print $2}')"; disk="$(echo "$sizes" | awk '{print $3}')"
+        if [ "$state" = "Running" ]; then
+            ui_up "$p" && ui=true
+            hostmem="$(vm_host_memory_mb)"
+        fi
+        if [ -f "$LLM_STATE" ]; then
+            llm_alias="$(llm_get ALIAS)"
+            if [ "$state" = "Running" ]; then
+                llm_who="$(llm_guest_listeners)"
+                if [ -z "$llm_who" ]; then
+                    llm_link=false     # nobody holds the port: the link is not there
+                elif printf '%s\n' "$llm_who" | grep -qv '"sshd"'; then
+                    llm_link=false     # somebody else holds the port: never call that "linked"
+                    llm_who="$(printf '%s\n' "$llm_who" | grep -v '"sshd"' | sed -n 's/.*users:((\("[^"]*"\).*/\1/p' | head -n 1)"
+                else
+                    llm_who=""
+                    llm_link=true      # sshd holds it: the link is there, whether Ollama answers or not
+                    llm_ver="$(llm_guest_version)"
+                    if [ -n "$llm_ver" ]; then llm_ollama=true; else llm_ollama=false; fi
+                fi
+            fi
+        fi
+    fi
+    if [ -f "$AGENT_PLIST" ]; then autostart=on; fi
+    if [ "$as_json" -eq 1 ]; then
+        printf '{"installed": %s, "state": %s, "cpus": %s, "memory_gb": %s, "disk_gb": %s, "port": %s, "url": %s, "ui": %s, "host_memory_mb": %s, "autostart": %s, "local_llm": %s, "local_llm_link": %s, "local_llm_ollama": %s, "version": %s, "lima_version": %s, "home": %s}\n' \
+            "$installed" "$(json_str "$state")" "$(json_num "$cpus")" "$(json_num "$mem")" "$(json_num "$disk")" \
+            "$(json_num "$p")" "$(json_str "$(ui_url)")" "$ui" "$(json_num "$hostmem")" "$(json_str "$autostart")" \
+            "$( [ -n "$llm_alias" ] && json_str "$llm_alias" || printf null)" "$llm_link" "$llm_ollama" \
+            "$(json_str "$(cfg_get VERSION)")" "$(json_str "$lv")" "$(json_str "$CT_HOME")"
+        [ "$installed" = true ] || return 6
+        return 0
+    fi
+    if [ "$installed" != true ]; then
+        say "Cybertron is not installed$( [ "$CT_HOME" != "$DEFAULT_HOME" ] && printf ' in %s' "$(tildify "$CT_HOME")")."
+        say "Install it from the Cybertron folder with: bash mac/cybertron install"
+        return 6
+    fi
+    say "${C_BOLD}Cybertron $(cfg_get VERSION)${C_OFF}"
+    say "  Grid VM:    $state ($cpus CPUs, $mem GB memory ceiling, $disk GB disk)"
+    if [ "$state" = "Running" ]; then
+        if [ "$ui" = true ]; then say "  UI:         answering at $(ui_url)"; else say "  UI:         NOT answering at $(ui_url) (try: $(cli_hint) start)"; fi
+        [ -n "$hostmem" ] && say "  Memory:     the VM holds $(awk -v m="$hostmem" 'BEGIN { printf "%.1f", m / 1024 }') GB of this Mac's memory right now"
+    else
+        say "  UI:         $(ui_url) (start it with: $(cli_hint) start)"
+    fi
+    say "  Autostart:  $autostart"
+    if [ -n "$llm_alias" ]; then
+        case "$llm_link" in
+            true)
+                if [ "$llm_ollama" = true ]; then
+                    say "  Local LLM:  $llm_alias, linked (the VM reaches Ollama $llm_ver)"
+                else
+                    say "  Local LLM:  $llm_alias, linked, Ollama is not running on this Mac (start the Ollama app)"
+                fi ;;
+            false)
+                if [ -n "$llm_who" ]; then
+                    say "  Local LLM:  $llm_alias, NOT linked: inside the VM ${llm_who:-a program} holds 127.0.0.1:$OLLAMA_PORT"
+                else
+                    say "  Local LLM:  $llm_alias, NOT linked (make the link again with: $(cli_hint) start)"
+                fi ;;
+            *) say "  Local LLM:  $llm_alias (linked when the grid starts)" ;;
+        esac
+    else
+        say "  Local LLM:  none (set one up with: $(cli_hint) local-llm)"
+    fi
+    say "  Lima:       $lv ($(tildify "$LIMACTL"))"
+    say "  Data:       $(tildify "$CT_HOME")"
+    return 0
+}
+
+cmd_open() {
+    local print_only=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --print) print_only=1; shift ;;
+            *) die 2 "unknown option for open: $1" ;;
+        esac
+    done
+    if [ "$print_only" -eq 1 ]; then printf '%s\n' "$(open_command "$(ui_url)" | tr '\n' ' ' | sed 's/ $//')"; return 0; fi
+    require_installed
+    resolve_lima_installed
+    if [ "$(vm_state)" != "Running" ] || ! ui_up "$(port)"; then
+        cmd_start
+        return $?
+    fi
+    open_ui
+}
+
+cmd_upgrade() {
+    local fast=0 restart_programs=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --fast) fast=1; shift ;;
+            --restart-programs) restart_programs=1; shift ;;
+            --verbose) OPT_VERBOSE=1; shift ;;
+            --yes|-y) OPT_YES=1; shift ;;
+            *) die 2 "unknown option for upgrade: $1" ;;
+        esac
+    done
+    require_finished
+    find_repo upgrade
+    resolve_lima_installed
+    if [ "$restart_programs" -eq 1 ]; then
+        confirm "--restart-programs restarts every program's desktop and closes their browsers. Continue?" "$(cli_hint) upgrade --restart-programs --yes"
+    fi
+    local version state
+    version="$(repo_version "$REPO")"
+    step "Upgrading Cybertron to ${version:-?} from $(tildify "$REPO")"
+    state="$(vm_state)"
+    case "$state" in
+        Running) ;;
+        Stopped) step "Starting the grid VM"; vm_boot ;;
+        *) die 1 "the grid VM is in state '$state'. See: $(cli_hint) logs --vm. Clear it with: $(cli_hint) stop --force" ;;
+    esac
+    copy_code
+    local pargs=()
+    [ "$fast" -eq 1 ] && pargs+=(--skip-packages)
+    [ "$restart_programs" -eq 1 ] && pargs+=(--restart-programs)
+    [ "$(cfg_get WITH_NODE)" = "1" ] && pargs+=(--with-node)
+    provision ${pargs[@]+"${pargs[@]}"}
+    step "Waiting for the UI"
+    wait_ui "$(port)" "$UI_WAIT_INSTALL" || die 7 "the UI did not answer on $(ui_url) after the upgrade. See: $(cli_hint) logs --server"
+    install_cli
+    install_app "${version:-0}"
+    cfg_set REPO "$REPO"
+    cfg_set VERSION "${version:-unknown}"
+    cfg_set UPGRADED_AT "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    ok "Upgraded. Programs, their data and settings were kept. $(ui_url)"
+}
+
+cmd_resources() {
+    local opt_cpus="" opt_mem="" opt_disk="" suggest=0 programs="" force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --cpus) need_uint "$1" "${2:-}"; opt_cpus="$2"; shift 2 ;;
+            --memory) need_uint "$1" "${2:-}"; opt_mem="$2"; shift 2 ;;
+            --disk) need_uint "$1" "${2:-}"; opt_disk="$2"; shift 2 ;;
+            --suggest) suggest=1; shift ;;
+            --programs) need_uint "$1" "${2:-}"; programs="$2"; shift 2 ;;
+            --force) force=1; shift ;;
+            --yes|-y) OPT_YES=1; shift ;;
+            *) die 2 "unknown option for resources: $1" ;;
+        esac
+    done
+    [ -n "$programs" ] && [ "$suggest" -eq 0 ] && die 2 "--programs goes with --suggest"
+    require_installed
+    resolve_lima_installed
+    hw_read
+    local sizes cur_cpus cur_mem cur_disk state
+    sizes="$(vm_sizes)"
+    cur_cpus="$(echo "$sizes" | awk '{print $1}')"; cur_mem="$(echo "$sizes" | awk '{print $2}')"; cur_disk="$(echo "$sizes" | awk '{print $3}')"
+    is_uint "$cur_cpus" && is_uint "$cur_disk" || die 1 "could not read the VM's current size."
+    state="$(vm_state)"
+
+    if [ "$suggest" -eq 1 ]; then
+        local n="${programs:-3}" s_cpus s_mem s_disk maxc
+        maxc=$(( HW_NCPU - 2 )); [ "$maxc" -lt 2 ] && maxc=2
+        s_mem=$(( 2 + n )); s_cpus="$(clamp $(( 1 + n / 2 )) 2 "$maxc")"; s_disk=$(( 20 + 3 * n ))
+        [ "$s_mem" -gt "$(mem_soft_max)" ] && s_mem="$(mem_soft_max)"
+        [ "$s_disk" -lt "$cur_disk" ] && s_disk="$cur_disk"
+        say "For $n programs running at once on this Mac ($HW_NCPU cores, $HW_RAM_GB GB):"
+        say "  cpus $s_cpus, memory $s_mem GB, disk $s_disk GB   (now: $cur_cpus, $cur_mem GB, $cur_disk GB)"
+        say "  Apply: $(cli_hint) resources --cpus $s_cpus --memory $s_mem --disk $s_disk"
+        return 0
+    fi
+
+    if [ -z "$opt_cpus$opt_mem$opt_disk" ]; then
+        say "${C_BOLD}Grid VM size${C_OFF} ($state)"
+        say "  cpus:    $cur_cpus of $HW_NCPU cores"
+        say "  memory:  $cur_mem GB ceiling of $HW_RAM_GB GB (safe maximum $(mem_soft_max) GB$( [ "$(llm_reserve_gb)" -gt 0 ] && printf ', after %s GB for the local model' "$(llm_reserve_gb)"))"
+        say "  disk:    $cur_disk GB (can only grow; $(free_gb) GB free on this Mac)"
+        if [ "$state" = "Running" ]; then
+            local hm; hm="$(vm_host_memory_mb)"
+            [ -n "$hm" ] && say "  The VM holds $(awk -v m="$hm" 'BEGIN { printf "%.1f", m / 1024 }') GB of this Mac's memory right now."
+            say ""
+            say "Inside the VM:"
+            guest sh -c 'free -h | sed -n "1,2p"; df -h / | sed -n "1,2p"' 2>/dev/null | sed 's/^/  /'
+        fi
+        say ""
+        say "The memory setting is a ceiling: the VM takes memory as programs need it but"
+        say "does not hand it back until it restarts. To give memory back to macOS: $(cli_hint) restart"
+        say "Suggestion for N programs at once: $(cli_hint) resources --suggest --programs N"
+        return 0
+    fi
+
+    local new_cpus="${opt_cpus:-$cur_cpus}" new_mem="${opt_mem:-$cur_mem}" new_disk="${opt_disk:-$cur_disk}" rc
+    check_sizes "$new_cpus" "$new_mem" "$new_disk" "$cur_disk" "$force"; rc=$?
+    [ $rc -eq 0 ] || exit $rc
+    if [ "$new_cpus" = "$cur_cpus" ] && [ "$new_mem" = "$cur_mem" ] && [ "$new_disk" = "$cur_disk" ]; then
+        ok "Nothing to change ($cur_cpus CPUs, $cur_mem GB memory, $cur_disk GB disk)."
+        return 0
+    fi
+    say "  cpus:    $cur_cpus -> $new_cpus"
+    say "  memory:  $cur_mem GB -> $new_mem GB"
+    say "  disk:    $cur_disk GB -> $new_disk GB"
+    if [ "$state" = "Running" ]; then
+        confirm "This restarts the grid; running programs are interrupted for about 30 s. Continue?" \
+            "$(cli_hint) resources --cpus $new_cpus --memory $new_mem --disk $new_disk --yes"
+        step "Stopping the grid"
+        lima_logged lima.log stop "$INSTANCE" || die 1 "could not stop the VM."
+    fi
+    local eargs=()
+    [ "$new_cpus" != "$cur_cpus" ] && eargs+=(--cpus "$new_cpus")
+    [ "$new_mem" != "$cur_mem" ] && eargs+=(--memory "$new_mem")
+    [ "$new_disk" != "$cur_disk" ] && eargs+=(--disk "$new_disk")
+    step "Resizing the VM"
+    lima_logged lima.log edit --tty=false "${eargs[@]}" "$INSTANCE" || die 1 "Lima could not resize the VM."
+    if [ "$state" = "Running" ]; then
+        step "Starting the grid"
+        vm_boot
+        wait_ui "$(port)" "$UI_WAIT_START" || die 7 "the VM started but the UI did not answer on $(ui_url)."
+        ok "Resized and running: $(vm_sizes | awk '{ printf "%s CPUs, %s GB memory, %s GB disk", $1, $2, $3 }')"
+    else
+        ok "Resized: $(vm_sizes | awk '{ printf "%s CPUs, %s GB memory, %s GB disk", $1, $2, $3 }'). It applies at the next start."
+    fi
+}
+
+# The grid must run for the link and the provider; start it quietly if it is stopped.
+llm_need_running() {
+    local state
+    state="$(vm_state)"
+    case "$state" in
+        Running) ui_up "$(port)" && return 0; cmd_start --no-open; return $? ;;
+        Stopped) cmd_start --no-open; return $? ;;
+        *) die 1 "the grid VM is in state '$state'. See: $(cli_hint) logs --vm. Clear it with: $(cli_hint) stop --force" ;;
+    esac
+}
+
+cmd_local_llm() {
+    local dry=0 opt_model="" opt_ctx="" remove=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run) dry=1; shift ;;
+            --model) [ -n "${2:-}" ] || die 2 "--model needs an Ollama model tag"; opt_model="$2"; shift 2 ;;
+            --context) need_uint "$1" "${2:-}"; opt_ctx="$2"; shift 2 ;;
+            --remove) remove=1; shift ;;
+            --yes|-y) OPT_YES=1; shift ;;
+            *) die 2 "unknown option for local-llm: $1" ;;
+        esac
+    done
+    if [ -n "$opt_model" ] && ! [[ "$opt_model" =~ $LLM_TAG_RE ]]; then die 2 "--model '$opt_model' is not a valid Ollama model tag."; fi
+    if [ -n "$opt_ctx" ] && { [ "$opt_ctx" -lt 2048 ] || [ "$opt_ctx" -gt 262144 ]; }; then die 2 "--context must be between 2048 and 262144 tokens."; fi
+    require_installed
+    resolve_lima_installed
+    if [ "$remove" -eq 1 ]; then llm_remove; return $?; fi
+
+    LLM_TABLE="$(share_file local-llm-models.json)"
+    [ -f "$LLM_TABLE" ] || die 1 "the model table is missing ($(tildify "$LLM_TABLE")). Re-run the install from the Cybertron folder."
+    hw_read
+    step "Looking at this Mac"
+    if [ "$(host_arch)" != "arm64" ]; then
+        say "Local models are not worthwhile on Intel Macs (no usable GPU acceleration); use a cloud or company provider (Settings > LLM Providers)."
+        return 0
+    fi
+    local vm_mem fraction reserve usable tier
+    vm_mem="$(vm_sizes | awk '{ print $2 }')"; is_uint "$vm_mem" || vm_mem=0
+    fraction="$(tbl budget.max_fraction)"; reserve="$(tbl budget.macos_reserve_gb)"
+    usable="$(llm_usable "$HW_RAM_GB" "$vm_mem" "${fraction:-0.7}" "${reserve:-6}")"
+    info "Apple silicon, $HW_RAM_GB GB memory shared by macOS, the grid VM ($vm_mem GB ceiling) and a model; $(free_gb) GB free disk"
+    info "usable for a model: about $usable GB (the smaller of $(num "${fraction:-0.7}") x $HW_RAM_GB GB and $HW_RAM_GB - $vm_mem - $(num "${reserve:-6}") GB for macOS)"
+    tier="$(llm_tier "$usable")"
+
+    step "Recommendation"
+    local n=0 i below=false floor_msg
+    floor_msg="$(tbl floor.message)"
+    if [ "$tier" -ge 0 ]; then
+        below="$(tbl "tiers.$tier.below_floor")"
+        say "  Class: $(tbl "tiers.$tier.label"). $(tbl "tiers.$tier.summary")"
+        [ "$below" = true ] && { say ""; warn "$floor_msg"; }
+        n="$(tbl "tiers.$tier.models")"; is_uint "$n" || n=0
+        say ""
+        i=0
+        while [ "$i" -lt "$n" ]; do llm_load_model "$tier" "$i"; llm_print_model "$((i + 1))) "; i=$((i + 1)); done
+    else
+        say "  No model fits next to the grid VM on this Mac."
+        say ""
+        warn "$floor_msg"
+        say "  A smaller VM leaves more room: $(cli_hint) resources --memory N"
+    fi
+    info "${C_DIM}(model table checked against the Ollama library on $(tbl checked))${C_OFF}"
+
+    # Choose.
+    if [ -n "$opt_model" ]; then
+        if ! llm_find_model "$tier" "$opt_model"; then
+            llm_custom_model "$opt_model"
+            warn "$opt_model is not in the model table: whether it can call tools is only known after the test."
+        elif ! num_ge "$(awk -v u="$usable" 'BEGIN { print u + 0.25 }')" "$M_EST"; then
+            warn "$opt_model needs about $(num "$M_EST") GB with its context, more than this Mac can spare: it will be slow or crowd out macOS."
+        fi
+    elif [ "$tier" -lt 0 ]; then
+        say "Nothing was changed. To try a model anyway, name one: $(cli_hint) local-llm --model <tag>"
+        return 0
+    elif [ "$dry" -eq 1 ] || [ "$OPT_YES" -eq 1 ]; then
+        llm_load_model "$tier" 0
+        [ "$below" = true ] && [ "$OPT_YES" -eq 1 ] && [ "$dry" -eq 0 ] && info "(--yes: continuing below the recommended minimum)"
+    else
+        [ -t 0 ] || { err "choosing a model needs a terminal. Re-run with --model <tag> or --yes (takes model 1)."; exit 130; }
+        [ "$below" = true ] && confirm "Set a local model up anyway?" "$(cli_hint) local-llm --yes"
+        local answer=""
+        printf 'Which model? [1-%s, Enter = 1] ' "$n"
+        read -r answer || { echo; exit 130; }
+        [ -z "$answer" ] && answer=1
+        if ! is_uint "$answer" || [ "$answer" -lt 1 ] || [ "$answer" -gt "$n" ]; then die 2 "'$answer' is not one of the numbers."; fi
+        llm_load_model "$tier" "$((answer - 1))"
+    fi
+    local ctx alias
+    ctx="${opt_ctx:-$M_CTX}"
+    alias="$(llm_alias_for "$M_TAG")"
+    if is_uint "$M_MAXCTX" && [ "$M_MAXCTX" -gt 0 ] && [ "$ctx" -gt "$M_MAXCTX" ]; then
+        die 2 "$M_TAG handles at most $M_MAXCTX tokens of context; --context $ctx is more."
+    fi
+    say ""
+    say "  Chosen: ${C_BOLD}$M_TAG${C_OFF} with a context window of $ctx tokens (as the alias model $alias)"
+
+    # Ollama.
+    step "Ollama"
+    local version have=no tools=unknown
+    if ! find_ollama; then
+        say "  Ollama is not installed. Cybertron does not install it for you. Either:"
+        say "    brew install --cask $(tbl ollama.brew_cask)"
+        say "    or download it from $(tbl ollama.download_url)"
+        say "  Start it once, then run: $(cli_hint) local-llm"
+        [ "$dry" -eq 1 ] && return 0
+        exit 3
+    fi
+    version="$(ollama_version)"
+    if [ -z "$version" ] && [ "$dry" -eq 0 ]; then
+        info "Ollama is installed but does not answer: starting it"
+        ollama_wake && version="$(ollama_version)"
+    fi
+    if [ -z "$version" ]; then
+        say "  Ollama ($(tildify "$OLLAMA")) does not answer on ${OLLAMA_URL#http://}. Start the Ollama app."
+        [ "$dry" -eq 1 ] && return 0
+        exit 3
+    fi
+    info "Ollama $version at $(tildify "$OLLAMA"), listening on ${OLLAMA_URL#http://} (left as it is)"
+    if ollama_has "$M_TAG"; then
+        have=yes; tools="$(ollama_tools "$M_TAG")"
+        info "$M_TAG is already downloaded; Ollama says it can call tools: $tools"
+    else
+        info "$M_TAG is not downloaded yet ($( num_ge "$M_DL" 0.01 && printf '%s GB' "$(num "$M_DL")" || printf 'size unknown'))"
+    fi
+
+    if [ "$dry" -eq 1 ]; then
+        step "What a real run would do (nothing was changed)"
+        [ "$have" = no ] && say "  - download $M_TAG with: ollama pull $M_TAG (asks first)"
+        say "  - create the alias model $alias (FROM $M_TAG, PARAMETER num_ctx $ctx); no second download"
+        say "  - link the grid VM to Ollama: VM 127.0.0.1:$OLLAMA_PORT -> this Mac's 127.0.0.1:$OLLAMA_PORT, nothing else"
+        say "  - add or update the provider '$LLM_PROVIDER_NAME' and run its test (a reply and a tool call)"
+        say "  - remember the choice in $(tildify "$LLM_STATE")"
+        return 0
+    fi
+
+    # Download.
+    if [ "$have" = no ]; then
+        local free; free="$(free_gb)"
+        if num_ge "$M_DL" 0.01 && is_uint "$free" && ! num_ge "$free" "$(awk -v d="$M_DL" 'BEGIN { print d + 2 }')"; then
+            die 8 "not enough disk space: $M_TAG is $(num "$M_DL") GB and $free GB is free."
+        fi
+        say "  Download $( num_ge "$M_DL" 0.01 && printf '%s GB ' "$(num "$M_DL")")with: ollama pull $M_TAG"
+        confirm "Download it now?" "$(cli_hint) local-llm --model $M_TAG --yes"
+        ollama_ pull "$M_TAG" || die 1 "ollama pull ended with an error (see above). Check the tag and the internet connection."
+        tools="$(ollama_tools "$M_TAG")"
+    fi
+    [ "$tools" = no ] && die 1 "Ollama says $M_TAG cannot call tools. Cybertron programs work through tool calls: choose another model."
+
+    say ""
+    say "  Next: create the alias $alias in Ollama, link the grid VM to Ollama (only port $OLLAMA_PORT on this"
+    say "  Mac's loopback) and add the provider '$LLM_PROVIDER_NAME' to the grid."
+    confirm "Go ahead?" "$(cli_hint) local-llm --model $M_TAG${opt_ctx:+ --context $opt_ctx} --yes"
+
+    # Alias with the context window (the OpenAI-compatible API cannot set it per request).
+    step "Creating the alias model $alias"
+    local modelfile rc
+    modelfile="$(mktemp "$CT_HOME/.modelfile.XXXXXX")" || die 1 "cannot write a temporary file in $CT_HOME"
+    printf 'FROM %s\nPARAMETER num_ctx %s\n' "$M_TAG" "$ctx" > "$modelfile"
+    ollama_ create "$alias" -f "$modelfile" > "$LOG_DIR/ollama-create.log" 2>&1; rc=$?
+    rm -f "$modelfile"
+    [ $rc -eq 0 ] || { tail -n 5 "$LOG_DIR/ollama-create.log" | sed 's/^/    /' >&2; die 1 "ollama create $alias failed."; }
+    info "$alias = $M_TAG with num_ctx $ctx (no second download)"
+
+    local est="$M_EST"
+    num_ge "$est" 0.01 || est=0
+    llm_set MODEL "$M_TAG"
+    llm_set ALIAS "$alias"
+    llm_set CONTEXT "$ctx"
+    llm_set MAX_OUTPUT "$M_OUT"
+    llm_set VISION "$M_VISION"
+    llm_set EST_MEMORY_GB "$(awk -v e="$est" 'BEGIN { printf "%d", e + 0.999 }')"
+    llm_set SET_UP_AT "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+    step "Linking the grid VM to Ollama"
+    llm_need_running || exit $?
+    llm_link || die 1 "the link was not made. Nothing else in the VM was changed."
+    local seen; seen="$(llm_guest_version)"
+    [ -n "$seen" ] || die 1 "the link is up but the VM gets no answer from Ollama on 127.0.0.1:$OLLAMA_PORT."
+    info "the VM reaches Ollama $seen at 127.0.0.1:$OLLAMA_PORT; programs (program accounts) are blocked from it by the VM's firewall"
+    if [ "$vm_mem" -gt "$(mem_soft_max)" ]; then
+        warn "with the model's $(llm_get EST_MEMORY_GB) GB set aside, the grid VM's $vm_mem GB is above this Mac's safe maximum of $(mem_soft_max) GB. Consider: $(cli_hint) resources --memory $(mem_soft_max)"
+    fi
+
+    step "Adding the provider to the grid"
+    local out pid action pname
+    out="$(guest_provider register --port "$(port)" --base-url "$LLM_BASE_URL" --model "$alias" --context "$ctx" \
+        --max-output "$M_OUT" --vision "$( [ "$M_VISION" = true ] && printf 1 || printf 0)" \
+        --id "$(llm_provider_id)" --name "$LLM_PROVIDER_NAME")"; rc=$?
+    if [ $rc -eq 3 ]; then
+        say "  The grid has a password login, so the provider cannot be added from here. In Cybertron,"
+        say "  Settings > LLM Providers > Add, protocol OpenAI-compatible, enter:"
+        llm_print_values "$alias" "$ctx"
+        say "  then press TEST (a reply and a tool call)."
+        ok "Local model set up; add the provider as shown above."
+        return 0
+    fi
+    [ $rc -eq 0 ] || { printf '%s\n' "$out" | sed 's/^/    /' >&2; die 1 "the grid did not accept the provider."; }
+    pid="$(printf '%s\n' "$out" | sed -n 's/^PROVIDER_ID=\([0-9]*\)$/\1/p')"
+    action="$(printf '%s\n' "$out" | sed -n 's/^ACTION=//p')"
+    pname="$(printf '%s\n' "$out" | sed -n 's/^PROVIDER_NAME=//p' | head -n 1)"
+    [ -n "$pname" ] || pname="$LLM_PROVIDER_NAME"
+    is_uint "$pid" && [ "$pid" -gt 0 ] || die 1 "the grid did not return a provider id."
+    llm_set PROVIDER_ID "$pid"
+    llm_set PROVIDER_NAME "$pname"
+    if [ "$action" = updated ]; then info "updated the existing provider '$pname' (no second one was made)"
+    else info "created the provider '$pname'"; fi
+
+    step "Testing it through the grid (a reply, then a tool call)"
+    info "loading a model for the first time can take a few minutes"
+    out="$(guest_provider test --port "$(port)" --id "$pid")"; rc=$?
+    local okv toolsv detail lat
+    okv="$(printf '%s\n' "$out" | sed -n 's/^OK=//p')"; toolsv="$(printf '%s\n' "$out" | sed -n 's/^TOOLS_OK=//p')"
+    detail="$(printf '%s\n' "$out" | sed -n 's/^DETAIL=//p')"; lat="$(printf '%s\n' "$out" | sed -n 's/^LATENCY_MS=//p')"
+    if [ "$okv" = 1 ]; then say "   ${C_GRN}PASS${C_OFF}  reply (${lat:-?} ms)"; else say "   ${C_RED}FAIL${C_OFF}  reply - ${detail:-$out}"; fi
+    if [ "$toolsv" = 1 ]; then say "   ${C_GRN}PASS${C_OFF}  tool call"; else say "   ${C_RED}FAIL${C_OFF}  tool call${detail:+ - $detail}"; fi
+    if ollama_ ps > "$LOG_DIR/ollama-ps.log" 2>&1 && [ "$(wc -l < "$LOG_DIR/ollama-ps.log")" -gt 1 ]; then
+        info "What Ollama loaded (ollama ps):"
+        sed 's/^/      /' "$LOG_DIR/ollama-ps.log"
+    fi
+    rm -f "$LOG_DIR/ollama-ps.log"
+    if [ "$okv" != 1 ]; then die 1 "the model did not answer through the grid. The provider stays; fix it and press TEST in Settings > LLM Providers."; fi
+    [ "$toolsv" = 1 ] || warn "Cybertron programs work through tool calls; with this result they will not work reliably. Try another model: $(cli_hint) local-llm --model <tag>"
+    ok "Local model ready: '$pname' ($alias). Choose it for a program in the grid."
+    say "  The link is re-made by '$(cli_hint) start'. Remove it all with: $(cli_hint) local-llm --remove"
+    return 0
+}
+
+llm_remove() {
+    if [ ! -f "$LLM_STATE" ]; then ok "No local model is set up; nothing to remove."; return 0; fi
+    local alias model pid state rc out pname
+    alias="$(llm_get ALIAS)"; model="$(llm_get MODEL)"; pid="$(llm_provider_id)"
+    pname="$(llm_get PROVIDER_NAME)"; [ -n "$pname" ] || pname="$LLM_PROVIDER_NAME"
+    say "This removes the provider '$pname' from the grid, the link to Ollama and"
+    say "$(tildify "$LLM_STATE"). Programs that used it need another provider."
+    confirm "Remove the local model from the grid?" "$(cli_hint) local-llm --remove --yes"
+    state="$(vm_state)"
+    if [ "$state" = "Running" ]; then
+        if [ "$pid" -eq 0 ]; then
+            say "  No provider id was remembered, so no provider was removed. If '$pname' is still in"
+            say "  Settings > LLM Providers, delete it there."
+        elif ui_up "$(port)"; then
+            out="$(guest_provider delete --port "$(port)" --base-url "$LLM_BASE_URL" --id "$pid")"; rc=$?
+            case "$rc" in
+                0) if printf '%s\n' "$out" | grep -q '^ACTION=deleted'; then info "provider '$pname' removed"
+                   else info "provider $pid is gone or no longer points at $LLM_BASE_URL; it was left alone"; fi ;;
+                3) say "  The grid has a password login: delete '$pname' yourself in Settings > LLM Providers." ;;
+                *) warn "could not remove the provider: $out" ;;
+            esac
+        fi
+        llm_unlink && info "link removed"
+    else
+        say "  The grid is stopped: the link is already gone. Delete '$pname' in Settings > LLM Providers after the next start."
+    fi
+    rm -f "$LLM_STATE"
+    if [ -n "$alias" ] && find_ollama && [ -n "$(ollama_version)" ] && ollama_has "$alias"; then
+        if [ "$OPT_YES" -eq 1 ] || { [ -t 0 ] && printf 'Also remove the alias model %s from Ollama (only a name; no download is deleted)? [y/N] ' "$alias" && read -r out && case "$out" in y|Y|yes) true ;; *) false ;; esac; }; then
+            ollama_ rm "$alias" >/dev/null 2>&1 && info "alias $alias removed from Ollama"
+        else
+            say "  The alias stays. Remove it with: ollama rm $alias"
+        fi
+    fi
+    ok "The local model is removed from the grid."
+    say "  NOT removed: Ollama itself and the downloaded model${model:+ $model}."
+    say "  To free the disk space: ollama rm ${model:-<model>}   (ollama list shows what is there)"
+    say "  To remove Ollama: quit it and move Ollama.app to the Trash (or: brew uninstall --cask ollama)"
+    return 0
+}
+
+cmd_autostart() {
+    local action="${1:-status}" no_load=0
+    [ $# -gt 0 ] && shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --no-load) no_load=1; shift ;;   # write the plist only (tests)
+            *) die 2 "unknown option for autostart: $1" ;;
+        esac
+    done
+    case "$action" in
+        on)
+            require_installed
+            mkdir -p "$AGENT_DIR" "$LOG_DIR" || die 1 "cannot create $AGENT_DIR"
+            write_agent_plist "$AGENT_PLIST.tmp" || { rm -f "$AGENT_PLIST.tmp"; die 1 "could not write the LaunchAgent"; }
+            chmod 644 "$AGENT_PLIST.tmp" && mv -f "$AGENT_PLIST.tmp" "$AGENT_PLIST"
+            if [ "$no_load" -eq 0 ]; then
+                agent_loaded && launchctl bootout "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1
+                launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST" || die 1 "launchctl could not load $AGENT_PLIST"
+            fi
+            if [ "$no_load" -eq 1 ]; then
+                ok "Wrote $(tildify "$AGENT_PLIST") (not loaded)."
+            else
+                ok "The grid starts when you log in ($(tildify "$AGENT_PLIST"))."
+            fi
+            ;;
+        off)
+            if agent_loaded; then launchctl bootout "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1; fi
+            rm -f "$AGENT_PLIST"
+            ok "Autostart is off."
+            ;;
+        status)
+            if [ -f "$AGENT_PLIST" ]; then
+                say "on ($(tildify "$AGENT_PLIST")$(agent_loaded && printf ', loaded'))"
+            else
+                say "off"
+            fi
+            ;;
+        *) die 2 "autostart takes on, off or status" ;;
+    esac
+}
+
+cmd_logs() {
+    local which=server follow=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --server) which=server; shift ;;
+            --vm) which=vm; shift ;;
+            --install) which=install; shift ;;
+            --launcher) which=launcher; shift ;;
+            -f|--follow) follow=1; shift ;;
+            *) die 2 "unknown option for logs: $1" ;;
+        esac
+    done
+    case "$which" in
+        server)
+            require_installed; resolve_lima_installed
+            [ "$(vm_state)" = "Running" ] || die 1 "the grid is stopped; start it with: $(cli_hint) start"
+            if [ "$follow" -eq 1 ]; then guest sudo journalctl -u cybertron -f --no-pager -n 50
+            else guest sudo journalctl -u cybertron --no-pager -n 200; fi
+            ;;
+        vm)
+            local f files=()
+            for f in "$INSTANCE_DIR/ha.stderr.log" "$INSTANCE_DIR"/serial*.log "$LOG_DIR/lima.log"; do
+                [ -f "$f" ] && files+=("$f")
+            done
+            [ ${#files[@]} -gt 0 ] || die 1 "no VM logs yet."
+            if [ "$follow" -eq 1 ]; then
+                tail -n 50 -f ${files[@]+"${files[@]}"}
+            else
+                for f in "$INSTANCE_DIR/ha.stderr.log" "$INSTANCE_DIR"/serial*.log "$LOG_DIR/lima.log"; do
+                    [ -f "$f" ] || continue
+                    say "${C_BOLD}==> $(tildify "$f")${C_OFF}"; tail -n 60 "$f"
+                done
+            fi
+            ;;
+        install|launcher)
+            local f="$LOG_DIR/install.log"
+            [ "$which" = launcher ] && f="$LOG_DIR/launcher.log"
+            [ -f "$f" ] || die 1 "no $which log yet ($(tildify "$f"))."
+            if [ "$follow" -eq 1 ]; then tail -n 50 -f "$f"; else cat "$f"; fi
+            ;;
+    esac
+}
+
+cmd_shell() {
+    [ "${1:-}" = "--" ] && shift
+    require_installed
+    resolve_lima_installed
+    [ "$(vm_state)" = "Running" ] || die 1 "the grid is stopped; start it with: $(cli_hint) start"
+    if [ $# -eq 0 ]; then
+        guest
+    else
+        guest "$@"
+    fi
+}
+
+# Refuse to delete anything that is not a Cybertron home: it must carry the marker the
+# launcher writes (or a config with a launcher-written key, or our VM's definition), and
+# its real location must not be /, a top-level folder, $HOME or anything above $HOME.
+safe_home() {
+    local real home_real h
+    [ -d "$CT_HOME" ] && [ ! -h "$CT_HOME" ] || return 1      # a link: refuse (where would it point?)
+    real="$(cd "$CT_HOME" 2>/dev/null && pwd -P)" || return 1
+    home_real="$(cd "$HOME" 2>/dev/null && pwd -P)" || home_real="$HOME"
+    [ -n "$real" ] && [ "$real" != "/" ] && [ "$(dirname "$real")" != "/" ] || return 1
+    for h in "$home_real" "$(clean_path "$HOME")"; do
+        case "$h/" in "$real"/*) return 1 ;; esac      # $HOME itself or one of its parents
+    done
+    case "$real" in /Users/*/*) ;; /Users/*|/Users) return 1 ;; esac
+    [ -f "$CT_HOME/$HOME_MARKER" ] && return 0
+    [ -f "$CONFIG" ] && grep -q '^LIMACTL=/' "$CONFIG" 2>/dev/null && return 0
+    grep -q "^# Cybertron grid VM" "$INSTANCE_DIR/lima.yaml" 2>/dev/null && return 0
+    return 1
+}
+
+cmd_uninstall() {
+    local keep_vm=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --keep-vm) keep_vm=1; shift ;;
+            --yes|-y) OPT_YES=1; shift ;;
+            *) die 2 "unknown option for uninstall: $1" ;;
+        esac
+    done
+    if [ ! -e "$CT_HOME" ] && [ ! -e "$APP_PATH" ] && [ ! -e "$AGENT_PLIST" ]; then
+        ok "Cybertron is not installed$( [ "$CT_HOME" != "$DEFAULT_HOME" ] && printf ' in %s' "$(tildify "$CT_HOME")"); nothing to remove."
+        return 0
+    fi
+    if [ -e "$CT_HOME" ] && ! safe_home; then
+        die 1 "$CT_HOME does not look like a Cybertron folder; not deleting it."
+    fi
+    local has_vm=0 lima_found=0
+    [ -f "$INSTANCE_DIR/lima.yaml" ] && has_vm=1
+    if [ "$has_vm" -eq 1 ]; then
+        # Before anything is removed: without Lima the VM can be neither deleted nor stopped.
+        LIMACTL=""
+        find_usable_lima && lima_found=1
+        if [ "$lima_found" -eq 0 ]; then
+            [ "$keep_vm" -eq 1 ] || die 3 "Lima is needed to delete the VM but was not found. Install Lima, or delete $(tildify "$LIMA_HOME") yourself after making sure the VM is not running."
+            if [ -n "$(hostagent_pid)" ]; then
+                die 3 "the grid VM is still running (Lima host agent, pid $(hostagent_pid)), and Lima was not found, so it cannot be stopped. Nothing was removed. Install Lima again and run: $(cli_hint) stop, then the uninstall again."
+            fi
+        fi
+    fi
+    say "This removes:"
+    [ -e "$AGENT_PLIST" ] && say "  - autostart ($(tildify "$AGENT_PLIST"))"
+    [ -e "$APP_PATH" ] && say "  - $(tildify "$APP_PATH")"
+    if [ "$has_vm" -eq 1 ]; then
+        if [ "$keep_vm" -eq 1 ]; then
+            say "  - the launcher in $(tildify "$CT_HOME") (the VM is stopped and KEPT in $(tildify "$LIMA_HOME"))"
+        else
+            say "  - ${C_RED}THE GRID VM: ALL PROGRAMS, THEIR FILES, BRAINS AND SETTINGS${C_OFF}"
+            say "  - everything in $(tildify "$CT_HOME")"
+        fi
+    else
+        say "  - everything in $(tildify "$CT_HOME")"
+    fi
+    confirm "Uninstall Cybertron?" "$(cli_hint) uninstall$( [ "$keep_vm" -eq 1 ] && printf ' --keep-vm') --yes"
+    local llm_alias_left="" llm_model_left=""
+    if [ -f "$LLM_STATE" ]; then
+        llm_alias_left="$(llm_get ALIAS)"; llm_model_left="$(llm_get MODEL)"
+    fi
+
+    if [ -e "$AGENT_PLIST" ] || agent_loaded; then
+        step "Removing autostart"
+        agent_loaded && launchctl bootout "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1
+        rm -f "$AGENT_PLIST"
+    fi
+    if [ "$has_vm" -eq 1 ]; then
+        if [ "$lima_found" -eq 1 ]; then
+            if [ "$keep_vm" -eq 1 ]; then
+                if [ "$(vm_state)" = "Running" ]; then
+                    step "Stopping the grid VM (kept)"
+                    lima_logged lima.log stop "$INSTANCE" || lima_logged lima.log stop --force "$INSTANCE" || die 1 "could not stop the VM."
+                fi
+            else
+                step "Deleting the grid VM"
+                lima_logged lima.log delete --force "$INSTANCE" || die 1 "could not delete the VM."
+            fi
+        fi
+    fi
+    if [ -e "$APP_PATH" ]; then
+        step "Removing $(tildify "$APP_PATH")"
+        rm -rf "$APP_PATH"
+    fi
+    if [ "$CT_HOME" != "$DEFAULT_HOME" ]; then
+        rmdir "$APP_DIR" "$AGENT_DIR" 2>/dev/null || true
+    fi
+    if [ -e "$CT_HOME" ]; then
+        if [ "$keep_vm" -eq 1 ] && [ "$has_vm" -eq 1 ]; then
+            step "Removing the launcher files (keeping $(tildify "$LIMA_HOME"), the Lima copy and the local-model choice)"
+            local entry
+            for entry in "$CT_HOME"/* "$CT_HOME"/.[!.]*; do
+                [ -e "$entry" ] || continue
+                case "$entry" in
+                    "$LIMA_HOME"|"$LIMA_DIST"|"$LLM_STATE"|"$CT_HOME/$HOME_MARKER") ;;   # the provider lives in the VM too
+                    *) rm -rf "$entry" ;;
+                esac
+            done
+        else
+            step "Removing $(tildify "$CT_HOME")"
+            rm -rf "$CT_HOME"
+        fi
+    fi
+    ok "Cybertron is uninstalled."
+    if [ "$keep_vm" -eq 1 ] && [ "$has_vm" -eq 1 ]; then
+        say "  The VM and its programs are kept. From the Cybertron folder, 'bash mac/cybertron install'"
+        say "  brings them back and 'bash mac/cybertron uninstall' removes them for good."
+    fi
+    if [ -n "$llm_alias_left" ]; then
+        say "  Left alone: Ollama, the model $llm_model_left and the alias $llm_alias_left."
+        say "  Remove them with: ollama rm $llm_alias_left; ollama rm $llm_model_left"
+    fi
+    say "  Left alone: any Lima installed with Homebrew, ~/.lima, and Lima's download cache"
+    if [ -d "$HOME/Library/Caches/lima" ]; then
+        say "  ($(tildify "$HOME/Library/Caches/lima"), $(du -sh "$HOME/Library/Caches/lima" 2>/dev/null | awk '{print $1}'); 'limactl prune' empties it)."
+    fi
+}
+
+cmd_version() {
+    local v lv=""
+    v="$(cfg_get VERSION)"
+    [ -z "$v" ] && is_checkout "$(cd "$SCRIPT_DIR/.." && pwd -P)" && v="$(repo_version "$(cd "$SCRIPT_DIR/.." && pwd -P)")"
+    if is_installed; then
+        resolve_lima_installed 2>/dev/null && lv="$(limactl_version_of "$LIMACTL")"
+    fi
+    say "Cybertron ${v:-unknown} (macOS launcher; Lima pin $LIMA_PIN_VERSION${lv:+, using $lv})"
+}
+
+cmd_help() { sed -n '2,/^set -u -o pipefail$/p' "$SCRIPT_PATH" | sed -e '$d' -e 's/^# \{0,1\}//'; }
+
+# Maintainers: verify the pinned Lima download without installing anything.
+#   cybertron fetch-lima DIR   (DIR must not exist yet)
+cmd_fetch_lima() {
+    [ $# -eq 1 ] || die 2 "usage: cybertron fetch-lima DIR"
+    case "$1" in /*) ;; *) die 2 "DIR must be an absolute path" ;; esac
+    [ -e "$1" ] && die 2 "$1 already exists"
+    fetch_lima "$1" || exit 3
+}
+
+main() {
+    local cmd="${1:-help}"
+    [ $# -gt 0 ] && shift
+    if [ "$(id -u)" -eq 0 ] && [ "${CYBERTRON_ALLOW_ROOT:-0}" != 1 ]; then
+        case "$cmd" in
+            help|--help|-h|version|--version|-V) ;;
+            *) die 2 "do not run this with sudo or as root. Lima refuses to run as root, and the grid belongs to your own account. Run it again without sudo: bash mac/cybertron $cmd" ;;
+        esac
+    fi
+    case "$cmd" in
+        install) cmd_install "$@" ;;
+        start) cmd_start "$@" ;;
+        stop) cmd_stop "$@" ;;
+        restart) cmd_restart "$@" ;;
+        status) cmd_status "$@" ;;
+        open) cmd_open "$@" ;;
+        upgrade) cmd_upgrade "$@" ;;
+        resources) cmd_resources "$@" ;;
+        local-llm) cmd_local_llm "$@" ;;
+        autostart) cmd_autostart "$@" ;;
+        logs) cmd_logs "$@" ;;
+        shell) cmd_shell "$@" ;;
+        uninstall) cmd_uninstall "$@" ;;
+        version|--version|-V) cmd_version ;;
+        help|--help|-h) cmd_help ;;
+        fetch-lima) cmd_fetch_lima "$@" ;;
+        *) err "unknown command: $cmd"; say "Commands: install start stop restart status open upgrade resources local-llm autostart logs shell uninstall version help" >&2; exit 2 ;;
+    esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

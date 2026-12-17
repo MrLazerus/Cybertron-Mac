@@ -1,0 +1,42 @@
+[Unit]
+Description=Cybertron tool daemon for program %i
+Documentation=file:///opt/cybertron/README.md
+After=cybertron-desktop@%i.service
+BindsTo=cybertron-desktop@%i.service
+ConditionPathExists=/etc/cybertron/programs/%i.conf
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=program-%i
+EnvironmentFile=/etc/cybertron/programs/%i.conf
+# Deliberately NOT loaded here: /etc/cybertron/programs/%i.env (resource secrets,
+# 0640 root:program-%i). programd reads that file itself, verbatim, for every shell
+# command; systemd would re-quote the values and would also hand them to the
+# browser and every other child of the daemon.
+WorkingDirectory=~
+# The wrapper waits for the X display, then sets DISPLAY=:N, XAUTHORITY, the
+# session bus address and PYTHONPATH and execs `python3 -m cybertron_programd --slug %i`.
+ExecStart=/opt/cybertron/vm/session/programd-run.sh %i
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=90
+TimeoutStopSec=10
+# Only the daemon itself is stopped on restart (e.g. after an update):
+# the browser and background jobs it launched keep running and programd re-attaches.
+# `gridctl desktop-stop|desktop-restart|program-delete` kill the whole cgroup.
+KillMode=process
+SyslogIdentifier=cybertron-programd-%i
+TasksMax=8192
+LimitNOFILE=65536
+OOMScoreAdjust=200
+# Same constraints as the desktop unit: NoNewPrivileges= (and everything that
+# implies it) must stay off because allow_sudo can be toggled at any time.
+ProtectProc=invisible
+InaccessiblePaths=-/var/lib/cybertron -/etc/cybertron/setup-token -/mnt/wslg -/run/WSL
+# The program's private /tmp, the same directory the desktop unit mounts.
+BindPaths=/var/lib/cybertron-tmp/%i:/tmp
+
+[Install]
+WantedBy=multi-user.target

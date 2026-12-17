@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex">
+  <title>CYBERTRON · Access</title>
+  <link rel="icon" href="/img/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/css/tron.css">
+  <link rel="stylesheet" href="/css/login.css">
+</head>
+<body class="login-page">
+  <main class="login panel" id="login-panel">
+    <div class="login-brand" aria-hidden="true"><span class="logo"></span></div>
+    <h1>CYBERTRON</h1>
+    <p class="login-tag">Programs with their own desktops</p>
+
+    <div id="login-loading" class="login-state">
+      <div class="spinner"></div>
+      <p class="empty" id="loading-text" role="status">Contacting the grid…</p>
+      <button type="button" id="login-retry" hidden>Retry</button>
+    </div>
+
+    <form id="login-form" hidden novalidate>
+      <label for="login-password">Access code</label>
+      <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+      <p class="error-text" id="login-error" role="alert"></p>
+      <button type="submit" class="primary">Enter the grid</button>
+    </form>
+
+    <form id="setup-form" hidden novalidate>
+      <p class="login-lead">First run. Set the admin password for this grid.</p>
+      <label for="setup-token">Setup token</label>
+      <input id="setup-token" name="token" type="text" autocomplete="off" spellcheck="false" required aria-describedby="setup-token-hint">
+      <p class="hint" id="setup-token-hint">Shown by Start-Cybertron on first run. On the grid VM: <code>sudo cat /etc/cybertron/setup-token</code></p>
+      <label for="setup-password">New password</label>
+      <input id="setup-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+      <label for="setup-password2">Repeat password</label>
+      <input id="setup-password2" name="password2" type="password" autocomplete="new-password" required>
+      <p class="error-text" id="setup-error" role="alert"></p>
+      <button type="submit" class="primary">Initialise the grid</button>
+    </form>
+
+    <noscript><p class="error-text">CYBERTRON needs JavaScript.</p></noscript>
+  </main>
+  <script type="module" src="/js/login.js"></script>
+</body>
+</html>

@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Cybertron program desktop wallpaper: dark sky, horizon glow, receding grid floor.
+     vm/provision.sh renders it to wallpaper.png (rsvg-convert); XFCE can also use it directly. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1200" viewBox="0 0 1920 1200">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#020305"/>
+      <stop offset="0.5" stop-color="#05070a"/>
+      <stop offset="1" stop-color="#030508"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#00e5ff" stop-opacity="0.30"/>
+      <stop offset="0.45" stop-color="#00e5ff" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#00e5ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="floorfade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#05070a" stop-opacity="1"/>
+      <stop offset="0.35" stop-color="#05070a" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#05070a" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="horizon" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#00e5ff" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#00e5ff" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#00e5ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tracer" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff8a00" stop-opacity="0"/>
+      <stop offset="1" stop-color="#ff8a00" stop-opacity="0.95"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1920" height="1200" fill="url(#sky)"/>
+  <ellipse cx="960" cy="560" rx="1100" ry="300" fill="url(#glow)"/>
+
+  <!-- grid floor: lines converge on the vanishing point (960,560) -->
+  <g stroke="#00e5ff" stroke-width="1.4" stroke-opacity="0.30" fill="none">
+    <path d="M960 560 L-2880 1200 M960 560 L-2400 1200 M960 560 L-1920 1200 M960 560 L-1440 1200
+             M960 560 L-960 1200 M960 560 L-480 1200 M960 560 L0 1200 M960 560 L320 1200
+             M960 560 L640 1200 M960 560 L960 1200 M960 560 L1280 1200 M960 560 L1600 1200
+             M960 560 L1920 1200 M960 560 L2400 1200 M960 560 L2880 1200 M960 560 L3360 1200
+             M960 560 L3840 1200 M960 560 L4320 1200 M960 560 L4800 1200"/>
+    <path d="M0 566 H1920 M0 576 H1920 M0 590 H1920 M0 610 H1920 M0 638 H1920 M0 676 H1920
+             M0 726 H1920 M0 792 H1920 M0 878 H1920 M0 988 H1920 M0 1128 H1920"/>
+  </g>
+  <rect x="0" y="560" width="1920" height="260" fill="url(#floorfade)"/>
+  <rect x="0" y="558.5" width="1920" height="3" fill="url(#horizon)"/>
+
+  <!-- tracers -->
+  <rect x="140" y="875.5" width="520" height="5" fill="url(#tracer)"/>
+  <circle cx="662" cy="878" r="5" fill="#ffb04d"/>
+  <rect x="1180" y="673.5" width="300" height="3" fill="url(#tracer)" opacity="0.8"/>
+  <circle cx="1481" cy="675" r="3" fill="#ffb04d" opacity="0.9"/>
+
+  <!-- mark -->
+  <g transform="translate(960 300)" fill="none" stroke="#00e5ff">
+    <path d="M0 -64 L64 0 L0 64 L-64 0 Z" stroke-width="3" stroke-opacity="0.9"/>
+    <path d="M0 -38 L38 0 L0 38 L-38 0 Z" stroke-width="2" stroke-opacity="0.45"/>
+    <circle r="5" fill="#ff8a00" stroke="none"/>
+  </g>
+  <text x="960" y="430" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="30"
+        letter-spacing="18" fill="#cfefff" fill-opacity="0.85">CYBERTRON</text>
+  <text x="960" y="466" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="13"
+        letter-spacing="8" fill="#7896a8">PROGRAM WORKSPACE</text>
+</svg>

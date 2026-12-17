@@ -1,0 +1,65 @@
+[Unit]
+Description=Cybertron desktop for program %i (Xtigervnc + XFCE)
+Documentation=file:///opt/cybertron/README.md
+After=systemd-user-sessions.service network.target cybertron-firewall.service
+# Wants= (not Requires=): the tool daemon comes back with the desktop after an
+# automatic restart, but a programd failure never takes the desktop down.
+# The firewall is Wants= too, yet the desktop fails closed: `gridctl
+# session-prep` below refuses to continue unless this program's rules are live in
+# the kernel (Requires= would not notice a flushed table, and would stop every
+# desktop whenever the firewall unit is restarted).
+Wants=cybertron-firewall.service cybertron-programd@%i.service
+ConditionPathExists=/etc/cybertron/programs/%i.conf
+StartLimitIntervalSec=120
+StartLimitBurst=8
+
+[Service]
+Type=simple
+User=program-%i
+# Deliberately NO PAMName=: a PAM session would put the desktop into a logind
+# session scope and start a `systemd --user` manager for the program - both outside
+# this unit's cgroup and sandbox (survives desktop-stop, sees all of /proc).
+# desktop-session.sh provides XDG_RUNTIME_DIR (/run/cybertron/%i/xdg) itself.
+Environment=XDG_SESSION_TYPE=x11
+EnvironmentFile=/etc/cybertron/programs/%i.conf
+WorkingDirectory=~
+# "+" = as root, without ProtectProc=/InaccessiblePaths= (BindPaths= applies).
+# Fails (and so keeps the desktop down) unless this program's firewall rules are
+# live; creates /run/cybertron/%i (2770 program-%i:cybertron), frees the display's
+# abstract X socket name if another program holds it, clears stale X locks.
+ExecStartPre=+/opt/cybertron/vm/gridctl session-prep %i
+ExecStart=/opt/cybertron/vm/session/desktop-session.sh %i
+# desktop-session.sh exits non-zero whenever X or the XFCE session dies.
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=60
+TimeoutStopSec=15
+KillMode=control-group
+SyslogIdentifier=cybertron-desktop-%i
+TasksMax=8192
+LimitNOFILE=65536
+OOMScoreAdjust=200
+# Hardening that is safe for a desktop whose owner may be granted sudo:
+#  - NoNewPrivileges= must stay OFF (sudo and the browser's setuid sandbox need
+#    setuid), and so must everything that implies it for a User= service:
+#    ProtectKernelTunables/Modules/Logs, ProtectClock, ProtectHostname,
+#    PrivateDevices, RestrictNamespaces, RestrictRealtime, RestrictSUIDSGID,
+#    LockPersonality, MemoryDenyWriteExecute, SystemCallFilter.
+#  - PrivateTmp= must stay off: it would give programd a different /tmp.
+#  - ProtectSystem=/ProtectHome= stay off: `sudo apt install` has to work.
+# One private /tmp per program, shared by this unit and cybertron-programd@%i (1777
+# root, below a 0700 root directory): other programs cannot plant or reach this
+# display's X lock file and X socket. As a side effect WSLg's read-only
+# /tmp/.X11-unix is out of the way. The directory is created by gridctl
+# (program-create, firewall-sync at boot, desktop-start); without it the unit
+# fails with 226/NAMESPACE rather than fall back to the shared /tmp.
+BindPaths=/var/lib/cybertron-tmp/%i:/tmp
+# Programs do not see each other's processes or command lines:
+ProtectProc=invisible
+# Control-server state is already protected by file modes; hide it as well.
+# WSL only: no WSLg (the X/Wayland/audio server of the Windows desktop) and no
+# Windows interop sockets for programs.
+InaccessiblePaths=-/var/lib/cybertron -/etc/cybertron/setup-token -/mnt/wslg -/run/WSL
+
+[Install]
+WantedBy=multi-user.target

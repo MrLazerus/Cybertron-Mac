@@ -1,0 +1,887 @@
+# CYBERTRON — build contract
+
+Self-hosted AI programs that each own a live Linux desktop. Runs locally: a **Windows** host shows the
+GUI; one **Ubuntu 24.04 VM** (WSL2, Hyper-V, VMware, VirtualBox or Parallels) holds everything
+else. Every program is a separate Linux account with its own XFCE desktop, Chrome and terminal. The
+user watches each desktop live, takes control when needed, chats with programs, feeds them markdown
+"brain" files, and points them at any OpenAI-compatible LLM endpoint (DeepSeek, a datacenter
+vLLM/TGI/Ollama, etc.). Look: Tron — dark grid, glowing cyan + orange tracers.
+
+This file is the single source of truth for cross-component interfaces. If you need to deviate,
+keep the interface and note the deviation at the bottom under "Deviations".
+
+## 0. Ground rules
+
+- Ubuntu 24.04, Python 3.12, **apt packages only, no pip, no node, no build step**.
+  Python deps: `python3-aiohttp` (3.9, HTTP+WS server and client). Stdlib for everything else
+  (sqlite3, asyncio, hashlib/scrypt, secrets, json).
+- Works on amd64 and arm64.
+- Web UI: vanilla ES modules, no framework, no bundler, no CDN. CSP `default-src 'self'`, so
+  **no inline scripts or inline style attributes** (set styles through classes or CSSOM in JS).
+- Code is installed at `/opt/cybertron` (root-owned, world-readable). Layout == repo layout.
+- Repo layout:
+
+```
+SPEC.md  README.md
+common/cybertron_common/      toolspecs.py (program tool schemas), paths.py (constants below)
+server/cybertron/             control server package  (python3 -m cybertron)
+programd/cybertron_programd/  per-program tool daemon  (python3 -m cybertron_programd)
+web/                          index.html login.html css/tron.css js/*.js
+vm/                           provision.sh gridctl systemd/*.service session/* nft/*
+windows/                      Install-Cybertron.ps1 Start-Cybertron.ps1 README.md
+scripts/                      mock_llm.py dev-parallels.sh
+tests/                        pytest (stdlib unittest style is fine; run with python3 -m pytest)
+```
+
+`PYTHONPATH=/opt/cybertron/common:/opt/cybertron/server:/opt/cybertron/programd`.
+
+## 1. Machine layout (constants live in `cybertron_common/paths.py`)
+
+| Thing | Value |
+|---|---|
+| Service user / group | `cybertron` / `cybertron` (runs the control server; NOT root) |
+| Program Linux user | `program-<slug>`, home `/home/program-<slug>`, primary group `program-<slug>`, also in `cybertron-programs` |
+| slug | `^[a-z][a-z0-9-]{0,23}$`, unique, derived from program name |
+| Data dir | `/var/lib/cybertron` (0750 cybertron) — `grid.db`, `brain/shared/*.md`, `programs/<slug>/brain/*.md` |
+| Config | `/etc/cybertron/cybertron.env` (`CYBERTRON_BIND=` `127.0.0.1` under WSL, `0.0.0.0` on any other VM; `CYBERTRON_PORT=7717`, `CYBERTRON_DATA=...`, `CYBERTRON_AUTH=none`, `CYBERTRON_ALLOW_FROM=<ips/cidrs>`; see §4.1) |
+| Setup token | `/etc/cybertron/setup-token` (0640 root:cybertron) — only with `CYBERTRON_AUTH=password`: needed once to set the admin password. Not created otherwise. |
+| Layout record | `/etc/cybertron/layout` (0644 root): `2`. Written by `provision.sh` before anything else; see §8 |
+| Per-program config | `/etc/cybertron/programs/<slug>.conf` (0644): `DISPLAY_NUM=`, `CDP_PORT=`, `GEOMETRY=1440x900` |
+| Per-program secrets env | `/etc/cybertron/programs/<slug>.env` (0640 root:program-<slug>): `KEY=value` lines for resources |
+| Per-program run dir | `/run/cybertron/<slug>/` (2770 program-<slug>:cybertron) |
+| VNC socket | `/run/cybertron/<slug>/vnc.sock` (0660) — Xtigervnc `-rfbunixpath`, no TCP listener, SecurityTypes None |
+| programd socket | `/run/cybertron/<slug>/programd.sock` (0660) |
+| Display | `:<DISPLAY_NUM>` — allocated by the server from 10 upward; `CDP_PORT = 9300 + DISPLAY_NUM` |
+| Program state dir | `~/.cybertron/` — `terminal.log` (shell transcript), `chrome-profile/`, `inbox/` (user uploads) |
+| systemd units | `cybertron.service`, `cybertron-desktop@<slug>.service`, `cybertron-programd@<slug>.service`, `cybertron-firewall.service` |
+| Server port | 7717 |
+
+The LLM API key never leaves the server process: programs (which have a shell) cannot read it. The
+LLM loop runs in the server; `programd` only executes tools as the program's user.
+
+## 2. gridctl (root helper) — `vm/gridctl`, installed `/opt/cybertron/vm/gridctl`
+
+Bash or Python, root-only, invoked by the server as `sudo -n /opt/cybertron/vm/gridctl <cmd> ...`
+(sudoers rule: `cybertron ALL=(root) NOPASSWD: /opt/cybertron/vm/gridctl`). Validates every
+argument strictly (slug regex, integers) — it is the privilege boundary. Exit 0 on success and
+print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
+
+| Command | Effect |
+|---|---|
+| `program-create <slug> <display_num> [on\|off]` | the optional third argument sets `INTERNET=` before the desktop first starts (default: keep the conf's value, `on` for a new program); create user/group/home, `.conf`, empty `.env`, run dir, XFCE defaults (Tron wallpaper/theme, panel, desktop launchers for Chrome + Terminal), enable+start desktop and programd units, firewall-sync. Idempotent. |
+| `program-delete <slug>` | stop+disable units, kill the user's processes, `userdel -r`, remove conf/env/run dir, firewall-sync |
+| `desktop-start|desktop-stop|desktop-restart <slug>` | start/stop/restart both units (desktop then programd) |
+| `program-status <slug>` | `{"desktop":"active|inactive|failed|activating","programd":"...","display":N}` |
+| `program-env <slug>` | replace `<slug>.env` with stdin (validated `^[A-Z_][A-Z0-9_]*=.*$` lines), restart programd |
+| `program-sudo <slug> on|off` | add/remove `/etc/sudoers.d/cybertron-program-<slug>` (NOPASSWD ALL) |
+| `program-internet <slug> on|off` | record in conf (`INTERNET=on|off`), firewall-sync |
+| `program-localnet <slug>` | replace the program's local network allow-list with stdin (one entry per line, at most 16; see Deviations "Local network"), record in conf (`LOCALNET=a,b`), firewall-sync; exit 2 on an invalid entry, nothing changed |
+| `firewall-sync` | rebuild nft table `inet cybertron` from all `.conf` files: (a) each `CDP_PORT` on loopback reachable only by that program's uid; (b) programs with `INTERNET=off` may only reach loopback; (c) program uids may not connect to other programs' anything on loopback except port 7717 is NOT needed by programs either — block it for `cybertron-programs`; (d) the UI port restriction of §4.1 (chain `input`), from `cybertron.env`. |
+| `access` | read-only: `{"auth","bind","port","restricted":bool,"allow_from":[..],"invalid":[..],"summary":str}` — who may reach the UI port (§4.1) |
+| `allow-from-check <list>` | read-only: validate a `CYBERTRON_ALLOW_FROM` value strictly → `{"allow_from":"a,b","entries":[..]}`, exit 2 on an invalid entry |
+| `list` | `{"programs":[{"slug":..,"display":..,"desktop":..,"programd":..}]}` |
+
+Desktop unit (`cybertron-desktop@.service`, `User=program-%i`, `PAMName=login`): runs
+`/opt/cybertron/vm/session/desktop-session.sh %i` which starts
+`Xtigervnc :N -geometry $GEOMETRY -depth 24 -SecurityTypes None -rfbunixpath .../vnc.sock -rfbunixmode 0660 -rfbport -1`
+(verify the flag that disables the TCP listener on the real machine) then
+`dbus-run-session -- startxfce4`. XFCE autostarts a terminal window titled "PROGRAM TERMINAL" running
+`tail -n 200 -F ~/.cybertron/terminal.log`, so the user sees every shell command the program runs.
+programd unit (`cybertron-programd@.service`, `User=program-%i`, `After=`/`BindsTo=` the desktop unit,
+`EnvironmentFile=` both conf and env, `Environment=DISPLAY=:N` via a wrapper): runs
+`python3 -m cybertron_programd --slug %i`.
+
+Browser binary: amd64 → `google-chrome-stable` (official Google apt repo); arm64 → `chromium`
+from `ppa:xtradeb/apps` (real deb, not snap). provision writes the chosen path to
+`/etc/cybertron/browser` (single line); programd reads it.
+
+## 3. programd — `python3 -m cybertron_programd --slug <slug>`
+
+aiohttp server on the unix socket. JSON in/out.
+
+- `GET /v1/health` → `{"ok":true,"slug":..,"display":":N","browser":"up|down"}`
+- `POST /v1/tool` `{"call_id":str,"name":str,"args":{}}` →
+  `{"ok":bool,"text":str,"images":[{"mime":"image/png","b64":str}],"meta":{}}`.
+  `ok:false` puts the error in `text`. Never raises to the wire. `text` is capped at ~16 000
+  chars (keep head+tail, mark the cut).
+- `POST /v1/cancel` `{"call_id":str}` → kills the process group of a running shell call.
+- `GET /v1/screenshot?max_width=640&format=jpeg` → image bytes (used for thumbnails).
+- `GET /v1/files?path=` → `{"path":..,"entries":[{"name","type":"file|dir","size","mtime"}]}`;
+  `GET /v1/file?path=` → bytes; `PUT /v1/file?path=` body bytes (default dir `~/.cybertron/inbox`).
+
+- stdio MCP servers (`cybertron_programd/mcp.py`; see Deviations "MCP servers and shared resources").
+  programd only starts the processes (as the program's user) and shuttles JSON-RPC lines; the protocol
+  lives in the control server.
+  - `POST /v1/mcp/start` `{"id":str,"command":str,"args":[str],"env":{K:V},"cwd":str}` →
+    `{"ok":true,"id","pid","started":bool}` (idempotent while the same command line is alive;
+    restarts a dead or changed one). No shell: `command` is looked up on PATH (plus `~/.local/bin`,
+    `~/bin`), `cwd` is confined to the home. 400 `{"error"}` for a bad body or unknown command,
+    409 when 8 servers already run.
+  - `POST /v1/mcp/request` `{"id","send":[message],"wait_id":id|null,"timeout":seconds}` writes
+    the messages (one JSON line each) and waits for the response with that id →
+    `{"ok":true,"response":message|null,"messages":[other server messages],"timeout"?:true}`. It
+    returns early with `response:null` when the server sent requests/notifications of its own;
+    the caller answers them in the next call with the same `wait_id`. A dead server is HTTP 200
+    `{"ok":false,"dead":true,"delivered":bool,"error","stderr","exit_code"}`.
+  - `POST /v1/mcp/stop` `{"id"?}` → `{"ok":true,"stopped":n}` (no id: all).
+    `GET /v1/mcp/status` → `{"ok":true,"max":8,"servers":[{"id","command","pid","alive","exit_code","started_at","error","stderr"}]}`.
+  - Limits: 8 servers per program, 8 MiB per line (a longer one kills the server), stderr and
+    non-JSON stdout kept in a 60-line ring buffer for error messages, process group SIGTERM
+    then SIGKILL on stop and when programd exits.
+
+Tool schemas (OpenAI function format) live in `cybertron_common/toolspecs.py` as
+`PROGRAM_TOOLS: list[dict]` plus `TOOL_CLASS: dict[name, "read"|"write"|"screen"]` and
+`SCREEN_TOOLS: set` (tools that act on the screen: every `browser_*` and `desktop_*`).
+Implement exactly these:
+
+| Tool | Args | Notes |
+|---|---|---|
+| `shell_exec` | `command`, `timeout_s`=120 (max 1800), `cwd`? | `bash -lc`; persistent cwd across calls; merged stdout+stderr; returns `exit code`, output; appends `$ command` + output to `terminal.log`; env includes `<slug>.env` |
+| `shell_background` | `command` | detached; returns `job_id` |
+| `shell_job` | `job_id`, `action`=`read|kill` | tail of job output / kill |
+| `file_read` | `path`, `offset`?, `limit`? | text with line numbers; refuses binaries > 1 MB |
+| `file_write` | `path`, `content` | creates parents |
+| `file_edit` | `path`, `old`, `new`, `replace_all`? | exact-match replace; error if 0 or (>1 and not replace_all) |
+| `file_list` | `path`? | |
+| `image_view` | `path` | an image file for the model to look at: PNG/JPEG/GIF/WebP judged by content (not name), ≤ 10 MB; path resolved like `file_read`. Returns the picture in `images` plus text `<path>: <TYPE> image, <w>x<h> px, <n> bytes.` (class `read`, never needs approval) |
+| `browser_navigate` | `url` | launches the browser on the program's desktop if needed (visible, maximized, `--remote-debugging-port=$CDP_PORT --remote-debugging-address=127.0.0.1 --user-data-dir=~/.cybertron/chrome-profile --no-first-run --no-default-browser-check`); returns a snapshot |
+| `browser_snapshot` | — | url, title, tab list, numbered interactive elements `[12] button "Sign in"`, then visible page text (truncated). Refs are valid until the next navigation/snapshot. |
+| `browser_click` | `ref` | real mouse events via CDP `Input.dispatchMouseEvent` at the element centre (scroll into view first); returns a fresh snapshot |
+| `browser_type` | `ref`, `text`, `submit`? | focus, select-all, `Input.insertText`, optional Enter; fresh snapshot |
+| `browser_press` | `key` | e.g. `Enter`, `Escape`, `Control+a` |
+| `browser_scroll` | `direction`=`down|up`, `amount`? | |
+| `browser_back` | — | |
+| `browser_tabs` | `action`=`list|new|select|close`, `index`?, `url`? | |
+| `browser_eval` | `js` | `Runtime.evaluate`, returns JSON result |
+| `browser_wait` | `seconds`? `text`? | wait for time or for text to appear (max 30 s) |
+| `desktop_screenshot` | — | PNG in `images` + text list of open windows (`wmctrl -l`) |
+| `desktop_click` | `x`,`y`,`button`=`left`,`double`? | xdotool |
+| `desktop_type` | `text` | xdotool type |
+| `desktop_key` | `keys` | xdotool key, e.g. `ctrl+l` |
+| `desktop_launch` | `command` | start a GUI app detached on the program's display |
+| `desktop_windows` | `action`=`list|activate|close`, `id`? | wmctrl |
+
+CDP is spoken directly over aiohttp websockets (no Playwright/Selenium).
+
+## 4. Control server — `python3 -m cybertron`
+
+aiohttp, single process, asyncio. SQLite at `$CYBERTRON_DATA/grid.db` (WAL). Serves `web/` at `/`
+and noVNC ES modules from `/usr/share/novnc/` at `/novnc/` (apt `novnc`).
+
+### 4.1 Auth
+
+Setting `CYBERTRON_AUTH` (env / `cybertron.env`): `none` — the **default**, also when unset — or
+`password`. Any other value is a startup error.
+
+**`none`: there is no login.** The machine the UI runs on is already protected by its owner's own
+sign-in, so the UI opens straight into the grid, on first run and ever after.
+
+- Every request is the admin. No cookie is set or read, no session key or ticket is required
+  (`POST /api/ticket` still issues one and `?ticket=` is ignored, so clients need no special
+  case). Audit actor stays `user`.
+- `GET /api/auth` → `{"setup_required":false,"authenticated":true,"auth":"none"}`.
+- `POST /api/login|setup|password|logout` → `409` (`Login is disabled ...`).
+- `/` always serves `index.html`. No setup token is read or generated.
+- What replaces the password is **where the UI can be reached from**:
+  - bind address loopback (`CYBERTRON_BIND=127.0.0.1`, what `provision.sh` writes under WSL;
+    Windows reaches it through WSL localhost forwarding): nothing else to enforce;
+  - any other bind address (`0.0.0.0` on every other VM): only loopback and the sources in
+    `CYBERTRON_ALLOW_FROM` (comma separated IPs / CIDRs, strictly validated with `ipaddress`:
+    an invalid entry allows nothing) may connect to the server port. Enforced twice:
+    `gridctl firewall-sync` puts `iifname "lo" tcp dport P accept`, `ip saddr {..} tcp dport P
+    accept`, `ip6 saddr {..} tcp dport P accept`, `tcp dport P drop comment "ui <digest>"` into
+    chain `input` of table `inet cybertron` (`firewall-check` reloads when the digest of port +
+    list no longer matches), and the server refuses other peers itself with `403` plain text
+    (first middleware, every path). IPv6: `::1` only unless listed. Programs stay blocked from the
+    port by the `skuid` rules in chain `output`: `fib daddr type local tcp dport P` (every
+    address of this machine) and, because a port forward on the host hands a connection back
+    with the host's (allowed) address as its source, `tcp dport P ... comment "ui-port any"`
+    (that port number on any address). Both are required by `firewall-check`. These kernel
+    rules are the ONLY thing that keeps a program off the UI: the server cannot tell a program's
+    loopback connection from the admin's. Not covered: a host-side forward listening on a
+    different port number (README, Security model).
+  - a server bound to `127.0.0.1` also listens on `[::1]` (when IPv6 loopback exists and the
+    port is free there; otherwise it logs an error and stays on IPv4), so that no other local
+    program can answer `http://localhost:P`.
+  - `provision.sh` writes `CYBERTRON_ALLOW_FROM` once, when the line does not exist yet: the SSH
+    client it is run from (`SSH_CONNECTION`/`SSH_CLIENT`, also looked up in the environment of
+    its parent processes because `sudo` drops them; `--allow-from-default <list>` overrides the
+    detection), otherwise the directly connected RFC1918 IPv4 subnets (`ip -4 route show scope
+    link`). An existing line is only replaced by `--allow-from <list>`. `--auth none|password`
+    sets the mode (kept on re-runs; an env file without `CYBERTRON_AUTH` gets `none`, and under
+    WSL its bind address becomes `127.0.0.1`). The end of the run prints `UI reachable from: ...`.
+- These checks are the only browser-side protection and apply in **both** modes:
+  - `Host` allow-list on every path (`421`), see Deviations;
+  - every `/api/*` request, `GET`s, the SSE stream and the VNC WebSocket included: an `Origin`
+    header, when present, must match `Host`, and a `Sec-Fetch-Site` header, when present, must be
+    `same-origin` or `none` (`403` otherwise). The VNC WebSocket requires `Origin`; more than
+    one `Origin` header is refused. A request with no `Origin` at all is accepted elsewhere on
+    purpose (curl, scripts, same-origin `GET`s): a foreign page cannot send a mutating request
+    without one, because the mandatory `X-Cybertron` header forces a CORS preflight (never
+    answered: the server sends no `Access-Control-*` header) and CORS requests always carry
+    `Origin`. `GET`/`HEAD` routes never change state (a foreign `<img>` can send those without
+    `Origin` to a plain-http address); responses carry `Cross-Origin-Resource-Policy:
+    same-origin` and `nosniff`, so they cannot be embedded or read either;
+  - every mutating request must carry header `X-Cybertron: 1` (`403` otherwise).
+- `GET /api/state` additionally returns the non-secret `"auth"`, `"bind"`, `"allow_from":[..]`.
+
+**`password`: opt-in** (for people who open the UI to a LAN; `provision.sh --auth password`).
+
+- First run: no admin password. `POST /api/setup {"token","password"}` (token = setup-token
+  file content) sets it (scrypt). After that setup returns 409.
+- `POST /api/login {"password"}` → cookie `cybertron_session` (HttpOnly, SameSite=Strict, 30 days,
+  random 32 bytes, stored hashed). `POST /api/logout`.
+- Every other `/api/*` route needs the cookie (401 JSON otherwise), plus the session key / ticket
+  described under Deviations. `/api/login` and `/api/setup` do not need `X-Cybertron: 1`.
+- Login rate limit: 5 failures / minute / IP → 429.
+- `GET /api/auth` (no auth needed) → `{"setup_required":bool,"authenticated":bool,"auth":"password"}`.
+- Unauthenticated requests for `/` get `login.html`.
+- `CYBERTRON_ALLOW_FROM` only restricts when it is set (unset = any address that can reach the
+  bind address).
+
+### 4.2 Objects
+
+```jsonc
+// Provider (api_key is write-only)
+{"id":1,"name":"DeepSeek","protocol":"openai|anthropic",   // wire protocol, default "openai"
+ "base_url":"https://api.deepseek.com/v1","model":"deepseek-chat",
+ "has_key":true,"headers":{},"verify_tls":true,"vision":false,"context_tokens":64000,
+ "max_output_tokens":8192,"temperature":null,"extra_body":{},"is_default":true}
+
+// Program
+{"id":1,"slug":"scout","name":"Scout","role":"Research analyst","color":"cyan|orange|green|magenta|yellow|red",
+ "provider_id":1,"model":null,                    // null = provider default
+ "approval_mode":"auto|ask",                      // ask = confirm write/screen tools
+ "allowed_tools":["shell_exec"],                  // "always allow" list used in ask mode
+ "allow_sudo":false,"allow_internet":true,"max_steps":80,
+ "local_network":["192.168.1.20:631"],            // home/office addresses it may reach (Deviations "Local network")
+ "status":"offline|starting|idle|working|waiting_user|waiting_approval|paused|error",
+ "status_detail":"",                              // e.g. current tool, or error text
+ "desktop":"running|stopped|starting|failed","display":10,
+ "position":1,                                    // place in the program list (ascending; gaps allowed)
+ "avatar_version":"3f9c…"|null,                   // the program's picture (GET /api/programs/{id}/avatar); null = initials
+ "control":"program|user","paused":false,
+ "last_message":"preview text","last_activity_at":"ISO","created_at":"ISO"}
+
+// Message (UI timeline entry; ids ascend)
+{"id":12,"program_id":1,"run_id":5,"role":"user|assistant|tool|system",
+ "kind":"text|tool_call|notice|question|error",
+ "content":"markdown text","reasoning":"model thinking text or ''",
+ "tool":{"call_id":"..","name":"shell_exec","args":{...},
+         "status":"awaiting_approval|running|ok|error|denied|cancelled",
+         "result":"truncated result text","has_image":true,"approval_id":3},   // only kind=tool_call
+ "images":[{"id":4,"mime":"image/png","name":"photo.png","size":51234,"width":800,"height":600,
+            "saved_path":"/home/program-x/.cybertron/inbox/chat-…-1.png"|null}],  // pictures the user attached; [] otherwise
+ "source":"user|routine|system","streaming":false,"created_at":"ISO"}
+
+// Approval
+{"id":3,"program_id":1,"message_id":12,"tool":"shell_exec","args":{...},"status":"pending|approved|denied|expired","created_at":"ISO"}
+
+// Brain file
+{"name":"IDENTITY.md","size":1200,"mode":"always|reference","enabled":true,"scope":"program|shared","updated_at":"ISO","writable_by_program":false,
+ "audience":null}                                         // shared files only: null = every program, else [program id] ([] = none)
+
+// Resource (per program, or shared: with every program or with the programs of its audience)
+{"id":1,"name":"Build NAS","kind":"url|ssh|smb|api|database|note|mcp","location":"smb://nas/builds",
+ "notes":"how/when to use it","env":{"NAS_USER":"..."},  // env values are returned as "" with env_keys list
+ "env_keys":["NAS_USER"],"scope":"program|shared",
+ "audience":null,                                         // shared resources only: null = every program, else [program id] ([] = none)
+ "mcp":McpConfig}                                         // only when kind == "mcp"
+
+// McpConfig (the "mcp" object of a Resource of kind "mcp")
+{"transport":"http|stdio","enabled":true,"timeout_seconds":60,   // 5..600, per request
+ "disabled_tools":["tool name as the server calls it"],
+ // transport "http" (Streamable HTTP; the control server connects):
+ "url":"https://mcp.example.com/mcp",                    // http/https only, no user:password@, no #fragment
+ "headers":{"Authorization":""},"header_keys":["Authorization"],   // values are write-only, like env
+ "verify_tls":true,
+ // transport "stdio" (runs as the program's Linux user):
+ "command":"npx","args":["-y","@scope/server"],          // one argument per item, no shell
+ "env":{"API_TOKEN":""},"env_keys":["API_TOKEN"],        // only for this process; write-only
+ "cwd":"projects/tools",                                 // optional, relative to the program's home (or ~/...)
+ // read-only, ignored on PUT:
+ "status":"ok|error|untested","last_error":"","fetched_at":"ISO|null",
+ "server":{"name","version","protocol"}|null,
+ "tools":[{"name","description","enabled":bool,"exposed_as":"mcp__<slug>__<tool>","note"?,"changed"?:true,"new"?:bool,"digest"?,"input_schema"?}],
+ "tool_count":5,"dropped_tools":0,"slug":"server_slug",
+ "changed_tools":["name"],                               // definition differs from the accepted one (Deviations "MCP tool pins")
+ "state_program_id":1|null}                              // stdio only: the program whose instance the state above describes
+
+// Routine
+{"id":1,"program_id":1,"name":"Morning scan","schedule":"0 9 * * 1-5" | "every 30m","prompt":"..",
+ "enabled":true,"last_run_at":"ISO|null","next_run_at":"ISO|null","last_status":"ok|error|null"}
+```
+
+### 4.3 HTTP API (all JSON; errors are `{"error":"message"}` with a 4xx/5xx status)
+
+```
+GET  /api/auth | POST /api/setup | POST /api/login | POST /api/logout
+GET  /api/state                         → {"version","kill":bool,"programs":[Program],"providers":[Provider],"pending_approvals":[Approval],"browser":"chrome|chromium","hostname","speech":Speech}
+GET  /api/settings                      → {"speech":Speech}   grid-wide preferences (server/cybertron/api_speech.py)
+PUT  /api/settings {"speech":{..}}      partial: only the fields sent change → {"speech":Speech}; publishes settings.updated.
+                                        Speech = {"engine":"browser|provider","provider_id":int|null,"model":str,"language":str}.
+                                        400 = engine "provider" without a provider, an unknown provider, a Claude-protocol
+                                        provider (no transcription API), a language that is not a BCP-47 tag (en, en-US;
+                                        "" = automatic), a model over 200 chars, an unknown setting. "" model = "whisper-1".
+                                        Stored in the settings table: speech_engine, speech_provider_id, speech_model,
+                                        speech_language. Audited as settings.update.
+POST /api/transcribe                    raw audio body, Content-Type = the recording's type (audio/webm, audio/ogg,
+                                          audio/mp4, audio/mpeg, audio/wav, audio/flac; codecs parameter allowed),
+                                          ≤ 25 MB (read by this route; the app-wide body limit is 4 MB) → {"text":str}.
+                                        Forwards to {provider base_url}/audio/transcriptions as multipart/form-data
+                                          (file "speech.<ext>", model, language = first part of the tag when set,
+                                          response_format json) with the provider's key, headers, verify_tls and the
+                                          portguard check, like chat requests (llm.transcribe; 120 s timeout).
+                                        400 empty body, 413 too large, 415 not audio, 409 engine is "browser" / no provider
+                                          chosen / it no longer exists / it is Claude-protocol; 502 the provider failed
+                                          (404/405/501 → "This provider does not offer speech to text", 401/403 → check its
+                                          API key, unreachable, TLS), 504 no answer in time. Never 401 for a provider error.
+                                        The audio stays in memory for the request; neither it nor the text is logged,
+                                          audited or stored. Same session, CSRF header and Origin/Host checks as every /api route.
+POST /api/kill {"on":bool}              → kill switch: stops every run, refuses new ones while on
+GET  /api/host                          → {"platform":"lima|wsl|linux","cpus":int|null,"load":[1m,5m,15m]|null,
+                                           "memory":{"total_mb","available_mb","used_pct"},"swap":{"total_mb","used_mb"},
+                                           "disks":[{"label":"system|data","total_gb","free_gb","used_pct"}],
+                                           "programs_running":int,"pressure":{"memory":bool,"disk":bool,"cpu":bool}}
+                                        Usage of the grid machine (server/cybertron/hostinfo.py): /proc/meminfo,
+                                        os.cpu_count, os.getloadavg, os.statvfs of / (and of the data dir when it
+                                        is another device); no subprocess, cached 5 s; a missing source is null.
+                                        No paths or host names. pressure: memory < 15 % or < 768 MB available;
+                                        disk < 10 % or < 3 GB free; cpu 5-min load > 1.5 x cpus. Same auth and
+                                        Origin/Host checks as every /api route. Not part of /api/state.
+
+GET/POST /api/providers                 PUT/DELETE /api/providers/{id}
+POST /api/providers/{id}/test           → {"ok":bool,"detail":"reply text or error","latency_ms":int,"tools_ok":bool}
+GET  /api/providers/{id}/models         → {"models":["..."]}   (GET {base_url}/models; [] on failure)
+
+GET/POST /api/programs                  POST body: {"name","role","color","provider_id","model","approval_mode","identity"?,"brain_review"?: bool}
+                                        Every program list (this one, /api/state) is in list order: position, then id. A new program goes last.
+PUT  /api/programs/order {"order":[id,..]}  → {"programs":[Program] in the new order}; order = every program id exactly once, saved
+                                          atomically as positions 1..n. 400 = not a list of ids / an id twice,
+                                          409 = not the current set of programs (one was added or removed meanwhile).
+GET/PUT/DELETE /api/programs/{id}       PUT accepts any of the editable Program fields (incl. allow_sudo, allow_internet, local_network → gridctl)
+GET/PUT/DELETE /api/programs/{id}/avatar   the program's picture, shown instead of the initials (never given to the model).
+                                        PUT: raw body, PNG/JPEG/WebP by content (not GIF/SVG), ≤ 200 KB, ≤ 512×512 px
+                                          → {"ok":true,"program":Program}; 400 = not acceptable, 413 = too large.
+                                        DELETE → {"ok":true,"program":Program} (initials again; no picture is fine).
+                                        GET: the bytes, ETag = avatar_version, If-None-Match → 304; 404 = none.
+POST /api/programs/{id}/desktop {"action":"start|stop|restart"}
+POST /api/programs/{id}/control {"holder":"user|program"}
+GET  /api/programs/{id}/vnc             WebSocket (binary) ↔ vnc.sock, raw RFB byte proxy; cookie auth
+GET  /api/programs/{id}/screenshot      JPEG thumbnail (proxied from programd, cached ≥2 s); 503 if desktop down
+
+GET  /api/programs/{id}/messages?before=<id>&limit=100  → {"messages":[Message] ascending,"has_more":bool}
+POST /api/programs/{id}/messages {"text"}  → {"message":Message}; starts a run, or is delivered to the
+                                          running run at its next step (steering). Answers a pending question.
+                                          With pictures: multipart/form-data, field "text" (may be empty) and
+                                          1-8 parts "image" (PNG/JPEG/GIF/WebP by content, ≤ 10 MB each) →
+                                          {"message","attachments":{"count","saved","vision","seen","note"}}; see
+                                          Deviations "Pictures".
+POST /api/programs/{id}/stop            stop current run (cancel LLM stream + running tool)
+POST /api/programs/{id}/pause | /resume  paused programs finish nothing new until resumed
+POST /api/programs/{id}/reset           new conversation (history cleared, brain kept)
+GET  /api/programs/{id}/messages/{mid}/image  PNG of a screenshot tool result (or the picture of an image_view call)
+GET  /api/programs/{id}/messages/{mid}/images/{iid}  one picture the user attached to that message
+
+GET  /api/approvals                     → {"approvals":[Approval pending]}
+POST /api/approvals/{id} {"decision":"approve|deny","always":bool}
+
+GET  /api/programs/{id}/brain           → {"files":[BrainFile (program + the shared files shared with it)],"always_chars":int,"budget_chars":48000}
+GET  /api/programs/{id}/brain/{name}    → {"name","content","mode","enabled"}
+PUT  /api/programs/{id}/brain/{name} {"content"?, "mode"?, "enabled"?}  (create or update; name ^[A-Za-z0-9._ -]{1,80}\.md$)
+DELETE /api/programs/{id}/brain/{name}
+GET/PUT/DELETE /api/brain/shared[/{name}]   same shapes (+ "audience"; PUT also takes {"audience"?}); a shared file applies to the programs of its audience
+PUT  /api/brain/shared/{name}/audience {"audience": null | [program id]}  who the file is shared with → BrainFile + "content"; 400 bad/unknown ids, 404 no file
+POST /api/programs/{id}/brain/import?filename=<name>.zip  raw zip body (application/zip, ≤ 50 MB) → {"archive","imported":[{"name","source","chars"}],
+POST /api/brain/shared/import?filename=<name>.zip        "skipped":[{"source","reason"}],"delivered":bool}; 400 = refused archive, 413 = too large
+POST /api/programs/{id}/brain/review    start the brain structure review run now → {"ok":true,"message":Message}; 409 if busy or kill switch on
+
+GET/PUT /api/programs/{id}/resources    PUT {"resources":[Resource]} replaces the program's list (env "" = keep existing value)
+                                        → {"resources":[own],"shared":[the shared ones shared with this program, read-only here]}
+GET/PUT /api/resources/shared           same, for the shared resources (each with "audience"; a PUT item may carry "audience",
+                                        without it the stored one is kept) → {"resources":[..],"warnings"?:[str]}
+PUT  /api/resources/shared/{rid}/audience {"audience": null | [program id]}  who it is shared with; env files rewritten at once
+                                        → same as GET /api/resources/shared (+ "warnings"); 400 bad/unknown ids or stdio limit, 404
+POST /api/programs/{id}/resources/{rid}/mcp/test        connect to an MCP server (own or shared with it) as that program, list its tools, cache them (404 for a shared one not shared with it)
+POST /api/resources/shared/{rid}/mcp/test[?program=<id>]  same for a shared one; ?program is required for transport "stdio"; 403 when not shared with that program
+                                        → {"ok":bool,"server":{"name","version","protocol"}|null,"tools":[..],"error":str|null,"resource":Resource}
+POST /api/programs/{id}/resources/{rid}/mcp/accept      accept the changed definitions shown, body {"digests":{name: digest}}; 409 when one changed again
+POST /api/resources/shared/{rid}/mcp/accept             same for a shared one (a command server: each instance whose pending definition is the one shown)
+                                        → {"ok":true,"accepted":[name],"resource":Resource}
+GET/POST /api/programs/{id}/routines    PUT/DELETE /api/routines/{id}     POST /api/routines/{id}/run
+GET  /api/programs/{id}/files?path=     GET /api/programs/{id}/file?path=  PUT /api/programs/{id}/file?path= (upload, raw body, ≤ 200 MB)
+GET  /api/audit?limit=200               → {"entries":[{"id","at","actor":"user|program:<slug>|system","action","detail"}]}
+GET  /api/events                        SSE, see 4.4
+```
+
+### 4.4 SSE `/api/events`
+
+`event: <type>` / `data: <json>`; heartbeat comment every 15 s. Types:
+
+| type | data |
+|---|---|
+| `program.updated` | `{"program":Program}` |
+| `program.deleted` | `{"id":int}` |
+| `programs.reordered` | `{"order":[id,..]}` (the whole list, first to last; Program.position = index + 1) |
+| `message.created` | `{"message":Message}` |
+| `message.delta` | `{"program_id","message_id","field":"content|reasoning","text":"appended chunk"}` |
+| `message.updated` | `{"message":Message}` (also sent when streaming ends, tool status changes) |
+| `approval.created` / `approval.resolved` | `{"approval":Approval}` |
+| `grid.updated` | `{"kill":bool}` |
+| `providers.updated` | `{}` |
+| `settings.updated` | `{"speech":Speech}` (after PUT /api/settings) |
+| `brain.updated` | `{"program_id":int|null}` |
+| `resources.updated` | `{"program_id":int|null}` (null: the shared list; also sent when an MCP server's cached tool list or error changes) |
+
+### 4.5 Database schema (owner: `server/cybertron/db.py`; everyone uses it as written)
+
+`db.py` exposes `Database(path)` with `q(sql, params=()) -> list[dict]`, `one(sql, params=()) -> dict|None`,
+`x(sql, params=()) -> int` (lastrowid/rowcount), `tx()` context manager, and creates this schema:
+
+```sql
+settings(key TEXT PRIMARY KEY, value TEXT);                 -- admin_pw, kill, schema_version, speech_* (api_speech.py)
+sessions(token_hash TEXT PRIMARY KEY, created_at TEXT, expires_at TEXT);
+providers(id INTEGER PRIMARY KEY, name TEXT, base_url TEXT, api_key TEXT, model TEXT, headers TEXT,
+          verify_tls INTEGER, vision INTEGER, context_tokens INTEGER, max_output_tokens INTEGER,
+          temperature REAL, extra_body TEXT, is_default INTEGER, protocol TEXT DEFAULT 'openai');
+programs(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, name TEXT, role TEXT, color TEXT, provider_id INTEGER,
+     model TEXT, approval_mode TEXT, allowed_tools TEXT, allow_sudo INTEGER, allow_internet INTEGER, local_network TEXT,
+     max_steps INTEGER, display INTEGER UNIQUE, paused INTEGER, created_at TEXT, last_activity_at TEXT,
+     brain_review TEXT DEFAULT 'off',                       -- first-start brain review: off | pending | done
+     position INTEGER,                                      -- place in the program list, ascending (ties: id)
+     avatar_version TEXT);                                  -- = program_avatars.version of its picture; NULL = none
+program_avatars(program_id INTEGER PRIMARY KEY, mime TEXT, data BLOB, version TEXT, updated_at TEXT);
+                                                            -- the program's picture (one per program, deleted with it)
+messages(id INTEGER PRIMARY KEY, program_id INTEGER, run_id INTEGER, role TEXT, kind TEXT, content TEXT,
+         reasoning TEXT, tool TEXT, source TEXT, image BLOB, created_at TEXT);  -- image: the one picture of a tool call
+message_images(id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER, program_id INTEGER, position INTEGER, mime TEXT,
+         name TEXT, path TEXT, size INTEGER, width INTEGER, height INTEGER, data BLOB, created_at TEXT);
+                                                            -- pictures a user attached to a message; path = where in the inbox (NULL: not saved)
+history(id INTEGER PRIMARY KEY, program_id INTEGER, run_id INTEGER, msg TEXT, created_at TEXT);  -- LLM-format message JSON, in order
+runs(id INTEGER PRIMARY KEY, program_id INTEGER, source TEXT, status TEXT, steps INTEGER, started_at TEXT,
+     ended_at TEXT, error TEXT, prompt_tokens INTEGER, completion_tokens INTEGER);
+approvals(id INTEGER PRIMARY KEY, program_id INTEGER, message_id INTEGER, tool TEXT, args TEXT, status TEXT, created_at TEXT);
+brain_meta(program_id INTEGER, name TEXT, mode TEXT, enabled INTEGER, PRIMARY KEY(program_id, name));  -- program_id 0 = shared
+resources(id INTEGER PRIMARY KEY, program_id INTEGER, name TEXT, kind TEXT, location TEXT, notes TEXT, env TEXT,
+          mcp TEXT, mcp_state TEXT);  -- program_id 0 = shared; mcp = McpConfig incl. secrets (JSON), mcp_state = tool cache (JSON)
+routines(id INTEGER PRIMARY KEY, program_id INTEGER, name TEXT, schedule TEXT, prompt TEXT, enabled INTEGER,
+         last_run_at TEXT, next_run_at TEXT, last_status TEXT);
+audit(id INTEGER PRIMARY KEY, at TEXT, actor TEXT, action TEXT, detail TEXT);
+shared_audience(kind TEXT, ref TEXT, program_ids TEXT, PRIMARY KEY(kind, ref));
+          -- who a shared item is shared with: kind 'brain' (ref = file name) | 'resource' (ref = resource id);
+          -- no row = every program; program_ids = JSON list of program ids ([] = none). See Deviations "Audience of shared items".
+```
+
+JSON columns: `headers`, `extra_body`, `allowed_tools`, `tool`, `msg`, `args`, `env`.
+
+### 4.6 Internal split of the server (two builders work in parallel on these)
+
+**Foundation** (`app.py`, `__main__.py`, `db.py`, `auth.py`, `events.py`, `api_*.py`, `programs.py`,
+`brain.py`, `gridctl.py`, `programd_client.py`, `vnc.py`, `audit.py`, `serialize.py`):
+
+```python
+class Ctx:                      # app["ctx"]; built in app.py
+    db: Database
+    events: EventBus            # events.publish(type: str, data: dict)
+    brain: BrainStore           # list(program_id) / read(program_id, name) / write(program_id, name, content, by_program=False) / shared variants
+    programd: ProgramdClient    # await call_tool(slug, call_id, name, args, timeout) -> dict ; await cancel(slug, call_id) ; await health(slug) ; await screenshot(slug, max_width)
+    gridctl: Gridctl            # await run("program-create", slug, str(display)) -> dict
+    programs: ProgramService    # get(program_id) -> Program dict (serialized, incl. live status); publish(program_id) emits program.updated
+    runtime: "Runtime"          # set by app.py after constructing Runtime(ctx)
+    audit: Audit                # audit.log(actor, action, detail)
+    data_dir: pathlib.Path
+serialize.message(row) -> Message dict ; serialize.approval(row) ; serialize.provider(row)
+```
+
+`ProgramService` asks `ctx.runtime.status(program_id)` for the live part of a Program
+(`status`, `status_detail`, `control`) and gridctl/programd health for `desktop`.
+
+**Runtime** (`runtime.py`, `llm.py`, `prompt.py`, `tools_server.py`, `scheduler.py`, `compact.py`):
+
+```python
+class Runtime:
+    def __init__(self, ctx): ...
+    async def start(self): ...                 # resume scheduler; mark interrupted runs
+    async def close(self): ...
+    def status(self, program_id) -> dict       # {"status","status_detail","control"}
+    async def submit(self, program_id, text, source="user") -> dict  # returns the created Message row (serialized)
+    async def stop(self, program_id): ...
+    async def set_paused(self, program_id, paused: bool): ...
+    async def set_control(self, program_id, holder: str): ...  # "user"|"program"
+    async def resolve_approval(self, approval_id, decision, always=False): ...
+    async def reset(self, program_id): ...
+    async def set_kill(self, on: bool): ...
+    async def program_deleted(self, program_id): ...
+    async def test_provider(self, provider_row) -> dict      # for POST /api/providers/{id}/test
+    async def list_models(self, provider_row) -> list[str]
+    async def run_routine(self, routine_id): ...
+```
+
+Runtime writes `messages`, `history`, `runs`, `approvals` rows itself and publishes the SSE events
+for them. Foundation routes only call the methods above for anything run-related.
+
+### 4.7 Agent loop behaviour (Runtime)
+
+- One run at a time per program; user messages while running are queued and injected before the next
+  LLM call (steering). Different programs run concurrently.
+- Request: OpenAI Chat Completions, `POST {base_url}/chat/completions`, `stream:true`,
+  `stream_options:{"include_usage":true}`, `tools` = PROGRAM_TOOLS + server tools, merged with
+  provider `extra_body`. `Authorization: Bearer <key>` only when a key is set. Honour `verify_tls`.
+  Retries with backoff on 429/5xx/connection errors (3 tries). Tolerate providers that send
+  tool-call arguments in one chunk or many, omit `usage`, or return non-streaming JSON.
+  A provider with `protocol: "anthropic"` is reached through the native Messages API instead
+  (`llm_anthropic.py`; Deviations "Provider protocols"); everything above the client is the same.
+- **DeepSeek/“reasoning” models**: collect `delta.reasoning_content` (also `delta.reasoning`)
+  into `Message.reasoning`. Within one run, send `reasoning_content` back on assistant messages
+  that carry `tool_calls`; strip it from earlier runs. Strip `<think>…</think>` blocks from
+  content into reasoning for models that inline them.
+- Server tools: `brain_read{name}`, `brain_search{query}`, `memory_write{content, mode:"append|replace"}`
+  (writes the program's `MEMORY.md`, cap 24 000 chars), `ask_user{question}` (status `waiting_user`,
+  resumes when the user sends the next message — which becomes the tool result),
+  `request_human{reason}` (asks the user to take control of the desktop, e.g. to sign in or solve
+  a CAPTCHA; resumes when control returns to the program).
+- System prompt (`prompt.py`): base operating rules; program name/role; environment facts (Ubuntu
+  24.04, user, home, display size, browser, sudo yes/no, internet yes/no, date); how to use
+  browser snapshot refs; brain files with mode `always` in full (shared first, then program,
+  `IDENTITY.md` first, `MEMORY.md` last), then an index of `reference` files (name, size, first
+  heading) to open with `brain_read`; resources (name, kind, location, notes, env var NAMES only).
+  Shared files and resources count only when shared with the program (Deviations "Audience of shared items").
+  Budget: `always` content beyond 48 000 chars is demoted to reference for that run.
+- Screen control: while `control == "user"`, every tool in `SCREEN_TOOLS` is refused with
+  "A human has control of the desktop…"; shell/file tools still work. When control returns the
+  next screen tool result is prefixed with "Note: a human just used the desktop; re-inspect it".
+- Approvals (`approval_mode == "ask"`): tools with `TOOL_CLASS` `write` or `screen` (except
+  `browser_snapshot`, `browser_wait`, `desktop_screenshot`, `browser_scroll`, `desktop_windows` list)
+  and the server tool `memory_write` (it changes what the program is told in every later run)
+  need approval unless in `allowed_tools`; create Approval, status `waiting_approval`, wait (no
+  timeout while the UI is the only client; expire after 24 h). `always:true` adds the tool to the
+  program's `allowed_tools`. Deny → tool result "Denied by the user." and the run continues.
+- Vision: if provider `vision`, a tool result with images is followed by a `user` message holding
+  the image (`image_url` data URI); keep only the 3 most recent images in the request. Otherwise
+  images are dropped from the LLM request (still stored for the UI). Pictures the user attaches
+  and the `image_view` tool follow the same rule; see Deviations "Pictures".
+- Context: estimate tokens as chars/3.5. When history exceeds 75 % of `context_tokens`, replace
+  the oldest turns with an LLM-written summary (`compact.py`); old tool results are clipped to
+  2 000 chars first. Never split an assistant tool_calls message from its tool results.
+- Limits: `max_steps` LLM calls per run → notice message and stop. Tool timeout default 180 s
+  (shell uses its own `timeout_s` + 15). Unknown tool / bad JSON args → error tool result, continue.
+- Stop: cancels the stream and the running tool (`programd.cancel`), closes dangling tool_calls in
+  history with a "cancelled" tool result so the transcript stays valid.
+- Crash safety: on server start, runs left `running` are marked `interrupted`, dangling tool
+  calls closed, programs return to `idle`.
+- Kill switch on: all runs stopped; `submit` raises (API returns 409); routines skipped.
+- Routines (`scheduler.py`): 5-field cron (`*`, lists, ranges, steps) and `every <N>(m|h|d)`;
+  fire `submit(program_id, prompt, source="routine")`; skipped while paused/kill.
+- Every tool call, approval decision, control change and config change goes to `audit`.
+- MCP tools (`mcp.py`, `ctx.mcp`): each run adds the tools of the program's enabled MCP servers (own,
+  then the shared ones shared with it) to `tools`, named `mcp__<server-slug>__<tool>`; details under Deviations
+  "MCP servers and shared resources".
+
+## 5. Web UI (`web/`)
+
+Single page, Tron look (see `web/css/tron.css` seed tokens below). Layout:
+
+```
+┌ topbar: ◆ CYBERTRON · grid status · [GRID VIEW] [SETTINGS] ....................... [KILL] ┐
+│ sidebar (260px)      │ centre                               │ computer pane (resizable)   │
+│  search              │  header: avatar name role status     │  "<NAME>'S COMPUTER" ● LIVE │
+│  program list:       │  tabs: CHAT · BRAIN · RESOURCES ·    │  [TAKE CONTROL]/[HAND BACK] │
+│   avatar name status │        ROUTINES · FILES · SETTINGS   │  [fullscreen] [restart] [x] │
+│   last message       │  chat timeline (markdown, thinking   │  live desktop (noVNC canvas,│
+│  [+ NEW PROGRAM]     │   blocks, tool cards, approval cards)│   scaled to fit, view-only  │
+│                      │  composer  [STOP] [PAUSE]            │   until Take control)       │
+└──────────────────────┴──────────────────────────────────────┴─────────────────────────────┘
+```
+
+- **Desktop**: `import RFB from '/novnc/core/rfb.js'`; connect to
+  `ws(s)://host/api/programs/{id}/vnc`; `scaleViewport=true`; `viewOnly=true` until the user presses
+  TAKE CONTROL (calls `/control {"holder":"user"}`, orange frame + "YOU HAVE CONTROL" banner);
+  HAND BACK calls `{"holder":"program"}`. Leaving the program/closing the pane hands back automatically.
+  Reconnect with backoff when the socket drops; show state when the desktop is stopped with a
+  START button. Fullscreen mode gives the desktop the whole window.
+  Clipboard: paste button sends text via `rfb.clipboardPasteFrom`.
+- **Grid view**: tiles of every program with a live thumbnail (`/screenshot`, refresh 3 s), status,
+  current activity; click opens the program. Tiles follow the order of the sidebar list.
+- **Program order**: in the sidebar list the user drags a program to another place (the dragged
+  row fades, a line marks the drop place) or moves the focused one with Alt+ArrowUp/ArrowDown
+  (announced in a polite live region). Off while the search filter is active (rows say why in
+  their title). Saved with `PUT /api/programs/order`, shown at once and rolled back with an error
+  toast when the save fails.
+- **Chat**: streaming assistant text; collapsible "thinking"; tool cards (icon, name, one-line
+  arg summary, status glow, expandable args/result, screenshot image); approval cards with
+  APPROVE / DENY / ALWAYS ALLOW; question cards; notices. A call of an MCP tool
+  (`mcp__<slug>__<tool>`) is titled `MCP <SERVER> · <tool>` with a plug icon and its arguments
+  as `key=value`. Enter sends, Shift+Enter newline. Pictures: an attach button, pasting from the
+  clipboard and dropping files on the chat add thumbnails (each with a remove button) above the
+  text box; sending posts text + pictures; a message shows its pictures, click enlarges. While
+  pictures are attached and the program's provider has Vision off, a warning line says so before
+  sending (it never blocks).
+  Sending while the program works steers it. STOP, PAUSE/RESUME, RESET CONVERSATION.
+- **Talk to text** (`web/js/speech.js`, `speech-model.js`): hold Ctrl+Space (keydown of Space with
+  Ctrl and no other modifier, anywhere in the program view, the prompt included; default
+  prevented, auto-repeat ignored, not while a dialog is open) or hold the microphone button left
+  of SEND (pointerdown starts, pointerup/leave/cancel stops; Space/Enter held on the focused
+  button; `aria-pressed` while listening; tooltip "Hold to talk (Ctrl+Space)"). Keyup of Space or
+  Control stops. The text is inserted into the prompt at the cursor (appended when the prompt
+  did not have the focus), with a space on a side that touches a word; the prompt gets the focus
+  with the cursor after the text. It is never sent. A hold under 250 ms is cancelled silently;
+  window blur, a hidden tab or leaving the view while listening stops and keeps what was heard
+  (into the draft if the view is gone); 2 minutes per hold at most (then a notice). While
+  listening an indicator above the box shows a pulsing microphone, "Listening…" and, for the
+  browser engine, the live interim text ("Transcribing…" while the provider works).
+  Engines (`state.speech`): **browser** = `SpeechRecognition || webkitSpeechRecognition`,
+  continuous, interim results, `lang` = setting or `navigator.language`; where it is missing
+  (Firefox) the button looks disabled (`aria-disabled`, tooltip says why and suggests the
+  provider engine) and Ctrl+Space shows one toast per page load. **provider** = MediaRecorder on
+  `getUserMedia({audio:true})` with the first supported of audio/webm;codecs=opus, audio/webm,
+  audio/mp4, audio/ogg, posted to `POST /api/transcribe` on release. Both need a secure context:
+  otherwise "The microphone only works when Cybertron is opened at 127.0.0.1 or over HTTPS".
+- **Brain**: list of markdown files (program + shared, badge for each), drag-and-drop / file-picker
+  upload of multiple `.md` files, in-app editor (textarea + rendered preview), mode toggle
+  ALWAYS / REFERENCE, enable toggle, delete, budget meter (`always_chars / budget_chars`).
+  `IDENTITY.md` is pinned first; `MEMORY.md` shows "written by the program".
+- **Resources**: editable list (name, kind, location, notes, secret env vars), toggles for
+  internet access and sudo. Kind *MCP server* swaps the location for the connection: transport
+  HTTP (URL, secret header rows, verify TLS) or Command (command, arguments one per line, working
+  folder, env rows; the hint says the values are readable by the program and that npx/uvx need
+  Node/uv on the VM), enabled, timeout, and TEST CONNECTION (saves the list when it has unsaved
+  changes, then calls the test route) with the result, the server name/version/protocol, the last
+  error and the tool list with one switch per tool (`disabled_tools`, stored with SAVE). An MCP
+  card is headed by badge `MCP`, transport, tool count and a status light (connected / error /
+  not tested / switched off). Below the program's own list a read-only group **Shared** lists the
+  shared resources shared with this program (with TEST for MCP servers, run as this program) and links to the settings. The
+  editor reloads on `resources.updated`; with unsaved edits only the connection state is updated.
+- **Routines**: list + editor (name, schedule with examples, prompt, enabled, RUN NOW).
+- **Files**: browse the program's home, download, upload (drag-and-drop → `~/.cybertron/inbox`).
+- **Program settings**: name, role, colour, picture, provider/model, approval mode, max steps, delete.
+  Picture (Identity section): UPLOAD PICTURE / CHANGE PICTURE takes any picture the browser can
+  open, crops the centred square and uploads it as a 128×128 PNG at once (not with SAVE);
+  REMOVE brings the initials back. The picture replaces the initials in every program badge
+  (sidebar, header, chat messages, grid tiles, approvals) inside the same coloured frame.
+- **Global settings** (modal/page): LLM providers (add/edit/test/list models; presets as two
+  groups of chips: Cloud = DeepSeek `https://api.deepseek.com/v1`, Claude
+  `https://api.anthropic.com` (protocol `anthropic`), OpenAI `https://api.openai.com/v1`; Your
+  own = Corporate (OpenAI-compatible server or gateway), Local `http://host:11434/v1` (Ollama,
+  LM Studio, vLLM); a Protocol control "OpenAI-compatible" / "Claude (Anthropic)"; LIST MODELS
+  saves the form first, like TEST; for a provider that is not added yet it stores the model `choose-a-model` when none is set, for a saved provider an empty model field is left out of the PUT so the stored model stays; `choose-a-model` is a placeholder everywhere: the UI shows "no model", the welcome screen does not count such a provider as connected, and `ProviderConfig` reads it as no model, so a request fails with "No model is chosen for this provider yet" instead of sending the name), shared brain, shared resources (the Resources editor against
+  `/api/resources/shared`; a shared Command server is tested as a program chosen there), speech to
+  text (Engine Browser | Model provider; for the provider engine an OpenAI-compatible provider —
+  Claude-protocol ones are not offered — and a model, default `whisper-1`; Language, empty =
+  automatic; one privacy line per engine: "Chrome sends audio to Google, Edge to Microsoft, Safari to
+  Apple, for transcription" / "audio goes from the grid to that provider; the API key never reaches the
+  browser"; saved with `PUT /api/settings`, the same for every browser of the grid), audit log, change password, logout (the last two only
+  with `CYBERTRON_AUTH=password`; without a login the last tab shows one read-only line instead:
+  "Access: no login — reachable from <bind / allow-from summary>").
+- **New program wizard**: name, role, colour, provider, optional starting IDENTITY (templates),
+  optional brain uploads → creates the program and opens it while the desktop boots.
+- First-run setup screen (token + new password) and login screen in `login.html` — password mode
+  only. Without a login the UI never shows or redirects to it, stores no session key, and treats
+  a 401 as an ordinary error.
+- Markdown renderer is local (small safe subset: headings, lists, code, inline code, links,
+  bold/italic, tables) and escapes HTML. No `innerHTML` with untrusted text.
+- Keyboard accessible, visible focus, `prefers-reduced-motion` respected, works at 1280×720+.
+
+Tron tokens: `--bg:#05070a; --cyan:#00e5ff; --orange:#ff8a00; --red:#ff2a4d; --ok:#7be36a;
+--text:#cfefff; --muted:#7896a8; --line:rgba(0,229,255,.35); --panel:rgba(3,14,21,.86);
+--grid:rgba(0,229,255,.08)`; mono body font, uppercase letter-spaced labels, glow on focus/hover,
+perspective grid floor, subtle scanlines, animated tracer border on the active/working program.
+Terminology in the UI: programs are "PROGRAMS", the user is "USER", the VM is "THE GRID".
+
+## 6. Windows host (`windows/`)
+
+- `Install-Cybertron.ps1 [-Mode wsl|ssh] [-SshHost user@ip] [-Distro Cybertron] [-KeepWindowsDrives] [-Uninstall [-RemoveDistro]]`
+  - `wsl` (default): ensure WSL2 + a dedicated `Cybertron` distro (Ubuntu 24.04; an existing distribution is never taken over without `-Force`), enable systemd in `/etc/wsl.conf`, copy
+    the repo to `/opt/cybertron`, run `vm/provision.sh`, keep the distro alive, create Start Menu +
+    Desktop shortcuts.
+  - `ssh`: for any Ubuntu 24.04 VM (Hyper-V/VMware/VirtualBox): `scp` the repo, run
+    `sudo vm/provision.sh` over ssh, save the VM address.
+- `Start-Cybertron.ps1`: start the VM/distro if needed, wait for `http://<addr>:7717/api/auth`,
+  open the UI as a desktop app window (`msedge --app=URL`, fallback Chrome, fallback default
+  browser). No login by default: nothing is shown or fetched. Only when `/api/auth` says
+  `"auth":"password"` does it show the setup token on first run (`-ShowToken` again).
+- ssh mode passes `--allow-from-default=${SSH_CLIENT%% *}` (expanded by the VM's shell before
+  `sudo`) so a first installation lets exactly this PC reach the UI; `-AllowFrom auto|<list>`
+  passes `--allow-from` and replaces the stored list.
+- PowerShell 5.1 compatible, no admin needed except for the WSL feature install.
+
+## 6a. macOS host (`mac/`)
+
+- `mac/cybertron` (bash 3.2, BSD tools, no Python on the Mac): `install`, `start`, `stop`,
+  `restart`, `status [--json]`, `open`, `upgrade`, `resources`, `local-llm`, `autostart`, `logs`,
+  `shell`, `uninstall`; see `mac/README.md`. One Lima VM `cybertron` (vz) in a private
+  `LIMA_HOME=$CYBERTRON_HOME/lima` (default `~/.cybertron`), defined by `mac/lima.yaml.in`: no
+  mounts, `hostLoopback: false`, one port forward (guest port = host port = the UI port, host IP
+  `127.0.0.1`), everything else ignored.
+- The code is tar-copied (root-owned, no macOS metadata) to `/opt/cybertron-src` and provisioned
+  with `vm/provision.sh --bind 127.0.0.1 --port <P>`, so the access model is the WSL one.
+- `local-llm`: Ollama stays on the Mac's `127.0.0.1:11434`; the guest gets
+  `127.0.0.1:11434` through `ssh -O forward -R 127.0.0.1:11434:127.0.0.1:11434` on Lima's control
+  master, re-applied by `start` before (and regardless of) the Mac-side Ollama check, so sshd
+  holds the guest port whenever a local model is configured, and checked by `status` (the guest
+  listener must be `sshd`; `status --json` has `local_llm_link` = sshd holds it and
+  `local_llm_ollama` = Ollama answers through it). The provider (`base_url
+  http://127.0.0.1:11434/v1`, model `cybertron-<tag>` = an Ollama alias with `num_ctx`) is created
+  or updated by `mac/register-provider.py` run with the guest's `python3`: register updates the
+  remembered id while its URL matches, else a provider with that URL and the launcher's name, else
+  creates one; delete removes only the remembered id, and only while its URL matches. Id and real
+  name are kept in `$CYBERTRON_HOME/local-llm`. Programs cannot connect to the port (nft rule
+  `meta skuid <program> tcp dport 11434 reject`). That rule does not stop a program from binding the port
+  while the link is down; the server's `portguard` then refuses to send model requests to it.
+  `CYBERTRON_OLLAMA_URL` is a test hook for the Mac-side checks only (it never starts the Ollama
+  app and never changes the forward's target).
+- `install --browser-profile own|shared` (config `BROWSER_PROFILE`, default shared): with `own`,
+  `open` adds `--user-data-dir=$CYBERTRON_HOME/browser-profile --no-first-run
+  --no-default-browser-check` for Chrome/Edge/Brave/Chromium; the folder is removed by
+  `uninstall` (with or without `--keep-vm`) and by switching back to `shared`.
+- `install.log` gets provision.sh's output with the value on its `Setup token:` line replaced.
+  `uninstall --keep-vm` refuses (exit 3, nothing removed) when no usable Lima is found while the
+  instance's host agent (`ha.pid`, a live process named `hostagent`) still runs.
+- `make test-mac-live` (`tests/test_mac_live.py`, skipped unless `CYBERTRON_LIVE_MAC=1` on
+  Apple silicon with `limactl`): install in a throw-away `CYBERTRON_HOME`, status, UI, guest
+  isolation (no mounts, no route to the Mac's loopback via `192.168.5.2`, only the UI forwarded),
+  stop, start, uninstall in the cleanup.
+- Settings > About shows `GET /api/host` as "Grid resources" meters (`web/js/host-usage.js`),
+  polled every 10 s while the tab is open, with a hint per `platform` under pressure.
+
+## 7. Dev/test helpers
+
+- `scripts/mock_llm.py [--port 8099]`: OpenAI-compatible fake (`/v1/models`,
+  `/v1/chat/completions`, streaming + tool calls) that follows scripted directives embedded in
+  the last user message, e.g. `!tool shell_exec {"command":"echo hi"}` then answers with the tool
+  result; plain text otherwise is echoed. Used by tests and the e2e smoke. The same server and
+  script language also speak the Anthropic Messages API (`POST /v1/messages`, streaming or not,
+  `GET /v1/models` when the request has `anthropic-version`; needs `x-api-key` and
+  `anthropic-version`, and answers 400 to what the real API refuses: missing `max_tokens`, roles
+  that do not alternate, empty text blocks, a `tool_use` without `tool_result` blocks at the start
+  of the next message, a trailing assistant turn, sampling parameters from version 2026-10-21 on).
+  `POST /v1/audio/transcriptions` (multipart `file` + `model`) answers
+  `{"text":"mock transcription of <n> bytes"}`, so the provider speech engine works on the fake grid.
+  `--reject-max-tokens` / `--reject-temperature` make the chat-completions endpoint refuse
+  `max_tokens` / a non-default `temperature` the way newer OpenAI models do.
+- `scripts/mock_mcp.py --stdio | --http [--port 8765]`: dependency-free MCP server for tests and
+  for trying the feature (tools `echo`, `add`, `fail`, `slow`, `big`). Flags: `--sse` (answer on
+  an SSE stream), `--require-header NAME=VALUE` (401 without it), `--page-size N`,
+  `--extra-tools N`, `--crash-tool`, `--probe` (server pings the client and asks for roots during
+  a call), `--list-changed`, `--expire-after N` (session 404 after N requests),
+  `--sse-disconnect` (close the stream before the answer; resumed with `Last-Event-ID`),
+  `--protocol REV`. `make run-fake` sets `CYBERTRON_FAKE_MCP=1`, which lets the simulated program daemon run
+  stdio MCP servers as the current user (without it they answer "not in simulation mode").
+- `scripts/dev-parallels.sh`: sync the repo to a VM over ssh and re-provision/restart.
+- `tests/`: unit tests that run on macOS/Linux without a VM (server with fake gridctl/programd via
+  env `CYBERTRON_FAKE=1`, runtime against `mock_llm`, programd shell/file tools, cron parser, markdown
+  brain budget). `CYBERTRON_FAKE=1` makes `Gridctl` and `ProgramdClient` use in-process fakes so the
+  whole server runs on a dev machine.
+
+## 8. Layout record (`vm/provision.sh`, block `layout_guard`)
+
+The names of the programs' accounts, units, group, paths and database tables (§1, §4.5) form the
+installation's layout, version `2` in this build. `provision.sh` records it in
+`/etc/cybertron/layout` (one line, `2`): `layout_guard` runs right after the root check (after the
+`--uninstall` branch, before anything is written, `/etc/wsl.conf` included), then `layout_mark`
+writes the record as the first thing on the machine, on every run.
+
+- Record present and `2`: provisioning goes on (an ordinary in-place update).
+- Record present with another value: exit 1, nothing changed.
+- No record, but `/etc/cybertron` exists or `/var/lib/cybertron/grid.db` exists: an installation
+  this build does not recognise. Exit 1 before anything is changed, with the message "This machine has a Cybertron installation this build does not recognise; remove it (uninstall) and install fresh. Nothing was changed." The Mac
+  launcher and the Windows installer show it as they show any provisioning error.
+- `--uninstall` does not consult the record.
+
+## Deviations
+
+(add notes here)
+- **No login by default (owner decision; rewrites §4.1, supersedes "Session key is the default" below for the default mode).** `CYBERTRON_AUTH=none` is the default: no password, no setup token, no login screen, no cookie, no session key. The former behaviour is `CYBERTRON_AUTH=password`, unchanged and opt-in; everything the notes below say about sessions, session keys, tickets, rate limits and the setup token applies to that mode only. `provision.sh` no longer writes `CYBERTRON_SESSION_KEY=required` unless the mode is `password`, and removes the line from an existing env file when the mode is `none`. Access is restricted by network instead (bind address + `CYBERTRON_ALLOW_FROM`, nft chain `input` + the server's own peer check, new module `server/cybertron/access.py`, new `gridctl access` / `allow-from-check`). New in both modes: the Origin check covers every `/api` request (not just mutating ones) and `Sec-Fetch-Site: cross-site|same-site` is refused on `/api`. `create_app()` gained `auth_mode=`, `bind=`, `allow_from=`; `Ctx.access` is the `AccessPolicy`. `/api/auth` gained `"auth"`, `/api/state` gained `"auth"`, `"bind"`, `"allow_from"`. `scripts/e2e_smoke.py`: `--password` is optional (mode detected from `/api/auth`); `make run-fake|smoke-fake` take `AUTH=password`. Windows: `-ShowToken` is a no-op that explains this unless the server is in password mode; the installer never reads the setup token; new `-AllowFrom`. Security review additions: programs are also rejected from the server port number on non-local addresses (nft rule `comment "ui-port any"`, required by `firewall-check`; closes the way back in through a host-side port forward on the same port); a `127.0.0.1` bind also holds `[::1]` (`__main__.listen_hosts`); more than one `Origin` header is refused.
+- Foundation (server): additions, nothing removed. `POST /api/password {"current","password"}` changes the admin password (for the "change password" setting in §5). `/api/login` and `/api/setup` do not require the `X-Cybertron` header (Origin check still applies); every other mutating route does. `BrainStore.list(program_id)` returns only the program's own files (`list_shared()` for shared, `list_all(program_id)` = shared then program); `program_id` 0/None means shared everywhere. Default brain mode: `IDENTITY.md`/`MEMORY.md` = always, other files = reference. `ctx.programs.get()`/`publish()` are synchronous (their results may also be awaited). In `CYBERTRON_FAKE=1` the screenshot endpoint returns a PNG (Content-Type says so).
+- Foundation (server) response envelopes where §4.3 is silent: lists are `{"programs":[..]}`, `{"providers":[..]}`, `{"routines":[..]}`, `{"resources":[..]}`; single objects from GET/POST/PUT are returned both wrapped and flat (`{"program":Program, ...Program fields}`, same for `provider`, `routine`); brain PUT returns the same shape as brain GET (plus BrainFile fields); program actions (desktop/control/stop/pause/resume/reset) return `{"ok":true,"program":Program}`; deletes and other actions return `{"ok":true}`. Provider `api_key`: omitted or "" keeps the stored key, `null` clears it. Deleting a provider that programs use resets those programs to the default provider (`provider_id: null`).
+- VM/gridctl: additions, nothing removed. `gridctl` is Python; extra internal command `session-prep <slug>` (ExecStartPre=+ of the desktop unit: creates `/run/cybertron/<slug>`, fixes WSLg's read-only `/tmp/.X11-unix`, clears stale X locks). `program-status` also returns `"internet"` and `"sudo"`; `program-create` returns `{"ok","slug","user","uid","display","cdp_port","created","firewall"[,"warning"]}`. `display_num` must be 10-255. `program-env` additionally rejects reserved names (same list as the server plus `CYBERTRON_*`) and duplicates. The desktop session also writes `/run/cybertron/<slug>/session.env` (DISPLAY, XAUTHORITY, DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR) which `programd-run.sh` loads, uses an X authority cookie (`~/.Xauthority`), and exports `CYBERTRON_SLUG` to programd. programd unit uses `KillMode=process` (browser survives a programd restart); the desktop unit `Wants=` the programd unit. Firewall: cross-program loopback is blocked for CDP ports, the server port and the VNC/X11 TCP range only (nft cannot match the owner of a destination socket). `vm/session/browser.sh [url]` opens the program's browser with the §3 flags (used by the desktop launcher). Optional `/etc/cybertron/xvnc-tcp-flags` overrides the Xtigervnc TCP-disabling flags.
+
+- **Runtime / reasoning_content (4.7)** — DeepSeek's current thinking-mode docs require *all* earlier
+  `reasoning_content` to be sent back once tools are in play (omitting it is a 400), including
+  turns from earlier runs. The runtime therefore starts in mode "all" (echo every stored
+  `reasoning_content`); if a provider answers HTTP 400/422 mentioning "reasoning" it falls back to
+  the rule written in 4.7 ("run": only this run's assistant messages that carry `tool_calls`),
+  then to "none". The choice sticks per provider for the life of the process. Reasoning that came
+  from inline `<think>` tags is shown in the UI but never echoed.
+- **Runtime extras (4.6)** — `submit` raises `runtime.KillSwitchError` (a `RuntimeError` → 409).
+  `Runtime.scheduler` is the `Scheduler`; `scheduler.validate_schedule(text)`,
+  `scheduler.next_run_iso(text)` and `Scheduler.poke()` are available to API code. User actions
+  (stop/pause/control/reset/kill) are audited by the API layer; the runtime audits tool calls
+  (`tool.<name>`, actor `program:<slug>`), approval decisions and scheduler-fired routines.
+  `request_human` can also be answered with a chat message (the program is told the user declined).
+- **Web UI (§5, §4.4)** — the client understands two optional additions and works without them: `message.delta` may carry `"offset"` (length of that field on the server *before* this chunk; Python `len()` code points or UTF-16 units are both accepted), which lets the UI detect a gap, refetch and join the text instead of appending past a hole; and `GET /api/programs/{id}/messages` may return the live text with `"streaming": true` for a message that is still streaming. Deltas without `offset` are appended blindly as before. "Send clipboard text" requires TAKE CONTROL first (noVNC drops clipboard text while view-only). The pane's minimum width is 380 px. The UI hands control back on pane close, program switch, the 1100 px auto-close, logout and page unload; nothing in the browser can cover a crash or an expired session, so a server-side release is still needed for those.
+- **Runtime review fixes (4.6/4.7)** — behaviour others must know. (1) New SSE event `message.deleted {program_id, message_id}`: a streamed assistant message that ended with no content and no reasoning is removed (row deleted); whitespace-only output before tool calls no longer creates a message at all. (2) New table `pending_inputs(message_id PK, program_id, source, routine_id, text, llm_text)`, created by the runtime itself (`CREATE TABLE IF NOT EXISTS`): messages accepted by `submit` but not yet given to the model. On start they go back into a paused program's queue, otherwise into `history` (no run is started at boot; routine firings are dropped). (3) `ask_user` always waits for a user message sent *after* the question; queued messages are never used as the answer. (4) Routines: a routine prompt is never injected into a run in progress — it starts its own run (source `routine`) afterwards, and its message row has `run_id` null until then; a routine that is still queued/running is not fired again (`Runtime.routine_busy(program_id, routine_id)`; scheduler writes `last_status = "skipped: busy"`, RUN NOW → 409). `last_status` may also be `"skipped: stopped"` / `"skipped: server restarted"`. (5) Context: the compaction budget is `min(75 % of context_tokens, context_tokens − max_output_tokens − 2 %)`, scaled by a per-model ratio learnt from `usage.prompt_tokens`; a provider error saying the prompt exceeds the context triggers one forced compaction (summary, then cutting oversized message bodies in `history` only — the UI timeline keeps the original) and one retry. (6) A tool call cut off by the output limit (`finish_reason` `length`) gets a specific tool result; three such steps in a row end the run with an error. (7) Reasoning-echo mode (supersedes the note above): keyed per provider row + base URL + model + extra_body, changed only by a 400/422 that names `reasoning_content` (moves toward "all" when the provider says it is missing), remembered only after a request succeeded; `Runtime.forget_provider(provider_id)` clears it. (8) Cron on the night clocks go back: the repeated hour counts twice (a fixed time inside it fires in both passes); `next_run()` is always strictly after `after`.
+- **Windows host (§6)** — WSL mode installs into a DEDICATED distribution: `-Distro` now defaults to `Cybertron` (created with `wsl --install -d Ubuntu-24.04 --name Cybertron`, or export/import on WSL < 2.4.4; a pre-existing distribution is never touched and is only provisioned with `-Distro <name> -Force`). The repository is streamed into the distribution over stdin (tar via `cmd.exe` redirection, unpacked in root-only `/opt/cybertron-src`); nothing depends on `/mnt/c`, `wslpath` or Windows interop, which `provision.sh` switches off unless `-KeepWindowsDrives` (→ `--wsl-keep-windows-drives`) is given; the installer verifies the lock-down and restarts the distribution to apply it. All options are persisted in `%LOCALAPPDATA%\Cybertron\config.json` (extra keys `sshPort`, `withNode`, `keepWindowsDrives`, `createdDistro`) and reused by a plain re-run; `--port` is only passed to `provision.sh` when `-Port` is typed. New switches: `-Force`, `-KeepWindowsDrives`, `-NoAutostart`, `-Uninstall [-RemoveDistro]` (runs `provision.sh --uninstall`). A distribution created by the installer carries the marker file `/etc/.cybertron-dedicated`. `keepalive.pid` has the distribution name on a second line.
+- **programd (review fixes)** — additions and behaviour changes other components rely on:
+  `GET /v1/health` also returns `"browser_sandbox": "on"|"off"|"unknown"` and, only when something is wrong, `"browser_error": str` (sandbox cannot start / CDP port held by another account). Browser tool results carry `meta.browser_sandbox`. programd never falls back to `--no-sandbox` by itself: it launches sandboxed, and only if that fails AND the root-owned opt-in file `/etc/cybertron/allow-no-sandbox` exists does it retry without (reported in health, the journal and the next browser tool result); otherwise the browser tool fails with an operator-facing message. Sandbox-disabling flags in `CYBERTRON_BROWSER_ARGS` are dropped without the opt-in file.
+  programd attaches to the CDP port only when the listening socket is owned by its own uid (`/proc/net/tcp{,6}`) and connects to `ws://127.0.0.1:<CDP_PORT>/devtools/browser/<id>` rebuilt from the path alone; a foreign listener is a clear tool error (`browser` = `down`, `browser_error` set), never an attach or a launch.
+  `POST /v1/cancel` also stops a running `browser_*`/`desktop_*` call (`cancelled:true`; the tool call answers `ok:false`, `meta.cancelled:true`); file tools and `shell_background`/`shell_job` are not cancellable (`cancelled:false`).
+  Background jobs survive a programd restart (matching `KillMode=process`): each has `~/.cybertron/jobs/<id>.json` (pid/pgid/start time) next to `<id>.log`, and `shell_job read|kill` works on jobs started by an earlier programd. On shutdown programd kills only foreground `shell_exec` calls (TERM, then KILL) and in-flight screen tools.
+  `shell_exec`: when processes it started in the background still hold its output, the result says so (`meta.background_output:true`) and their later output goes to `terminal.log` only.
+  `<slug>.env` values are taken verbatim after the first `=` (no trimming, unquoting or comment handling; `cybertron_common.paths.parse_env_file_raw`); programd reads the file itself for every child process and never passes on copies inherited from its own environment, so the unit does not need (and should not have) `EnvironmentFile=<slug>.env`. Browser and xdotool/wmctrl helpers get no resource variables.
+  `browser_click`/`browser_press` intercept file choosers (no native dialog): the snapshot notes it and `browser_type` on the clicked element with a file path answers it. `file_read`/`file_edit` refuse non-regular files (FIFOs, devices); `file_edit` refuses files over 20 MB; `file_write`/`file_edit` never fall back to an in-place rewrite on ENOSPC/EIO (only when the directory is not writable).
+- **Foundation security fixes (§3 client, §4.1–4.3)** — behaviour others must know. (1) **Host allow-list**: every request (pages, static, `/api`, VNC WebSocket) whose `Host` is not an IP literal, `localhost`/`*.localhost`, the machine's own host name (`gethostname()`, also `<name>.local`) or a name in env `CYBERTRON_ALLOWED_HOSTS` (comma separated in `/etc/cybertron/cybertron.env`; `.example.com` = any sub-domain) gets `421` plain text. Health checks/launchers must use an IP or `localhost`. (2) **Session key** (cookie alone is sent to every port of the host): `POST /api/login|setup|password` accept `"session_key": true` and then return `{"ok":true,"session_key":"…"}`; such a session only authenticates with cookie **and** header `X-Cybertron-Key: <key>` on every `/api` request (GETs too). Header-less GETs (VNC WebSocket, `<img>`, downloads) use a one-time ticket: `POST /api/ticket {"path":"/api/programs/3/vnc"}` → `{"ticket","expires_in":30,"param":"ticket"}`, appended as `?ticket=…` to exactly that path (single use, GET only, same session). `GET /api/auth` reports `authenticated:false` for a bound session without its key; `/` still serves `index.html` on the cookie alone. Clients that do not ask keep cookie-only sessions unless env `CYBERTRON_SESSION_KEY=required` (then every session is bound and old ones need a new login). (3) **Rate limits** reserve their slot before reading the body: login 5 attempts/min/IP, then one attempt per 5 s (429 + `Retry-After` otherwise; success clears); setup 5/min/IP; password change 5/min per session (own bucket). Password hashing runs on one dedicated worker; a full queue answers 503 + `Retry-After`. (4) **Provider `headers` values are write-only** like `api_key`: returned as `{"name": ""}` plus `header_keys`; on PUT `""` keeps the stored value (names case-insensitive), an omitted name is removed, `""` for a new name is a 400. (5) **VNC WebSocket requires an `Origin` header** (browsers always send it). (6) **programd/VNC sockets are authenticated by peer uid** (`SO_PEERCRED` must equal the uid of `program-<slug>`; mismatch → 503 and audit `security.socket_peer_mismatch`), `/v1/health` must report the program's own slug, and the server sends `X-Cybertron-Slug: <slug>` on every programd request. Everything read from programd is size-capped (health/cancel/errors 64 KiB, listing 8 MiB and 5000 entries (`"truncated":true` beyond), screenshot 8 MiB, tool result 16 MiB) and re-validated: tool `text` is clipped to 20 000 chars, `images` to ≤ 2 real PNG/JPEG/WebP/GIF (mime taken from the bytes), `meta` dropped above 16 KiB, listings/health rebuilt from the documented fields only. (7) CSP is `connect-src 'self'` (no `ws:`/`wss:` scheme sources).
+- **VM/gridctl hardening (review fixes)** — behaviour others must know. (1) **Fail closed**: `gridctl program-create` now fails (exit 1, `{"error"}`) when the isolation rules cannot be loaded and does not start the units (callers roll back with `program-delete`, which still succeeds while nft is broken); `desktop-start|desktop-restart` and every unit start (`session-prep`) refuse to start a desktop whose rules are not in the live nft table. `program-create` no longer reports `"firewall":"error…"`/a firewall `warning` (only `warning` = "desktop defaults not applied" remains). `program-status` additionally returns `"firewall":"ok"|"missing"`. New commands: `firewall-check` (timer `cybertron-firewall-check.timer`, repairs a flushed table) and internal `resolver-sync`. `firewall-sync` now applies *all* per-program isolation: nft table, D-Bus policy `/etc/dbus-1/system.d/cybertron-offline.conf` + deny ACL on the systemd-resolved/snapd sockets for `INTERNET=off` programs, `/etc/cron.deny`, masks of `user@<uid>.service`, the per-program `/tmp` directories. (2) **Program units**: no `PAMName=` (no logind session, no `systemd --user`); `XDG_RUNTIME_DIR=/run/cybertron/<slug>/xdg` (0700 program); both units have `BindPaths=/var/lib/cybertron-tmp/<slug>:/tmp` (**each program has a private `/tmp`**; the X socket is `/tmp/.X11-unix/X<N>` only *inside* the units, nothing outside them can rely on it) and hide `/mnt/wslg` and `/run/WSL`. `programd-run.sh` waits for `/run/cybertron/<slug>/session.env` only. `desktop-stop`/`desktop-restart`/`program-delete` kill **every** process of the program's uid, not just the units' cgroups. `session-prep` no longer touches the shared `/tmp/.X11-unix` (no WSLg umount, no `X0` symlink) and kills all processes of a *program* account that holds another program's abstract X socket name. (3) **provision.sh**: restarts running `cybertron-programd@*` on every run (before the server; desktops only with `--restart-programs`); new options `--allow-no-sandbox` (creates `/etc/cybertron/allow-no-sandbox`, sticky), `--wsl-keep-windows-drives`, `--uninstall`; under WSL writes `[interop] enabled=false`, `appendWindowsPath=false`, `[automount] enabled=false` to `/etc/wsl.conf` and still exits 0 — the lock-down needs a distribution restart, and until then desktops refuse to start (override marker `/etc/cybertron/allow-wsl-host-access`, written by `--wsl-keep-windows-drives`). Exit code 3 keeps its meaning (systemd not running). Installs `/etc/apparmor.d/cybertron-chromium` (userns for `/usr/lib/chromium/chromium`), `/etc/polkit-1/rules.d/49-cybertron.rules` (polkit denies everything to group `cybertron-programs`), a `systemd-resolved` drop-in, and a commented `#CYBERTRON_ALLOWED_HOSTS=` line in `cybertron.env`.
+- **Closing integration (cross-component contracts after the review fixes)** — what each side may rely on now.
+  (1) **Session key is the default in password mode** (see "No login by default" above). The web UI always sends `"session_key": true` on `/api/login`, `/api/setup` and `/api/password`, keeps the returned key in origin-scoped storage (`localStorage` key `cybertron.session-key`) and sends `X-Cybertron-Key` on every request (fetch wrapper, upload XHR, SSE). The VNC WebSocket and file downloads use `POST /api/ticket`; screenshots and chat images are fetched with the header and shown as `blob:` URLs. `provision.sh` writes `CYBERTRON_SESSION_KEY=required` to `cybertron.env` (new installs and upgrades without that line), so cookie-only sessions are refused on a provisioned machine; `make run-fake` leaves it unset. `scripts/e2e_smoke.py` uses the key as well.
+  (2) **`message.delta` carries `"offset"`** (code points of that field before the chunk), and `GET /api/programs/{id}/messages` returns, for a message that is streaming right now, the text published as deltas so far with `"streaming": true` (`Runtime.live_messages(program_id)`). The web client handles `message.deleted`.
+  (3) **Program gains `"alerts": [str]`** (operator warnings, empty when all is well): the browser runs without its sandbox (`browser_sandbox == "off"` in programd health), programd reports a `browser_error`, or `gridctl program-status` says `"firewall": "missing"` (checked whenever the desktop is down and at most once a minute while it is up). A new alert is audited once as `security.program_alert`; the UI shows a warning badge in the program header. The reply to `POST /api/programs` may carry `"warning"` (gridctl's non-fatal program-create warning; also audited as `program.create_warning`).
+  (4) **Taking control cancels the program's hands.** `Runtime.set_control(program, "user")` sends `/v1/cancel` for a `browser_*`/`desktop_*` call in flight; the model is told the call was interrupted because a human has control. `ProgramdClient.cancel_detail()` returns `{"told","cancelled"}`; a timed-out tool is only described as "cancelled" when programd confirmed it stopped something.
+  (5) **Control comes back by itself.** When the last VNC viewer of a desktop is gone and none returns within 45 s (`vnc.CONTROL_GRACE`) while control is `user`, the server sets control to `program`, audits `desktop.control_released` and publishes the program. Same countdown when control is taken with no viewer connected. Not in fake mode (no live view there).
+  (6) **programd refuses requests for another program**: a request whose `X-Cybertron-Slug` header (sent by the control server on every request) differs from its own slug gets `421 {"error"}` before any handler runs.
+  (7) **`cybertron-programd@.service` no longer loads `<slug>.env`** (programd reads it itself, verbatim, per shell command), and `gridctl program-env` no longer restarts programd. `cybertron.service` has `MemoryHigh=1536M` / `MemoryMax=2G`.
+  (8) Provider update/delete call `Runtime.forget_provider(id)`; `POST /api/kill` is audited before the runtime is awaited; `pending_inputs` is part of the schema in `db.py`. §6 above describes the installer before the dedicated distribution: the default `-Distro` is `Cybertron` (see the Windows host note).
+- **Zip brain import and first-start review** — additions, nothing removed.
+  (1) **Import** (`brain_import.py`, routes in `api_brain.py`): `POST /api/programs/{id}/brain/import` and `POST /api/brain/shared/import` take the raw archive as the body (streamed like the Files upload, so the 4 MB JSON limit does not apply; Host/Origin/`X-Cybertron`/session checks as for every mutating route) and the original name in `?filename=`. Hard limits, enforced while reading and never from the zip headers alone: archive ≤ 50 MB (413), ≤ 2000 entries, any entry ≤ 20 MB, ≤ 200 MB unpacked, no encryption, no zip64/multi-part; breaking one is a 400 and whatever that request had imported is removed again. Every entry is streamed through a byte counter in an executor thread. Nothing is written under a path from the archive: `.md/.markdown/.mdown/.txt` entries that are UTF-8 (BOM allowed), non-empty and ≤ `MAX_FILE_CHARS` become brain files via `BrainStore.write` (mode `reference`, enabled) named from their path — one common top-level folder dropped, folders and stem joined with `" - "`, sanitised to `NAME_RE`, 80 characters including `.md`. Existing files are never overwritten: a clash gets `" 2"`, `" 3"`, … before `.md` (not `" (2)"`: parentheses are not in `NAME_RE`); `IDENTITY.md`/`MEMORY.md` arrive as `Imported IDENTITY.md`/`Imported MEMORY.md`. A backslash in an entry name is read as a folder separator (Windows tools such as PowerShell's `Compress-Archive` write it), and all checks run on the result. Directories and macOS/Windows clutter (`__MACOSX/`, `.DS_Store`, `._*`, `Thumbs.db`) are dropped silently; symlinks, absolute paths, `..`, hidden files, other file types, non-text and whatever no longer fits (`MAX_FILES`) are listed in `skipped` with a reason. A Zip64 locator in front of the end record is refused before the zip parser runs (the parser would take the entry count from the Zip64 record), and the central directory must lie before the end record. Imports into one scope run one at a time (`ctx.review.import_lock`), and files are created with `BrainStore.write(..., create_only=True)` (hard link, never a replace; `BrainExists` when the name appeared meanwhile, then the next free name is used), so a roll-back only removes files that request created. Audit `brain.import` carries counts only. `BrainStore.touch(program_id)` publishes `brain.updated` without a write; `BrainStore.changed_at` holds the time of the last change per scope.
+  (2) **Archive for the program**: a program-scoped import keeps the original under `<data>/programs/<slug>/imports/<sanitised>.zip` (never overwritten: `-2`, `-3`; newest 10 kept) and copies it to `~/brain-import/<name>.zip` through `ProgramdClient.write_file`, so it is owned by the program. A `<name>.zip.delivered` marker records success; `"delivered": false` when the desktop is not up yet, and delivery is retried right before every review run. The program unpacks it itself (`unzip`, already in `provision.sh`; `python3 -m zipfile -e` as fallback).
+  (3) **Review** (`brain_review.py`, `ctx.review`): `programs.brain_review` is `off` (default, also for programs that existed before), `pending` (set by `POST /api/programs {"brain_review": true}`; the wizard's checkbox) or `done`. It is not part of the Program object. When `ProgramService` sees the desktop of a `pending` program answer (also after a server restart: such programs are watched from start-up), the server waits until the program's brain has been quiet for 5 s and no import is in flight (the wizard creates the program first and uploads afterwards) and the program is not busy, flips the state to `done` and enqueues ONE run via `Runtime.submit(program_id, text, source="system", llm_text=...)`: a visible message "Brain structure review" whose model-facing text is `brain_review.REVIEW_PROMPT` plus a table of the program's and the shared brain files (mode, characters) and the delivered archives. No own file besides `IDENTITY.md`/`MEMORY.md` and no archive → `done` without a run (audit `brain.review_skipped`). Kill switch on → stays `pending` and is tried again at the next desktop probe. The run only reads the brain and writes `~/brain-review/REPORT.md` and `~/brain-review/proposed/`. `POST /api/programs/{id}/brain/review` starts the same run on demand (409 while working, waiting or holding queued input) and also settles a `pending` state. `Runtime.submit` accepts the keyword `llm_text` (already used by routines).
+  (4) **Web UI**: the wizard's brain step and the Brain tab accept `.zip` in pickers and drops (≤ 50 MB, checked client-side), upload it with `api.js upload(path, blob, {method: 'POST', contentType: 'application/zip'})` and toast "Imported N files from X.zip, skipped M" with the skipped list one click away; the Brain tab of a program has **Review structure**.
+- **MCP servers and shared resources** — additions; existing resource kinds and routes behave as before (the program GET/PUT reply gained `"shared"`, every Resource gained `"scope"`).
+  (1) **Protocol**: a hand-written client in `server/cybertron/mcp.py` (stdlib + aiohttp, no SDK) for Model Context Protocol revision **2025-11-25**; servers answering `initialize` with 2025-06-18, 2025-03-26 or 2024-11-05 are accepted, anything else is an error. Transports: **Streamable HTTP** (POST with `Accept: application/json, text/event-stream`; JSON or SSE replies; `Mcp-Session-Id` and `MCP-Protocol-Version` headers; 404 on a stale session ⇒ one re-initialise and repeat; SSE streams that close before the answer are resumed with GET + `Last-Event-ID`, honouring `retry`; DELETE on close) and **stdio** (through programd, §3). The legacy HTTP+SSE transport of 2024-11-05 (separate `/sse` endpoint) is **not** implemented. Client capabilities are empty: server→client `ping` is answered, every other server request (sampling, roots, elicitation) gets `-32601`; `notifications/tools/list_changed` marks the cached tool list stale; a timeout or cancellation sends `notifications/cancelled`. Only tools are used (no MCP resources/prompts). No OAuth: authentication is by configured headers.
+  (2) **Where it runs**: HTTP servers are contacted by the control server, so secret headers never reach a program; one session per (program, resource), opened lazily, re-initialised after a failure. Redirects: only same-origin 307/308 are followed (a redirect to another origin or one that changes the method is an error, so headers never travel). Caps: 8 MiB per message, 32 MiB per SSE stream, per-request timeout `timeout_seconds` (default 60, 5..600), `verify_tls` default true. The URL is not restricted to public addresses (local MCP servers are a main use; the server is single-user and the URL is entered by its owner). stdio servers run as the program's Linux user under programd: at most 8 per program (own + shared enabled ones; enforced with a 400 at PUT and a 409 in programd), restarted on next use when dead, stopped on stop/pause/reset/delete/kill switch/desktop stop and with programd. A stdio server's `env` is given to that process only (it is not written to the program's env file); the program's resource secrets are not passed to MCP servers.
+  (3) **Tools**: function name `mcp__<slug>__<tool>` (`^[a-zA-Z0-9_-]{1,64}$`): slug = resource name lower-cased, non-alphanumerics → `_`, ≤ 24 chars; two servers with the same slug: shared ones keep it, the other gets a 4-hex suffix derived from the resource id. Tool names are sanitised the same way; on overflow or collision the name ends in an 8-hex hash of the real name; the reverse map is kept per run. Description = `[MCP: <resource name>] ` + description, ≤ 1024 chars. `inputSchema` must be an object schema ≤ 16 KiB, otherwise `{"type":"object","additionalProperties":true}` is offered and the tool carries a `note`. Caps: 64 tools per server (`dropped_tools`), 128 MCP tools per program (own servers first; logged and reported in a notice). Discovery: at run start for enabled servers without a cache, with an error, marked stale, or with a cache older than 10 min, waiting at most 10 s per server (in parallel); a server that fails or is slow is left out of that run, its `last_error` stored, and the run gets **one** system notice naming all such servers (a slow connection attempt continues in the background). The tool list is fixed for the run. Results: text blocks joined with newlines; `structuredContent` as compact JSON when there is no text; `[image omitted]`, `[audio omitted]`, `[resource: <uri>]` (+ embedded text); `isError` ⇒ failed tool result; truncated like every tool result (20 000 chars); configured header values that appear in a result or error are replaced by `***`.
+  (4) **Rules**: the system prompt lists each enabled MCP server under Resources (name, "MCP server", "shared with every program", notes, function-name prefix; never URL, command or headers) and its untrusted-content rule names MCP descriptions and results. `approval_mode == "ask"`: **every** `mcp__` call needs approval unless that exact function name is in `allowed_tools` (note: `allowed_tools` is this codebase's "always allow" list, not a filter — hiding a tool is `disabled_tools`). Audit: `tool.mcp` `{"server","tool","name","arg_keys","run_id"}` (argument values are not logged); `resources.update` / `resources.shared_update` log header and env names, the URL origin and the command (not args); `mcp.test`. **Pause also cancels an in-flight MCP call** (the tool result says so); other tools keep their existing pause behaviour.
+  (5) **Secrets**: header and env values are write-only (`""` keeps the stored value, matched case-insensitively for headers; `""` for a new header is a 400). Stored header values are only reused while the URL keeps its origin (scheme, host, port): after a change to another origin each header value must be entered again (400 otherwise). The cached tool list is kept across edits that do not change how the server is reached (name, notes, `enabled`, `disabled_tools`, `timeout_seconds`) and cleared otherwise.
+  (6) **Shared resources**: `program_id = 0`. All kinds apply to every program of the resource's audience (every program unless restricted; see "Audience of shared items"): listed in each program's prompt (after its own, marked shared), env variables written to every program's env file (shared first, then the program's own, so the program's value wins on a name clash) — on every shared PUT, on a program's own PUT and when a program is created. The shared PUT saves first and then writes the env files; a program whose file could not be written is reported in `warnings` (and audit `resources.env_failed`) and retried with the next resource change. Test routes: 200 with `ok:false` + `error` when the server cannot be reached; 400 not an MCP resource / stdio without `?program`; 404 unknown resource or program; 409 while the kill switch is on. The UI flow is save, then test.
+  (8) **Per-program state of command servers**: a stdio server runs one instance per program as that program's user, so its connection state (tools, server, last_error, fetched_at, stale) is stored per program: `mcp_state = {"programs": {"<program id>": state}}`; HTTP resources keep one flat state. A program's toolset, prompt and `GET /api/programs/{id}/resources` (own and `shared`) use that program's instance only; `GET /api/resources/shared` shows the most recently updated instance and names it in `state_program_id`; the shared test route with `?program=` returns that program's. Deleting a program drops its entries.
+  (9) **Hardening after review**: (a) `call()` masks header **and** stdio env values in results and stored errors. (b) Kill switch: `stop_all()` takes the programs from the database (every program with a stdio resource, own or shared), so servers left under programd by an unclean control-server exit are stopped too; `Runtime.stop()` stops a program's servers even when it has had no run in this process. (c) Schemas: besides the size and root-type checks, a root-level `anyOf/oneOf/allOf/not/enum/$ref` or a `properties` that is not an object of objects gives the permissive schema plus `note`; `required` is kept only as a list of names present in `properties`; root `$schema`/`$id` are dropped. (d) Discovery back-off: a failed discovery stores `retry_ts` (60 s, doubling to 300 s) and is not repeated before then (the run gets the stored error as notice, without waiting); a run does not wait a second time for a discovery an earlier run already timed out on; the test routes and a connection change always try at once. Errors from a call do not start a pause. (e) A stdio server that is initialised and then times out is stopped and replaced at the next use; the test route always starts a fresh process. (f) A JSON reply cut off mid-body is a transport error ("closed the connection before the reply was complete") and the connection is dropped. (g) **Grants**: after every resource save (program or shared) each affected program's `allowed_tools` loses every `mcp__<slug>__…` entry whose slug no longer stands for the same resource id as before the save (rename, delete, another server taking the name); audit `approval.grants_removed`, `program.updated` is published. (h) `_store` re-reads `mcp_state` inside the transaction, so state written while the env file was being updated is kept. (i) **Not restricted, by design, and documented in README**: HTTP MCP servers are contacted by the control server, so they are available to programs with Internet off; and a loopback URL with a port ≥ 1024 can be taken over by a program while the real server is down (it would receive the headers) — the editor warns, the owner must keep such a server running or use a port below 1024. (j) UI: in Settings > Shared resources the "Test as program" choice belongs to each card (default: the program in `state_program_id`, else the first); it is never sent in the PUT body.
+  (7) **Simulation**: with `CYBERTRON_FAKE=1` stdio servers are refused unless `CYBERTRON_FAKE_MCP=1` (then they run as the current user in a temporary home).
+- **Provider protocols (`protocol`; native Anthropic Messages API; newer OpenAI models)** — additions to §4.2/§4.3/§4.5/§4.7, nothing removed.
+  (1) **Field**: Provider gains `"protocol": "openai" | "anthropic"` (column `providers.protocol TEXT DEFAULT 'openai'`; `db.py` adds it to an existing database and sets empty values to `openai` on every start). Returned by every provider read (`GET /api/providers`, `/api/state`, POST/PUT replies); accepted on POST (default `openai`) and PUT (left alone when absent); any other value, including `null`, is a 400. With `protocol: "anthropic"` on POST, `base_url` may be omitted or `""` and becomes `https://api.anthropic.com`. No other response field is new. `ProviderConfig.protocol` carries it inside the server.
+  (2) **Anthropic protocol** (`server/cybertron/llm_anthropic.py`, raw HTTP through aiohttp, no SDK): `POST {root}/v1/messages` and `GET {root}/v1/models?limit=1000` (pagination via `has_more`/`last_id` → `after_id`), where `root` is `base_url` without a trailing `/` or `/v1` (both spellings work). Headers: `x-api-key: <key>` (not sent when the key is empty or the provider's custom headers contain `x-api-key` or `Authorization`), `anthropic-version: 2026-10-21` (a custom `anthropic-version` header replaces it), then the custom headers. The runtime, compaction, brain review, TEST and LIST MODELS still build OpenAI-shaped messages/tools and get an `LLMResult`; the client translates. *Request*: leading `system` messages → top-level `system` (one text block); a `system` message later in the conversation → a user text block wrapped in `<system-reminder>`; user text / `image_url` parts → `text` / `image` blocks (data URL → `base64` source for jpeg/png/gif/webp, http(s) URL → `url` source, anything else → a text note); assistant `content` + `tool_calls` → `text` + `tool_use` blocks (`arguments` parsed to an object, `{}` when unusable; ids reduced to `[A-Za-z0-9_-]`); `tool` messages → `tool_result` blocks; consecutive messages of one role are merged, so all results of one assistant turn and the screenshot message that follows them form ONE user message with the results first; a call without a result gets an `is_error` result, a result without its call directly before it becomes plain text; empty and whitespace-only text is dropped; the list always starts and ends with a user message (a trailing assistant turn would be a prefill, so `Continue.` is appended). Tools → `{name, description, input_schema}`. `max_tokens` is always sent: the caller's limit, else the provider's `max_output_tokens`, else 64000 (streaming) / 16000. `extra_body` is merged last (`messages`, `tools`, `stream`, `system` cannot be overridden). *Response* (SSE events or one JSON message): `text_delta` → content, `thinking_delta` → the reasoning channel (`Message.reasoning`; several thinking blocks are joined with a blank line), `tool_use` + `input_json_delta` → tool calls (argument text kept verbatim, so a call cut off by the output limit reaches the existing truncated-call handling), `stop_reason` → `finish_reason`: `end_turn`/`stop_sequence`/`pause_turn` → `stop`, `tool_use` → `tool_calls`, `max_tokens` → `length`, `model_context_window_exceeded` → `context_window` (see (7)); `refusal` raises an error that ends the run with the refusal category. `usage`: `prompt_tokens = input_tokens + cache_creation_input_tokens + cache_read_input_tokens`, `completion_tokens = output_tokens`, and the two cache counters under their own names when the API reports them. *Errors*: `{"type":"error","error":{type,message}}` is shown as the endpoint's message; 429, 5xx and 529 are retried like before (`Retry-After` honoured), and so is an `overloaded_error`/`api_error`/`rate_limit_error`/`timeout_error` event inside a stream as long as nothing was streamed. "prompt is too long" (400) and 413 are recognised by the existing overflow detection and trigger the forced compaction.
+  (3) **Temperature**: API version 2026-10-21 refuses `temperature`/`top_p`/`top_k` on every model, so the provider's temperature is NOT sent on the anthropic protocol, and these three keys are also removed when they come from `extra_body`, unless the custom headers select an older version (e.g. `anthropic-version: 2023-06-01`); then it is sent, limited to 0–1, and dropped for good when the model answers 400 that it does not support it (most current Claude models).
+  (4) **Thinking**: no `thinking` parameter is sent by default. Models that think on their own still do; summaries only arrive when `extra_body` asks for them (`{"thinking": {"type": "adaptive", "display": "summarized"}}`; depth via `{"output_config": {"effort": "low|medium|high|xhigh|max"}}`), otherwise thinking blocks are empty and the UI shows no reasoning. Thinking blocks are never sent back and their signatures are not stored: a signature is only valid for the exact system prompt, tool list and message prefix that produced it, Cybertron edits history (compaction, clipping, steering merges, a system prompt rebuilt each run), and a replayed block would then be refused with a 400. Leaving out all thinking blocks is always accepted. Consequences: the model does not see its earlier reasoning between tool calls, and an older model for which `extra_body` turns on `{"type":"enabled","budget_tokens":N}` thinking may refuse tool-result turns — use adaptive thinking or none. Reasoning is not stored in `history` on this protocol (`reasoning_content` is an OpenAI-protocol mechanism). The compaction summary request is capped at 8000 output tokens instead of 2000 and the provider TEST at 2048, because thinking counts against `max_tokens`.
+  (5) **Prompt caching**: the system block carries `cache_control: {"type":"ephemeral"}` (one breakpoint; covers tools + system prompt, which do not change during a run). `extra_body: {"cache_control": false}` removes it; `extra_body: {"cache_control": {"type":"ephemeral"}}` additionally turns on the API's automatic caching of the conversation. Not sent: `eager_input_streaming` on tools, `tool_choice`, beta headers, server-side fallbacks.
+  (6) **OpenAI protocol, newer OpenAI models**: the client still sends `max_tokens` and `temperature` (DeepSeek, vLLM, LiteLLM, Ollama need them). A 400 that names `max_tokens` as unsupported makes it repeat the request at once with `max_completion_tokens`; a 400 that names `temperature` as unsupported repeats it without temperature; a server that later refuses `max_completion_tokens` gets `max_tokens` back. Errors that merely mention the fields (a limit that is too large, a context overflow, a temperature out of range) change nothing: only the server's own words are read (`llm.server_said`: message, code and location of each error of a JSON body, never the request content some servers echo back, e.g. pydantic's `input`), the field and the complaint must stand in one sentence, and when the error names a `param` it must be that field. These repeats do not count against the 3 tries, each happens at most once per request, and the result is remembered per provider row + base URL + model + extra_body for the life of the process (`LLMClient(quirks=...)`, `Runtime._quirks`), together with the existing `stream_options` memory; `Runtime.forget_provider` clears it.
+  (7) **Incomplete and context-full replies** (anthropic protocol): a stream that ends without `stop_reason` and without `message_stop` (a body closed cleanly half-way) is an `LLMError` "The model stream ended before the reply was complete", retried like a dropped connection while nothing has been shown yet; it is never returned as a finished reply or a runnable tool call. `finish_reason == "context_window"` (`llm.FINISH_CONTEXT`) means prompt + output filled the model's window: the runtime corrects its token estimate (`_note_overflow`), forces a compaction before that program's next model call, records a cut-off tool call with `CONTEXT_CALL` instead of the output-limit text, shows a notice that names the context window (not max output tokens), and after 3 such steps in a row stops the run pointing at the provider's context tokens.
+  (8) **tool_use ids** are made unique across the whole converted conversation (history written by an OpenAI-compatible server may reuse an id in every turn): a repeated id gets `_2`, `_3`… and its `tool_result` follows it.
+- **Pictures (chat attachments, `image_view`)** — additions to §3, §4.2, §4.3, §4.5, §4.7, §5, §7; nothing removed. Code: `common/cybertron_common/images.py` (type by magic bytes, pixel size from the header; no imaging library anywhere), `server/cybertron/attachments.py`, `web/js/attachments.js`.
+  (1) **Upload**: `POST /api/programs/{id}/messages` also takes `multipart/form-data`: field `text` (may be empty when there are pictures) and up to 8 parts named `image`. Multipart, not base64 in JSON: each part is read in chunks under its own cap, so `client_max_size` (4 MB, all JSON routes) stays as it is; the Origin / `Sec-Fetch-Site` checks and the `X-Cybertron` header apply as to every POST (a cross-site form cannot set the header). Each picture: ≤ 10 MB (10·2²⁰ bytes) as uploaded → 413; PNG, JPEG, GIF or WebP **judged by its first bytes**, with a header its pixel size can be read from → otherwise 400 (the part's `Content-Type` and file name are never believed; SVG and everything else is refused); a 9th picture → 400; a second `text` or any other field → 400. The JSON form is unchanged (`text` required). `request.multipart()` is not bounded by `client_max_size`, and a chunked body declares no length, so the body is read through a counting wrapper (`attachments._CappedStream`): at most `MAX_BODY_BYTES` (the parts at their caps + 256 KiB) in all → 413, and at most 16 KiB between two parts (a boundary and one part's headers) → 400. A request therefore ends after one `text` and 8 `image` parts however it is framed. **Whole files only**: besides the header, the container is checked without decoding (`images.damage`): PNG chunk lengths, the CRC of critical chunks, a zlib header in the first IDAT, IEND; JPEG a frame header, a scan and an end marker after it; GIF its trailer; WebP the RIFF and first-chunk sizes against the file → otherwise 400 "damaged or incomplete". These checks and the size parsers are bounded (JPEG: 2048 markers before the picture data; PNG: 65536 chunks), so a crafted 10 MB file costs no more than a real one on the event loop. `image_view` in programd applies the same `inspect`.
+  (2) **Provider caps**: nothing can be resized, so a picture the model's API would reject is refused at upload with the reason (413) when the program's provider has Vision on. Anthropic protocol (docs "Vision → Request limits"): 10 MB per image *base64-encoded* = 7,500,000 bytes of file, which the UI and the refusal show as 7.2 MB (sizes are shown in units of 2²⁰ bytes everywhere), and 8000×8000 px. A request never carries more than 11 images (below), so the stricter pixel limit for requests with more than 20 images and the 100/600 image count never apply. OpenAI protocol: compatible servers publish no common limit; only the 10 MB upload cap applies. The same check runs again when a request is built (the provider may have changed): a picture over the cap is left out with a note to the model, never sent.
+  (3) **Storage**: table `message_images` (§4.5; created by `CREATE TABLE IF NOT EXISTS` on start, so existing databases gain it empty). `messages.image` remains the one picture of a tool call and its route is unchanged. Rows are deleted with their message, on RESET CONVERSATION and with the program. `Message.images` lists them without bytes; `GET /api/programs/{id}/messages/{mid}/images/{iid}` serves one with the content type of its bytes, `X-Content-Type-Options: nosniff`, `Content-Disposition: inline` and `Content-Security-Policy: default-src 'none'; sandbox` (the screenshot route sends the same headers now). Both routes send `Cache-Control: private, no-cache` and an `ETag` made from the bytes, and answer `If-None-Match` with 304: a row id is not an identity (SQLite hands the id of a deleted row out again after RESET CONVERSATION), so a cached copy is only used after asking. `message_images.id` is `AUTOINCREMENT` (never reused); `messages.id` is not. The UI fetches both with the session header and shows blob: URLs, cached under program id + message id + `created_at` (+ picture id) and dropped for a program on reset. **Stored tool pictures** are capped per program (`runtime.TOOL_IMAGE_BUDGET_BYTES`, 256 MiB): beyond it the oldest `messages.image` blobs are set to NULL (never the newest 3; `message.updated` with `has_image: false`), so `image_view` in a loop cannot grow the database without end. User attachments have no such cap.
+  (4) **Inbox**: before the message is queued each picture is written to the program's inbox through programd (`PUT /v1/file` with a bare generated name `chat-<UTC yyyymmdd-hhmmss>-<6 hex>-<n>.<png|jpg|gif|webp>`; nothing of the user's file name reaches a path). If that fails (desktop not running, timeout 30 s; after the first failure the rest are not tried) the message is still sent: `attachments.note` in the reply (the UI toasts it), a `notice` message in the timeline, `saved_path: null`. Audit `message.images {slug,count,bytes,saved}`.
+  (5) **What the model gets**: the user message text is the user's words plus a note: how many images were attached and the saved paths (or that they could not be saved). With Vision on the pictures follow as `image_url` data-URL parts of that same user message (openai) / `image` base64 blocks (anthropic, through the existing translation). With Vision off no image bytes are sent and the text ends with a note that this model cannot see them. Pictures attached to an answer to `ask_user` / `request_human` belong to that tool result and are sent in the `user` message that follows the tool results, like screenshots. A user message is never empty: pictures without text still carry the note.
+  (6) **History policy** (one rule for tool pictures and user pictures: only the newest are sent, older ones are replaced by a note): tool pictures (screenshots, `image_view`) the newest 3, as before; user pictures whole messages, newest first, while they total ≤ 8 pictures and ≤ 25 % of `context_tokens` (estimate per picture: `ceil(w/28)·ceil(h/28)` capped at 4784, the Anthropic formula; 1500 when unknown). Everything older gets "not included any more… use image_view on a saved path". The newest message with pictures is never dropped whole for being too much: when it exceeds the 25 % share (four 4784-token photos on a 64 000-token model), its first pictures that fit are sent and the text says "Only the first N of the M attached images are included…" (or that none fits); the upload reply carries `attachments.seen` and says the same in `attachments.note`. All pictures of one request together stay within `runtime.REQUEST_IMAGE_BYTES` (20 MiB raw, 26.7 MB of base64), newest first; older ones get a note for that request. Adjacent `user` messages are always sent as one (text joined, or the parts of both in order), with or without pictures. **A picture the provider refuses**: nothing here can decode a picture, so when a request is refused outright (HTTP 400/413/415/422, not a context overflow) and it carried pictures that no earlier request succeeded with, it is retried once without them; if that works they are marked in the transcript (`_image_bad` / `"bad"` on the ref), never sent again, the model reads "could not be given to you…", the user gets a notice, and the run continues. If the retry fails too, the first error stands and nothing is marked. **Estimates**: a user picture costs its own estimate both in the compaction overhead and in the request estimate that the provider's `prompt_tokens` is compared with (`_calibrate`), so pictures are not mistaken for dense text. Compaction counts the pictures that would be attached as fixed overhead of the request (like screenshots), not as message text, so `hard_clip` never cuts text to make room for pictures; a message that is summarised away takes its pictures out of the transcript (the summary keeps the paths, the UI keeps the pictures).
+  (7) **`image_view`** (§3): programd returns the file as an image plus the facts; the runtime shows it on the tool card and, with Vision on, sends it like a screenshot; with Vision off the model gets the facts and a note that it cannot look. programd_client accepts tool images up to 14 MiB of base64 (a 10 MiB file). The fake backend implements it.
+  (8) **mock_llm** (§7): every recorded request has `images` (`{message, role, media_type, bytes, sha256, source, tool_result}` per image part, both protocols). A user message with pictures and the user's own text is a script; only tool picture feedback (text starting `Screenshot` / `Image(s) from the tool call`) is skipped when looking for the script.
+- **Program picture** — additions to §4.2, §4.3, §4.5, §5; nothing removed. The model and programd know nothing of it.
+  (1) **Storage**: table `program_avatars` (one row per program: `mime`, `data` BLOB, `version`, `updated_at`; created by `CREATE TABLE IF NOT EXISTS`) and column `programs.avatar_version TEXT` (added to an existing database; NULL for every existing program, so nothing changes after an upgrade). The bytes live in their own table so the many `SELECT * FROM programs` never carry them. `version` = the first 32 hex digits of the SHA-256 of the bytes (also the route's ETag). Both are written in one transaction (`ProgramService.set_avatar/remove_avatar`); on every start `db.py` drops pictures of programs that are gone and sets `avatar_version` from `program_avatars`, so the two cannot drift apart. Deleting a program deletes its row with the rest of its data.
+  (2) **Program JSON**: `"avatar_version"` (string or null), never the bytes. A change is published as `program.updated` and audited as `program.avatar {"slug","mime","size","width","height"}` / `program.avatar_remove {"slug"}` (removing when there is none changes, audits and publishes nothing).
+  (3) **`PUT /api/programs/{id}/avatar`**: raw body, read in chunks and refused beyond 200 KB (413, also when Content-Length says so); judged by content with `cybertron_common/images.py` (`sniff` + `inspect`: header size and container damage checks), PNG/JPEG/WebP only (GIF, SVG and everything else 400), at most 512×512 px (400). The Content-Type of the request is ignored. Mutating route: Origin and `X-Cybertron` checks as everywhere. **`GET`**: the stored bytes with the content type of their bytes and the headers of the chat picture routes (`X-Content-Type-Options: nosniff`, `Content-Disposition: inline`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: private, no-cache`, `ETag`), 304 for a matching `If-None-Match`. Same authentication as every `/api` route.
+  (4) **UI** (`web/js/avatars.js`; `avatar()` moved there from `dom.js`): with an `avatar_version` the badge holds an `<img>` (blob: URL, fetched with the session header from `/api/programs/{id}/avatar?v=<version>`; the query only makes the URL differ per version) and the class `has-img`; until it has loaded, or if it fails, the initials show. One blob URL per program for the version it was made from, shared by every badge: re-renders and polls fetch nothing; a new version fetches once and revokes the old URL; a removed picture or a deleted program revokes it. A failed load is retried after a minute at the earliest; a badge still on the page asks again by itself (`avatarTiming`), so a sidebar row, which keeps its badge until the name, colour or picture changes, recovers without a reload; a badge that left the page or shows an older version stops asking. The browser makes the upload: `createImageBitmap` (or an `<img>` on a temporary object URL, revoked at once), centre square, a 128×128 canvas, PNG (JPEG if a PNG were over 200 KB); files over 50 MB are not opened. Chat messages already on screen swap their badges when the picture, name or colour changes, and the empty-conversation card is redrawn.
+- **Program order** — additions to §4.2, §4.3, §4.4, §4.5, §5; nothing removed.
+  (1) **Storage**: column `programs.position INTEGER`. `db.py` adds it to an existing database and, on every start, numbers each program without a position after all placed ones in id order, so after the upgrade the list keeps its creation order. A new program gets `MAX(position) + 1` in its INSERT; a delete leaves a gap (harmless; the next save renumbers 1..n). Program gains `"position"`.
+  (2) **Order everywhere**: `ProgramService.list()/list_fresh()` (`GET /api/programs`, `/api/state`) and the program loops of the shared-resource routes use `ORDER BY position, id` (`programs.ORDER_BY`).
+  (3) **`PUT /api/programs/order {"order":[ids]}`** (`ProgramService.reorder`): ids must be JSON integers (not booleans), no duplicates, at most 256 → otherwise 400; the set must equal the programs in the database, checked inside the same transaction that writes → otherwise 409 and nothing changes. Mutating route: Origin and `X-Cybertron` checks as everywhere. A changed order is audited as `program.reorder {"order":[slugs]}` and published as `programs.reordered {"order":[ids]}`; resending the current order changes, audits and publishes nothing. Reply `{"programs":[Program]}` in the new order (cached desktop state, no probe).
+  (4) **UI** (`web/js/reorder.js`, `views/sidebar.js`, `store.js`): `programList()` sorts by position, then id (a server without positions gives creation order, as before). A move is shown at once through an order override in the store that program.updated events and resyncs cannot undo while the save runs; saves go one at a time and moves made meanwhile are coalesced into the latest order. When the last save is confirmed the positions are stored and the override dropped; a failed save drops it (back to the last confirmed order), shows an error toast and is announced. Rows are not re-rendered during a drag; the focused row keeps the focus when it moves. The drop position comes from the pointer's height against the rows' boxes (`reorder.dropTarget`): before the first row whose middle is below the pointer, else after the last, so the gaps between rows and the padding above the first row drop between the right rows, not at the end. Only drags that started on a row of the list are accepted (files or text dropped on it are ignored). Grid View tiles follow `programList()`; dragging there is not offered.
+- **Audience of shared items ("Shared with")** — additions to §4.2, §4.3, §4.5, §4.7, §5; nothing removed. Code: `server/cybertron/audience.py` (the access rule), `web/js/audience.js` (the editor).
+  (1) **Model**: every shared brain file and every shared resource (`program_id = 0`, all kinds incl. MCP servers) has an audience: *every program* (the default) or a list of program ids (`[]` = no program). Stored in table `shared_audience(kind, ref, program_ids)` (§4.5): `kind` `brain` (ref = file name) or `resource` (ref = resource id); **no row = every program**. The table is created by `CREATE TABLE IF NOT EXISTS` on start, so after an upgrade it is empty and every existing item still applies to every program. A program created later gets only every-program items. JSON: `"audience": null | [ids]` on shared BrainFiles and shared Resources (not on a program's own items). An unreadable row means nobody (fail closed).
+  (2) **Routes**: `PUT /api/brain/shared/{name}/audience` and `PUT /api/resources/shared/{rid}/audience`, body `{"audience": null | [program id]}` (the key is required; the resource is looked up after the body is read and nothing awaits until the rule is stored, so a shared PUT running meanwhile cannot leave the rule on a deleted id or on a new resource that took its id). Ids must be JSON integers > 0 (not booleans), at most 1000, and existing programs (400 otherwise); unknown file / shared resource 404. `PUT /api/brain/shared/{name}` also accepts `"audience"` (a new file is restricted before its text is written); `PUT /api/resources/shared` items also accept `"audience"` (a new resource is restricted in the same save); an item without the key keeps its stored audience. Audit: `brain.audience {"name","from","to"}`, `resources.shared_audience {"id","name","from","to"}`; `brain.write`/`resources.shared_update` entries carry `audience` when one was given. Events: `brain.updated` / `resources.updated` with `program_id: null` (every open view reloads).
+  (3) **Enforcement** (server side, at every place a shared item reaches a program): `BrainStore.list_shared_for(program_id)` / `read_shared_for` / `list_all` / `always_chars` (prompt ALWAYS files and REFERENCE listing, `brain_read`, `brain_search`, `GET /api/programs/{id}/brain` and its budget, the brain review prompt); `audience.filter_resources` in `prompt.load_resources`, `McpManager.rows_for_program` (tool list, `describe`, slugs and ALWAYS ALLOW pruning), `api_resources.shared_rows_for` (a program's env file, the `shared` list of `GET /api/programs/{id}/resources`, the stdio limit). `McpManager.call` checks the audience on **every call**, so a program removed mid-run loses the server with its next call ("no longer configured for this program"); `brain_read`/`brain_search` re-list on every call. Test routes: `POST /api/programs/{id}/resources/{rid}/mcp/test` 404 and `POST /api/resources/shared/{rid}/mcp/test?program=` 403 for a program outside the audience. Routines and the brain review are ordinary runs and go through the same code.
+  (4) **On a change**: env files of every program whose text changed are rewritten at once (secrets leave the shell of a program that lost the resource; failures → `warnings` + `resources.env_failed`, retried with the next change; the programs still to be written are kept in `settings.env_dirty` (JSON list of program ids, `db.PersistedIdSet`), so the mark survives a restart, and on start the server rewrites their env files once (`api_resources.retry_dirty_env`)); MCP sessions and command-server processes a program holds for a server no longer shared with it end (`McpManager.revoke_unshared`); for `PUT …/audience` on a command server, programd is also told directly to stop `r<rid>` under every program that lost it, whether or not this process holds a session (a server started before an unclean restart of the control server), retried after 5 s, 30 s and 120 s, audit `mcp.revoke_failed` when it never succeeds; ALWAYS ALLOW grants whose slug no longer stands for the same resource are dropped (`approval.grants_removed`). The stdio limit (8 per program) counts only shared command servers shared with that program; an audience change that would break it is a 400. Deleting a program removes its id from every audience in the delete transaction (ids can be reused); a deleted shared file or resource forgets its audience (a new file of that name is for every program again). On start `db.py` drops ids of programs that no longer exist and rows of shared resources that are gone.
+  (5) **Not revocable**: what a program already received in a run (prompt text, tool results) stays in that conversation's history and may be summarised by compaction; a removal applies to the next prompt and the next tool call. Commands already running in a program's shell keep the environment they started with; programd restarts with the new env file (as for every resource change). The prompt calls a restricted item "shared with selected programs" instead of "shared with every program".
+  (6) **UI**: Settings › Shared brain shows a chip per file (`All programs` / `N programs` / `No programs`; colour per case); Settings › Shared resources shows a "Shared with" row on each card. Both open the same dialog: an "All programs" checkbox, below it the programs (badge + name) as checkboxes (unticking "All programs" starts with every current program ticked; ids of programs deleted since the view loaded are dropped and the dialog says so, and a new shared resource's list save drops them too, since the server refuses unknown ids), a summary line, the hint *Programs created later receive "All programs" items only.*, Cancel / Save (Save only when something changed). A stored item is saved by the dialog's own request; a new shared resource keeps the choice until the list is saved and sends it in that PUT. "Test as program" offers only programs the server is shared with. A program's Brain and Resources tabs list only the shared items shared with it.
+- **Local network (security review).** Programs may not reach the home or office network the VM sits in. Chain `program_lan` of table `inet cybertron`, reached by `meta skuid { every program } jump program_lan` as the last rule of `output` (after the UI port, 11434, VNC/X11, CDP and `INTERNET=off` rules, which keep their order): `fib daddr type local return` (loopback and the VM's own addresses), the nameservers of `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf` that lie in a blocked range on port 53 TCP/UDP, the per-program allow rules (`comment "lan <slug>"`), then reject (TCP reset, otherwise ICMP port-unreachable) for `0.0.0.0/8 10/8 100.64/10 169.254/16 172.16/12 192.168/16 224/4 240/4 fc00::/7 fe80::/10 ff00::/8`, the NAT64 forms of the blocked IPv4 ranges and of `127/8` inside `64:ff9b::/96`, `64:ff9b:1::/48`, and every directly attached network (`onlink_networks`: a route in the main table without a gateway, not on `lo`, unicast, at least /16 or /48, not already covered; this is how a home network's global IPv6 prefix is blocked under WSL mirrored networking or a bridged VM; Lima's guest has no global IPv6). The last rule carries `comment "lan <12 hex>"`, a digest of the nameservers, the attached networks, the fixed ranges and the programs' allow-lists (the per-minute `firewall-check` thus reloads the table when the network changes); `firewall-check` and `program-status` treat a table without it (or without a program's jump) as missing and reload it, so an existing install gains the block at its next provision, `firewall-sync` or the next timer run. Kernel traffic (IPv6 neighbour discovery, DHCP, systemd-resolved's upstream queries) has no program uid and is not matched; the control server (user `cybertron`) is not matched either, so HTTP MCP servers and model servers on the LAN still work. **Allow-list**: Program `local_network` (column `programs.local_network`, JSON list or NULL; conf `LOCALNET=`; `gridctl program-localnet`): up to 16 entries `IP`, `CIDR`, `IP:port`, `CIDR:port` (IPv6 with a port in brackets: `[fd00::5]:8080`); a port allows TCP and UDP to it. Refused: entries outside the blocked ranges, `0.0.0.0/8`, networks wider than /8 (IPv4) or /32 (IPv6), loopback, the UI port and 11434. Checked by `cybertron_common/localnet.py` (server, 400 "Local network access: …") and by `gridctl` (exit 2); an invalid entry found in a conf is logged and ignored. A change is audited as `program.local_network {slug, from, to}`. With `INTERNET=off` the list has no effect. The VM's own NAT gateway (`192.168.5.2` under Lima) is blocked like any other private address apart from DNS.
+- **Programs may not hold the local model port (security review).** The program units do not carry `SocketBindDeny=`: Ubuntu 24.04's systemd is built without `BPF_FRAMEWORK`, so the lines are accepted and do nothing (checked on a live VM: a program can bind 127.0.0.1:11434), and changing the unit files would make every upgrade ask for a desktop restart for nothing. The defence is in the server: `portguard.squatter_error(url)` looks up the owner of the listening socket of a model URL on this machine (any port; loopback, `0.0.0.0`, `::`, IPv4-mapped and short IPv4 forms such as `127.1`, a trailing dot, any address of the VM itself, its host name and names `/etc/hosts` maps to those) in `/proc/net/tcp{,6}` before every model request and model listing; a listener owned by a member of `cybertron-programs` is refused with a plain error (`LLMError`; model listing returns `[]`). Not covered: a program binding the port between the check and the connection, and programs with sudo. `provision.sh` also writes `/etc/ssh/sshd_config.d/50-cybertron.conf` (`DenyGroups cybertron-programs`), so a program cannot get a login session outside its units over ssh to loopback.
+- **MCP tool pins (security review).** The first listing of an MCP server records a sha256 per tool over the canonical JSON of `{name, title, description, inputSchema}` in `mcp_state.pins` (at most 256; `title` counts because it is what the model is told when `description` is empty). A later listing in which a tool's digest differs from its pin, or a tool name has no pin yet (a tool the server did not list before: otherwise renaming a tool would get around the check), puts the tool in `mcp_state.changed`: it is left out of every run's tool list (a notice tells the program), a call to it returns a tool error ("…has changed since it was accepted…"), its ALWAYS ALLOW grants are removed from every program (`approval.grants_removed`, reason "MCP tool definition changed") and `mcp.tool_changed {resource, tools, new, grants_removed}` is audited once per new definition. Pins survive a change to the connection settings (URL, headers, command, env…): the cached tools are dropped, the pins are kept (a command server: each program's instance keeps its own; when the transport changes, the pins all instances agree on are the seed every instance starts from). Program resources list it with `"changed": true`, `"new"` (no earlier definition), `"digest"` and `"input_schema"`, and `changed_tools`; the Resources view shows a "Definition changed" or "New tool" badge, the description and the input schema, and an "Accept" button: `POST …/mcp/accept {"digests": {tool: digest}}` with the digests shown (audited `mcp.tool_accepted`). A tool is accepted only where its pending definition still has that digest, so a definition that changed again after the page was loaded is refused with 409; from Settings > Shared resources a shared command server's instances are accepted only where their pending definition is the one shown. Accepting pins the new digest; grants are not given back. A tool that returns to its pinned definition is no longer changed. Only a server that was never listed (pins absent, also the first listing after the upgrade that introduced pins) is adopted silently.
+- **New program wizard**: an "Internet access" switch (default on) sends `allow_internet` with `POST /api/programs`; the program is created with `gridctl program-create <slug> <display> off`, so its desktop never starts with internet access.
+- **provision.sh, Chromium**: Chromium comes from the third-party `ppa:xtradeb/apps`, pinned so that only `chromium` is taken from it; `--browser none` skips it. On a re-provision where Chromium is already installed from it, `apt-get update` runs for that source only (120 s timeout) and then `apt-get install --only-upgrade chromium` (600 s); failures are warnings.

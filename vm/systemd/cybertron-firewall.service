@@ -1,0 +1,20 @@
+[Unit]
+Description=Cybertron firewall (nft table inet cybertron) and program isolation rules
+Documentation=file:///opt/cybertron/README.md
+# nftables.service flushes the whole ruleset when it starts: load ours after
+# it, and again whenever it is restarted or reloaded. (Anything else that
+# flushes the ruleset is caught by cybertron-firewall-check.timer.)
+After=nftables.service network-pre.target
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+Before=cybertron.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/cybertron/vm/gridctl firewall-sync
+ExecReload=/opt/cybertron/vm/gridctl firewall-sync
+StandardOutput=journal
+
+[Install]
+WantedBy=multi-user.target

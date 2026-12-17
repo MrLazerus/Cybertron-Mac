@@ -1,0 +1,15 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.log
+node_modules/
+.dev/
+vm/assets/wallpaper.png

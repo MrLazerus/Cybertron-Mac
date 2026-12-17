@@ -1,0 +1,287 @@
+# Cybertron on macOS
+
+The grid, where your programs and their desktops live, runs in one private Ubuntu 24.04 VM made
+with [Lima](https://lima-vm.io) (Apple's Virtualization framework). The Mac only shows the UI. One script does everything: `mac/cybertron`
+(bash 3.2 and the tools macOS ships with; no Python, no Homebrew run on your behalf).
+
+| File | Purpose |
+|---|---|
+| `cybertron` | The launcher: install, start, stop, status, resources, local-llm, uninstall, ... |
+| `lima.yaml.in` | The VM definition (what the VM may see of the Mac; see [Security model](#security-model)) |
+| `local-llm-models.json` | Recommended Ollama models by spare memory, for `cybertron local-llm` |
+| `register-provider.py` | Runs inside the VM: adds, tests and removes the local-model provider |
+| `cybertron.icns`, `make-icon.sh` | The app icon and the developer script that makes it |
+
+Tested on an Apple silicon Mac with macOS 26 and Lima 2.3.0 (by hand, and with the opt-in
+`make test-mac-live`, which installs, checks, stops, starts and removes a throw-away grid).
+macOS 13 or newer is required; Intel Macs are best effort and untested.
+
+## Install
+
+```bash
+cd ~/Cybertron            # this folder, wherever you put it
+bash mac/cybertron install
+```
+
+Always start it with `bash` like this. If the folder came from a zip downloaded with a browser,
+macOS marks its files as downloaded and will not let you double-click or run them directly;
+passing the script to `bash` works anyway.
+
+What `install` does, step by step (each step is skipped when already done, so running it again
+repairs or reconfigures):
+
+1. Checks the Mac: macOS version, processor, hardware virtualization, free disk, the UI port.
+2. Finds Lima 2.3 or newer: the one recorded before, then its own copy, then `limactl` on your
+   PATH and Homebrew's usual places. If there is none (or with `--private-lima`) it downloads the
+   pinned Lima release from GitHub, checks it against the SHA-256 written into the script, and
+   unpacks it to `~/.cybertron/lima-dist`. It never runs `brew`.
+3. Creates the VM `cybertron` in a Lima home of its own, `~/.cybertron/lima` (your `~/.lima`,
+   and any VM you made with Lima, are never read or changed). The first time this downloads
+   Ubuntu 24.04 (about 600 MB, checked against its pinned digest).
+4. Copies this folder into the VM (`/opt/cybertron-src`, owned by root, without macOS metadata)
+   and runs `vm/provision.sh --bind 127.0.0.1` there. The full output goes to
+   `~/.cybertron/logs/install.log` (with `--auth password` the setup token is left out of it; it
+   stays in `/etc/cybertron/setup-token` inside the VM).
+5. Waits for the UI, installs the launcher (a copy of the script in `~/.cybertron/bin`, so the
+   folder can move afterwards) and **Cybertron.app** in `~/Applications`, and opens the UI.
+
+Options: `--port N` (default 7717), `--cpus N`, `--memory GB`, `--disk GB` (only used when the VM
+is created; afterwards see [Scaling](#scaling)), `--auth password` (a login; see below),
+`--with-node`, `--browser auto|chrome|chromium|none` (the programs' browser inside the VM),
+`--browser-profile own|shared` (see below), `--private-lima`, `--local-llm` (run the
+[local model guide](#a-local-model-ollama-on-the-mac) afterwards), `--no-open`, `--verbose`,
+`--yes`.
+
+**Browser profile.** `--browser-profile own` opens the UI in a browser profile of its own
+(`~/.cybertron/browser-profile`; Chrome, Edge, Brave or Chromium), so your extensions never see
+the grid, but the window runs as a second copy of the browser with its own Dock icon.
+`shared`, the default, opens it in your normal profile. The choice is remembered; running the
+install again with `shared` switches back and deletes the profile.
+
+Default size: half the cores (2 to 8), a quarter of the memory (4 to 16 GB), and 40 GB of disk
+(20 GB when less than 60 GB is free). Memory is a ceiling, not a reservation, and the disk file only
+takes the space the grid really writes, so these are safe to leave. Each running program's desktop
+with its browser uses about 0.5 to 1 GB.
+
+## Commands
+
+After the install the launcher is `~/.cybertron/bin/cybertron` (put it on your PATH or call it
+with its full name). `cybertron help` lists everything.
+
+| Command | What it does |
+|---|---|
+| `start [--no-open] [--quiet]` | Starts the VM if needed (after checking the port), restarts the server if it does not answer, makes the local-model link again, opens the UI |
+| `stop [--force]` | Stops the VM. All programs stop until the next start |
+| `restart` | Stop, then start. Also hands the VM's memory back to macOS |
+| `status [--json]` | VM state and size, UI health, the Mac memory the VM holds, autostart, local model |
+| `open [--print]` | Opens the UI as an app window of Chrome, Edge, Brave or Chromium if one is installed (in its own profile with `--browser-profile own`), else in the default browser. `--print` only shows the command. Always `http://127.0.0.1:<port>/`, never `localhost`: Lima forwards only IPv4, and `localhost` tries `[::1]` first, where another app on the Mac could listen |
+| `resources [...]` | Shows or changes CPUs, memory and disk (see [Scaling](#scaling)) |
+| `local-llm [...]` | A model on this Mac with Ollama (see [below](#a-local-model-ollama-on-the-mac)) |
+| `upgrade [--fast] [--restart-programs] [--yes]` | Run from the updated Cybertron folder: copies it into the VM and provisions again. `--fast` skips the package updates. Programs, their data and settings are kept |
+| `autostart on\|off\|status` | Start the grid when you log in (a LaunchAgent; off by default) |
+| `logs [--server\|--vm\|--install\|--launcher] [-f]` | The server's journal, Lima's VM logs, the last install, the app's own log |
+| `shell [command...]` | A shell (or one command) inside the VM, as the VM's admin user |
+| `uninstall [--keep-vm] [--yes]` | See [Uninstall](#uninstall) |
+| `version`, `help` | |
+
+Exit codes: 0 ok, 1 error, 2 wrong usage, 3 something needed is missing, 4 the port is in use,
+5 provisioning failed, 6 not installed, 7 the UI did not answer in time, 8 refused by a guard
+rail, 130 cancelled (or a question that needed `--yes`).
+
+**The app.** `~/Applications/Cybertron.app` is made on your Mac by `install` (never downloaded),
+so macOS opens it without a security prompt. It runs `cybertron start` and exits once the UI is
+open; if something fails it shows a dialog with a button for the log. Closing the browser window
+does not stop the programs: they keep working in the VM until `cybertron stop`.
+
+**After sleep** the VM pauses with the Mac and its clock is corrected by Lima. `start` (or the app)
+after waking finds it running and only checks it.
+
+## What it changes on the Mac
+
+Everything Cybertron keeps is in `~/.cybertron`:
+
+| Path | Content |
+|---|---|
+| `~/.cybertron/config` | Port, the Lima in use, the Cybertron folder, version, login mode, browser profile (plain `KEY=value` lines) |
+| `~/.cybertron/bin/cybertron`, `share/` | The installed launcher and its files |
+| `~/.cybertron/lima/` | The private Lima home: the VM (its disk holds every program and all grid data) and its ssh key |
+| `~/.cybertron/lima-dist/` | Only if Lima was downloaded |
+| `~/.cybertron/local-llm` | Only after `cybertron local-llm`: the model, its alias, context and memory estimate, provider id and name |
+| `~/.cybertron/browser-profile/` | Only with `--browser-profile own`: the browser profile the UI opens in (its session and cache, nothing else) |
+| `~/.cybertron/logs/` | Install, Lima, app and autostart logs |
+
+Outside it: `~/Applications/Cybertron.app`, and with autostart on
+`~/Library/LaunchAgents/io.github.mrlazerus.cybertron.grid.plist`. After `cybertron local-llm`,
+Ollama has one more model name, `cybertron-<model>` (an alias: no second download). Nothing else:
+no system settings, no network settings, no changes to Ollama's configuration, nothing installed
+with Homebrew, no admin password asked for. Lima's shared download cache
+(`~/Library/Caches/lima`) holds the Ubuntu image.
+
+`CYBERTRON_HOME=/some/other/folder` makes a fully separate installation (for development): the
+VM, app (`$CYBERTRON_HOME/Applications`), LaunchAgent (`$CYBERTRON_HOME/LaunchAgents`, its own
+label) and everything else go there, and the real one is not touched.
+
+## Security model
+
+How the VM is set up (`lima.yaml.in`; every setting that matters is written out, so a newer Lima
+with other defaults changes nothing):
+
+- **No shared folders** of any kind: the VM cannot see your home or any other file on the Mac.
+  The code is copied in, not mounted.
+- **No ssh agent forwarding, no X11 forwarding, no host ssh keys.** The VM is reached with a key
+  made for it (`~/.cybertron/lima/_config/user`, readable only by you; whoever can read it is root
+  in the VM, which equals your Mac account anyway).
+- **The Mac's loopback is closed** to the VM (`networkOpts.hostLoopback: false`): services that
+  listen on the Mac's `127.0.0.1` cannot be reached from inside. The only exception is the
+  local-model link, if you set it up (see below).
+- **One port forward**, the UI, on the Mac's `127.0.0.1` with the same port number as inside.
+  Everything else a program may listen on (its VNC, its browser's DevTools port, a web server) is
+  explicitly not forwarded. The UI is not reachable from your network or over IPv6.
+- No proxy settings, no Rosetta, no containerd, no host name or full name of the Mac user copied
+  in. The VM uses the Mac's time zone.
+
+Inside the VM everything is as described in the main README's
+[security model](../README.md#security-model-and-its-limits): one Linux account per program, the
+firewall, no login by default.
+
+**Who can open the UI.** Without a login, every process and every user account on the Mac can
+open `http://127.0.0.1:7717/` and so controls every program. Web pages in your browser cannot
+(the server checks the Origin, a custom header on every change, and its own host name). If other
+people use your Mac, or you run software you do not trust, install with `--auth password`; the
+launcher then tells you how to read the one-time setup token.
+
+**What the VM can reach.** The internet. Programs cannot reach your home or office network: the
+VM's firewall refuses their connections to private addresses (`10/8`, `172.16/12`, `192.168/16`,
+link-local, multicast, `fc00::/7` and the like), including Lima's gateway `192.168.5.2` (apart
+from DNS) and Mac services that listen on all addresses (file sharing, an AirPlay receiver, an
+Ollama you set to `0.0.0.0` yourself). If a program needs a device there, allow its address (or
+one port of it) under **RESOURCES > Local network access** of that program. The VM itself - the
+control server (for an MCP server or model server on your LAN) and a program with `allow sudo` -
+still reaches the LAN like any VM behind NAT. Loopback-only services on the Mac are out of reach
+for everything in the VM, apart from the local-model link.
+
+**Port squatting.** The UI forward only exists while something listens on the UI port inside the
+VM. If the server is down, a program could listen there and be shown on the Mac as a fake UI
+(the server restarts and holds the port, so the window is small). For the local-model link,
+`cybertron start` makes the link at every start, whether Ollama runs or not, so the VM's sshd
+holds `127.0.0.1:11434` from then on and no program can take it. Should a program hold the port
+first (in the seconds between the VM's start and the link), the link is refused, `cybertron
+status` names the program, and the control server refuses to send model requests to a loopback
+port that a program's account listens on.
+
+## Scaling
+
+```bash
+cybertron resources                                  # current size, Mac totals, memory in use
+cybertron resources --suggest --programs 4           # a size for 4 programs at once
+cybertron resources --cpus 6 --memory 12 --disk 60   # change it (restarts the grid, about 30 s)
+```
+
+Lima can only change the size while the VM is stopped, so `resources` stops it, changes it and
+starts it again (after asking; `--yes` skips the question). On a stopped VM the change applies at
+the next start. Inside the VM the disk grows on its own.
+
+Guard rails (refused with exit 8): CPUs between 1 and the Mac's cores; memory at least 2 GB and
+never more than the Mac has; the disk only grows and is at least 10 GB. Memory above the safe
+maximum - the Mac's memory minus max(4 GB, an eighth of it) minus the memory set aside for a
+local model - needs `--force`. More CPUs than cores minus two, or a disk larger than the free
+space, only warn.
+
+**Memory is a ceiling.** The VM takes memory from macOS when programs need it and does not give
+it back while it runs, even when they become idle; memory it never touched is never taken, and
+macOS can compress or swap idle VM memory. `cybertron restart` hands it all back. Settings >
+About in the UI shows memory, CPU load and disk as the VM sees them, and a hint when it runs
+short.
+
+## A local model (Ollama on the Mac)
+
+```bash
+cybertron local-llm --dry-run          # look and recommend; changes nothing
+cybertron local-llm                    # do it, asking before each change
+cybertron local-llm --model qwen3:14b --context 24576   # a model of your choice
+cybertron local-llm --remove           # undo
+```
+
+1. **Hardware.** On Apple silicon the model shares the memory with macOS and the grid VM. Usable
+   for a model: the smaller of 70 % of the memory (about what macOS lets the GPU use) and the
+   memory minus the VM's ceiling minus 6 GB for macOS. Examples: 16 GB Mac with a 4 GB VM: 6 GB
+   (below what agent work needs); 24 GB with 6: 12 GB; 32 GB with 8: 18 GB; 64 GB with 16:
+   42 GB. Intel Macs: not worthwhile, the guide says so and stops.
+2. **Recommendation** from `local-llm-models.json`: one to three models that fit together with
+   their context window, all of them able to call tools. The file says when it was checked
+   against the Ollama library. Below about 8 GB the guide says plainly that local models are too
+   slow or unreliable for agent work and recommends a cloud or company provider.
+3. **Ollama.** It uses the Ollama you have (and starts the app if its server is not running).
+   It never installs it; if it is missing it prints `brew install --cask ollama` and the download
+   page, and stops.
+4. **Model.** `ollama pull` only after showing the size and asking. Then an alias,
+   `cybertron-<model>`, that only adds the context window (`PARAMETER num_ctx`): Ollama's
+   OpenAI-compatible API cannot set it per request, and without it models run with a few
+   thousand tokens and forget what they were doing.
+5. **Link.** Ollama keeps listening on the Mac's `127.0.0.1:11434`; nothing about it is changed.
+   The VM reaches it through one forward on Lima's own ssh connection: VM `127.0.0.1:11434` to
+   Mac `127.0.0.1:11434`, nothing else of the Mac's loopback. The VM's firewall rejects the
+   programs' accounts on that port, so only the control server uses it. `cybertron start` makes
+   the link again after every start (it ends with the VM), also when Ollama is not running (the
+   link does not need it, and it keeps the port from being taken), and checks that it is the
+   link, not a program, that holds the port. `cybertron status` then says "linked" or "linked,
+   Ollama is not running on this Mac".
+6. **Provider and proof.** The provider "Local (Ollama on this Mac)" is added through the API from
+   inside the VM and tested with the same TEST as in the UI: a reply and a tool call. A second run
+   updates the provider it made (by the id it remembered, while that still points at the link;
+   without the id, only one with the same address and the name "Local (Ollama on this Mac)").
+   A provider you made yourself for the same address under another name is never changed. Then `ollama ps` shows what was loaded. With the password
+   login on, it prints the values to enter in Settings > LLM Providers instead.
+
+The memory the model needs is remembered and lowers the safe maximum for the VM in
+`cybertron resources`.
+
+`--remove` deletes the provider (only the one it remembered, and only while it still points at
+the link), the link and `~/.cybertron/local-llm`, and offers to remove the alias from Ollama. Ollama and the models you downloaded stay; it prints the commands to remove
+them (`ollama rm <model>`; Ollama itself: quit it and move Ollama.app to the Trash).
+
+A program with `allow sudo` is root in the VM and can reach Ollama (and pull or delete models),
+but still nothing else on the Mac.
+
+## Uninstall
+
+```bash
+~/.cybertron/bin/cybertron uninstall            # everything, the VM with all programs included
+~/.cybertron/bin/cybertron uninstall --keep-vm  # keep the VM (and the local-model choice)
+```
+
+It lists what will go and asks first. It removes the LaunchAgent, deletes the VM (**all
+programs, their files, brains and settings**), the app and `~/.cybertron`. With `--keep-vm` the
+VM is stopped and kept in `~/.cybertron/lima`; `bash mac/cybertron install` brings it back on the same port, as it
+was. If Lima is gone and the VM still runs, `--keep-vm` stops with an error and removes nothing
+(it could not stop the VM). The UI's own browser profile (`--browser-profile own`) is removed
+in both cases: it only holds the UI's session and cache. Left alone, and named at the end: a Lima installed with Homebrew, `~/.lima`, Lima's download
+cache (`limactl prune` empties it), Ollama and its models. Uninstall only deletes a folder that
+Cybertron made (it carries a `.cybertron-home` marker, the launcher's config or the VM), never `$HOME` or
+a folder above it, so a mistyped `CYBERTRON_HOME` is refused instead of deleted.
+
+## Troubleshooting
+
+| Symptom | What to do |
+|---|---|
+| "port 7717 ... is already in use by 'X'" (exit 4) | Stop X, or move Cybertron: `bash mac/cybertron install --port 7727` from the Cybertron folder. The VM and programs stay. |
+| "Lima ... is no longer found" (exit 3) | Lima was uninstalled or moved. `brew install lima`, or `bash mac/cybertron install --private-lima` to use the pinned copy. |
+| The app shows "could not start" | Press "Show log", or `cybertron logs --launcher`. `cybertron start` in Terminal shows the same with more detail. |
+| The UI does not answer (exit 7) | `cybertron logs --server`; `cybertron shell systemctl status cybertron`. `cybertron upgrade --fast` from the folder repairs a broken install. |
+| Provisioning failed (exit 5) | `bash mac/cybertron logs --install` (from the folder; the installed `cybertron` exists only after a first install finished) has the whole output. Re-running the install is safe; until it finishes, `start` says to run it again. |
+| The VM is in state "Broken" | `cybertron logs --vm`; `cybertron stop --force` (it forces Lima to stop from any state but Stopped) then `cybertron start`. |
+| The Mac feels slow / memory is used | `cybertron resources` shows what the VM holds; `cybertron restart` gives memory back; a lower `--memory` caps it. |
+| A program using the local model fails with "Cannot reach the model endpoint … Server disconnected" (or "connection refused") | `cybertron status` shows whether the VM reaches Ollama. "linked, Ollama is not running": start the Ollama app (the link is already there; while Ollama is closed, the link takes the request and drops it, hence "Server disconnected"). "NOT linked": `cybertron start` ("connection refused" usually means this). If a program holds the port, `status` names it, and the model request is refused with "port 11434 on this machine is held by the program account …"; stop that program's desktop. |
+| A local model is very slow | `ollama ps` should say `100% GPU`. If not, the model and its context do not fit: choose a smaller one or a smaller `--context`, or give the VM less memory. |
+| Start the grid at login | `cybertron autostart on` (off: `autostart off`). |
+| Ctrl+Space (talk to text) does nothing in the chat | macOS often uses Ctrl+Space for "Select the previous input source": turn it off in System Settings > Keyboard > Keyboard Shortcuts > Input Sources so the browser receives it. |
+| The microphone does not work for talk to text | The first time, the browser asks to use the microphone; allow it there, and in System Settings > Privacy & Security > Microphone for that browser. |
+
+## Developers
+
+`make test` covers the launcher without a VM (a stub `limactl`). `make test-mac-live` (Apple
+silicon, Lima installed) runs a real install in a throw-away `CYBERTRON_HOME` under your home
+folder on port 7737, checks status, the UI and what the VM can see of the Mac, stops and starts
+it, and always uninstalls it again; about 3 to 10 minutes. `CYBERTRON_LIVE_PARENT` and
+`CYBERTRON_LIVE_PORT` choose another folder and port. `CYBERTRON_OLLAMA_URL` is a test hook for
+the Mac-side Ollama checks only; the link always goes to the Mac's `127.0.0.1:11434`.

@@ -1,0 +1,2187 @@
+#!/usr/bin/python3
+"""gridctl - Cybertron root helper (SPEC section 2).
+
+The control server (user "cybertron") runs this through
+    sudo -n /opt/cybertron/vm/gridctl <command> [args...]
+It is the privilege boundary: every argument is validated strictly, nothing is
+passed through a shell, and config files are parsed (never sourced).
+
+Output contract: exit 0 and ONE JSON object on stdout on success; non-zero and
+{"error": "..."} on failure.
+
+Testing: with DRY_RUN=1 in the environment no command is executed and nothing
+outside GRIDCTL_ROOT is touched. Commands that would run are echoed to stderr
+("+ cmd") and listed under "commands" in the JSON result. If GRIDCTL_ROOT is
+also set (only honoured together with DRY_RUN=1), config files are really
+written below that directory so multi-step flows can be tested without root.
+sudo's env_reset strips both variables, and DRY_RUN can only ever make gridctl
+do less, so they are not an escalation path.
+
+Python 3.9+ compatible (target is 3.12), standard library only.
+"""
+from __future__ import annotations
+
+import fcntl
+import grp
+import hashlib
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+SLUG_RE = re.compile(r"[a-z][a-z0-9-]{0,23}")
+ENV_LINE_RE = re.compile(r"[A-Z_][A-Z0-9_]*=.*")
+CONF_LINE_RE = re.compile(r"([A-Z_][A-Z0-9_]*)=(.*)")
+GEOMETRY_RE = re.compile(r"[1-9][0-9]{2,4}x[1-9][0-9]{2,4}")
+
+DISPLAY_MIN = 10
+DISPLAY_MAX = 255
+CDP_BASE = 9300
+DEFAULT_GEOMETRY = "1440x900"
+DEFAULT_SERVER_PORT = 7717
+PROGRAM_GROUP = "cybertron-programs"
+SERVICE_GROUP = "cybertron"
+INSTALL_DIR = "/opt/cybertron"
+MAX_ENV_BYTES = 256 * 1024
+
+# Per-program private /tmp: both units of a program bind-mount <base>/<slug> over /tmp,
+# so X lock files and the X socket of one program are out of reach of every other
+# program. The base is 0700 root, so the directories cannot be reached from outside
+# the units either. Emptied at boot by tmpfiles.d (like /tmp itself).
+PROGRAM_TMP_BASE = "/var/lib/cybertron-tmp"
+
+# INTERNET=off: system services that resolve names or fetch things on behalf
+# of any local caller. nft cannot attribute their packets to the program, so the
+# request itself is refused: D-Bus policy for the bus names, a deny ACL entry
+# on the unix sockets.
+OFFLINE_DBUS_POLICY = "/etc/dbus-1/system.d/cybertron-offline.conf"
+OFFLINE_DBUS_NAMES = (
+    "org.freedesktop.resolve1",
+    "org.freedesktop.Avahi",
+    "org.freedesktop.PackageKit",
+)
+OFFLINE_SOCKETS = (
+    "/run/systemd/resolve/io.systemd.Resolve",
+    "/run/snapd.socket",
+    "/run/snapd-snap.socket",
+)
+ACL_XATTR = "system.posix_acl_access"
+
+# Programs get no cron/at and no `systemd --user` manager: both would run program code
+# outside the Cybertron units (their cgroups, their sandbox, desktop-stop).
+CRON_DENY_FILES = ("/etc/cron.deny", "/etc/at.deny")
+MASKED_UIDS_FILE = "/etc/cybertron/masked-user-managers"
+
+# WSL: created by `provision.sh --wsl-keep-windows-drives`. Without it a program
+# desktop refuses to start while Windows interop or Windows drives are live.
+WSL_OVERRIDE_FILE = "/etc/cybertron/allow-wsl-host-access"
+
+# Variables a resource env file may not define: they would break the session
+# wrapper or shadow the per-program config that systemd loads from <slug>.conf.
+RESERVED_ENV = frozenset(
+    "DISPLAY DISPLAY_NUM CDP_PORT GEOMETRY INTERNET HOME USER LOGNAME SHELL PATH "
+    "XAUTHORITY PYTHONPATH PYTHONHOME LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT "
+    "DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR IFS BASH_ENV ENV".split()
+)
+
+DRY = os.environ.get("DRY_RUN") == "1"
+ROOT = os.environ.get("GRIDCTL_ROOT", "").rstrip("/") if DRY else ""
+
+MUTATING = frozenset(
+    "program-create program-delete desktop-start desktop-stop desktop-restart program-env "
+    "program-sudo program-internet program-localnet firewall-sync firewall-check".split()
+)
+
+USAGE = """usage: gridctl <command> [args]
+  program-create <slug> <display_num> [on|off]   (internet access of a new program, default on)
+  program-delete <slug>
+  desktop-start|desktop-stop|desktop-restart <slug>
+  program-status <slug>
+  program-env <slug>            (new env file on stdin)
+  program-sudo <slug> on|off
+  program-internet <slug> on|off
+  program-localnet <slug>       (local network allow-list on stdin: entries separated by
+                             new lines or commas; empty = none)
+  firewall-sync             (re)apply every isolation rule
+  firewall-check            verify the live rules, repair when missing (timer)
+  access                    who may reach the UI port (read-only)
+  wsl-lockdown              WSL: switch Windows interop off in the kernel
+  allow-from-check <list>   validate a CYBERTRON_ALLOW_FROM value (read-only)
+  list
+  session-prep <slug>       (internal: ExecStartPre of the desktop unit)
+  resolver-sync             (internal: ExecStartPost of systemd-resolved)"""
+
+
+class GridError(Exception):
+    """Operational failure: reported as {"error": ...}, exit 1."""
+
+
+class UsageError(GridError):
+    """Bad invocation: reported as {"error": ...}, exit 2."""
+
+
+COMMANDS_LOG: list = []
+
+
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
+
+def P(path: str) -> str:
+    """Map an absolute system path into GRIDCTL_ROOT (dry-run tests only)."""
+    return ROOT + path if ROOT else path
+
+
+def files_are_real() -> bool:
+    """True when file operations should really happen."""
+    return (not DRY) or bool(ROOT)
+
+
+def note(action: str) -> None:
+    COMMANDS_LOG.append(action)
+    if DRY:
+        sys.stderr.write("+ " + action + "\n")
+
+
+def run(cmd, check=True, input_text=None, timeout=120):
+    """Run a command (argv list, never a shell). Returns (rc, stdout, stderr)."""
+    if DRY:
+        note(shlex.join(cmd))
+        return 0, "", ""
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=input_text,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=timeout,
+            cwd="/",
+        )
+    except FileNotFoundError:
+        if check:
+            raise GridError("command not found: %s" % cmd[0])
+        return 127, "", "command not found: %s" % cmd[0]
+    except subprocess.TimeoutExpired:
+        if check:
+            raise GridError("%s timed out after %ss" % (cmd[0], timeout))
+        return 124, "", "timeout"
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        tail = " | ".join(detail[-3:]) if detail else "no output"
+        raise GridError("%s failed (exit %d): %s" % (" ".join(cmd[:3]), proc.returncode, tail))
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def check_slug(value: str) -> str:
+    if not isinstance(value, str) or not SLUG_RE.fullmatch(value):
+        raise UsageError("invalid slug (must match ^[a-z][a-z0-9-]{0,23}$)")
+    return value
+
+
+def check_display(value: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,4}", value or ""):
+        raise UsageError("invalid display number (integer %d-%d)" % (DISPLAY_MIN, DISPLAY_MAX))
+    num = int(value)
+    if not DISPLAY_MIN <= num <= DISPLAY_MAX:
+        raise UsageError("display number out of range (%d-%d)" % (DISPLAY_MIN, DISPLAY_MAX))
+    return num
+
+
+def check_onoff(value: str) -> str:
+    if value not in ("on", "off"):
+        raise UsageError("expected 'on' or 'off'")
+    return value
+
+
+def program_user(slug: str) -> str:
+    return "program-" + slug
+
+
+def unit_desktop(slug: str) -> str:
+    return "cybertron-desktop@%s.service" % slug
+
+
+def unit_programd(slug: str) -> str:
+    return "cybertron-programd@%s.service" % slug
+
+
+def conf_path(slug: str) -> str:
+    return P("/etc/cybertron/programs/%s.conf" % slug)
+
+
+def env_path(slug: str) -> str:
+    return P("/etc/cybertron/programs/%s.env" % slug)
+
+
+def sudoers_path(slug: str) -> str:
+    return P("/etc/sudoers.d/cybertron-program-%s" % slug)
+
+
+def run_dir(slug: str) -> str:
+    return P("/run/cybertron/%s" % slug)
+
+
+def home_dir(slug: str) -> str:
+    return "/home/" + program_user(slug)
+
+
+def program_tmp_dir(slug: str) -> str:
+    return P("%s/%s" % (PROGRAM_TMP_BASE, slug))
+
+
+def journal(message: str) -> None:
+    """Operator-visible warning (stderr ends up in the journal of the calling unit)."""
+    sys.stderr.write("gridctl: %s\n" % message)
+
+
+# --------------------------------------------------------------------------
+# users and groups
+# --------------------------------------------------------------------------
+
+def user_entry(name: str):
+    try:
+        return pwd.getpwnam(name)
+    except KeyError:
+        return None
+
+
+def group_entry(name: str):
+    try:
+        return grp.getgrnam(name)
+    except KeyError:
+        return None
+
+
+def user_in_program_group(name: str) -> bool:
+    entry = group_entry(PROGRAM_GROUP)
+    return bool(entry) and name in entry.gr_mem
+
+
+def uid_for(slug: str, conf: dict):
+    """Numeric uid of the program, or None when the account does not exist."""
+    if DRY:
+        # Deterministic fake uid so rule generation can be tested without users.
+        return 20000 + int(conf["DISPLAY_NUM"])
+    entry = user_entry(program_user(slug))
+    return entry.pw_uid if entry else None
+
+
+def gid_for_group(name: str) -> int:
+    if DRY:
+        return -1
+    entry = group_entry(name)
+    if not entry:
+        raise GridError("group '%s' does not exist (run vm/provision.sh)" % name)
+    return entry.gr_gid
+
+
+# --------------------------------------------------------------------------
+# files
+# --------------------------------------------------------------------------
+
+def write_file(path: str, data: str, mode: int, uid: int = 0, gid: int = 0) -> None:
+    """Atomic replace. The temp name starts with '.' so sudo ignores it in sudoers.d."""
+    note("write %s (mode %04o)" % (path, mode))
+    if not files_are_real():
+        return
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".gridctl.", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            if not DRY:
+                os.fchown(handle.fileno(), uid, gid)
+            os.fsync(handle.fileno())
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def remove_file(path: str) -> None:
+    if not os.path.lexists(path):
+        return
+    note("remove %s" % path)
+    if not files_are_real():
+        return
+    try:
+        st = os.lstat(path)
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def parse_conf_text(text: str, where: str) -> dict:
+    conf = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = CONF_LINE_RE.fullmatch(line)
+        if not match:
+            raise GridError("malformed line in %s" % where)
+        conf[match.group(1)] = match.group(2)
+    return conf
+
+
+def read_conf(slug: str):
+    """Parsed and validated <slug>.conf, or None when the program is unknown."""
+    path = conf_path(slug)
+    try:
+        with open(path, "r") as handle:
+            text = handle.read(65536)
+    except FileNotFoundError:
+        return None
+    conf = parse_conf_text(text, path)
+    try:
+        display = int(conf.get("DISPLAY_NUM", ""))
+    except ValueError:
+        raise GridError("invalid DISPLAY_NUM in %s" % path)
+    if not DISPLAY_MIN <= display <= DISPLAY_MAX:
+        raise GridError("DISPLAY_NUM out of range in %s" % path)
+    geometry = conf.get("GEOMETRY", DEFAULT_GEOMETRY)
+    if not GEOMETRY_RE.fullmatch(geometry):
+        raise GridError("invalid GEOMETRY in %s" % path)
+    internet = conf.get("INTERNET", "on")
+    if internet not in ("on", "off"):
+        raise GridError("invalid INTERNET in %s" % path)
+    return {
+        "DISPLAY_NUM": display,
+        "CDP_PORT": CDP_BASE + display,
+        "GEOMETRY": geometry,
+        "INTERNET": internet,
+        # Never fatal: a program whose conf could not be read would lose ALL its rules. An
+        # entry that does not parse allows nothing (and is reported by firewall-sync).
+        "LOCALNET": localnet_from_conf(conf.get("LOCALNET", ""), slug),
+    }
+
+
+def write_conf(slug: str, conf: dict) -> None:
+    text = "DISPLAY_NUM=%d\nCDP_PORT=%d\nGEOMETRY=%s\nINTERNET=%s\n" % (
+        conf["DISPLAY_NUM"],
+        CDP_BASE + conf["DISPLAY_NUM"],
+        conf["GEOMETRY"],
+        conf["INTERNET"],
+    )
+    entries = [localnet_text(net, port) for net, port in conf.get("LOCALNET") or []]
+    if entries:
+        text += "LOCALNET=%s\n" % ",".join(entries)
+    write_file(conf_path(slug), text, 0o644)
+
+
+def require_conf(slug: str) -> dict:
+    conf = read_conf(slug)
+    if conf is None:
+        raise GridError("unknown program '%s'" % slug)
+    return conf
+
+
+def all_confs() -> list:
+    """[(slug, conf)] for every valid conf file, sorted by slug. Bad files are skipped."""
+    directory = P("/etc/cybertron/programs")
+    try:
+        names = sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return []
+    result = []
+    for name in names:
+        if not name.endswith(".conf"):
+            continue
+        slug = name[: -len(".conf")]
+        if not SLUG_RE.fullmatch(slug):
+            continue
+        try:
+            conf = read_conf(slug)
+        except GridError:
+            continue
+        if conf is not None:
+            result.append((slug, conf))
+    return result
+
+
+def server_port() -> int:
+    """CYBERTRON_PORT from /etc/cybertron/cybertron.env (parsed, never sourced)."""
+    try:
+        with open(P("/etc/cybertron/cybertron.env"), "r") as handle:
+            for raw in handle.read(65536).splitlines():
+                match = re.fullmatch(r"\s*CYBERTRON_PORT=\"?([0-9]{1,5})\"?\s*", raw)
+                if match and 1 <= int(match.group(1)) <= 65535:
+                    return int(match.group(1))
+    except OSError:
+        pass
+    return DEFAULT_SERVER_PORT
+
+
+# --------------------------------------------------------------------------
+# who may reach the UI port (CYBERTRON_AUTH / CYBERTRON_BIND / CYBERTRON_ALLOW_FROM)
+# --------------------------------------------------------------------------
+# The same rule lives in server/cybertron/access.py (the server applies it to
+# every connection as well); keep the two in step.
+
+ALLOW_ENTRY_RE = re.compile(r"[0-9A-Fa-f:.]{2,45}(/[0-9]{1,3})?")
+DEFAULT_BIND = "127.0.0.1"  # what `python3 -m cybertron` binds without CYBERTRON_BIND
+
+
+def server_env() -> dict:
+    """CYBERTRON_* assignments of /etc/cybertron/cybertron.env (parsed, never
+    sourced; the last assignment wins, like systemd's EnvironmentFile=)."""
+    values = {}
+    try:
+        with open(P("/etc/cybertron/cybertron.env"), "r") as handle:
+            text = handle.read(65536)
+    except OSError:
+        return values
+    for raw in text.splitlines():
+        match = re.fullmatch(r"\s*(CYBERTRON_[A-Z0-9_]+)=(.*)", raw)
+        if not match:
+            continue
+        value = match.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[match.group(1)] = value.strip()
+    return values
+
+
+def parse_allow_entry(entry: str):
+    """One CYBERTRON_ALLOW_FROM entry -> ip_network. Strict: an address or a CIDR
+    with no host bits set; no names, zones or ranges. Raises ValueError."""
+    if not ALLOW_ENTRY_RE.fullmatch(entry):
+        raise ValueError("not an IP address or CIDR: %r" % entry)
+    return ipaddress.ip_network(entry, strict=True)
+
+
+def parse_allow_from(value: str) -> tuple:
+    """-> (IPv4 networks, IPv6 networks, invalid entries). Networks are
+    collapsed (nft refuses overlapping elements in one set) and sorted."""
+    nets, bad = [], []
+    for item in (value or "").replace(";", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            nets.append(parse_allow_entry(item))
+        except ValueError:
+            bad.append(item)
+    v4 = sorted(ipaddress.collapse_addresses([n for n in nets if n.version == 4]))
+    v6 = sorted(ipaddress.collapse_addresses([n for n in nets if n.version == 6]))
+    return v4, v6, bad
+
+
+def net_text(net) -> str:
+    return str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+
+
+def is_loopback_bind(bind: str) -> bool:
+    text = bind.strip().strip("[]").lower()
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def ui_policy(env=None, port=None) -> dict:
+    """What the firewall has to do for the UI port.
+
+    auth "none" (the default; anything that is not exactly "password" counts
+    as none, so a typo closes the port instead of opening it): the port is the
+    only thing between the network and full control of the programs. Unless the
+    server is bound to loopback anyway, everything but loopback and
+    CYBERTRON_ALLOW_FROM is dropped. An invalid entry allows nothing.
+    auth "password": restricted only when CYBERTRON_ALLOW_FROM is set.
+    """
+    env = server_env() if env is None else env
+    port = server_port() if port is None else port
+    auth = "password" if env.get("CYBERTRON_AUTH", "").strip().lower() == "password" else "none"
+    bind = env.get("CYBERTRON_BIND", "").strip() or DEFAULT_BIND
+    v4, v6, bad = parse_allow_from(env.get("CYBERTRON_ALLOW_FROM", ""))
+    loopback = is_loopback_bind(bind)
+    restricted = (not loopback) and (auth == "none" or bool(v4 or v6 or bad))
+    v4_text = [net_text(n) for n in v4]
+    v6_text = [net_text(n) for n in v6]
+    digest = hashlib.sha256(
+        ("%d|%s|%s" % (port, ",".join(v4_text), ",".join(v6_text))).encode("ascii")
+    ).hexdigest()[:12]
+    return {
+        "auth": auth,
+        "bind": bind,
+        "port": port,
+        "loopback_only": loopback,
+        "restricted": restricted,
+        "v4": v4_text,
+        "v6": v6_text,
+        "allow_from": v4_text + v6_text,
+        "invalid": bad,
+        "tag": "ui %s" % digest,
+    }
+
+
+def ui_summary(ui: dict) -> str:
+    if ui["loopback_only"]:
+        return "this machine only (bound to %s)" % ui["bind"]
+    if not ui["restricted"]:
+        return "any address that can reach this machine (password login, no CYBERTRON_ALLOW_FROM)"
+    return ", ".join(["this machine"] + ui["allow_from"])
+
+
+def ui_public(ui: dict) -> dict:
+    return {
+        "auth": ui["auth"],
+        "bind": ui["bind"],
+        "port": ui["port"],
+        "restricted": ui["restricted"],
+        "allow_from": ui["allow_from"],
+        "invalid": ui["invalid"],
+        "summary": ui_summary(ui),
+    }
+
+
+# --------------------------------------------------------------------------
+# the home/office network (LOCALNET)
+# --------------------------------------------------------------------------
+# Programs reach the public internet (INTERNET=on) but no private, link-local,
+# CGNAT or multicast destination: not the router, the NAS, the printers, a
+# Tailscale peer, nor a service of the host that listens on all addresses.
+# Exceptions: the VM's own addresses (fib type local), the DNS servers the VM
+# itself is configured with (WSL points /etc/resolv.conf at a private address),
+# and a per-program allow-list (LOCALNET= in <slug>.conf, set by program-localnet).
+# Besides the fixed ranges, every network the VM is directly attached to is
+# blocked too (onlink_networks: a route without a gateway). That catches the
+# global IPv6 prefix an ISP gives a home network, where the VM shares it (WSL
+# mirrored networking, a bridged VM): the router and the NAS have global
+# addresses there. Those networks change with the network, so they are part of
+# the chain's digest and firewall-check reloads the table when they change.
+# The same entry rules live in common/cybertron_common/localnet.py (the
+# server checks before it calls us); keep the two in step.
+
+LAN_BLOCKED_V4 = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12",
+                  "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4")
+LAN_BLOCKED_V6 = ("fc00::/7", "fe80::/10", "ff00::/8",
+                  # NAT64 (RFC 6052 well-known prefix) to the blocked IPv4 ranges and loopback, and
+                  # the local-use NAT64 prefix (RFC 8215): a translator on the LAN would otherwise
+                  # carry a program to 64:ff9b::192.168.1.1 = 192.168.1.1.
+                  "64:ff9b::/104", "64:ff9b::a00:0/104", "64:ff9b::6440:0/106", "64:ff9b::7f00:0/104",
+                  "64:ff9b::a9fe:0/112", "64:ff9b::ac10:0/108", "64:ff9b::c0a8:0/112", "64:ff9b::e000:0/100",
+                  "64:ff9b::f000:0/100", "64:ff9b:1::/48")
+LAN_NEVER_ALLOWED = ("0.0.0.0/8",)
+LAN_MAX_ENTRIES = 16
+LAN_CHAIN = "program_lan"
+RESOLV_FILES = ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf")
+LOCALNET_ENTRY_RE = re.compile(
+    r"(?P<v4>[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:/[0-9]{1,2})?)(?::(?P<p4>[0-9]{1,5}))?"
+    r"|\[(?P<b6>[0-9A-Fa-f:.]{2,45}(?:/[0-9]{1,3})?)\](?::(?P<p6>[0-9]{1,5}))?"
+    r"|(?P<v6>[0-9A-Fa-f:.]{2,45}(?:/[0-9]{1,3})?)")
+
+
+def parse_localnet_entry(text: str, reserved_ports=()):
+    """One allow-list entry -> (ip_network, port or None). Raises ValueError.
+    IP, CIDR, IP:port, CIDR:port; IPv6 with a port in brackets. The network
+    must lie inside a blocked range (not 0.0.0.0/8) and be at least a /8 (v4)
+    or a /32 (v6); the port may not be 11434 or one of reserved_ports."""
+    raw = (text or "").strip()
+    match = LOCALNET_ENTRY_RE.fullmatch(raw)
+    if not raw or not match:
+        raise ValueError("not an address, a network or address:port: %r" % raw)
+    net_text = match.group("v4") or match.group("b6") or match.group("v6")
+    port_text = match.group("p4") or match.group("p6")
+    if match.group("v6") and net_text.count(":") < 2:
+        raise ValueError("not an address, a network or address:port: %r" % raw)
+    net = ipaddress.ip_network(net_text, strict=True)
+    if (net.version == 4) != bool(match.group("v4")):
+        raise ValueError("not a valid address: %r" % raw)
+    if any(net.version == n.version and net.subnet_of(n) for n in map(ipaddress.ip_network, LAN_NEVER_ALLOWED)):
+        raise ValueError("%s is this machine itself" % net)
+    blocked = [ipaddress.ip_network(n) for n in LAN_BLOCKED_V4 + LAN_BLOCKED_V6]
+    if not any(net.version == n.version and net.subnet_of(n) for n in blocked):
+        raise ValueError("%s is not a local network address" % net)
+    if net.prefixlen < (8 if net.version == 4 else 32):
+        raise ValueError("%s is too wide" % net)
+    port = None
+    if port_text is not None:
+        port = int(port_text)
+        if not 1 <= port <= 65535 or port_text != str(port):
+            raise ValueError("bad port in %r" % raw)
+        if port == LOCAL_LLM_PORT or port in reserved_ports:
+            raise ValueError("port %d is never reachable for programs" % port)
+    return net, port
+
+
+def localnet_text(net, port) -> str:
+    base = net_text(net)
+    if port is None:
+        return base
+    return ("[%s]:%d" if net.version == 6 else "%s:%d") % (base, port)
+
+
+def parse_localnet_list(text: str, reserved_ports=()) -> tuple:
+    """-> (entries [(net, port)] de-duplicated in order, invalid items)."""
+    entries, bad = [], []
+    for item in re.split(r"[\s,]+", text or ""):
+        if not item:
+            continue
+        try:
+            entry = parse_localnet_entry(item, reserved_ports)
+        except ValueError:
+            bad.append(item)
+            continue
+        if entry not in entries:
+            entries.append(entry)
+    return entries, bad
+
+
+def localnet_from_conf(value: str, slug: str) -> list:
+    entries, bad = parse_localnet_list(value, (server_port(),))
+    for item in bad:
+        journal("LOCALNET of program '%s': ignoring invalid entry %r (it allows nothing)" % (slug, item))
+    if len(entries) > LAN_MAX_ENTRIES:
+        journal("LOCALNET of program '%s': only the first %d entries are used" % (slug, LAN_MAX_ENTRIES))
+    return entries[:LAN_MAX_ENTRIES]
+
+
+def resolver_addresses(onlink=()) -> list:
+    """Nameserver addresses the VM itself uses that are inside the blocked
+    ranges or the onlink networks (loopback ones need nothing). Read from
+    resolv.conf, never trusted as text: every value is parsed as an IP
+    address; zone ids are dropped."""
+    found = []
+    blocked = [ipaddress.ip_network(n) for n in tuple(LAN_BLOCKED_V4 + LAN_BLOCKED_V6) + tuple(onlink or ())]
+    for path in RESOLV_FILES:
+        try:
+            with open(P(path), "r", errors="replace") as handle:
+                lines = handle.read(65536).splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 2 or fields[0] != "nameserver":
+                continue
+            try:
+                addr = ipaddress.ip_address(fields[1].split("%", 1)[0])
+            except ValueError:
+                continue
+            if any(addr.version == n.version and addr in n for n in blocked) and str(addr) not in found:
+                found.append(str(addr))
+    return sorted(found, key=lambda a: (ipaddress.ip_address(a).version, ipaddress.ip_address(a)))
+
+
+def onlink_from_routes(routes: list) -> list:
+    """Networks to block besides the fixed ranges, from `ip -j route` output:
+    each destination reached without a gateway (directly attached), on any
+    interface but loopback, that the fixed ranges do not already cover. Never
+    wider than a /16 (IPv4) or a /48 (IPv6), never a default route. Pure."""
+    blocked = [ipaddress.ip_network(n) for n in LAN_BLOCKED_V4 + LAN_BLOCKED_V6]
+    found = []
+    for route in routes if isinstance(routes, list) else []:
+        if not isinstance(route, dict) or route.get("gateway") or route.get("via"):
+            continue
+        if route.get("dev") in (None, "lo") or route.get("type", "unicast") != "unicast":
+            continue
+        try:
+            net = ipaddress.ip_network(str(route.get("dst", "")).split("%", 1)[0], strict=False)
+        except ValueError:
+            continue                                  # "default" and the like
+        if net.prefixlen < (16 if net.version == 4 else 48) or net.is_loopback:
+            continue
+        if any(net.version == n.version and net.subnet_of(n) for n in blocked):
+            continue
+        if net not in found:
+            found.append(net)
+    return sorted((net_text(n) for n in found), key=lambda t: (ipaddress.ip_network(t).version, ipaddress.ip_network(t)))
+
+
+def onlink_networks() -> list:
+    """onlink_from_routes() over the live main routing tables (v4 and v6)."""
+    if DRY:
+        return []
+    routes = []
+    for family in ("-4", "-6"):
+        rc, out, _ = run(["ip", "-j", family, "route", "show", "table", "main"], check=False, timeout=10)
+        if rc != 0:
+            continue
+        try:
+            routes.extend(json.loads(out or "[]"))
+        except ValueError:
+            continue
+    return onlink_from_routes(routes)
+
+
+def lan_tag(programs: list, nameservers: list, onlink=None) -> str:
+    """Digest of everything the program_lan chain depends on: firewall-check
+    reloads the table when it differs from the live one (new resolv.conf, a
+    new network, a new version of the fixed ranges)."""
+    parts = ["ns=" + ",".join(nameservers), "net=" + ",".join(onlink or []),
+             "fixed=" + ",".join(LAN_BLOCKED_V4 + LAN_BLOCKED_V6)]
+    for program in sorted(programs, key=lambda b: b["uid"]):
+        if not program.get("localnet"):
+            continue    # a program without a list adds nothing (its jump rule is checked on its own)
+        parts.append("%d=%s" % (program["uid"], ",".join(localnet_text(n, p) for n, p in program.get("localnet") or [])))
+    return "lan " + hashlib.sha256("|".join(parts).encode("ascii")).hexdigest()[:12]
+
+
+# --------------------------------------------------------------------------
+# firewall
+# --------------------------------------------------------------------------
+
+PROGRAM_UI_MARK = "ui-port any"
+# Ollama on the host (windows/Setup-LocalLLM.ps1: reachable from WSL; macOS
+# `cybertron local-llm`: forwarded to this VM's 127.0.0.1) has no login: the
+# control server talks to it, programs must not (they could delete or pull models).
+# Its default port, on every address - the forwarded loopback listener included.
+LOCAL_LLM_PORT = 11434
+PROGRAM_LLM_MARK = "local-llm"
+
+
+def lan_chain(programs: list, nameservers: list, onlink=None) -> list:
+    """Lines of the program_lan chain (jumped to for every program uid). Pure function.
+    onlink: onlink_networks() (blocked like the fixed ranges)."""
+    v4 = [n for n in nameservers if ":" not in n]
+    v6 = [n for n in nameservers if ":" in n]
+    block4 = list(LAN_BLOCKED_V4) + [n for n in onlink or [] if ":" not in n]
+    block6 = list(LAN_BLOCKED_V6) + [n for n in onlink or [] if ":" in n]
+    out = ["    chain %s {" % LAN_CHAIN]
+    out.append("        # the VM's own addresses stay reachable (the rules before the jump guard them)")
+    out.append("        fib daddr type local return")
+    if v4 or v6:
+        out.append("        # the DNS servers this VM itself uses (WSL: a private address in /etc/resolv.conf)")
+    if v4:
+        out.append("        ip daddr { %s } meta l4proto { tcp, udp } th dport 53 return" % ", ".join(v4))
+    if v6:
+        out.append("        ip6 daddr { %s } meta l4proto { tcp, udp } th dport 53 return" % ", ".join(v6))
+    for program in programs:
+        for net, lport in program.get("localnet") or []:
+            family = "ip6" if net.version == 6 else "ip"
+            where = "meta l4proto { tcp, udp } th dport %d " % lport if lport is not None else ""
+            out.append("        meta skuid %d %s daddr %s %sreturn comment \"lan %s\""
+                       % (program["uid"], family, net_text(net), where, program["slug"]))
+    if onlink:
+        out.append("        # networks this VM is attached to directly (%s)" % ", ".join(onlink))
+    out.append("        ip daddr { %s } meta l4proto tcp reject with tcp reset" % ", ".join(block4))
+    out.append("        ip daddr { %s } reject" % ", ".join(block4))
+    out.append("        ip6 daddr { %s } meta l4proto tcp reject with tcp reset" % ", ".join(block6))
+    out.append("        ip6 daddr { %s } reject comment \"%s\"" % (", ".join(block6), lan_tag(programs, nameservers, onlink)))
+    out.append("    }")
+    return out
+
+
+def build_ruleset(programs: list, port: int, ui=None, nameservers=None, onlink=None) -> str:
+    """nft script for table `inet cybertron`.
+
+    programs: [{"slug", "uid", "display", "cdp_port", "internet"[, "localnet"]}]
+    (uid is an int; localnet: [(ip_network, port or None)], see program-localnet).
+    ui: ui_policy() result; None or not "restricted" = no rules for the UI port.
+    nameservers: resolver_addresses() (IP strings that stay reachable on port 53).
+    onlink: onlink_networks() (networks blocked besides the fixed ranges).
+    Pure function: unit tested without nft.
+    """
+    programs = sorted(programs, key=lambda b: b["uid"])
+    all_uids = ", ".join(str(b["uid"]) for b in programs)
+    off_uids = ", ".join(str(b["uid"]) for b in programs if b["internet"] == "off")
+    vnc_lo = 5900 + DISPLAY_MIN
+    vnc_hi = 6000 + DISPLAY_MAX
+    out = []
+    out.append("# Generated by gridctl firewall-sync. Do not edit: rebuilt on every program change.")
+    # declare + delete + define = atomic replace that also works on first run
+    out.append("table inet cybertron")
+    out.append("delete table inet cybertron")
+    out.append("table inet cybertron {")
+    out.append("    chain output {")
+    out.append("        type filter hook output priority 0; policy accept;")
+    if programs:
+        out.append("        # programs never talk to the control server (any local address)")
+        out.append(
+            "        meta skuid { %s } fib daddr type local tcp dport %d reject with tcp reset"
+            % (all_uids, port)
+        )
+        # Without a login nothing else stands between a program and the UI, and
+        # "local" is not the only way to it: a port forward on the host (NAT
+        # port forwarding, netsh portproxy) hands the connection back to us
+        # with the host's address as source, which CYBERTRON_ALLOW_FROM lets in.
+        out.append("        # ... nor to that port anywhere else (a host-side port forward leads back here)")
+        out.append(
+            "        meta skuid { %s } tcp dport %d reject with tcp reset comment \"%s\""
+            % (all_uids, port, PROGRAM_UI_MARK)
+        )
+        out.append("        # ... nor to a local LLM server (Ollama has no login; the control server uses it)")
+        out.append(
+            "        meta skuid { %s } tcp dport %d reject with tcp reset comment \"%s\""
+            % (all_uids, LOCAL_LLM_PORT, PROGRAM_LLM_MARK)
+        )
+        out.append("        # belt and braces: no TCP VNC/X11 for programs even if a listener appears")
+        out.append(
+            "        meta skuid { %s } fib daddr type local tcp dport %d-%d reject with tcp reset"
+            % (all_uids, vnc_lo, vnc_hi)
+        )
+        out.append("        # each browser debugging (CDP) port belongs to exactly one program")
+        for program in programs:
+            out.append(
+                "        fib daddr type local tcp dport %d meta skuid != %d reject with tcp reset comment \"cdp %s\""
+                % (program["cdp_port"], program["uid"], program["slug"])
+            )
+    if off_uids:
+        out.append("        # INTERNET=off: loopback only, and no DNS through the local stub resolver")
+        out.append("        meta skuid { %s } udp dport { 53, 5353, 5355 } reject" % off_uids)
+        out.append(
+            "        meta skuid { %s } tcp dport { 53, 853, 5355 } reject with tcp reset" % off_uids
+        )
+        out.append(
+            "        meta skuid { %s } oifname != \"lo\" meta l4proto tcp reject with tcp reset" % off_uids
+        )
+        out.append("        meta skuid { %s } oifname != \"lo\" reject" % off_uids)
+    if programs:
+        # Last in the chain: everything above (UI port, 11434, VNC, CDP,
+        # INTERNET=off) has already rejected what it must, whatever the
+        # allow-list says. program_lan only ever returns or rejects.
+        out.append("        # the home/office network: only what a program's Local network access list allows")
+        out.append("        meta skuid { %s } jump %s" % (all_uids, LAN_CHAIN))
+    out.append("    }")
+    if programs:
+        out.extend(lan_chain(programs, nameservers or [], onlink))
+    out.append("    chain input {")
+    out.append("        type filter hook input priority 0; policy accept;")
+    out.append("        # desktops are served over unix sockets only; never expose VNC/X11 TCP")
+    out.append("        iifname != \"lo\" tcp dport %d-%d drop" % (vnc_lo, vnc_hi))
+    if ui is not None and ui["restricted"]:
+        out.append("        # the UI has no login of its own: only this machine and CYBERTRON_ALLOW_FROM reach it")
+        out.append("        iifname \"lo\" tcp dport %d accept" % port)
+        if ui["v4"]:
+            out.append("        ip saddr { %s } tcp dport %d accept" % (", ".join(ui["v4"]), port))
+        if ui["v6"]:
+            out.append("        ip6 saddr { %s } tcp dport %d accept" % (", ".join(ui["v6"]), port))
+        out.append("        tcp dport %d drop comment \"%s\"" % (port, ui["tag"]))
+    out.append("    }")
+    out.append("}")
+    return "\n".join(out) + "\n"
+
+
+def firewall_programs() -> list:
+    programs = []
+    for slug, conf in all_confs():
+        uid = uid_for(slug, conf)
+        if uid is None:
+            continue  # stale conf without an account: nothing to match on
+        programs.append(
+            {
+                "slug": slug,
+                "uid": uid,
+                "display": conf["DISPLAY_NUM"],
+                "cdp_port": conf["CDP_PORT"],
+                "internet": conf["INTERNET"],
+                "localnet": conf["LOCALNET"],
+            }
+        )
+    return programs
+
+
+def offline_dbus_policy(users: list) -> str:
+    """D-Bus system bus policy that keeps INTERNET=off programs away from services
+    which would do the network request for them. Pure function."""
+    out = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"',
+        ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">',
+        "<!-- Generated by gridctl firewall-sync. Do not edit: rebuilt on every program change. -->",
+        "<busconfig>",
+    ]
+    for user in sorted(users):
+        if not re.fullmatch(r"program-" + SLUG_RE.pattern, user):
+            continue
+        out.append('  <policy user="%s">' % user)
+        for name in OFFLINE_DBUS_NAMES:
+            out.append('    <deny send_destination="%s"/>' % name)
+        out.append("  </policy>")
+    out.append("</busconfig>")
+    return "\n".join(out) + "\n"
+
+
+def offline_dbus_apply(users: list) -> str:
+    text = offline_dbus_policy(users)
+    path = P(OFFLINE_DBUS_POLICY)
+    try:
+        with open(path, "r") as handle:
+            if handle.read(1 << 20) == text:
+                return text
+    except OSError:
+        pass
+    if not DRY and not os.path.isdir(os.path.dirname(path)):
+        if users:
+            raise GridError("%s does not exist: cannot close the system bus resolver for INTERNET=off programs"
+                            % os.path.dirname(path))
+        return text
+    write_file(path, text, 0o644)
+    # dbus-daemon watches the directory; ask explicitly as well (harmless when the bus is not up yet)
+    run(
+        ["busctl", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReloadConfig"],
+        check=False, timeout=15,
+    )
+    return text
+
+
+def deny_acl(mode: int, uids: list) -> bytes:
+    """POSIX ACL (xattr format v2) = the file's own mode bits plus `user:<uid>:---`
+    for every uid. A named-user entry wins over "other", so a socket that is
+    world-connectable stays so for everybody but these uids. Pure function."""
+    owner, group, other = (mode >> 6) & 7, (mode >> 3) & 7, mode & 7
+    entries = [(0x01, owner, 0xFFFFFFFF)]
+    entries += [(0x02, 0, uid) for uid in sorted(set(uids))]
+    entries += [(0x04, group, 0xFFFFFFFF), (0x10, group, 0xFFFFFFFF), (0x20, other, 0xFFFFFFFF)]
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+
+
+def offline_sockets_apply(off_uids: list) -> None:
+    """Deny the INTERNET=off uids on the resolver/snapd API sockets (and lift the
+    denial for everybody else). One setxattr per socket: atomic, idempotent."""
+    if DRY:
+        note("acl %s deny uids [%s]" % (" ".join(OFFLINE_SOCKETS), ", ".join(str(u) for u in sorted(off_uids))))
+        return
+    for path in OFFLINE_SOCKETS:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISSOCK(st.st_mode):
+            continue
+        try:
+            if off_uids:
+                wanted = deny_acl(stat.S_IMODE(st.st_mode), off_uids)
+                try:
+                    current = os.getxattr(path, ACL_XATTR)
+                except OSError:
+                    current = b""
+                if current != wanted:
+                    os.setxattr(path, ACL_XATTR, wanted)
+            else:
+                try:
+                    os.removexattr(path, ACL_XATTR)
+                except OSError:
+                    pass
+        except OSError as exc:
+            raise GridError("cannot restrict %s for INTERNET=off programs: %s" % (path, exc))
+
+
+def offline_uids(programs: list) -> list:
+    return sorted(b["uid"] for b in programs if b["internet"] == "off")
+
+
+def cron_deny_apply(users: list) -> None:
+    """Keep every program account listed in cron.deny / at.deny and drop program crontabs."""
+    pattern = re.compile(r"program-" + SLUG_RE.pattern)
+    for index, system_path in enumerate(CRON_DENY_FILES):
+        path = P(system_path)
+        try:
+            with open(path, "r") as handle:
+                lines = handle.read(1 << 20).splitlines()
+            existed = True
+        except OSError:
+            lines, existed = [], False
+        if index > 0 and not existed and not os.path.exists(P("/usr/bin/at")):
+            continue  # at is not installed: no at.deny needed
+        if os.path.exists(os.path.splitext(path)[0] + ".allow"):
+            continue  # an allow list is in force and programs are never put on it
+        kept = []
+        for line in lines:
+            name = line.strip()
+            if pattern.fullmatch(name) and (name in users or DRY or user_entry(name) is None):
+                continue  # ours (re-added below) or a deleted program
+            kept.append(line)
+        wanted = kept + sorted(users)
+        if existed and wanted == lines:
+            continue
+        if not existed and not wanted:
+            continue
+        write_file(path, "".join(line + "\n" for line in wanted), 0o644)
+    if DRY:
+        return
+    for user in users:
+        try:
+            os.unlink("/var/spool/cron/crontabs/" + user)
+            journal("removed the crontab of %s (programs may not use cron)" % user)
+        except OSError:
+            pass
+
+
+def user_manager_masks_apply(uids: list) -> None:
+    """Mask user@<uid>.service of every program: no `systemd --user`, hence no
+    `systemd-run --user`, user timers or lingering. Uids we masked are recorded
+    so the mask is lifted again when the program is deleted (uids get reused)."""
+    state = P(MASKED_UIDS_FILE)
+    previous = set()
+    try:
+        with open(state, "r") as handle:
+            previous = {int(tok) for tok in handle.read(65536).split() if tok.isdigit()}
+    except OSError:
+        pass
+    wanted = {int(uid) for uid in uids if int(uid) > 0}
+    if DRY:
+        for uid in sorted(wanted):
+            note("mask user@%d.service" % uid)
+        return
+    changed = False
+    for uid in sorted(previous | wanted):
+        link = "/etc/systemd/system/user@%d.service" % uid
+        try:
+            is_mask = os.readlink(link) == "/dev/null"
+        except OSError:
+            is_mask = False
+        if uid in wanted and not is_mask and not os.path.lexists(link):
+            os.symlink("/dev/null", link)
+            changed = True
+        elif uid not in wanted and is_mask:
+            os.unlink(link)
+            changed = True
+    if wanted != previous:
+        write_file(state, "".join("%d\n" % uid for uid in sorted(wanted)), 0o644)
+    if changed:
+        run(["systemctl", "daemon-reload"], check=False, timeout=60)
+
+
+def firewall_apply() -> dict:
+    """Apply EVERY isolation rule that is derived from the program configs: the nft
+    table (raises when it cannot be loaded), then the INTERNET=off closures
+    that nft cannot express, then the per-account restrictions."""
+    programs = firewall_programs()
+    port = server_port()
+    ui = ui_policy(port=port)
+    for item in ui["invalid"]:
+        journal("CYBERTRON_ALLOW_FROM: ignoring invalid entry %r (it allows nothing)" % item)
+    onlink = onlink_networks()
+    ruleset = build_ruleset(programs, port, ui, resolver_addresses(onlink), onlink)
+    users = [program_user(b["slug"]) for b in programs]
+    off_users = [program_user(b["slug"]) for b in programs if b["internet"] == "off"]
+    # The units cannot even start without their BindPaths= source (and /tmp is
+    # emptied at boot): this is what recreates the directories at boot.
+    for program in programs:
+        ensure_program_tmp(program["slug"])
+    remove_legacy_wslg_link()
+    if DRY:
+        note("nft -f -")
+    else:
+        if not shutil.which("nft"):
+            raise GridError("nft not found (apt install nftables)")
+        run(["nft", "-f", "-"], input_text=ruleset)
+    policy = offline_dbus_apply(off_users)
+    offline_sockets_apply(offline_uids(programs))
+    cron_deny_apply(users)
+    user_manager_masks_apply([b["uid"] for b in programs])
+    if DRY:
+        return {"programs": len(programs), "ruleset": ruleset, "dbus_policy": policy, "ui": ui_public(ui)}
+    return {"programs": len(programs), "ui": ui_public(ui)}
+
+
+def firewall_soft() -> str:
+    """Apply the rules, but report instead of raising (program-delete: cleanup must
+    still succeed while nft is broken; a deleted account needs no rules)."""
+    try:
+        firewall_apply()
+        return "ok"
+    except (GridError, OSError) as exc:
+        return "error: %s" % exc
+
+
+def firewall_missing(programs: list, port: int, everyone=None) -> list:
+    """Slugs whose rules are absent from the LIVE nft table (all of them when
+    the table itself is gone). [] means the kernel enforces what we generate.
+    everyone: all programs (default: programs), for the digest of the program_lan chain."""
+    if DRY:
+        return []
+    rc, out, _ = run(["nft", "list", "table", "inet", "cybertron"], check=False, timeout=30)
+    if rc != 0:
+        return [b["slug"] for b in programs] or ["*"]
+    onlink = onlink_networks()
+    return live_rules_missing(out, programs, port, ui_policy(port=port), resolver_addresses(onlink), everyone, onlink)
+
+
+UI_MARK = "(ui-port)"
+
+
+def ui_rules_stale(lines: list, port: int, ui: dict) -> bool:
+    """True when the live UI-port rules are not the ones the env file asks for.
+    The drop rule carries a digest of port + allow-list in its comment, so an
+    edited CYBERTRON_ALLOW_FROM is noticed (and loaded) by firewall-check."""
+    tagged = [line for line in lines if ' comment "ui ' in line]
+    if not ui["restricted"]:
+        return bool(tagged)
+    wanted = 'comment "%s"' % ui["tag"]
+    return not any(wanted in line and ("tcp dport %d drop" % port) in line for line in tagged)
+
+
+def live_rules_missing(listing: str, programs: list, port: int, ui=None, nameservers=None, everyone=None,
+                       onlink=None) -> list:
+    """Compare `nft list table` output with what build_ruleset() emits for each
+    program. Tolerant of nft's formatting (single-element sets lose their braces),
+    strict about the facts: uid, ports, comment. With `ui` (ui_policy()) the
+    UI-port rules are checked too; UI_MARK in the result means they differ.
+    The program_lan chain carries a digest of the nameservers and every program's
+    allow-list (lan_tag, over `everyone`: all programs, default `programs`): when it
+    differs, every program counts as missing (they all jump to that one chain).
+    Pure function."""
+    lines = [" ".join(line.split()) for line in listing.splitlines()]
+    missing = []
+    if not any("hook output" in line for line in lines):
+        return [b["slug"] for b in programs] or ["*"]
+    if ui is not None and ui_rules_stale(lines, port, ui):
+        missing.append(UI_MARK)
+
+    operand = re.compile(r"skuid (?:!= )?(\{[^}]*\}|[0-9]+)")
+
+    def has(uid, *needles):
+        for line in lines:
+            if not all(n in line for n in needles):
+                continue
+            match = operand.search(line.split(" comment ", 1)[0])
+            if match and str(uid) in re.findall(r"[0-9]+", match.group(1)):
+                return True
+        return False
+
+    tag = lan_tag(everyone if everyone is not None else programs, nameservers or [], onlink)
+    lan_ok = not programs or any('comment "%s"' % tag in line for line in lines)
+    for program in programs:
+        uid = program["uid"]
+        ok = lan_ok and has(uid, "jump %s" % LAN_CHAIN)
+        ok = ok and has(uid, "fib daddr type local tcp dport %d reject" % port)
+        ok = ok and has(uid, "tcp dport %d reject" % port, 'comment "%s"' % PROGRAM_UI_MARK)
+        ok = ok and has(uid, "tcp dport %d reject" % LOCAL_LLM_PORT, 'comment "%s"' % PROGRAM_LLM_MARK)
+        ok = ok and has(uid, "tcp dport %d " % program["cdp_port"], "skuid != %d " % uid,
+                        'comment "cdp %s"' % program["slug"], "reject")
+        if ok and program["internet"] == "off":
+            ok = has(uid, 'oifname != "lo"') and has(uid, "udp dport")
+        if not ok:
+            missing.append(program["slug"])
+    return missing
+
+
+def firewall_state(slug: str) -> str:
+    """"ok" when the live table carries this program's rules, else "missing"."""
+    if DRY:
+        return "ok"
+    everyone = firewall_programs()
+    programs = [b for b in everyone if b["slug"] == slug]
+    if not programs:
+        return "missing"
+    # UI_MARK is about who reaches the UI, not about this program's isolation
+    # (firewall-check reloads it within a minute).
+    missing = [m for m in firewall_missing(programs, server_port(), everyone) if m != UI_MARK]
+    return "missing" if missing else "ok"
+
+
+def firewall_ensure(slug: str) -> None:
+    """Fail closed: a desktop is only started while its rules are live. Callers
+    hold the gridctl lock."""
+    if firewall_state(slug) == "ok":
+        return
+    firewall_apply()
+    if firewall_state(slug) != "ok":
+        raise GridError("the firewall rules of program '%s' are not active after loading them" % slug)
+
+
+# --------------------------------------------------------------------------
+# systemd
+# --------------------------------------------------------------------------
+
+STATE_MAP = {
+    "active": "active",
+    "reloading": "active",
+    "activating": "activating",
+    "failed": "failed",
+    "inactive": "inactive",
+    "deactivating": "inactive",
+}
+
+
+def unit_state(unit: str) -> str:
+    if DRY:
+        return "inactive"
+    _, out, _ = run(["systemctl", "is-active", unit], check=False, timeout=20)
+    return STATE_MAP.get(out.strip().splitlines()[0] if out.strip() else "", "inactive")
+
+
+def kill_unit_processes(unit: str) -> None:
+    # programd uses KillMode=process so the browser survives a programd restart; when
+    # the desktop itself goes down everything in the cgroup has to go.
+    run(["systemctl", "kill", "--kill-whom=all", "--signal=SIGKILL", unit], check=False, timeout=30)
+
+
+def start_units(slug: str) -> None:
+    run(["systemctl", "reset-failed", unit_desktop(slug), unit_programd(slug)], check=False, timeout=30)
+    run(["systemctl", "start", unit_desktop(slug)], timeout=90)
+    run(["systemctl", "start", unit_programd(slug)], timeout=90)
+
+
+def kill_uid_processes(uid: int, rounds: int = 8) -> bool:
+    """SIGKILL every process of a uid until none is left. Never used on root."""
+    if uid <= 0:
+        return False
+    for _ in range(rounds):
+        run(["pkill", "-KILL", "-U", str(uid)], check=False, timeout=20)
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            rc, _, _ = run(["pgrep", "-U", str(uid)], check=False, timeout=20)
+            if rc != 0:
+                return True
+            time.sleep(0.2)
+    return False
+
+
+def kill_user_processes(slug: str) -> bool:
+    """Stop means stop: end everything that runs under the program's uid, wherever
+    it lives (logind sessions and a `systemd --user` manager from before the
+    account was locked down, cron children, double-forked daemons, lingering).
+    Only ever acts on accounts in the program group."""
+    user = program_user(slug)
+    if DRY:
+        run(["loginctl", "terminate-user", user], check=False)
+        run(["loginctl", "disable-linger", user], check=False)
+        run(["pkill", "-KILL", "-U", user], check=False)
+        return True
+    entry = user_entry(user)
+    if not entry or entry.pw_uid == 0 or not user_in_program_group(user):
+        return True
+    run(["loginctl", "terminate-user", user], check=False, timeout=30)
+    run(["loginctl", "disable-linger", user], check=False, timeout=30)
+    for path in ("/var/lib/systemd/linger/" + user, "/var/spool/cron/crontabs/" + user):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return kill_uid_processes(entry.pw_uid)
+
+
+def stop_units(slug: str, check: bool = True) -> None:
+    run(["systemctl", "stop", unit_programd(slug)], check=check, timeout=90)
+    kill_unit_processes(unit_programd(slug))
+    run(["systemctl", "stop", unit_desktop(slug)], check=check, timeout=90)
+    kill_unit_processes(unit_desktop(slug))
+    # Both units are down (so nothing gets auto-restarted by the kill): now
+    # sweep whatever the program started outside their cgroups.
+    if not kill_user_processes(slug) and check:
+        raise GridError("processes of %s are still running after the desktop was stopped" % program_user(slug))
+
+
+# --------------------------------------------------------------------------
+# commands
+# --------------------------------------------------------------------------
+
+def ensure_run_dir(slug: str) -> None:
+    """/run/cybertron/<slug> = 2770 program-<slug>:cybertron (setgid so sockets get group cybertron)."""
+    base = P("/run/cybertron")
+    path = run_dir(slug)
+    note("mkdir %s (2770 %s:%s)" % (path, program_user(slug), SERVICE_GROUP))
+    if not files_are_real():
+        return
+    os.makedirs(base, mode=0o755, exist_ok=True)
+    if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+        os.unlink(path)
+    if not os.path.isdir(path):
+        os.mkdir(path, 0o700)
+    if not DRY:
+        entry = user_entry(program_user(slug))
+        if not entry:
+            raise GridError("user %s does not exist" % program_user(slug))
+        os.chmod(base, 0o755)
+        os.chown(path, entry.pw_uid, gid_for_group(SERVICE_GROUP), follow_symlinks=False)
+    os.chmod(path, 0o2770)
+
+
+def remove_tree(path: str) -> None:
+    """Remove whatever is at path without following symlinks."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(path, ignore_errors=True)  # fd-based on Linux: symlink-safe
+    else:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def make_root_dir(path: str, mode: int) -> None:
+    """A real directory owned by root with exactly this mode. Anything else at
+    that path (a symlink, a file, a directory planted by a program) is replaced."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or (not DRY and st.st_uid != 0):
+            remove_tree(path)
+            st = None
+    except FileNotFoundError:
+        st = None
+    if st is None:
+        os.mkdir(path, 0o700)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not DRY:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def ensure_program_tmp(slug: str) -> None:
+    """<PROGRAM_TMP_BASE>/<slug> (1777 root) with .X11-unix (1777 root) inside: the
+    program's private /tmp. Both units mount it with BindPaths=, so the X lock file
+    and X socket of a display cannot be pre-created by another program, and WSLg's
+    read-only /tmp/.X11-unix never gets in the way.
+
+    It has to exist BEFORE a unit of the program starts (systemd applies BindPaths=
+    to ExecStartPre=+ as well), hence the calls in firewall_apply (boot,
+    provisioning, program-create), desktop-start/-restart and firewall-check."""
+    path = program_tmp_dir(slug)
+    note("mkdir %s (1777 root, private /tmp of %s)" % (path, program_user(slug)))
+    if not files_are_real():
+        return
+    base = P(PROGRAM_TMP_BASE)
+    os.makedirs(os.path.dirname(base), mode=0o755, exist_ok=True)
+    make_root_dir(base, 0o700)
+    make_root_dir(path, 0o1777)
+    make_root_dir(path + "/.X11-unix", 0o1777)
+
+
+def clean_x_leftovers(slug: str, display: int) -> None:
+    """Remove a stale X lock/socket of the display from the program's private /tmp:
+    files, sockets, symlinks and directories alike (the program itself is the only
+    one who can have put anything there)."""
+    private = program_tmp_dir(slug)
+    for path in (private + "/.X%d-lock" % display, private + "/.X11-unix/X%d" % display):
+        if os.path.lexists(path):
+            note("remove %s" % path)
+            if files_are_real():
+                remove_tree(path)
+
+
+def remove_legacy_wslg_link() -> None:
+    """Older versions linked WSLg's X server - the Windows desktop, which needs
+    no X authority - into the shared /tmp as display :0. Take that back."""
+    if DRY:
+        return
+    legacy = "/tmp/.X11-unix/X0"
+    try:
+        if os.path.islink(legacy) and os.readlink(legacy).startswith("/mnt/wslg/"):
+            os.unlink(legacy)
+            journal("removed %s (link to the WSLg X server of the Windows desktop)" % legacy)
+    except OSError:
+        pass
+
+
+def x_socket_name(display: int) -> bytes:
+    return b"\0/tmp/.X11-unix/X%d" % display
+
+
+def unix_diag_inodes(name: bytes) -> set:
+    """Inodes of every AF_UNIX stream socket bound to exactly this name
+    (listening or not), straight from the kernel (NETLINK_SOCK_DIAG): the name
+    is compared as raw bytes, nothing is parsed from text a program could shape."""
+    sock_diag_by_family, nlmsg_error, nlmsg_done = 20, 2, 3
+    request = struct.pack("=BBHIIIII", socket.AF_UNIX, 0, 0, 0xFFFFFFFF, 0, 0x1, 0, 0)
+    header = struct.pack("=IHHII", 16 + len(request), sock_diag_by_family, 0x301, 1, 0)
+    found = set()
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 4) as netlink:
+        netlink.settimeout(5)
+        netlink.sendto(header + request, (0, 0))
+        while True:
+            data = netlink.recv(1 << 18)
+            offset = 0
+            while offset + 16 <= len(data):
+                length, kind = struct.unpack_from("=IH", data, offset)
+                if length < 16 or kind == nlmsg_done:
+                    return found
+                if kind == nlmsg_error:
+                    raise OSError("sock_diag request failed (%d)" % struct.unpack_from("=i", data, offset + 16)[0])
+                if kind == sock_diag_by_family and length >= 32:
+                    sock_type, inode = struct.unpack_from("=xBxxI", data, offset + 16)
+                    attr, end = offset + 32, offset + length
+                    while attr + 4 <= end:
+                        attr_len, attr_type = struct.unpack_from("=HH", data, attr)
+                        if attr_len < 4:
+                            break
+                        if (attr_type == 0 and sock_type == socket.SOCK_STREAM
+                                and data[attr + 4:attr + attr_len] == name):
+                            found.add(inode)
+                        attr += (attr_len + 3) & ~3
+                offset += (length + 3) & ~3
+
+
+def process_uid(pid: int):
+    """Real uid of a process from /proc/<pid>/status (the kernel escapes the
+    process name there, so the Uid: line cannot be forged)."""
+    try:
+        with open("/proc/%d/status" % pid, "r", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("Uid:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def x_display_holders(display: int) -> dict:
+    """{pid: uid} of every process that holds the abstract X socket name of a
+    display. Abstract sockets live in the network namespace, not in /tmp, so
+    this is the one X resource a private /tmp cannot protect."""
+    holders = {}
+    name = x_socket_name(display)
+    try:
+        inodes = unix_diag_inodes(name)
+    except (OSError, AttributeError, struct.error):
+        inodes = set()
+    if inodes:
+        wanted = {"socket:[%d]" % inode for inode in inodes}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                fds = os.listdir("/proc/%s/fd" % entry)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    if os.readlink("/proc/%s/fd/%s" % (entry, fd)) in wanted:
+                        uid = process_uid(int(entry))
+                        if uid is not None:
+                            holders[int(entry)] = uid
+                        break
+                except OSError:
+                    continue
+    # A listener also tells us who it is directly (works without sock_diag).
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(2)
+            probe.connect(name)
+            pid, uid, _gid = struct.unpack("3i", probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if pid > 0:
+                holders.setdefault(pid, uid)
+    except (OSError, AttributeError, struct.error):
+        pass
+    return holders
+
+
+def evict_display_squatters(slug: str, display: int) -> list:
+    """Free the abstract X socket name of this program's display before X starts.
+
+    Xtigervnc refuses to start while anybody holds @/tmp/.X11-unix/X<N>. The
+    only legitimate holder is this program's own X server, and that is dead when
+    session-prep runs. Another program holding it is an attack on this desktop:
+    every process of that account is killed (so a respawn loop dies with it)
+    and the incident is logged. A holder that is not a program is left alone and
+    reported."""
+    if DRY:
+        note("check holders of abstract X socket @/tmp/.X11-unix/X%d" % display)
+        return []
+    own = user_entry(program_user(slug))
+    own_uid = own.pw_uid if own else -1
+    evicted = []
+    for _ in range(3):
+        holders = x_display_holders(display)
+        if not holders:
+            return evicted
+        for uid in sorted(set(holders.values())):
+            pids = sorted(pid for pid, owner in holders.items() if owner == uid)
+            if uid == own_uid:
+                for pid in pids:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                continue
+            try:
+                name = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                name = ""
+            if uid > 0 and name.startswith("program-") and user_in_program_group(name):
+                kill_uid_processes(uid, rounds=2)
+                journal(
+                    "SECURITY: X display :%d of program '%s' was held by %s (pid %s); "
+                    "every process of %s was killed" % (display, slug, name, ", ".join(map(str, pids)), name)
+                )
+                if name not in evicted:
+                    evicted.append(name)
+            else:
+                raise GridError(
+                    "X display :%d is in use by pid %d (uid %d, %s), which is not a Cybertron program"
+                    % (display, pids[0], uid, name or "unknown user")
+                )
+        deadline = time.time() + 2
+        while time.time() < deadline and x_display_holders(display):
+            time.sleep(0.1)
+    if x_display_holders(display):
+        raise GridError("X display :%d is still held by another process" % display)
+    return evicted
+
+
+BINFMT_DIR = "/proc/sys/fs/binfmt_misc"
+
+
+def is_wsl() -> bool:
+    try:
+        with open("/proc/sys/kernel/osrelease", "r") as handle:
+            return bool(re.search(r"microsoft|wsl", handle.read(4096), re.I))
+    except OSError:
+        return False
+
+
+def wsl_lockdown() -> list:
+    """Under WSL: switch the Windows interop handlers off in the kernel.
+
+    [interop] enabled=false in /etc/wsl.conf is not enough: WSL 3 (and any other
+    running distribution on older versions) leaves the binfmt_misc entry
+    registered and enabled. Writing 0 disables the entry until WSL restarts, so
+    this runs at boot (firewall-sync) and before every desktop start. Not done
+    when provision.sh --wsl-keep-windows-drives asked for Windows access.
+    Returns the names switched off."""
+    if DRY or os.path.exists(WSL_OVERRIDE_FILE) or not is_wsl():
+        return []
+    done = []
+    for name in ("WSLInterop", "WSLInterop-late"):
+        path = os.path.join(BINFMT_DIR, name)
+        try:
+            with open(path, "r") as handle:
+                if handle.readline().strip() != "enabled":
+                    continue
+            with open(path, "w") as handle:
+                handle.write("0")
+            done.append(name)
+        except OSError:
+            continue
+    if done:
+        journal("switched Windows interop off in the kernel (binfmt_misc %s)" % ", ".join(done))
+    return done
+
+
+def cmd_wsl_lockdown() -> dict:
+    return {"ok": True, "disabled": wsl_lockdown(), "exposure": wsl_host_exposure()}
+
+
+def wsl_host_exposure() -> list:
+    """Under WSL: what still connects this distribution to the Windows host.
+    [] on a normal VM, and on WSL once /etc/wsl.conf ([interop] enabled=false,
+    [automount] enabled=false, written by provision.sh) is in effect."""
+    try:
+        with open("/proc/sys/kernel/osrelease", "r") as handle:
+            if not re.search(r"microsoft|wsl", handle.read(4096), re.I):
+                return []
+    except OSError:
+        return []
+    found = []
+    for name in ("WSLInterop", "WSLInterop-late"):
+        try:
+            with open(os.path.join(BINFMT_DIR, name), "r") as handle:
+                if handle.readline().strip() == "enabled":
+                    found.append("Windows interop is enabled (binfmt_misc %s)" % name)
+        except OSError:
+            pass
+    try:
+        with open("/proc/mounts", "r", errors="replace") as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) >= 4 and (
+                    fields[2] == "drvfs"
+                    or (fields[2] in ("9p", "virtiofs") and "aname=drvfs" in fields[3])
+                ):
+                    found.append("Windows drive mounted at %s" % fields[1])
+    except OSError:
+        pass
+    return found
+
+
+def try_lock():
+    """The gridctl lock without waiting, or None when another command holds it."""
+    try:
+        os.makedirs("/etc/cybertron", mode=0o755, exist_ok=True)
+        handle = open("/etc/cybertron/.gridctl.lock", "a")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+    except OSError:
+        handle.close()
+        return None
+
+
+def session_gate(slug: str) -> None:
+    """Fail closed (runs as root right before every desktop start, including
+    boot and automatic restarts): no desktop without its isolation."""
+    if DRY:
+        return
+    wsl_lockdown()
+    exposure = wsl_host_exposure()
+    if exposure and not os.path.exists(WSL_OVERRIDE_FILE):
+        raise GridError(
+            "refusing to start the desktop of '%s': %s. /etc/wsl.conf already switches this off; "
+            "restart the distribution from Windows (wsl --terminate <distro>, or wsl --shutdown). "
+            "To keep Windows access for programs on purpose: provision.sh --wsl-keep-windows-drives"
+            % (slug, "; ".join(exposure))
+        )
+    if firewall_state(slug) == "ok":
+        return
+    # Not ours to fix while another gridctl command holds the lock: that one
+    # either is the command starting this desktop (and has just verified the
+    # rules) or is rewriting them right now. systemd retries the start.
+    lock = try_lock()
+    if lock is None:
+        raise GridError("the firewall rules of program '%s' are not loaded yet; refusing to start its desktop" % slug)
+    try:
+        try:
+            firewall_apply()
+        except GridError as exc:
+            raise GridError("refusing to start the desktop of '%s' without firewall rules: %s" % (slug, exc))
+    finally:
+        lock.close()
+    if firewall_state(slug) != "ok":
+        raise GridError("the firewall rules of program '%s' are missing; refusing to start its desktop" % slug)
+
+
+def cmd_session_prep(slug: str) -> dict:
+    conf = require_conf(slug)
+    session_gate(slug)
+    ensure_run_dir(slug)
+    ensure_program_tmp(slug)
+    evicted = evict_display_squatters(slug, conf["DISPLAY_NUM"])
+    clean_x_leftovers(slug, conf["DISPLAY_NUM"])
+    if files_are_real():
+        for name in ("vnc.sock", "session.env"):
+            try:
+                os.unlink(os.path.join(run_dir(slug), name))
+            except OSError:
+                pass
+    result = {"ok": True, "slug": slug}
+    if evicted:
+        result["evicted"] = evicted
+    return result
+
+
+def cmd_program_create(slug: str, display: int, internet=None) -> dict:
+    """internet: "on"/"off" sets INTERNET (before the desktop first starts);
+    None keeps an existing program's setting ("on" for a new one)."""
+    user = program_user(slug)
+    existing = read_conf(slug)
+    for other, conf in all_confs():
+        if other != slug and conf["DISPLAY_NUM"] == display:
+            raise GridError("display %d is already used by program '%s'" % (display, other))
+    if existing and existing["DISPLAY_NUM"] != display:
+        raise GridError(
+            "program '%s' already exists on display %d" % (slug, existing["DISPLAY_NUM"])
+        )
+
+    created = False
+    if DRY:
+        account_exists = existing is not None
+    else:
+        account_exists = user_entry(user) is not None
+        if account_exists and not user_in_program_group(user):
+            raise GridError("user %s exists but is not a Cybertron program (not in %s)" % (user, PROGRAM_GROUP))
+    if DRY or not group_entry(PROGRAM_GROUP):
+        run(["groupadd", "--force", "--system", PROGRAM_GROUP])
+    if not account_exists:
+        cmd = [
+            "useradd",
+            "--create-home",
+            "--home-dir", home_dir(slug),
+            "--shell", "/bin/bash",
+            "--groups", PROGRAM_GROUP,
+            "--comment", "Cybertron program %s" % slug,
+        ]
+        if not DRY and group_entry(user):
+            cmd += ["--gid", user]
+        else:
+            cmd += ["--user-group"]
+        run(cmd + [user])
+        created = True
+    if not DRY:
+        entry = user_entry(user)
+        if not entry:
+            raise GridError("failed to create user %s" % user)
+        home = entry.pw_dir
+        if home != home_dir(slug):
+            raise GridError("unexpected home directory for %s" % user)
+        st = os.lstat(home)
+        if not stat.S_ISDIR(st.st_mode):
+            raise GridError("%s is not a directory" % home)
+        os.chmod(home, 0o750)
+        uid, gid = entry.pw_uid, entry.pw_gid
+    else:
+        note("chmod 0750 %s" % home_dir(slug))
+        uid, gid = 20000 + display, 0
+
+    conf = {
+        "DISPLAY_NUM": display,
+        "GEOMETRY": existing["GEOMETRY"] if existing else DEFAULT_GEOMETRY,
+        "INTERNET": internet or (existing["INTERNET"] if existing else "on"),
+        "LOCALNET": existing["LOCALNET"] if existing else [],
+    }
+    write_conf(slug, conf)
+
+    # secrets env: keep content if present, always repair ownership/mode
+    envp = env_path(slug)
+    if not os.path.lexists(envp):
+        write_file(envp, "", 0o640, 0, gid)
+    elif not DRY:
+        if os.path.islink(envp):
+            raise GridError("%s is a symlink" % envp)
+        os.chown(envp, 0, gid)
+        os.chmod(envp, 0o640)
+
+    ensure_run_dir(slug)
+
+    # Desktop defaults are written BY THE PROGRAM USER, never by root, so a program
+    # that plants symlinks in its own home cannot redirect a root write.
+    warning = ""
+    rc, _, err = run(
+        [
+            "runuser", "-u", user, "--",
+            "env", "-i",
+            "HOME=" + home_dir(slug), "USER=" + user, "LOGNAME=" + user,
+            "PATH=/usr/local/bin:/usr/bin:/bin",
+            INSTALL_DIR + "/vm/session/program-defaults.sh",
+        ],
+        check=False,
+        timeout=60,
+    )
+    if rc != 0:
+        warning = "desktop defaults not applied: %s" % (err.strip().splitlines()[-1] if err.strip() else rc)
+
+    run(["systemctl", "enable", unit_desktop(slug), unit_programd(slug)], timeout=60)
+    # Fail closed: a desktop is never started without its isolation rules
+    # (never claim isolation we could not enforce). On failure nothing is
+    # started or stopped; the caller rolls back with program-delete.
+    firewall_apply()
+    firewall = "ok"
+    start_units(slug)
+
+    result = {
+        "ok": True,
+        "slug": slug,
+        "user": user,
+        "uid": uid,
+        "display": display,
+        "cdp_port": CDP_BASE + display,
+        "created": created,
+        "firewall": firewall,
+        "internet": conf["INTERNET"],
+    }
+    if warning:
+        result["warning"] = warning
+    return result
+
+
+def cmd_program_delete(slug: str) -> dict:
+    user = program_user(slug)
+    conf = read_conf(slug)
+    entry = None if DRY else user_entry(user)
+    if entry and not user_in_program_group(user):
+        raise GridError("refusing to delete %s: not a Cybertron program (not in %s)" % (user, PROGRAM_GROUP))
+
+    run(["systemctl", "disable", unit_programd(slug), unit_desktop(slug)], check=False, timeout=60)
+    stop_units(slug, check=False)
+    run(["systemctl", "reset-failed", unit_desktop(slug), unit_programd(slug)], check=False, timeout=30)
+
+    removed_user = False
+    if DRY:
+        run(["userdel", "--remove", user], check=False)
+    elif entry:
+        last_err = ""
+        for _ in range(8):
+            kill_uid_processes(entry.pw_uid, rounds=1)
+            rc, _, last_err = run(["userdel", "--remove", user], check=False, timeout=120)
+            if user_entry(user) is None:
+                removed_user = True
+                break
+            time.sleep(0.5)
+        if not removed_user:
+            raise GridError("could not delete user %s: %s" % (user, last_err.strip() or "userdel failed"))
+        if group_entry(user):
+            run(["groupdel", user], check=False, timeout=30)
+        home = home_dir(slug)
+        if os.path.lexists(home):
+            shutil.rmtree(home, ignore_errors=True)
+        try:
+            os.unlink("/var/spool/cron/crontabs/" + user)
+        except OSError:
+            pass
+
+    remove_file(sudoers_path(slug))
+    remove_file(env_path(slug))
+    remove_file(conf_path(slug))
+    remove_file(run_dir(slug))
+    if os.path.lexists(program_tmp_dir(slug)):
+        note("remove %s" % program_tmp_dir(slug))
+        if files_are_real():
+            remove_tree(program_tmp_dir(slug))
+    firewall = firewall_soft()
+    return {"ok": True, "slug": slug, "removed_user": removed_user, "firewall": firewall}
+
+
+def cmd_desktop(action: str, slug: str) -> dict:
+    require_conf(slug)
+    if action == "start":
+        firewall_ensure(slug)
+        ensure_program_tmp(slug)
+        start_units(slug)
+    elif action == "stop":
+        stop_units(slug)
+    else:
+        run(["systemctl", "reset-failed", unit_desktop(slug), unit_programd(slug)], check=False, timeout=30)
+        stop_units(slug, check=False)
+        firewall_ensure(slug)
+        ensure_program_tmp(slug)
+        start_units(slug)
+    return {
+        "ok": True,
+        "slug": slug,
+        "desktop": unit_state(unit_desktop(slug)),
+        "programd": unit_state(unit_programd(slug)),
+    }
+
+
+def cmd_program_status(slug: str) -> dict:
+    conf = require_conf(slug)
+    return {
+        "desktop": unit_state(unit_desktop(slug)),
+        "programd": unit_state(unit_programd(slug)),
+        "display": conf["DISPLAY_NUM"],
+        "internet": conf["INTERNET"],
+        "localnet": [localnet_text(net, port) for net, port in conf["LOCALNET"]],
+        "sudo": "on" if os.path.exists(sudoers_path(slug)) else "off",
+        # "missing": the live nft table does not carry this program's rules (flushed
+        # by another tool?). `gridctl firewall-check` (timer, every minute) repairs it.
+        "firewall": firewall_state(slug),
+    }
+
+
+def validate_env_text(text: str) -> str:
+    """Return the normalised env file content or raise GridError."""
+    if "\x00" in text:
+        raise GridError("env contains NUL bytes")
+    lines = []
+    seen = set()
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw.rstrip("\r")
+        if line.strip() == "":
+            continue
+        if not ENV_LINE_RE.fullmatch(line):
+            raise GridError("env line %d is not KEY=value (KEY must match ^[A-Z_][A-Z0-9_]*$)" % number)
+        if any(ord(ch) < 32 and ch != "\t" for ch in line) or "\x7f" in line:
+            raise GridError("env line %d contains control characters" % number)
+        key = line.split("=", 1)[0]
+        if key in RESERVED_ENV or key.startswith("CYBERTRON_"):
+            raise GridError("env variable %s is reserved" % key)
+        if key in seen:
+            raise GridError("env variable %s is defined twice" % key)
+        seen.add(key)
+        lines.append(line)
+    return "".join(line + "\n" for line in lines)
+
+
+def cmd_program_env(slug: str) -> dict:
+    require_conf(slug)
+    raw = sys.stdin.buffer.read(MAX_ENV_BYTES + 1)
+    if len(raw) > MAX_ENV_BYTES:
+        raise GridError("env too large (max %d bytes)" % MAX_ENV_BYTES)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GridError("env is not valid UTF-8")
+    content = validate_env_text(text)
+    if DRY:
+        gid = 0
+    else:
+        entry = user_entry(program_user(slug))
+        if not entry:
+            raise GridError("user %s does not exist" % program_user(slug))
+        gid = entry.pw_gid
+    write_file(env_path(slug), content, 0o640, 0, gid)
+    # No restart of programd: it re-reads this file for every shell command, and a
+    # restart would cut off whatever tool call is running right now.
+    return {"ok": True, "slug": slug, "vars": content.count("\n")}
+
+
+def cmd_program_sudo(slug: str, state: str) -> dict:
+    require_conf(slug)
+    path = sudoers_path(slug)
+    if state == "off":
+        remove_file(path)
+        return {"ok": True, "slug": slug, "sudo": "off"}
+    if not DRY and not user_entry(program_user(slug)):
+        raise GridError("user %s does not exist" % program_user(slug))
+    content = "# Cybertron: passwordless sudo for this program (toggled from the UI)\n%s ALL=(ALL:ALL) NOPASSWD: ALL\n" % program_user(slug)
+    if DRY:
+        note("visudo -cf <candidate>")
+    else:
+        fd, tmp = tempfile.mkstemp(prefix="gridctl-sudoers.", dir="/run")
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(content)
+            run(["visudo", "-cf", tmp], timeout=30)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    write_file(path, content, 0o440)
+    return {"ok": True, "slug": slug, "sudo": "on"}
+
+
+def cmd_program_internet(slug: str, state: str) -> dict:
+    conf = require_conf(slug)
+    previous = conf["INTERNET"]
+    conf["INTERNET"] = state
+    write_conf(slug, conf)
+    try:
+        firewall_apply()
+    except (GridError, OSError) as exc:
+        # never claim isolation we could not enforce
+        conf["INTERNET"] = previous
+        write_conf(slug, conf)
+        # part of the new state may already be live (the nft table is loaded
+        # before the resolver closures): put the rules back in line with the
+        # restored config, best effort; the watchdog timer retries.
+        firewall_soft()
+        raise GridError("internet access of '%s' not changed: %s" % (slug, exc))
+    return {"ok": True, "slug": slug, "internet": state}
+
+
+MAX_LOCALNET_BYTES = 4096
+
+
+def cmd_program_localnet(slug: str) -> dict:
+    """Replace the program's local network allow-list (stdin) and reload the rules.
+    Strict here (the conf reader only skips bad entries): any invalid entry,
+    or more than LAN_MAX_ENTRIES, fails the command and changes nothing."""
+    conf = require_conf(slug)
+    raw = sys.stdin.buffer.read(MAX_LOCALNET_BYTES + 1)
+    if len(raw) > MAX_LOCALNET_BYTES:
+        raise UsageError("local network list too large (max %d bytes)" % MAX_LOCALNET_BYTES)
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise UsageError("local network list is not ASCII")
+    entries, bad = parse_localnet_list(text, (server_port(),))
+    if bad:
+        raise UsageError(
+            "not allowed as local network entries (an address, network or address:port inside a "
+            "private, link-local, CGNAT or multicast range, at most a /8 or IPv6 /32, not port %d or %d): %s"
+            % (server_port(), LOCAL_LLM_PORT, ", ".join(bad[:8]))
+        )
+    if len(entries) > LAN_MAX_ENTRIES:
+        raise UsageError("at most %d local network entries" % LAN_MAX_ENTRIES)
+    previous = conf["LOCALNET"]
+    conf["LOCALNET"] = entries
+    write_conf(slug, conf)
+    try:
+        firewall_apply()
+    except (GridError, OSError) as exc:
+        conf["LOCALNET"] = previous
+        write_conf(slug, conf)
+        firewall_soft()
+        raise GridError("local network access of '%s' not changed: %s" % (slug, exc))
+    return {"ok": True, "slug": slug, "localnet": [localnet_text(net, port) for net, port in entries]}
+
+
+def cmd_firewall_sync() -> dict:
+    wsl_lockdown()
+    result = firewall_apply()
+    result["ok"] = True
+    return result
+
+
+def cmd_firewall_check() -> dict:
+    """Run by cybertron-firewall-check.timer: another tool may have flushed the
+    ruleset (`nft flush ruleset`, a restart of nftables.service) or replaced a
+    socket we restricted. Reload everything when anything is missing."""
+    programs = firewall_programs()
+    for program in programs:
+        ensure_program_tmp(program["slug"])
+    missing = firewall_missing(programs, server_port())
+    if missing:
+        journal("firewall rules missing for: %s - reloading" % ", ".join(missing))
+        firewall_apply()
+    else:
+        offline_sockets_apply(offline_uids(programs))
+    return {"ok": True, "repaired": bool(missing), "missing": missing}
+
+
+def cmd_access() -> dict:
+    result = ui_public(ui_policy())
+    result["ok"] = True
+    return result
+
+
+def cmd_allow_from_check(value: str) -> dict:
+    """Used by provision.sh before a value is written to cybertron.env: strict,
+    an invalid entry is an error here (firewall-sync would only ignore it)."""
+    if len(value) > 4096:
+        raise UsageError("allow-from list is too long")
+    v4, v6, bad = parse_allow_from(value)
+    if bad:
+        raise UsageError(
+            "not an IP address or CIDR (host bits must be zero, e.g. 192.168.1.0/24): %s" % ", ".join(bad)
+        )
+    entries = [net_text(n) for n in v4 + v6]
+    return {"ok": True, "allow_from": ",".join(entries), "entries": entries}
+
+
+def cmd_resolver_sync() -> dict:
+    """ExecStartPost of systemd-resolved: a restarted resolver has a fresh API
+    socket without our ACL. Deliberately lock-free (it must never delay the
+    resolver): re-read the configs after applying and repeat if they changed."""
+    uids = offline_uids(firewall_programs())
+    for _ in range(3):
+        offline_sockets_apply(uids)
+        again = offline_uids(firewall_programs())
+        if again == uids:
+            break
+        uids = again
+    return {"ok": True, "offline": len(uids)}
+
+
+def cmd_list() -> dict:
+    programs = []
+    for slug, conf in all_confs():
+        programs.append(
+            {
+                "slug": slug,
+                "display": conf["DISPLAY_NUM"],
+                "desktop": unit_state(unit_desktop(slug)),
+                "programd": unit_state(unit_programd(slug)),
+            }
+        )
+    return {"programs": programs}
+
+
+# --------------------------------------------------------------------------
+# entry point
+# --------------------------------------------------------------------------
+
+def need(args: list, count: int) -> None:
+    if len(args) != count:
+        raise UsageError("wrong number of arguments\n" + USAGE)
+
+
+def dispatch(command: str, args: list) -> dict:
+    if command == "program-create":
+        if len(args) == 3:
+            return cmd_program_create(check_slug(args[0]), check_display(args[1]), check_onoff(args[2]))
+        need(args, 2)
+        return cmd_program_create(check_slug(args[0]), check_display(args[1]))
+    if command == "program-delete":
+        need(args, 1)
+        return cmd_program_delete(check_slug(args[0]))
+    if command in ("desktop-start", "desktop-stop", "desktop-restart"):
+        need(args, 1)
+        return cmd_desktop(command.split("-", 1)[1], check_slug(args[0]))
+    if command == "program-status":
+        need(args, 1)
+        return cmd_program_status(check_slug(args[0]))
+    if command == "program-env":
+        need(args, 1)
+        return cmd_program_env(check_slug(args[0]))
+    if command == "program-sudo":
+        need(args, 2)
+        return cmd_program_sudo(check_slug(args[0]), check_onoff(args[1]))
+    if command == "program-internet":
+        need(args, 2)
+        return cmd_program_internet(check_slug(args[0]), check_onoff(args[1]))
+    if command == "program-localnet":
+        need(args, 1)
+        return cmd_program_localnet(check_slug(args[0]))
+    if command == "firewall-sync":
+        need(args, 0)
+        return cmd_firewall_sync()
+    if command == "firewall-check":
+        need(args, 0)
+        return cmd_firewall_check()
+    if command == "access":
+        need(args, 0)
+        return cmd_access()
+    if command == "wsl-lockdown":
+        need(args, 0)
+        return cmd_wsl_lockdown()
+    if command == "allow-from-check":
+        need(args, 1)
+        return cmd_allow_from_check(args[0])
+    if command == "resolver-sync":
+        need(args, 0)
+        return cmd_resolver_sync()
+    if command == "list":
+        need(args, 0)
+        return cmd_list()
+    if command == "session-prep":
+        need(args, 1)
+        return cmd_session_prep(check_slug(args[0]))
+    raise UsageError("unknown command\n" + USAGE)
+
+
+def acquire_lock():
+    """Serialise mutating commands (firewall rebuilds, user changes)."""
+    if DRY:
+        return None
+    path = "/etc/cybertron/.gridctl.lock"
+    os.makedirs("/etc/cybertron", mode=0o755, exist_ok=True)
+    handle = open(path, "a")
+    deadline = time.time() + 120
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except OSError:
+            if time.time() > deadline:
+                raise GridError("another gridctl operation is still running")
+            time.sleep(0.1)
+
+
+def main(argv: list) -> int:
+    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    os.environ["LC_ALL"] = "C"
+    os.umask(0o022)
+    try:
+        if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+            raise UsageError(USAGE)
+        if not DRY and os.geteuid() != 0:
+            raise GridError("gridctl must run as root (sudo -n /opt/cybertron/vm/gridctl ...)")
+        command = argv[1]
+        lock = acquire_lock() if command in MUTATING else None
+        try:
+            result = dispatch(command, argv[2:])
+        finally:
+            if lock is not None:
+                lock.close()
+        if DRY:
+            result["dry_run"] = True
+            result["commands"] = list(COMMANDS_LOG)
+        sys.stdout.write(json.dumps(result, sort_keys=True) + "\n")
+        return 0
+    except UsageError as exc:
+        sys.stdout.write(json.dumps({"error": str(exc)}) + "\n")
+        return 2
+    except GridError as exc:
+        sys.stdout.write(json.dumps({"error": str(exc)}) + "\n")
+        return 1
+    except Exception as exc:  # never leak a traceback instead of the JSON contract
+        sys.stdout.write(json.dumps({"error": "internal error: %s: %s" % (type(exc).__name__, exc)}) + "\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

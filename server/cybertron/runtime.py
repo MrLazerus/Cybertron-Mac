@@ -1,0 +1,2216 @@
+"""Agent runtime (SPEC 4.6 "Runtime", 4.7): one LLM/tool loop per program.
+
+* ``submit`` stores the user's message and either starts a run, steers the running one (the
+  message is injected before the next LLM call) or answers a pending ``ask_user``.
+* A run is a worker task: build the request from ``history`` → stream the model's reply →
+  execute its tool calls through programd (or the server tools) → repeat until the model answers
+  without tool calls, the step limit is hit, the user stops it, or something fails.
+* Everything the UI shows is written to ``messages`` and announced over SSE; the exact
+  LLM-format transcript lives in ``history`` and is always kept valid (an assistant
+  ``tool_calls`` message is never left without its tool results).
+
+Private keys on history messages (never sent to a provider): ``_image_msg`` / ``_image_mime``
+(the UI message whose blob holds a screenshot or an ``image_view`` picture), ``_images`` (the
+pictures the user attached: ``[{"id", "mime", "tokens"}]``, ids of ``message_images`` rows),
+``_tool`` (tool name), ``_summary``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import inspect
+import json
+import logging
+import re
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+import aiohttp
+
+from cybertron_common import images as imagelib
+from cybertron_common.toolspecs import PROGRAM_TOOLS, SCREEN_TOOLS, TOOL_CLASS
+
+from . import attachments, compact, llm, prompt
+from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig
+from .scheduler import Scheduler, to_iso, utc_now
+from .tools_server import SERVER_TOOL_NAMES, SERVER_TOOLS, ServerTools
+
+try:                                    # the foundation's serializers, when present
+    from . import serialize as _serialize
+except Exception:                       # pragma: no cover - standalone use / tests
+    _serialize = None
+
+log = logging.getLogger("cybertron.runtime")
+
+RESULT_UI_CHARS = 8000
+TOOL_TIMEOUT_S = 180
+SHELL_TIMEOUT_DEFAULT = 120
+SHELL_TIMEOUT_MAX = 1800
+APPROVAL_TTL_S = 24 * 3600
+DELTA_INTERVAL_S = 0.05                 # ≈20 message.delta events per second per message
+STREAM_PERSIST_S = 2.0
+MAX_IMAGES_IN_REQUEST = 3               # newest tool pictures (screenshots, image_view) sent along
+MAX_USER_IMAGES_IN_REQUEST = 8          # newest user-attached pictures sent along (one full message)
+USER_IMAGE_CONTEXT_SHARE = 0.25         # ...and never more of the context than this
+# Raw bytes of all pictures in one request, newest first (base64 makes it a third more: under the
+# 32 MB the Anthropic API takes per request, and a bound on what is read and encoded per step).
+REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
+# Tool pictures (screenshots, image_view) kept per program for the chat; the oldest are dropped
+# beyond it, so a program that views pictures in a loop cannot grow the database without end.
+TOOL_IMAGE_BUDGET_BYTES = 256 * 1024 * 1024
+IMAGE_REFUSAL_STATUS = (400, 413, 415, 422)     # "this request is not acceptable", not "try later"
+DEFAULT_MAX_STEPS = 80
+STOP_WAIT_S = 10
+PROGRAMD_CANCEL_WAIT_S = 5
+MAX_TRUNCATED_STEPS = 3                 # consecutive steps whose tool call hit the output limit
+CALIBRATE_MIN_TOKENS = 2000             # requests smaller than this say little about the estimate
+
+PENDING_SCHEMA = (
+    # Messages accepted by submit() that the model has not been given yet (SPEC 4.6: the queue).
+    # Lives here rather than in db.py so the runtime owns its own crash-recovery state.
+    "CREATE TABLE IF NOT EXISTS pending_inputs(message_id INTEGER PRIMARY KEY, program_id INTEGER, "
+    "source TEXT, routine_id INTEGER, text TEXT, llm_text TEXT)"
+)
+
+MCP_PREFIX = "mcp__"                    # function names of MCP tools (mcp.py): mcp__<server>__<tool>
+MCP_STOP_WAIT_S = 15
+
+# Tools that never need approval even though they are "screen" class (SPEC 4.7).
+APPROVAL_EXEMPT = {"browser_snapshot", "browser_wait", "desktop_screenshot", "browser_scroll"}
+APPROVAL_SERVER_TOOLS = {"memory_write"}       # server tools that ask in "ask" mode, like write tools
+
+HUMAN_HAS_CONTROL = (
+    "A human has control of the desktop right now, so browser_* and desktop_* tools are unavailable "
+    "until they hand it back. Shell and file tools still work. If you need the screen, call "
+    "request_human to wait for them."
+)
+HUMAN_USED_NOTE = ("Note: a human just used the desktop; re-inspect it — pages, windows and focus may have "
+                   "changed, and earlier snapshot refs are stale.\n\n")
+CANCELLED_RESULT = "Cancelled by the user before it finished."
+INTERRUPTED_RESULT = "No result: the server restarted while this call was running."
+DENIED_RESULT = "Denied by the user."
+NO_VISION_NOTE = ("\n\n[A screenshot was captured and shown to the user, but this model cannot see images. "
+                  "Use browser_snapshot, the window list or shell commands to inspect the screen.]")
+OLD_IMAGE_NOTE = "\n\n[The screenshot from this call is no longer attached; take a new one if you need it.]"
+VIEW_NO_VISION_NOTE = ("\n\n[The image was shown to the user, but this model cannot see images, so you cannot look "
+                       "at it. The facts above (type, size, dimensions) are all you have; shell tools can tell "
+                       "you more about the file.]")
+VIEW_OLD_NOTE = "\n\n[The image from this call is no longer attached; call image_view again if you need to look at it.]"
+IMAGE_REFUSED_NOTE = "\n\n[The image from this call could not be given to you: %s.]"
+USER_IMAGES_NO_VISION = ("\n\n[You cannot see the attached image(s): this model has no vision. Do not guess what "
+                         "they show. Work with the saved files where tools or scripts can, and tell the user that "
+                         "you cannot look at pictures with this model.]")
+USER_IMAGES_OLD = ("\n\n[The image(s) attached to this message are not included any more (only the most recent "
+                   "ones are, to save context). Use image_view on a saved path to look at one again.]")
+USER_IMAGE_REFUSED = "\n\n[Attached image %d could not be given to you: %s.]"
+USER_IMAGES_PARTIAL = ("\n\n[Only the first %d of the %d attached images are included: together they would take "
+                       "more of this model's context window than pictures may (a quarter). Use image_view on a "
+                       "saved path to look at the others, one at a time.]")
+USER_IMAGES_NO_ROOM = ("\n\n[The attached image(s) are not included: they would take more of this model's context "
+                       "window than pictures may (a quarter). Use image_view on a saved path to look at one, or "
+                       "tell the user that the picture is too large for this model.]")
+PROVIDER_REFUSED_IMAGE = "the model's API refused the request it was in; the file may be damaged"
+TOO_MUCH_IMAGE_DATA = "together with the newer pictures it is too much data for one request"
+IMAGES_LEFT_OUT = ("The model's API refused the request while %s attached (it said: %s). The request went "
+                   "through without %s, so %s left out of what the model sees from now on. The file may be "
+                   "damaged; a fresh copy can be attached again.")
+IMAGES_NOT_SAVED = "The attached %s could not be saved to the program's inbox (%s). The message was still sent."
+TRUNCATED_CALL = (
+    "Your output hit the output-token limit before this tool call was complete, so nothing ran. Do not "
+    "send the same call again: split the work into smaller pieces (for a big file, write a first part "
+    "and append the rest in further calls, or use several shorter shell commands).")
+BAD_JSON_RETRY = " Call the tool again with a valid JSON object."
+ROUTINE_BUSY = "its previous run is still queued or in progress"
+
+_TRUNCATED_FINISH = ("length", "max_tokens")
+# Generation stopped because prompt + output filled the model's context window (llm.FINISH_CONTEXT).
+_CONTEXT_FINISH = (FINISH_CONTEXT,)
+CONTEXT_CALL = (
+    "The conversation filled the model's context window before this tool call was complete, so nothing "
+    "ran. Earlier conversation is being condensed to make room; then make the call again, in smaller "
+    "pieces if it writes a lot.")
+# What providers say when prompt (+ max_tokens) does not fit the model's window.
+_OVERFLOW_RE = re.compile(
+    r"context[ _-]?length|maximum context|context[ _-]?window|context size|too many (?:input )?tokens|"
+    r"prompt is too long|input is too long|too long for (?:the |this )?model|reduce the length|"
+    r"exceed\w*[^.]{0,80}\b(?:tokens?|context)\b|\btokens?\b[^.]{0,80}\bexceed|request too large", re.IGNORECASE)
+_REASONING_WANTED = ("missing", "required", "passed back", "pass back", "pass it back", "must be provided",
+                     "must include", "must contain", "need to", "needs to")
+_REASONING_ORDER = ["all", "run", "none"]
+
+_MSG_COLUMNS = ("id, program_id, run_id, role, kind, content, reasoning, tool, source, created_at, "
+                "(image IS NOT NULL) AS has_image, "
+                "(SELECT COUNT(*) FROM message_images WHERE message_images.message_id = messages.id) AS image_count")
+
+
+class KillSwitchError(RuntimeError):
+    """The grid's kill switch is on; nothing may run. (RuntimeError → HTTP 409.)"""
+
+
+class _Stop(Exception):
+    """The user stopped the run."""
+
+
+class _RunError(Exception):
+    """A run cannot continue; the message is shown to the user."""
+
+
+def now_iso() -> str:
+    if _serialize is not None and hasattr(_serialize, "now_iso"):
+        return _serialize.now_iso()
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _loads(value: Any, default: Any) -> Any:
+    if value is None or value == "":
+        return default
+    if isinstance(value, (dict, list)):
+        return value
+    try:
+        out = json.loads(value)
+    except (TypeError, ValueError):
+        return default
+    return out if isinstance(out, type(default)) else default
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def serialize_message(row: dict) -> dict:
+    """Message row → API object (SPEC 4.2). Uses the foundation serializer when available."""
+    if _serialize is not None and hasattr(_serialize, "message"):
+        return _serialize.message(row)
+    kind = row.get("kind") or "text"
+    tool = None
+    if kind == "tool_call" or row.get("tool"):
+        tool = _loads(row.get("tool"), {}) or None
+        if tool is not None:
+            tool["has_image"] = bool(row.get("has_image", tool.get("has_image")))
+            tool.setdefault("args", {})
+            tool.setdefault("status", "running")
+            tool.setdefault("result", "")
+    return {
+        "id": row["id"], "program_id": row.get("program_id"), "run_id": row.get("run_id"),
+        "role": row.get("role") or "assistant", "kind": kind, "content": row.get("content") or "",
+        "reasoning": row.get("reasoning") or "", "tool": tool, "images": list(row.get("images") or []),
+        "source": row.get("source") or "user",
+        "streaming": bool(row.get("streaming", False)), "created_at": row.get("created_at"),
+    }
+
+
+def serialize_approval(row: dict) -> dict:
+    if _serialize is not None and hasattr(_serialize, "approval"):
+        return _serialize.approval(row)
+    return {
+        "id": row["id"], "program_id": row.get("program_id"), "message_id": row.get("message_id"),
+        "tool": row.get("tool") or "", "args": _loads(row.get("args"), {}),
+        "status": row.get("status") or "pending", "created_at": row.get("created_at"),
+    }
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def clip_result(text: str, limit: int = RESULT_UI_CHARS) -> str:
+    return compact.clip_text(text or "", limit, "chars not shown")
+
+
+def tool_summary(name: str, args: dict) -> str:
+    """One-line description of a call for status_detail."""
+    for key in ("command", "url", "path", "query", "name", "text", "keys", "key", "js", "question", "reason"):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return "%s: %s" % (name, " ".join(value.split())[:90])
+    if "ref" in args:
+        return "%s: [%s]" % (name, args.get("ref"))
+    if "x" in args and "y" in args:
+        return "%s: (%s, %s)" % (name, args.get("x"), args.get("y"))
+    return name
+
+
+def needs_approval(program: dict, name: str, args: dict) -> bool:
+    """SPEC 4.7 "Approvals"."""
+    if (program.get("approval_mode") or "auto") != "ask":
+        return False
+    if name.startswith(MCP_PREFIX):
+        # An MCP tool does whatever a third-party server makes of it: always ask, unless the
+        # user chose "always allow" for exactly this tool.
+        return name not in _loads(program.get("allowed_tools"), [])
+    if name in APPROVAL_SERVER_TOOLS:
+        # Server tools that change something the program keeps (MEMORY.md is in every prompt).
+        return name not in _loads(program.get("allowed_tools"), [])
+    if TOOL_CLASS.get(name) not in ("write", "screen"):
+        return False
+    if name in APPROVAL_EXEMPT:
+        return False
+    if name == "desktop_windows" and (args.get("action") or "list") == "list":
+        return False
+    return name not in _loads(program.get("allowed_tools"), [])
+
+
+def select_images(messages: list[dict], vision: bool, context_tokens: int) -> tuple[set[int], dict[int, int]]:
+    """Which pictures of a transcript go to the model: indexes of the tool messages whose
+    picture is sent, and ``{index: n}`` for the messages whose first ``n`` user-attached
+    pictures are sent.
+
+    One policy for both kinds: only the newest are sent, older ones are replaced by a note.
+    Tool pictures: the last MAX_IMAGES_IN_REQUEST (pictures the provider refused do not count).
+    User pictures: whole messages, newest first, while they stay within
+    MAX_USER_IMAGES_IN_REQUEST pictures and USER_IMAGE_CONTEXT_SHARE of the context (so a small
+    model is never handed more picture than it has room for). The newest message with pictures
+    is the one the user is asking about: when it does not fit whole, as many of its pictures as
+    fit are sent, in order (possibly none: then its index maps to 0), and the model is told
+    which ones it did not get. At most 11 images per request therefore; the stricter limits the
+    Anthropic API applies above 20 never come into play. Without vision nothing is sent."""
+    if not vision:
+        return set(), {}
+    shots = [i for i, m in enumerate(messages)
+             if m.get("role") == "tool" and m.get("_image_msg") and not m.get("_image_bad")]
+    users: dict[int, int] = {}
+    count = tokens = 0
+    room = int(max(0, context_tokens) * USER_IMAGE_CONTEXT_SHARE)
+    for i in range(len(messages) - 1, -1, -1):
+        refs = _image_refs(messages[i])
+        if not refs:
+            continue
+        cost = sum(_ref_tokens(ref) for ref in refs)
+        if count + len(refs) <= MAX_USER_IMAGES_IN_REQUEST and tokens + cost <= room:
+            users[i] = len(refs)
+            count += len(refs)
+            tokens += cost
+            continue
+        if not users:
+            users[i] = user_images_that_fit([_ref_tokens(ref) for ref in refs], context_tokens)
+        break                           # everything older is dropped too: never a gap in the middle
+    return set(shots[-MAX_IMAGES_IN_REQUEST:]), users
+
+
+def user_images_that_fit(costs: list[int], context_tokens: int) -> int:
+    """How many of the pictures of one message (estimated tokens each, in order) a model with
+    this context is sent when the message is the newest one with pictures."""
+    room = int(max(0, context_tokens) * USER_IMAGE_CONTEXT_SHARE)
+    keep = tokens = 0
+    for cost in costs:
+        if keep + 1 > MAX_USER_IMAGES_IN_REQUEST or tokens + cost > room:
+            break
+        keep += 1
+        tokens += cost
+    return keep
+
+
+def _join_user_content(first: Any, second: Any) -> Any:
+    """Two user messages as one: text joined by a blank line, or the parts of both in order."""
+    if isinstance(first, str) and isinstance(second, str):
+        return first + "\n\n" + second
+    parts: list = []
+    for content in (first, second):
+        parts += [{"type": "text", "text": content}] if isinstance(content, str) else list(content or [])
+    return parts
+
+
+def _image_refs(msg: dict) -> list[dict]:
+    refs = msg.get("_images")
+    return [ref for ref in refs if isinstance(ref, dict) and ref.get("id")] if isinstance(refs, list) else []
+
+
+def _ref_tokens(ref: dict) -> int:
+    try:
+        return max(1, int(ref.get("tokens") or attachments.VISUAL_TOKENS_DEFAULT))
+    except (TypeError, ValueError):
+        return attachments.VISUAL_TOKENS_DEFAULT
+
+
+def is_context_overflow(exc: BaseException) -> bool:
+    """Did the provider refuse the request because it does not fit the model's context?"""
+    if not isinstance(exc, LLMError) or exc.status not in (None, 400, 413, 422):
+        return False                    # None: an error object sent inside a 200 stream
+    return exc.status == 413 or bool(_OVERFLOW_RE.search(exc.body or str(exc)))
+
+
+def reasoning_fallback(exc: LLMError, mode: str, tried: set[str]) -> str | None:
+    """The reasoning-echo mode to try after ``exc``, or None when the error is about something else.
+
+    Only an HTTP 400/422 that names the ``reasoning_content`` field counts ("reasoning_effort"
+    and friends do not). "Missing/required" wording means the provider wants more of it echoed
+    (towards "all"); anything else means it rejects the field (towards "none").
+    """
+    if exc.status not in (400, 422):
+        return None
+    body = (exc.body or str(exc)).lower()
+    if "reasoning_content" not in body:
+        return None
+    at = _REASONING_ORDER.index(mode)
+    if any(word in body for word in _REASONING_WANTED):
+        candidates = _REASONING_ORDER[:at][::-1]
+    else:
+        candidates = _REASONING_ORDER[at + 1:]
+    return next((m for m in candidates if m not in tried), None)
+
+
+def tool_timeout(name: str, args: dict) -> float:
+    if name == "shell_exec":
+        try:
+            requested = int(args.get("timeout_s") or SHELL_TIMEOUT_DEFAULT)
+        except (TypeError, ValueError):
+            requested = SHELL_TIMEOUT_DEFAULT
+        return max(1, min(requested, SHELL_TIMEOUT_MAX)) + 15
+    return TOOL_TIMEOUT_S
+
+
+@dataclass
+class _Pending:
+    """A user/routine message waiting to be fed to the model."""
+
+    text: str
+    source: str = "user"
+    message_id: int | None = None
+    routine_id: int | None = None
+    llm_text: str | None = None
+
+    @property
+    def is_routine(self) -> bool:
+        return self.routine_id is not None or self.source == "routine"
+
+
+@dataclass
+class _RunTools:
+    """The tools offered to the model in one run: the fixed set plus the program's MCP tools."""
+
+    tools: list
+    names: set
+    tokens: int
+    mcp: dict = field(default_factory=dict)             # function name -> mcp.ToolRef
+
+
+@dataclass
+class _ProgramState:
+    program_id: int
+    queue: deque = field(default_factory=deque)
+    worker: asyncio.Task | None = None
+    phase: str = "idle"                 # idle | working | waiting_user | waiting_approval | error
+    detail: str = ""
+    control: str = "program"
+    paused: bool = False
+    at_gate: bool = False
+    human_used: bool = False
+    stop_requested: bool = False
+    deleted: bool = False
+    run_id: int | None = None
+    run_routines: set = field(default_factory=set)      # routine ids the current run is working on
+    toolset: _RunTools | None = None                    # this run's tools (None between runs)
+    op: asyncio.Future | None = None
+    current_call: tuple[str, str] | None = None
+    current_tool: str = ""              # name of the programd tool behind current_call
+    control_cancelled: str = ""         # call id that was cancelled because a human took control
+    waiter: asyncio.Future | None = None
+    waiter_kind: str = ""
+    approvals: dict = field(default_factory=dict)       # approval id -> Future
+    images_ok: set = field(default_factory=set)         # pictures a provider has accepted in a request
+    image_bytes: int | None = None                      # stored tool pictures of this program (None: not counted yet)
+    resume: asyncio.Event = field(default_factory=asyncio.Event)
+    run_done: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def __post_init__(self) -> None:
+        self.run_done.set()
+
+
+class _Streamer:
+    """Turns model deltas into one streaming UI message with throttled ``message.delta`` events."""
+
+    def __init__(self, rt: "Runtime", program_id: int, run_id: int, source: str):
+        self.rt = rt
+        self.program_id = program_id
+        self.run_id = run_id
+        self.source = source
+        self.mid: int | None = None
+        self.parts: dict[str, list[str]] = {"content": [], "reasoning": []}
+        self.buf: dict[str, list[str]] = {"content": [], "reasoning": []}
+        self.sent: dict[str, int] = {"content": 0, "reasoning": 0}     # chars already published per field
+        self.loop = asyncio.get_running_loop()
+        self.last_flush = 0.0
+        self.last_persist = self.loop.time()
+        self.timer: asyncio.TimerHandle | None = None
+        self.closed = False
+        self.visible = False            # something other than whitespace has arrived
+
+    def on_delta(self, kind: str, text: str) -> None:
+        if self.closed or kind not in self.parts or not text:
+            return
+        self.parts[kind].append(text)
+        self.buf[kind].append(text)
+        if self.mid is None:
+            # Many models send "\n\n" before a tool call: no bubble until there is something to
+            # show. Held whitespace goes out with the first real delta.
+            self.visible = self.visible or bool(text.strip())
+            if not self.visible:
+                return
+            self.mid = self.rt._add_message(self.program_id, self.run_id, "assistant", "text",
+                                            source=self.source, streaming=True)["id"]
+            self.rt._live[self.mid] = self
+        elapsed = self.loop.time() - self.last_flush
+        if elapsed >= DELTA_INTERVAL_S:
+            self.flush()
+        elif self.timer is None:
+            self.timer = self.loop.call_later(DELTA_INTERVAL_S - elapsed, self.flush)
+
+    def text(self, kind: str) -> str:
+        return "".join(self.parts[kind])
+
+    def flush(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        if self.mid is None:
+            return
+        for kind in ("reasoning", "content"):
+            if self.buf[kind]:
+                chunk = "".join(self.buf[kind])
+                self.buf[kind] = []
+                # "offset" = length of the field before this chunk (code points), so a client
+                # that loaded the message list mid-stream can join deltas without holes or repeats.
+                self.rt._publish("message.delta", {"program_id": self.program_id, "message_id": self.mid,
+                                                   "field": kind, "text": chunk, "offset": self.sent[kind]})
+                self.sent[kind] += len(chunk)
+        self.last_flush = self.loop.time()
+        if self.last_flush - self.last_persist >= STREAM_PERSIST_S:
+            # So a page reload mid-stream shows what has arrived so far.
+            self.last_persist = self.last_flush
+            self.rt.ctx.db.x("UPDATE messages SET content=?, reasoning=? WHERE id=?",
+                             (self.text("content"), self.text("reasoning"), self.mid))
+
+    def finish(self, content: str | None = None, reasoning: str | None = None) -> int | None:
+        """Close the message with its final text. Returns the message id (None if nothing to show)."""
+        if self.closed:
+            return self.mid
+        self.flush()
+        self.closed = True
+        if self.mid is not None:
+            self.rt._live.pop(self.mid, None)
+        content = self.text("content") if content is None else content
+        reasoning = self.text("reasoning") if reasoning is None else reasoning
+        if self.mid is None:
+            if content.strip() or reasoning.strip():
+                self.mid = self.rt._add_message(self.program_id, self.run_id, "assistant", "text", content=content,
+                                                reasoning=reasoning, source=self.source)["id"]
+            return self.mid
+        if not content.strip() and not reasoning.strip():
+            # What was streamed turned out to be nothing: no empty bubble is left behind.
+            self.rt._delete_message(self.program_id, self.mid)
+            self.mid = None
+            return None
+        self.rt._update_message(self.mid, content=content, reasoning=reasoning)
+        return self.mid
+
+
+class Runtime:
+    def __init__(self, ctx: Any):
+        self.ctx = ctx
+        self.kill = False
+        self.server_tools = ServerTools(ctx)
+        self.scheduler = Scheduler(ctx, self)
+        self.tools: list[dict] = list(PROGRAM_TOOLS) + list(SERVER_TOOLS)
+        self.tool_names: set[str] = {t["function"]["name"] for t in self.tools}
+        self.llm_backoff = 1.0
+        self._tools_tokens = compact.estimate_tokens(self.tools)
+        # What every program gets; a run adds the program's own MCP tools on top (_prepare_tools).
+        self._base_tools = _RunTools(self.tools, self.tool_names, self._tools_tokens)
+        self._states: dict[int, _ProgramState] = {}
+        self._session: aiohttp.ClientSession | None = None
+        # Things learnt about a provider at run time. Keys start with the provider id (see
+        # _provider_key / _model_key) and include the settings they depend on, so editing the
+        # provider row starts afresh; forget_provider() drops them explicitly.
+        self._reasoning_mode: dict[tuple, str] = {}     # model key -> all | run | none (proven by a success)
+        self._token_ratio: dict[tuple, float] = {}      # model key -> real tokens per estimated token
+        self._no_stream_options: set[tuple] = set()     # provider keys that reject stream_options
+        self._quirks: dict[tuple, set[str]] = {}        # model key -> request fields it refuses (llm.QUIRK_*)
+        self._context_full: set[int] = set()            # programs whose last reply stopped at the context window
+        self._live: dict[int, _Streamer] = {}           # message id -> streamer, while it streams
+        self._bg: set[asyncio.Task] = set()             # fire-and-forget helpers (kept referenced)
+        self._started = False
+        self._closing = False
+        self._ensure_schema()
+
+    # ------------------------------------------------------------------------------------
+    # lifecycle
+    # ------------------------------------------------------------------------------------
+    async def start(self) -> None:
+        """Crash recovery, kill-switch state, scheduler."""
+        db = self.ctx.db
+        self.kill = str(self._setting("kill") or "").lower() in ("1", "true", "on", "yes")
+        interrupted = db.q("SELECT id, program_id FROM runs WHERE status='running' ORDER BY id")
+        stamp = now_iso()
+        for run in interrupted:
+            db.x("UPDATE runs SET status='interrupted', ended_at=?, error=? WHERE id=?",
+                 (stamp, "server restarted", run["id"]))
+        for program_id in sorted({run["program_id"] for run in interrupted}):
+            run_id = max(run["id"] for run in interrupted if run["program_id"] == program_id)
+            self._close_dangling(program_id, run_id, INTERRUPTED_RESULT)
+            self._sweep_tool_messages(program_id, None)
+            if db.one("SELECT id FROM programs WHERE id=?", (program_id,)):
+                self._add_message(program_id, run_id, "system", "notice", source="system",
+                                  content="The server restarted while this program was working; the run was interrupted.")
+        # Open tool cards / approvals cannot survive a restart either way.
+        for program in db.q("SELECT DISTINCT program_id FROM approvals WHERE status='pending'"):
+            self._sweep_tool_messages(program["program_id"], None)
+        for row in db.q("SELECT * FROM approvals WHERE status='pending'"):
+            db.x("UPDATE approvals SET status='expired' WHERE id=?", (row["id"],))
+            self._publish("approval.resolved", {"approval": serialize_approval(dict(row, status="expired"))})
+        if interrupted:
+            log.info("marked %d interrupted run(s) after restart", len(interrupted))
+        self._restore_pending()
+        self._started = True
+        await self.scheduler.start()
+
+    async def close(self) -> None:
+        self._closing = True
+        await self.scheduler.close()
+        workers = [s.worker for s in self._states.values() if s.worker is not None and not s.worker.done()]
+        for task in workers:
+            task.cancel()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    def _ensure_schema(self) -> None:
+        try:
+            self.ctx.db.x(PENDING_SCHEMA)
+        except Exception:               # no database yet (unit tests that build a bare Runtime)
+            log.debug("pending_inputs table not created yet", exc_info=True)
+
+    def _restore_pending(self) -> None:
+        """Messages that were accepted but never reached the model before the last shutdown.
+
+        * paused program: back into its queue, so RESUME starts the run as if nothing happened;
+        * otherwise (the server died mid-run): into the transcript, where the model sees them on
+          the next turn. Nothing is started at boot — work beginning by itself after a crash would
+          be a surprise, and must never happen with the kill switch on. Routine firings in that
+          state are dropped and marked skipped; the schedule brings them round again.
+        """
+        db = self.ctx.db
+        self._ensure_schema()
+        told: set[int] = set()
+        for row in db.q("SELECT * FROM pending_inputs ORDER BY message_id"):
+            program = self._program(row["program_id"])
+            item = _Pending(text=row.get("text") or "", source=row.get("source") or "user",
+                            message_id=row["message_id"], routine_id=row.get("routine_id"),
+                            llm_text=row.get("llm_text"))
+            if program is None or not (item.text.strip() or (item.llm_text or "").strip()):
+                db.x("DELETE FROM pending_inputs WHERE message_id=?", (row["message_id"],))
+                continue
+            if program.get("paused"):
+                self._state(program["id"]).queue.append(item)
+                continue
+            db.x("DELETE FROM pending_inputs WHERE message_id=?", (row["message_id"],))
+            if item.is_routine:
+                if item.routine_id is not None:
+                    db.x("UPDATE routines SET last_status=? WHERE id=?", ("skipped: server restarted", item.routine_id))
+                continue
+            # Runs after the interrupted run's dangling tool calls were closed (start()), so the
+            # user message cannot land between a tool call and its result.
+            self._close_dangling(program["id"], None, INTERRUPTED_RESULT)
+            self._hist_add(program["id"], None, self._user_message(item))
+            if program["id"] not in told:
+                told.add(program["id"])
+                self._add_message(program["id"], None, "system", "notice", source="system", content=(
+                    "The server restarted before this program acted on your last message. It is in the "
+                    "conversation; send a message to continue."))
+
+    # ------------------------------------------------------------------------------------
+    # small helpers
+    # ------------------------------------------------------------------------------------
+    def _setting(self, key: str) -> str | None:
+        row = self.ctx.db.one("SELECT value FROM settings WHERE key=?", (key,))
+        return row["value"] if row else None
+
+    def _publish(self, event: str, data: dict) -> None:
+        try:
+            self.ctx.events.publish(event, data)
+        except Exception:
+            log.exception("publishing %s failed", event)
+
+    def _audit(self, actor: str, action: str, detail: Any = "") -> None:
+        try:
+            self.ctx.audit.log(actor, action, detail)
+        except Exception:
+            log.exception("audit failed (%s %s)", actor, action)
+
+    def _program(self, program_id: int) -> dict | None:
+        return self.ctx.db.one("SELECT * FROM programs WHERE id=?", (program_id,))
+
+    def _require_program(self, program_id: int) -> dict:
+        program = self._program(program_id)
+        if program is None:
+            raise LookupError("No such program.")
+        return program
+
+    def _state(self, program_id: int) -> _ProgramState:
+        state = self._states.get(program_id)
+        if state is None:
+            state = _ProgramState(program_id)
+            row = self.ctx.db.one("SELECT paused FROM programs WHERE id=?", (program_id,))
+            state.paused = bool(row and row.get("paused"))
+            if not state.paused:
+                state.resume.set()
+            self._states[program_id] = state
+        return state
+
+    async def _publish_program(self, program_id: int) -> None:
+        state = self._states.get(program_id)
+        if state is not None and state.deleted:
+            return
+        programs = getattr(self.ctx, "programs", None)
+        if programs is None:
+            return
+        try:
+            await _maybe_await(programs.publish(program_id))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("programs.publish(%s) failed", program_id)
+
+    async def _set_status(self, state: _ProgramState, phase: str, detail: str = "") -> None:
+        detail = " ".join((detail or "").split())[:200]
+        if state.phase == phase and state.detail == detail:
+            return
+        state.phase, state.detail = phase, detail
+        await self._publish_program(state.program_id)
+
+    def _touch(self, program_id: int) -> None:
+        self.ctx.db.x("UPDATE programs SET last_activity_at=? WHERE id=?", (now_iso(), program_id))
+
+    def _http(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession()
+        return self._session
+
+    # -- messages (UI timeline) -----------------------------------------------------------
+    def _message(self, mid: int, streaming: bool = False) -> dict | None:
+        row = self.ctx.db.one("SELECT %s FROM messages WHERE id=?" % _MSG_COLUMNS, (mid,))
+        if row is None:
+            return None
+        row["streaming"] = streaming
+        if row.get("image_count") and _serialize is not None:
+            _serialize.attach_images(self.ctx.db, [row])
+        out = serialize_message(row)
+        out["streaming"] = streaming
+        return out
+
+    def _add_message(self, program_id: int, run_id: int | None, role: str, kind: str, content: str = "",
+                     reasoning: str = "", tool: dict | None = None, source: str = "system",
+                     streaming: bool = False, images: list[dict] | None = None) -> dict:
+        """``images``: pictures the user attached (``{data, mime, name, path, size, width,
+        height}``); they are stored with the message, before anyone is told about it."""
+        db = self.ctx.db
+        stamp = now_iso()
+        with db.tx():
+            mid = db.x(
+                "INSERT INTO messages(program_id, run_id, role, kind, content, reasoning, tool, source, image, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,NULL,?)",
+                (program_id, run_id, role, kind, content, reasoning, _dumps(tool) if tool is not None else None,
+                 source, stamp))
+            for position, image in enumerate(images or []):
+                db.x("INSERT INTO message_images(message_id, program_id, position, mime, name, path, size, width, "
+                     "height, data, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                     (mid, program_id, position, image["mime"], image.get("name") or "", image.get("path"),
+                      len(image["data"]), image.get("width"), image.get("height"), image["data"], stamp))
+        message = self._message(mid, streaming)
+        self._publish("message.created", {"message": message})
+        return message
+
+    def _update_message(self, mid: int, content: str | None = None, reasoning: str | None = None,
+                        tool: dict | None = None, image: bytes | None = None) -> dict | None:
+        sets, params = [], []
+        if content is not None:
+            sets.append("content=?")
+            params.append(content)
+        if reasoning is not None:
+            sets.append("reasoning=?")
+            params.append(reasoning)
+        if tool is not None:
+            sets.append("tool=?")
+            params.append(_dumps(tool))
+        if image is not None:
+            sets.append("image=?")
+            params.append(image)
+        if sets:
+            self.ctx.db.x("UPDATE messages SET %s WHERE id=?" % ", ".join(sets), (*params, mid))
+        message = self._message(mid)
+        if message is not None:
+            self._publish("message.updated", {"message": message})
+        return message
+
+    def _delete_message(self, program_id: int, mid: int) -> None:
+        with self.ctx.db.tx():
+            self.ctx.db.x("DELETE FROM message_images WHERE message_id=?", (mid,))
+            self.ctx.db.x("DELETE FROM messages WHERE id=?", (mid,))
+        self._publish("message.deleted", {"program_id": program_id, "message_id": mid})
+
+    def _sweep_tool_messages(self, program_id: int, run_id: int | None, status: str = "cancelled") -> None:
+        """Close tool cards still shown as running / awaiting approval."""
+        sql = "SELECT id, tool FROM messages WHERE program_id=? AND kind='tool_call'"
+        params: tuple = (program_id,)
+        if run_id is not None:
+            sql += " AND run_id=?"
+            params += (run_id,)
+        for row in self.ctx.db.q(sql, params):
+            tool = _loads(row.get("tool"), {})
+            if tool.get("status") in ("running", "awaiting_approval"):
+                tool["status"] = status
+                self._update_message(row["id"], tool=tool)
+
+    # -- history (LLM transcript) ---------------------------------------------------------
+    def _hist_add(self, program_id: int, run_id: int | None, msg: dict) -> int:
+        return self.ctx.db.x("INSERT INTO history(program_id, run_id, msg, created_at) VALUES(?,?,?,?)",
+                             (program_id, run_id, _dumps(msg), now_iso()))
+
+    def _hist_rows(self, program_id: int) -> list[tuple[int, int | None, dict]]:
+        out = []
+        for row in self.ctx.db.q("SELECT id, run_id, msg FROM history WHERE program_id=? ORDER BY id", (program_id,)):
+            msg = _loads(row["msg"], {})
+            if msg.get("role"):
+                out.append((row["id"], row["run_id"], msg))
+        return out
+
+    def _attached(self, message_id: int | None) -> list[dict]:
+        """``_images`` of a history message: the pictures stored with UI message ``message_id``."""
+        if message_id is None:
+            return []
+        return [{"id": row["id"], "mime": row["mime"], "tokens": attachments.image_tokens(row["width"], row["height"])}
+                for row in self.ctx.db.q("SELECT id, mime, width, height FROM message_images WHERE message_id=? "
+                                         "ORDER BY position, id", (message_id,))]
+
+    def _user_message(self, item: "_Pending") -> dict:
+        """The transcript entry for a queued user/routine message, pictures included."""
+        msg: dict = {"role": "user", "content": item.llm_text or item.text}
+        refs = self._attached(item.message_id)
+        if refs:
+            msg["_images"] = refs
+        return msg
+
+    def _close_dangling(self, program_id: int, run_id: int | None, text: str) -> int:
+        """Give every unanswered tool call at the end of the transcript a result."""
+        ids = compact.dangling_call_ids([m for _, _, m in self._hist_rows(program_id)])
+        for call_id in ids:
+            self._hist_add(program_id, run_id, {"role": "tool", "tool_call_id": call_id, "content": text})
+        return len(ids)
+
+    # -- queue (in memory + pending_inputs, always changed together) ----------------------
+    def _enqueue(self, state: _ProgramState, item: _Pending) -> None:
+        state.queue.append(item)
+        if item.message_id is not None:
+            self.ctx.db.x("INSERT OR REPLACE INTO pending_inputs(message_id, program_id, source, routine_id, text, llm_text) "
+                          "VALUES(?,?,?,?,?,?)", (item.message_id, state.program_id, item.source, item.routine_id,
+                                                  item.text, item.llm_text))
+
+    def _dequeue(self, state: _ProgramState, items: list[_Pending] | None = None) -> list[_Pending]:
+        """Remove ``items`` (default: everything) from the queue and from pending_inputs."""
+        items = list(state.queue) if items is None else items
+        gone = {id(item) for item in items}
+        kept = [item for item in state.queue if id(item) not in gone]
+        state.queue.clear()
+        state.queue.extend(kept)
+        for item in items:
+            if item.message_id is not None:
+                self.ctx.db.x("DELETE FROM pending_inputs WHERE message_id=?", (item.message_id,))
+        return items
+
+    @staticmethod
+    def _has_steering(state: _ProgramState) -> bool:
+        """Is a user message waiting to be injected into the current run?"""
+        return any(not item.is_routine for item in state.queue)
+
+    def _take_for_run(self, state: _ProgramState, run_id: int, first: bool) -> list[_Pending]:
+        """Move what the current run should see next from the queue into the transcript.
+
+        User messages always steer the run in progress. A routine prompt never does: it is a
+        task of its own, so it is taken only as the opening message of a run (when it is at the
+        head of the queue) and otherwise waits for the run the worker starts next.
+        """
+        items = [item for n, item in enumerate(state.queue) if not item.is_routine or (first and n == 0)]
+        self._dequeue(state, items)
+        for item in items:
+            self._hist_add(state.program_id, run_id, self._user_message(item))
+        return items
+
+    def _flush_queue_to_history(self, state: _ProgramState, run_id: int | None,
+                                routine_status: str = "skipped: stopped") -> list[_Pending]:
+        """The queue will not be worked on (stop, kill, shutdown). User messages stay in the
+        transcript for the next run; routine firings are dropped and marked skipped rather than
+        recorded as if they had been delivered."""
+        items = self._dequeue(state)
+        for item in items:
+            if item.is_routine:
+                if item.routine_id is not None:
+                    self.ctx.db.x("UPDATE routines SET last_status=? WHERE id=?", (routine_status, item.routine_id))
+                continue
+            self._hist_add(state.program_id, run_id, self._user_message(item))
+        return items
+
+    # ------------------------------------------------------------------------------------
+    # public API (called by the HTTP layer, which audits user actions such as stop, pause,
+    # control, reset and kill itself; the runtime audits tool calls, approvals and scheduled routines)
+    # ------------------------------------------------------------------------------------
+    def status(self, program_id: int) -> dict:
+        state = self._states.get(program_id)
+        if state is None:
+            row = self.ctx.db.one("SELECT paused FROM programs WHERE id=?", (program_id,))
+            paused = bool(row and row.get("paused"))
+            return {"status": "paused" if paused else "idle", "status_detail": "", "control": "program"}
+        if state.phase in ("waiting_user", "waiting_approval"):
+            status = state.phase
+        elif state.paused and (state.run_id is None or state.at_gate):
+            status = "paused"
+        else:
+            status = state.phase
+        return {"status": status, "status_detail": state.detail, "control": state.control}
+
+    def live_messages(self, program_id: int) -> dict[int, dict]:
+        """Text of the messages of this program that are streaming right now, as it stands in memory
+        (the database copy lags by up to STREAM_PERSIST_S): ``{message_id: {"content",
+        "reasoning"}}``. The message list overlays it so a reload mid-stream has no hole between
+        the stored text and the next delta; lengths match the ``offset`` of the next delta."""
+        out: dict[int, dict] = {}
+        for mid, streamer in self._live.items():
+            if streamer.program_id == program_id and not streamer.closed:
+                out[mid] = {"content": streamer.text("content")[:streamer.sent["content"]],
+                            "reasoning": streamer.text("reasoning")[:streamer.sent["reasoning"]]}
+        return out
+
+    async def submit(self, program_id: int, text: str, source: str = "user", *, routine_id: int | None = None,
+                     llm_text: str | None = None, images: list[dict] | None = None,
+                     delivery_error: str = "") -> dict:
+        """``images``: validated pictures attached by the user (attachments.check_image, with
+        ``path`` = where each was saved in the program's inbox, or None); ``delivery_error`` says
+        why some were not saved. A message may consist of pictures only."""
+        if self.kill:
+            raise KillSwitchError("The kill switch is on. Turn it off before giving programs new work.")
+        images = list(images or [])
+        if not isinstance(text, str) or not (text.strip() or images):
+            raise ValueError("Message text is empty.")
+        self._require_program(program_id)
+        text = text.strip()
+        state = self._state(program_id)
+        if images:
+            # What the model reads: the user's words plus how many pictures there are and where
+            # the files are. Whether it also gets to see them is decided per request
+            # (_build_messages), since Vision can be switched on or off between turns.
+            note = attachments.attachment_note(images, delivery_error)
+            llm_text = ((llm_text or text) + "\n\n" + note).strip()
+        # A routine prompt never joins the run in progress (see _take_for_run); the run that
+        # picks it up stamps the message.
+        run_id = None if source == "routine" or routine_id is not None else state.run_id
+        message = self._add_message(program_id, run_id, "user", "text", content=text,
+                                    source=source if source in ("user", "routine", "system") else "user",
+                                    images=images)
+        if any(not image.get("path") for image in images):
+            self._add_message(program_id, run_id, "system", "notice", source="system", content=IMAGES_NOT_SAVED % (
+                "image" if len(images) == 1 else "images", delivery_error or "unknown reason"))
+        self._touch(program_id)
+        if state.waiter is not None and not state.waiter.done() and source == "user":
+            # answers ask_user / request_human
+            state.waiter.set_result(("message", llm_text or text, message["id"]))
+            return message
+        self._enqueue(state, _Pending(text=text, source=source, message_id=message["id"],
+                                      routine_id=routine_id, llm_text=llm_text))
+        if state.phase == "error":
+            state.phase, state.detail = "idle", ""
+        if not state.paused:
+            self._ensure_worker(state)
+        await self._publish_program(program_id)
+        return message
+
+    async def stop(self, program_id: int) -> None:
+        state = self._states.get(program_id)
+        if state is None:
+            # No run in this process yet, but TEST CONNECTION (or a run before a restart of the
+            # control server) may have left a command MCP server running under programd.
+            await self._stop_mcp(program_id)
+            return
+        if state.run_id is None:
+            # Nothing running; messages queued behind a pause stay in the transcript only.
+            if state.queue:
+                self._flush_queue_to_history(state, None)
+            if state.phase == "error":
+                state.phase, state.detail = "idle", ""
+            await self._publish_program(program_id)
+            await self._stop_mcp(program_id)
+            return
+        await self._finish_stop(state, self._request_stop(state))
+        await self._stop_mcp(program_id)
+
+    async def _stop_mcp(self, program_id: int) -> None:
+        """Cancel the program's in-flight MCP calls and stop its stdio MCP servers (stop, pause,
+        reset, delete). They start again by themselves with the next run that uses them."""
+        manager = getattr(self.ctx, "mcp", None)
+        if manager is None:
+            return
+        slug = (self._program(program_id) or {}).get("slug")
+        try:
+            await asyncio.wait_for(manager.stop_program(program_id, slug), MCP_STOP_WAIT_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("stopping MCP servers of program %s failed", program_id, exc_info=True)
+
+    def _request_stop(self, state: _ProgramState) -> tuple[str, str] | None:
+        """Halt the run right now, without awaiting anything: set the flag and cancel whatever
+        the run is waiting on (model stream, tool call, approval, ask_user). Returns the programd
+        call that was in flight — it must be read before the cancellation clears it — so
+        ``_finish_stop`` can tell programd to kill the process behind it."""
+        state.stop_requested = True
+        call = state.current_call
+        if state.op is not None and not state.op.done():
+            state.op.cancel()
+        return call
+
+    async def _finish_stop(self, state: _ProgramState, call: tuple[str, str] | None) -> None:
+        """Tell programd to cancel ``call`` and wait for the run to unwind — at the same time, so a
+        programd that does not answer cannot delay anything but its own round trip."""
+        async def cancel_tool() -> None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(_maybe_await(self.ctx.programd.cancel(*call)), PROGRAMD_CANCEL_WAIT_S)
+
+        async def wait_done() -> None:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(state.run_done.wait(), STOP_WAIT_S)
+
+        if call is not None:
+            await asyncio.gather(cancel_tool(), wait_done())
+        else:
+            await wait_done()
+
+    async def set_paused(self, program_id: int, paused: bool) -> None:
+        self._require_program(program_id)
+        paused = bool(paused)
+        state = self._state(program_id)
+        self.ctx.db.x("UPDATE programs SET paused=? WHERE id=?", (1 if paused else 0, program_id))
+        state.paused = paused
+        if paused:
+            state.resume.clear()
+            await self._stop_mcp(program_id)
+        else:
+            state.resume.set()
+            if state.queue and not self.kill:
+                self._ensure_worker(state)
+        await self._publish_program(program_id)
+
+    async def set_control(self, program_id: int, holder: str) -> None:
+        if holder not in ("user", "program"):
+            raise ValueError("holder must be 'user' or 'program'.")
+        self._require_program(program_id)
+        state = self._state(program_id)
+        if state.control == holder:
+            return
+        state.control = holder
+        if holder == "program":
+            state.human_used = True
+            if state.waiter is not None and not state.waiter.done() and state.waiter_kind == "human":
+                state.waiter.set_result(("control", "", None))
+        elif state.current_call is not None and state.current_tool in SCREEN_TOOLS:
+            # The program is in the middle of a click / typing / navigation: stop it now, so two
+            # hands are not on the same mouse and keyboard. programd answers that call with an
+            # ordinary "cancelled" result, which _do_tool explains to the model.
+            call = state.current_call
+            state.control_cancelled = call[1]
+
+            async def cancel() -> None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(_maybe_await(self.ctx.programd.cancel(*call)), PROGRAMD_CANCEL_WAIT_S)
+
+            task = asyncio.get_running_loop().create_task(cancel())
+            self._bg.add(task)
+            task.add_done_callback(self._bg.discard)
+        await self._publish_program(program_id)
+
+    async def resolve_approval(self, approval_id: int, decision: str, always: bool = False) -> dict:
+        if decision not in ("approve", "deny"):
+            raise ValueError("decision must be 'approve' or 'deny'.")
+        db = self.ctx.db
+        row = db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
+        if row is None:
+            raise LookupError("No such approval.")
+        if row["status"] != "pending":
+            raise RuntimeError("This approval was already %s." % row["status"])
+        state = self._states.get(row["program_id"])
+        future = state.approvals.get(approval_id) if state is not None else None
+        if future is None or future.done():
+            # Nobody is waiting for it any more (run stopped / server restarted).
+            db.x("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
+            approval = serialize_approval(dict(row, status="expired"))
+            self._publish("approval.resolved", {"approval": approval})
+            raise RuntimeError("This approval is no longer needed; the run has ended.")
+        status = "approved" if decision == "approve" else "denied"
+        db.x("UPDATE approvals SET status=? WHERE id=?", (status, approval_id))
+        if always and decision == "approve":
+            program = self._program(row["program_id"])
+            if program is not None:
+                allowed = _loads(program.get("allowed_tools"), [])
+                if row["tool"] not in allowed:
+                    allowed.append(row["tool"])
+                    db.x("UPDATE programs SET allowed_tools=? WHERE id=?", (_dumps(allowed), row["program_id"]))
+        self._audit("user", "approval." + decision,
+                    {"approval_id": approval_id, "program_id": row["program_id"], "tool": row["tool"], "always": bool(always)})
+        approval = serialize_approval(dict(row, status=status))
+        self._publish("approval.resolved", {"approval": approval})
+        future.set_result(status)
+        if always and decision == "approve":
+            await self._publish_program(row["program_id"])
+        return approval
+
+    async def reset(self, program_id: int) -> None:
+        self._require_program(program_id)
+        await self.stop(program_id)
+        state = self._state(program_id)
+        self._dequeue(state)
+        self._context_full.discard(program_id)
+        db = self.ctx.db
+        with db.tx():
+            db.x("DELETE FROM pending_inputs WHERE program_id=?", (program_id,))
+            db.x("DELETE FROM history WHERE program_id=?", (program_id,))
+            db.x("DELETE FROM message_images WHERE program_id=?", (program_id,))
+            db.x("DELETE FROM messages WHERE program_id=?", (program_id,))
+            db.x("DELETE FROM approvals WHERE program_id=?", (program_id,))
+        state.images_ok.clear()         # row ids start over: nothing known about the next pictures
+        state.image_bytes = None
+        state.phase, state.detail = "idle", ""
+        await self._publish_program(program_id)
+
+    async def set_kill(self, on: bool) -> None:
+        on = bool(on)
+        self.kill = on
+        self.ctx.db.x("INSERT INTO settings(key, value) VALUES('kill', ?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("1" if on else "0",))
+        if on:
+            # Every run is halted in this same event-loop tick, before anything is awaited; only
+            # then are the slow parts (programd round trips, runs unwinding) waited for, together.
+            states = list(self._states.values())
+            running = [(state, self._request_stop(state)) for state in states if state.run_id is not None]
+            if running:
+                await asyncio.gather(*(self._finish_stop(state, call) for state, call in running),
+                                     return_exceptions=True)
+            for state in states:
+                with contextlib.suppress(Exception):
+                    if state.run_id is None:
+                        await self.stop(state.program_id)       # idle: queue to the transcript, clear errors
+                if state.queue:
+                    self._flush_queue_to_history(state, None)
+            manager = getattr(self.ctx, "mcp", None)
+            if manager is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(manager.stop_all(), MCP_STOP_WAIT_S * 2)
+        self._publish("grid.updated", {"kill": on})
+
+    async def program_deleted(self, program_id: int) -> None:
+        state = self._states.get(program_id)
+        if state is not None:
+            state.deleted = True
+            self._dequeue(state)
+            if state.worker is not None and not state.worker.done():
+                state.stop_requested = True
+                state.worker.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await state.worker
+            self._states.pop(program_id, None)
+        await self._stop_mcp(program_id)
+        manager = getattr(self.ctx, "mcp", None)
+        if manager is not None:
+            with contextlib.suppress(Exception):
+                manager.forget_program(program_id)
+        db = self.ctx.db
+        with db.tx():
+            for table in ("history", "message_images", "messages", "approvals", "runs", "pending_inputs"):
+                db.x("DELETE FROM %s WHERE program_id=?" % table, (program_id,))
+
+    async def test_provider(self, provider_row: dict) -> dict:
+        return await llm.test_provider(provider_row, session=self._http(), backoff_base=self.llm_backoff)
+
+    async def list_models(self, provider_row: dict) -> list[str]:
+        return await llm.list_models(provider_row, session=self._http())
+
+    def forget_provider(self, provider_id: Any) -> None:
+        """Drop what was learnt about a provider (reasoning echo mode, token calibration,
+        stream_options support). For the API layer to call when a provider row is edited or
+        deleted; the caches also key on base URL, model and extra_body, so most edits start
+        afresh even without it."""
+        for cache in (self._reasoning_mode, self._token_ratio):
+            for key in [k for k in cache if k[0] == provider_id]:
+                del cache[key]
+        self._no_stream_options = {k for k in self._no_stream_options if k[0] != provider_id}
+        for key in [k for k in self._quirks if k[0] == provider_id]:
+            del self._quirks[key]
+
+    # -- routines -------------------------------------------------------------------------
+    def routine_blocked(self, program_id: int) -> str | None:
+        """Why a routine for this program must be skipped right now (None = may run)."""
+        if self.kill:
+            return "kill switch is on"
+        program = self._program(program_id)
+        if program is None:
+            return "program no longer exists"
+        if bool(program.get("paused")) or (program_id in self._states and self._states[program_id].paused):
+            return "program is paused"
+        return None
+
+    def routine_busy(self, program_id: int, routine_id: int | None) -> str | None:
+        """Why this routine must not fire again yet: its previous firing is still queued or being
+        worked on (which includes a run parked on ask_user or an approval). None = may fire."""
+        state = self._states.get(program_id)
+        if state is None or routine_id is None:
+            return None
+        if routine_id in state.run_routines or any(item.routine_id == routine_id for item in state.queue):
+            return ROUTINE_BUSY
+        return None
+
+    async def fire_routine(self, routine: dict, manual: bool = False) -> dict:
+        name = " ".join(str(routine.get("name") or "routine").split())
+        prompt_text = str(routine.get("prompt") or "").strip()
+        if not prompt_text:
+            raise ValueError("The routine has no prompt.")
+        if not manual:      # RUN NOW is audited by the API layer as a user action
+            self._audit("system", "routine.run", {"id": routine.get("id"), "program_id": routine.get("program_id"), "name": name})
+        return await self.submit(
+            routine["program_id"], prompt_text, source="routine", routine_id=routine.get("id"),
+            llm_text='[Scheduled routine "%s" — started automatically, the user may not be watching]\n\n%s' % (name, prompt_text))
+
+    async def run_routine(self, routine_id: int) -> dict:
+        """Run a routine now (the RUN NOW button)."""
+        row = self.ctx.db.one("SELECT * FROM routines WHERE id=?", (routine_id,))
+        if row is None:
+            raise LookupError("No such routine.")
+        if self.kill:
+            raise KillSwitchError("The kill switch is on.")
+        blocked = self.routine_blocked(row["program_id"])
+        blocked = blocked or self.routine_busy(row["program_id"], routine_id)
+        if blocked:
+            raise RuntimeError("Cannot run the routine: %s." % blocked)
+        self.ctx.db.x("UPDATE routines SET last_run_at=? WHERE id=?", (to_iso(utc_now()), routine_id))
+        message = await self.fire_routine(row, manual=True)
+        self.scheduler.poke()
+        return message
+
+    # ------------------------------------------------------------------------------------
+    # worker
+    # ------------------------------------------------------------------------------------
+    def _ensure_worker(self, state: _ProgramState) -> None:
+        if self._closing or state.deleted:
+            return
+        if state.worker is None or state.worker.done():
+            state.worker = asyncio.get_running_loop().create_task(
+                self._worker(state), name="cybertron-program-%d" % state.program_id)
+
+    async def _worker(self, state: _ProgramState) -> None:
+        while state.queue and not state.paused and not self.kill and not state.deleted:
+            try:
+                await self._run(state)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("run for program %s crashed", state.program_id)
+                self._dequeue(state)
+
+    async def _interruptible(self, state: _ProgramState, awaitable: Any) -> Any:
+        """Await something that ``stop()`` may cancel; raises _Stop when it did."""
+        if state.stop_requested:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise _Stop()
+        task = asyncio.ensure_future(awaitable)
+        state.op = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            being_cancelled = current is not None and current.cancelling() > 0
+            if state.stop_requested and not being_cancelled:
+                raise _Stop() from None
+            raise
+        finally:
+            state.op = None
+            if not task.done():
+                task.cancel()
+
+    async def _gate(self, state: _ProgramState) -> None:
+        """Hold here while the program is paused."""
+        if not state.paused:
+            return
+        state.at_gate = True
+        await self._publish_program(state.program_id)
+        try:
+            while state.paused:
+                await self._interruptible(state, state.resume.wait())
+        finally:
+            state.at_gate = False
+        await self._publish_program(state.program_id)
+
+    def _provider_for(self, program: dict) -> dict:
+        db = self.ctx.db
+        row = None
+        if program.get("provider_id"):
+            row = db.one("SELECT * FROM providers WHERE id=?", (program["provider_id"],))
+        if row is None:
+            row = db.one("SELECT * FROM providers WHERE is_default=1 ORDER BY id LIMIT 1")
+        if row is None:
+            row = db.one("SELECT * FROM providers ORDER BY id LIMIT 1")
+        if row is None:
+            raise _RunError("No LLM provider is configured. Add one in Settings → LLM providers.")
+        return row
+
+    def vision_info(self, program_id: int) -> tuple[bool, str, int]:
+        """``(vision, protocol, context tokens)`` of the provider this program's next model call
+        would use; ``(False, "openai", 0)`` when there is none."""
+        try:
+            provider = ProviderConfig.from_row(self._provider_for(self._program(program_id) or {}))
+        except _RunError:
+            return False, "openai", 0
+        return bool(provider.vision), provider.protocol or "openai", int(provider.context_tokens or 0)
+
+    async def _run(self, state: _ProgramState) -> None:
+        db = self.ctx.db
+        program_id = state.program_id
+        program = self._program(program_id)
+        if program is None:
+            self._dequeue(state)
+            return
+        source = state.queue[0].source if state.queue else "user"
+        run_id = db.x("INSERT INTO runs(program_id, source, status, steps, started_at, prompt_tokens, completion_tokens) "
+                      "VALUES(?,?,'running',0,?,0,0)", (program_id, source, now_iso()))
+        state.run_id = run_id
+        state.run_routines = set()
+        state.stop_requested = False
+        state.run_done.clear()
+        routine_ids: list[int] = []
+        outcome, error = "done", ""
+        steps = 0
+        truncated_steps = 0
+        first = True
+        streamer: _Streamer | None = None
+        try:
+            await self._set_status(state, "working", "starting")
+            system_prompt: str | None = None
+            while True:
+                if state.stop_requested or self.kill:
+                    raise _Stop()
+                await self._gate(state)
+                for item in self._take_for_run(state, run_id, first):
+                    if item.routine_id is not None:
+                        routine_ids.append(item.routine_id)
+                        state.run_routines.add(item.routine_id)
+                    if item.message_id is not None:
+                        db.x("UPDATE messages SET run_id=? WHERE id=? AND run_id IS NULL", (run_id, item.message_id))
+                first = False
+                program = self._program(program_id)
+                if program is None:
+                    raise _Stop()
+                max_steps = int(program.get("max_steps") or DEFAULT_MAX_STEPS)
+                if steps >= max_steps:
+                    outcome = "max_steps"
+                    self._add_message(program_id, run_id, "system", "notice", source="system", content=(
+                        "Reached the step limit (%d model calls) for one run and stopped. Send a message to "
+                        "continue, or raise the limit in the program's settings." % max_steps))
+                    break
+                provider_row = self._provider_for(program)
+                provider = ProviderConfig.from_row(provider_row)
+                provider_key = self._provider_key(provider)
+                model = (program.get("model") or "").strip() or provider.model
+                # The client lives for one step; the set it fills (max_completion_tokens instead
+                # of max_tokens, no temperature…) is ours and is handed to the next one.
+                client = LLMClient(provider, session=self._http(), backoff_base=self.llm_backoff,
+                                   stream_options=provider_key not in self._no_stream_options,
+                                   quirks=self._quirks.setdefault(self._model_key(provider, model), set()))
+                try:
+                    if system_prompt is None:
+                        mcp_tools = await self._prepare_tools(state, program, run_id)
+                        if mcp_tools is None:
+                            system_prompt = await prompt.build_system_prompt(self.ctx, program, control=state.control)
+                        else:
+                            system_prompt = await prompt.build_system_prompt(self.ctx, program, control=state.control,
+                                                                             mcp_tools=mcp_tools)
+                    # After a reply that stopped at the context window the estimate has just been
+                    # shown wrong, so condense no matter what it says.
+                    await self._compact_if_needed(state, client, provider, model, system_prompt, run_id,
+                                                  force=program_id in self._context_full)
+                    self._context_full.discard(program_id)
+                    await self._set_status(state, "working", "thinking")
+                    streamer = _Streamer(self, program_id, run_id, source)
+                    result = await self._model_step(state, client, provider, model, system_prompt, run_id, streamer)
+                finally:
+                    # The client lives for one step; what it learnt about the server must not.
+                    if client.stream_options_rejected:
+                        self._no_stream_options.add(provider_key)
+                steps += 1
+                usage = result.usage or {}
+                db.x("UPDATE runs SET steps=?, prompt_tokens=prompt_tokens+?, completion_tokens=completion_tokens+? "
+                     "WHERE id=?", (steps, int(usage.get("prompt_tokens") or 0),
+                                    int(usage.get("completion_tokens") or 0), run_id))
+                streamer.finish(result.content, result.reasoning)
+                streamer = None
+                calls = self._record_assistant(program_id, run_id, result)
+                finish = (result.finish_reason or "").lower()
+                cut_off = finish in _TRUNCATED_FINISH
+                context_full = finish in _CONTEXT_FINISH
+                if context_full:
+                    self._context_full.add(program_id)      # the next model call (this run or a later one)
+                if not calls:
+                    steering = self._has_steering(state)
+                    if context_full:
+                        # Not the output limit, so "raise max output tokens" would be the wrong
+                        # advice. The next model call of this program condenses first (see above and
+                        # _chat, which already corrected the token estimate).
+                        self._add_message(program_id, run_id, "system", "notice", source="system", content=(
+                            "The %s because the conversation filled the model's context window. Send "
+                            "\"continue\": the earlier conversation is condensed first. If this keeps happening, "
+                            "the provider's context tokens are set higher than the model's real window."
+                            % ("reply was cut off" if result.content.strip() else "model returned an empty reply")))
+                    elif not result.content.strip() and not steering:
+                        self._add_message(program_id, run_id, "system", "notice", source="system", content=(
+                            "The model returned an empty reply%s." % (" (output limit reached)" if cut_off else "")))
+                    elif result.content.strip() and cut_off:
+                        self._add_message(program_id, run_id, "system", "notice", source="system", content=(
+                            "The reply was cut off at the model's output limit. Send \"continue\" for the rest, "
+                            "or raise max output tokens in the provider's settings."))
+                    if steering:
+                        continue            # the user said something while the model was answering
+                    break
+                for call in calls:
+                    await self._gate(state)
+                    await self._do_tool(state, program, provider, run_id, call, source)
+                if any(call["truncated"] for call in calls):
+                    # Each retry costs a full-length completion; a model that keeps overrunning
+                    # the output limit is stopped instead of looping until max_steps.
+                    truncated_steps += 1
+                    if truncated_steps >= MAX_TRUNCATED_STEPS and context_full:
+                        raise _RunError(
+                            "Stopped: %d times in a row the model's tool call was cut off because the "
+                            "conversation fills the model's context window, even after condensing it. Check "
+                            "that the provider's context tokens (%d) are not higher than the model's real "
+                            "window, or reset the conversation." % (truncated_steps, provider.context_tokens))
+                    if truncated_steps >= MAX_TRUNCATED_STEPS:
+                        raise _RunError(
+                            "Stopped: %d times in a row the model's tool call was cut off at the output limit%s "
+                            "before it was complete, so nothing could run. Raise max output tokens in the "
+                            "provider's settings, or ask for the work in smaller pieces." % (
+                                truncated_steps, " (%d tokens)" % provider.max_output_tokens
+                                if provider.max_output_tokens else ""))
+                else:
+                    truncated_steps = 0
+        except _Stop:
+            outcome = "stopped"
+        except asyncio.CancelledError:
+            outcome = "interrupted"
+            raise
+        except (LLMError, _RunError) as exc:
+            outcome, error = "error", str(exc)
+        except Exception as exc:
+            log.exception("run %s for program %s failed", run_id, program_id)
+            outcome, error = "error", "Internal error: %s: %s" % (exc.__class__.__name__, exc)
+        finally:
+            await self._finish_run(state, run_id, outcome, error, streamer, routine_ids, source)
+
+    async def _finish_run(self, state: _ProgramState, run_id: int, outcome: str, error: str,
+                          streamer: _Streamer | None, routine_ids: list[int], source: str) -> None:
+        db = self.ctx.db
+        program_id = state.program_id
+        try:
+            if state.deleted:
+                return
+            if streamer is not None and not streamer.closed:
+                # The stream was cut (stop / error): keep what arrived, in the UI and the transcript.
+                streamer.finish()
+                partial = streamer.text("content").strip()
+                if partial:
+                    self._hist_add(program_id, run_id, {"role": "assistant", "content": partial})
+            closing = CANCELLED_RESULT if outcome == "stopped" else (
+                INTERRUPTED_RESULT if outcome == "interrupted" else "No result: the run ended before this call finished.")
+            self._close_dangling(program_id, run_id, closing)
+            self._sweep_tool_messages(program_id, run_id)
+            for approval_id, future in list(state.approvals.items()):
+                if not future.done():
+                    future.cancel()
+                row = db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
+                if row is not None and row["status"] == "pending":
+                    db.x("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
+                    self._publish("approval.resolved", {"approval": serialize_approval(dict(row, status="expired"))})
+            state.approvals.clear()
+            if outcome in ("stopped", "interrupted"):
+                # Unconsumed steering messages stay in the transcript for the next run.
+                self._flush_queue_to_history(state, run_id)
+            if outcome == "stopped":
+                self._add_message(program_id, run_id, "system", "notice", source="system", content="Stopped by the user.")
+            elif outcome == "error":
+                self._add_message(program_id, run_id, "system", "error", source="system", content=error)
+            db.x("UPDATE runs SET status=?, ended_at=?, error=? WHERE id=?", (outcome, now_iso(), error or None, run_id))
+            for routine_id in routine_ids:
+                db.x("UPDATE routines SET last_status=? WHERE id=?",
+                     ("ok" if outcome in ("done", "max_steps") else "error", routine_id))
+            self._touch(program_id)
+        except Exception:
+            log.exception("finishing run %s failed", run_id)
+        finally:
+            if streamer is not None and streamer.mid is not None:
+                self._live.pop(streamer.mid, None)
+            if streamer is not None and streamer.timer is not None:
+                streamer.timer.cancel()
+                streamer.timer = None
+            state.run_id = None
+            state.run_routines = set()
+            state.toolset = None
+            state.current_call = None
+            state.current_tool = ""
+            state.waiter = None
+            state.op = None
+            state.at_gate = False
+            state.stop_requested = False
+            if outcome == "error":
+                state.phase, state.detail = "error", " ".join(error.split())[:200]
+            else:
+                state.phase, state.detail = "idle", ""
+            state.run_done.set()
+            if outcome != "interrupted":
+                with contextlib.suppress(Exception):
+                    await self._publish_program(program_id)
+
+    # ------------------------------------------------------------------------------------
+    # tools of a run
+    # ------------------------------------------------------------------------------------
+    def _toolset(self, program_id: int) -> _RunTools:
+        state = self._states.get(program_id)
+        return state.toolset if state is not None and state.toolset is not None else self._base_tools
+
+    async def _prepare_tools(self, state: _ProgramState, program: dict, run_id: int) -> dict | None:
+        """Build this run's tool list: the fixed tools plus the tools of the program's MCP servers
+        (its own and the shared ones). Servers without a fresh tool list are asked first, with
+        a short timeout; one that fails is left out and the user is told once. Returns
+        ``{resource id: [function names]}`` for the system prompt (None: no MCP support)."""
+        state.toolset = self._base_tools
+        manager = getattr(self.ctx, "mcp", None)
+        if manager is None:
+            return None
+        try:
+            rows = manager.rows_for_program(program["id"])
+            if not rows:
+                return {}
+            await self._set_status(state, "working", "connecting to MCP servers")
+            found = await self._interruptible(state, manager.toolset(program))
+        except (_Stop, asyncio.CancelledError):
+            raise
+        except Exception:
+            log.exception("building the MCP tool list for program %s failed", program.get("slug"))
+            return {}
+        if found.notices:
+            self._add_message(state.program_id, run_id, "system", "notice", source="system",
+                              content="\n\n".join(found.notices))
+        by_resource: dict = {row["id"]: [] for row in rows}
+        for name, ref in found.refs.items():
+            by_resource.setdefault(ref.resource_id, []).append(name)
+        if found.specs:
+            tools = list(self.tools) + list(found.specs)
+            state.toolset = _RunTools(tools, {t["function"]["name"] for t in tools},
+                                      compact.estimate_tokens(tools), dict(found.refs))
+        return by_resource
+
+    # ------------------------------------------------------------------------------------
+    # LLM step
+    # ------------------------------------------------------------------------------------
+    def _build_messages(self, system_prompt: str, program_id: int, run_id: int, provider: ProviderConfig,
+                        mode: str, skip: dict | None = None, sent: list[dict] | None = None) -> list[dict]:
+        """The request for one model call. ``skip``: ``{picture key: why}`` for pictures to
+        leave out this time (see _model_step); ``sent`` collects ``{"key", "tokens"}`` of every
+        picture that was put into the request. A picture key is ``("tool", messages.id)`` or
+        ``("user", message_images.id)``."""
+        skip = dict(skip or {})
+        rows = self._hist_rows(program_id)
+        prepared: list[dict] = []
+        for _, rid, original in rows:
+            msg = dict(original)
+            if msg.get("role") == "assistant" and "reasoning_content" in msg:
+                keep = mode == "all" or (mode == "run" and rid == run_id and bool(msg.get("tool_calls")))
+                if not keep or not msg["reasoning_content"]:
+                    del msg["reasoning_content"]
+            prepared.append(msg)
+        prepared = compact.sanitize(prepared)
+        shots, with_user_images = select_images(prepared, provider.vision, provider.context_tokens)
+        self._fit_request_bytes(prepared, shots, with_user_images, skip)
+        out: list[dict] = [{"role": "system", "content": system_prompt}]
+        pending_images: list[dict] = []
+
+        def note_sent(key: tuple, tokens: int) -> None:
+            if sent is not None:
+                sent.append({"key": key, "tokens": tokens})
+
+        def flush_images() -> None:
+            if not pending_images:
+                return
+            tools = list(dict.fromkeys(p["tool"] for p in pending_images))
+            what = "Screenshot(s)" if all(t in SCREEN_TOOLS or t == "screenshot" for t in tools) else "Image(s)"
+            parts: list[dict] = [{"type": "text", "text": "%s from the tool call(s) above: %s."
+                                  % (what, ", ".join(p["tool"] for p in pending_images))}]
+            parts += [{"type": "image_url", "image_url": {"url": p["url"]}} for p in pending_images]
+            out.append({"role": "user", "content": parts})
+            pending_images.clear()
+
+        for index, msg in enumerate(prepared):
+            role = msg.get("role")
+            if role != "tool":
+                flush_images()
+            clean = {k: v for k, v in msg.items() if not k.startswith("_")}
+            if role == "tool" and msg.get("_image_msg"):
+                viewed = msg.get("_tool") == "image_view"
+                key = ("tool", msg.get("_image_msg"))
+                refused = msg.get("_image_bad") or skip.get(key)
+                if refused:
+                    url, problem = None, str(refused)
+                else:
+                    url, problem = self._tool_image(msg, provider) if index in shots else (None, "")
+                if url:
+                    pending_images.append({"url": url, "tool": msg.get("_tool") or "screenshot"})
+                    note_sent(key, compact.IMAGE_TOKENS)
+                elif problem:
+                    clean["content"] = str(clean.get("content") or "") + IMAGE_REFUSED_NOTE % problem
+                elif provider.vision:
+                    clean["content"] = str(clean.get("content") or "") + (VIEW_OLD_NOTE if viewed else OLD_IMAGE_NOTE)
+                else:
+                    clean["content"] = str(clean.get("content") or "") + (VIEW_NO_VISION_NOTE if viewed else NO_VISION_NOTE)
+            refs = _image_refs(msg) if role in ("user", "tool") else []
+            if refs:
+                # Pictures the user attached: to this message, or to the answer a tool call
+                # (ask_user / request_human) returned. The text always says they exist, so the
+                # message is never empty whatever happens to the pictures themselves.
+                text = str(clean.get("content") or "").strip() or "(The user sent images without text.)"
+                urls: list[str] = []
+                if index in with_user_images:
+                    keep = with_user_images[index]
+                    for number, ref in enumerate(refs[:keep], 1):
+                        key = ("user", ref.get("id"))
+                        refused = ref.get("bad") or skip.get(key)
+                        url, problem = (None, str(refused)) if refused else self._user_image(ref, provider)
+                        if url:
+                            urls.append(url)
+                            note_sent(key, _ref_tokens(ref))
+                        else:
+                            text += USER_IMAGE_REFUSED % (number, problem)
+                    if keep < len(refs):
+                        text += USER_IMAGES_PARTIAL % (keep, len(refs)) if keep else USER_IMAGES_NO_ROOM
+                else:
+                    text += USER_IMAGES_OLD if provider.vision else USER_IMAGES_NO_VISION
+                if role == "tool":
+                    clean["content"] = text
+                    pending_images.extend({"url": url, "tool": msg.get("_tool") or "ask_user"} for url in urls)
+                elif urls:
+                    clean["content"] = [{"type": "text", "text": text}] + [
+                        {"type": "image_url", "image_url": {"url": url}} for url in urls]
+                else:
+                    clean["content"] = text
+            if clean.get("role") == "user" and len(out) > 1 and out[-1].get("role") == "user":
+                # Never two user messages in a row (some servers insist on alternating turns),
+                # whether they are plain text or text with pictures.
+                out[-1] = dict(out[-1], content=_join_user_content(out[-1].get("content"), clean.get("content")))
+                continue
+            out.append(clean)
+        flush_images()
+        return out
+
+    @staticmethod
+    def _data_url(data: bytes, provider: ProviderConfig) -> tuple[str | None, str]:
+        """``(data URL, "")`` for a stored picture, or ``(None, why not)``. The type comes from
+        the bytes; what the provider's API is documented to reject is never sent."""
+        mime = imagelib.sniff(data)
+        if not mime:
+            return None, "it is not a PNG, JPEG, GIF or WebP image"
+        width, height = imagelib.dimensions(data) or (None, None)
+        problem = attachments.provider_problem(provider.protocol, len(data), width, height)
+        if problem:
+            return None, problem
+        # Tool pictures come from programd, which runs as the program: its word that a file is a whole
+        # picture is not taken (both checks are bounded, see cybertron_common.images).
+        wrong = imagelib.damage(data)
+        if wrong:
+            return None, "the file is damaged or incomplete (%s)" % wrong
+        return "data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii")), ""
+
+    def _fit_request_bytes(self, messages: list[dict], shots: set[int], users: dict[int, int],
+                           skip: dict) -> None:
+        """Keep the pictures of one request within REQUEST_IMAGE_BYTES: newest first, the ones
+        that no longer fit are added to ``skip`` (the model reads why)."""
+        db = self.ctx.db
+        total = 0
+        full = False                    # once one does not fit, nothing older is sent either
+        for index in sorted(set(shots) | set(users), reverse=True):
+            msg = messages[index]
+            keys: list[tuple] = []
+            if index in shots:
+                keys.append(("tool", msg.get("_image_msg")))
+            keys += [("user", ref.get("id")) for ref in _image_refs(msg)[:users.get(index, 0)] if not ref.get("bad")]
+            for key in keys:
+                if key in skip:
+                    continue
+                row = (db.one("SELECT LENGTH(image) AS n FROM messages WHERE id=?", (key[1],)) if key[0] == "tool"
+                       else db.one("SELECT LENGTH(data) AS n FROM message_images WHERE id=?", (key[1],)))
+                size = int((row or {}).get("n") or 0)
+                if full or (total and total + size > REQUEST_IMAGE_BYTES):
+                    full = True
+                    skip[key] = TOO_MUCH_IMAGE_DATA
+                else:
+                    total += size
+
+    def _tool_image(self, msg: dict, provider: ProviderConfig) -> tuple[str | None, str]:
+        row = self.ctx.db.one("SELECT image FROM messages WHERE id=?", (msg.get("_image_msg"),))
+        if row is None or not row.get("image"):
+            return None, ""
+        return self._data_url(bytes(row["image"]), provider)
+
+    def _user_image(self, ref: dict, provider: ProviderConfig) -> tuple[str | None, str]:
+        row = self.ctx.db.one("SELECT data FROM message_images WHERE id=?", (ref.get("id"),))
+        if row is None or not row.get("data"):
+            return None, "it is no longer stored"
+        return self._data_url(bytes(row["data"]), provider)
+
+    @staticmethod
+    def _provider_key(provider: ProviderConfig) -> tuple:
+        return (provider.id if provider.id is not None else provider.base_url, provider.base_url)
+
+    def _model_key(self, provider: ProviderConfig, model: str) -> tuple:
+        """Identity of "this model as this provider row currently reaches it". One provider row
+        (OpenRouter, LiteLLM…) can serve models with opposite rules, and a changed base URL or
+        extra_body can change the rules, so all of them are part of the key."""
+        extra = json.dumps(provider.extra_body, sort_keys=True, default=str)
+        return self._provider_key(provider) + (model, extra)
+
+    async def _model_step(self, state: _ProgramState, client: LLMClient, provider: ProviderConfig, model: str,
+                          system_prompt: str, run_id: int, streamer: _Streamer) -> LLMResult:
+        """One model call for the run, recovering once from "the prompt does not fit" and once
+        from "a picture in this request is not acceptable".
+
+        The budget in ``_compact_if_needed`` rests on an estimate; text that tokenises densely
+        (CJK, JSON, URLs) or a context size that does not match the server can still overflow.
+        Without recovery the oversized transcript would be re-sent, and rejected, on every later
+        run. So: remember that the estimate was too low, compact for real, try again.
+
+        Pictures are the same kind of trap: nothing here can decode one, so a file that passes
+        every container check can still be refused by the provider, and it would be re-sent with
+        every later request (see ``_without_new_pictures``).
+        """
+        program_id = state.program_id
+        skip: dict = {}
+
+        def call() -> Any:
+            return self._interruptible(state, self._chat(client, provider, model, system_prompt, program_id, run_id,
+                                                         streamer.on_delta, skip))
+        try:
+            return await call()
+        except LLMError as exc:
+            if streamer.mid is not None:
+                raise
+            if not is_context_overflow(exc):
+                return await self._without_new_pictures(state, run_id, exc, call, skip)
+            log.warning("program %s: provider says the request exceeds the context (%s); condensing and retrying",
+                        program_id, exc)
+            self._note_overflow(provider, model, getattr(exc, "request_estimate", 0))
+            first_error = str(exc)
+        await self._compact_if_needed(state, client, provider, model, system_prompt, run_id, force=True)
+        await self._set_status(state, "working", "thinking")
+        try:
+            return await call()
+        except LLMError as exc:
+            if not is_context_overflow(exc):
+                if streamer.mid is not None:
+                    raise
+                return await self._without_new_pictures(state, run_id, exc, call, skip)
+            raise _RunError(
+                "The conversation does not fit this model's context window, even after condensing it. Check "
+                "that the provider's context size and max output tokens match the model, or reset the "
+                "conversation. (The provider said: %s)" % " ".join(first_error.split())[:300]) from exc
+
+    async def _without_new_pictures(self, state: _ProgramState, run_id: int, exc: LLMError, call: Any,
+                                    skip: dict) -> LLMResult:
+        """The provider refused a request (``exc``) outright. If it carried pictures that no
+        request has succeeded with yet, try once more without them; when that works they were
+        the reason, and they are marked in the transcript so that no later request sends them
+        again (the model reads a note instead, the user is told). Otherwise ``exc`` stands."""
+        suspects = [key for key in getattr(exc, "request_images", ()) if key not in state.images_ok]
+        if not suspects or exc.status not in IMAGE_REFUSAL_STATUS:
+            raise exc
+        said = " ".join(str(exc).split())[:300]
+        log.warning("program %s: the provider refused a request with %d new picture(s) (%s); retrying without them",
+                    state.program_id, len(suspects), said)
+        skip.update({key: PROVIDER_REFUSED_IMAGE for key in suspects})
+        try:
+            result = await call()
+        except LLMError:
+            raise exc                   # not the pictures: report what the provider said first
+        self._mark_bad_images(state.program_id, set(suspects), PROVIDER_REFUSED_IMAGE)
+        one = len(suspects) == 1
+        self._add_message(state.program_id, run_id, "system", "notice", source="system", content=IMAGES_LEFT_OUT % (
+            "a new picture was" if one else "%d new pictures were" % len(suspects), said,
+            "it" if one else "them", "it is" if one else "they are"))
+        return result
+
+    def _mark_bad_images(self, program_id: int, keys: set, reason: str) -> None:
+        """Record in the transcript that these pictures must not be sent to a model again."""
+        db = self.ctx.db
+        with db.tx():
+            for hid, _, original in self._hist_rows(program_id):
+                msg = dict(original)
+                changed = False
+                if msg.get("_image_msg") and ("tool", msg["_image_msg"]) in keys and not msg.get("_image_bad"):
+                    msg["_image_bad"] = reason
+                    changed = True
+                if isinstance(msg.get("_images"), list):
+                    refs = []
+                    for ref in msg["_images"]:
+                        if isinstance(ref, dict) and ("user", ref.get("id")) in keys and not ref.get("bad"):
+                            ref = dict(ref, bad=reason)
+                            changed = True
+                        refs.append(ref)
+                    msg["_images"] = refs
+                if changed:
+                    db.x("UPDATE history SET msg=? WHERE id=?", (_dumps(msg), hid))
+
+    def _note_overflow(self, provider: ProviderConfig, model: str, estimate: int) -> None:
+        """The provider rejected a request we estimated at ``estimate`` tokens: the real count
+        was above what the context leaves for the prompt, so the estimate is off by at least that
+        factor. Raising the ratio makes ordinary compaction start early enough from now on."""
+        key = self._model_key(provider, model)
+        old = self._token_ratio.get(key, 1.0)
+        room = provider.context_tokens - min(provider.max_output_tokens or compact.DEFAULT_OUTPUT_RESERVE,
+                                             provider.context_tokens // 2)
+        seen = 1.1 * room / estimate if estimate > 0 else old * 1.5
+        self._token_ratio[key] = compact.clamp_ratio(max(old * 1.25, seen))
+
+    def _calibrate(self, key: tuple, estimate: int, usage: dict | None) -> None:
+        """Learn real tokens per estimated token from the provider's own count of the prompt."""
+        try:
+            real = int((usage or {}).get("prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            return
+        if real <= 0 or estimate < CALIBRATE_MIN_TOKENS:
+            return                      # no usage reported / too small to say anything
+        seen = compact.clamp_ratio(real / estimate)
+        old = self._token_ratio.get(key, 1.0)
+        # Up at once (an overflow costs a failed request), down slowly (one sparse prompt proves little).
+        self._token_ratio[key] = seen if seen >= old else compact.clamp_ratio(old * 0.7 + seen * 0.3)
+
+    async def _chat(self, client: LLMClient, provider: ProviderConfig, model: str, system_prompt: str,
+                    program_id: int, run_id: int, on_delta: Any, skip: dict | None = None) -> LLMResult:
+        """One model call. Handles the provider-specific rules about echoing reasoning_content.
+
+        DeepSeek's thinking mode requires earlier ``reasoning_content`` to be sent back once tools
+        are involved; other servers reject the field. We start by sending everything we have
+        ("all"). When a provider answers HTTP 400/422 *about that field* we move towards "run"
+        (the SPEC rule: only this run's tool-calling messages) and "none" if it rejects it, or
+        back towards "all" if it says the field is missing, trying each mode at most once per
+        call. A mode is remembered (per provider row + model) only once a request succeeded with
+        it, so a stray error cannot pin a provider to a mode that never worked.
+        """
+        key = self._model_key(provider, model)
+        mode = self._reasoning_mode.get(key, "all")
+        tried = {mode}
+        while True:
+            pictures: list[dict] = []
+            messages = self._build_messages(system_prompt, program_id, run_id, provider, mode, skip, pictures)
+            offered = self._toolset(program_id)
+            # estimate_tokens counts every picture as compact.IMAGE_TOKENS; a user's picture is
+            # budgeted at its own cost (_compact_if_needed), and what the provider's count is
+            # compared with has to use the same figure, or pictures would pass for dense text.
+            estimate = (compact.estimate_tokens(messages) + offered.tokens
+                        + sum(p["tokens"] - compact.IMAGE_TOKENS for p in pictures))
+            try:
+                result = await client.chat(messages, tools=offered.tools, model=model, on_delta=on_delta)
+            except LLMError as exc:
+                exc.request_estimate = estimate  # type: ignore[attr-defined]
+                exc.request_images = [p["key"] for p in pictures]  # type: ignore[attr-defined]
+                nxt = reasoning_fallback(exc, mode, tried)
+                if nxt is None:
+                    raise
+                log.info("provider %s / %s: reasoning_content mode '%s' was refused; trying '%s'",
+                         provider.name or key[0], model, mode, nxt)
+                mode = nxt
+                tried.add(mode)
+                continue
+            if self._reasoning_mode.get(key, "all") != mode:
+                self._reasoning_mode[key] = mode
+            self._calibrate(key, estimate, result.usage)
+            state = self._states.get(program_id)
+            if state is not None:
+                state.images_ok.update(p["key"] for p in pictures)
+            if (result.finish_reason or "").lower() in _CONTEXT_FINISH:
+                # A 200 that says what an overflow 400 says: the window is smaller than the budget
+                # assumed (a context size set too high, or an estimate that runs low).
+                self._note_overflow(provider, model, estimate)
+            return result
+
+    def _record_assistant(self, program_id: int, run_id: int, result: LLMResult) -> list[dict]:
+        """Append the assistant turn to history. Returns normalised tool calls."""
+        calls: list[dict] = []
+        seen: set[str] = set()
+        for index, raw in enumerate(result.tool_calls):
+            call_id = raw["id"]
+            if call_id in seen:
+                call_id = "%s_%d" % (call_id, index)
+            seen.add(call_id)
+            text = raw.get("arguments") or "{}"
+            args: Any
+            parse_error = ""
+            truncated = False
+            try:
+                args = json.loads(text)
+                if args is None:
+                    args = {}
+                if not isinstance(args, dict):
+                    parse_error = "Tool arguments must be a JSON object, got %s." % type(args).__name__
+                    args = {}
+            except ValueError as exc:
+                if (result.finish_reason or "").lower() in _CONTEXT_FINISH:
+                    parse_error, truncated = CONTEXT_CALL, True
+                elif (result.finish_reason or "").lower() in _TRUNCATED_FINISH:
+                    # Not a JSON mistake: the output limit cut the call short. Saying "invalid
+                    # JSON, call again" would make the model send the same oversized call.
+                    parse_error, truncated = TRUNCATED_CALL, True
+                else:
+                    parse_error = "Tool arguments were not valid JSON (%s). Raw text: %s" % (exc, text[:500])
+                args = {}
+            calls.append({"id": call_id, "name": raw["name"], "args": args, "parse_error": parse_error,
+                          "truncated": truncated,
+                          # What goes back to the provider must itself be valid JSON.
+                          "arguments": text if not parse_error else "{}"})
+        content = result.content or ""
+        if not calls and not content.strip():
+            return calls
+        msg: dict = {"role": "assistant", "content": content}
+        if result.reasoning_native and result.reasoning:
+            msg["reasoning_content"] = result.reasoning
+        if calls:
+            msg["tool_calls"] = [{"id": c["id"], "type": "function",
+                                  "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]
+        self._hist_add(program_id, run_id, msg)
+        return calls
+
+    async def _compact_if_needed(self, state: _ProgramState, client: LLMClient, provider: ProviderConfig,
+                                 model: str, system_prompt: str, run_id: int, force: bool = False) -> None:
+        """Keep the transcript within the model's context (SPEC 4.7 "Context").
+
+        The budget leaves room for the answer (``max_output_tokens`` is sent as ``max_tokens`` and
+        counts against the window) and is scaled by what this model's real token counts have
+        shown about the chars/3.5 estimate. ``force`` = the provider just refused the request as
+        too long: compact no matter what the estimate says.
+        """
+        rows = self._hist_rows(state.program_id)
+        messages = [m for _, _, m in rows]
+        overhead = compact.estimate_tokens(system_prompt) + self._toolset(state.program_id).tokens
+        # Pictures ride along with the request rather than living in a message body: what the
+        # current policy would attach (select_images) is counted as fixed overhead. A message
+        # that is summarised away takes its pictures out of the transcript with it.
+        shots, with_user_images = select_images(messages, provider.vision, provider.context_tokens)
+        overhead += compact.IMAGE_TOKENS * len(shots)
+        overhead += sum(_ref_tokens(ref) for i, keep in with_user_images.items()
+                        for ref in _image_refs(messages[i])[:keep] if not ref.get("bad"))
+        reserve = provider.max_output_tokens or compact.DEFAULT_OUTPUT_RESERVE
+        ratio = self._token_ratio.get(self._model_key(provider, model), 1.0)
+        if not force and not compact.needs_compaction(messages, provider.context_tokens, overhead, reserve, ratio):
+            return
+        await self._set_status(state, "working", "condensing earlier conversation")
+
+        async def summarize(request: list[dict]) -> str:
+            # Claude models that always think spend part of the limit before the summary starts.
+            cap = 8000 if provider.protocol == "anthropic" else 2000
+            reply = await client.chat(request, model=model, max_tokens=min(provider.max_output_tokens or cap, cap))
+            return reply.content
+
+        new, action = await self._interruptible(
+            state, compact.compact(messages, provider.context_tokens, summarize, overhead, force=force,
+                                   reserve_tokens=reserve, ratio=ratio))
+        if action == "none":
+            return
+        db = self.ctx.db
+        with db.tx():
+            if action == "clipped":
+                for (hid, _, old), fresh in zip(rows, new):
+                    if fresh is not old:
+                        db.x("UPDATE history SET msg=? WHERE id=?", (_dumps(fresh), hid))
+            else:
+                tail_len = len(new) - 1
+                split = len(rows) - tail_len
+                for hid, _, _ in rows[:split - 1]:
+                    db.x("DELETE FROM history WHERE id=?", (hid,))
+                db.x("UPDATE history SET msg=? WHERE id=?", (_dumps(new[0]), rows[split - 1][0]))
+                for (hid, _, old), fresh in zip(rows[split:], new[1:]):
+                    if fresh is not old:
+                        db.x("UPDATE history SET msg=? WHERE id=?", (_dumps(fresh), hid))
+        if action == "summarized":
+            self._add_message(state.program_id, run_id, "system", "notice", source="system",
+                              content="Earlier conversation was condensed to fit the model's context window.")
+        if compact.truncated_count(new) > compact.truncated_count(messages):
+            self._add_message(state.program_id, run_id, "system", "notice", source="system", content=(
+                "Some very long messages were shortened in the model's view of the conversation, because "
+                "they did not fit its context window."))
+
+    # ------------------------------------------------------------------------------------
+    # tools
+    # ------------------------------------------------------------------------------------
+    def _tool_result(self, program_id: int, run_id: int, call: dict, text: str, image_mid: int | None = None,
+                     image_mime: str = "", attached: list[dict] | None = None) -> None:
+        msg = {"role": "tool", "tool_call_id": call["id"], "content": text if text.strip() else "(no output)",
+               "_tool": call["name"]}
+        if image_mid is not None:
+            msg["_image_msg"] = image_mid
+            msg["_image_mime"] = image_mime or "image/png"
+        if attached:
+            msg["_images"] = attached           # pictures the user attached to their answer
+        self._hist_add(program_id, run_id, msg)
+
+    def _quick_result(self, program_id: int, run_id: int, call: dict, source: str, status: str, text: str,
+                      mid: int | None = None, tool: dict | None = None) -> None:
+        """Record a call that finished without running (bad args, refused, denied…)."""
+        tool = dict(tool or {"call_id": call["id"], "name": call["name"], "args": call["args"], "has_image": False})
+        tool.update(status=status, result=clip_result(text))
+        if mid is None:
+            self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)
+        else:
+            self._update_message(mid, tool=tool)
+        self._tool_result(program_id, run_id, call, text)
+
+    async def _do_tool(self, state: _ProgramState, program: dict, provider: ProviderConfig, run_id: int,
+                       call: dict, source: str) -> None:
+        program_id = state.program_id
+        name, args = call["name"], call["args"]
+        if state.stop_requested or self.kill:
+            raise _Stop()
+        if call["parse_error"]:
+            self._quick_result(program_id, run_id, call, source, "error",
+                               call["parse_error"] + ("" if call.get("truncated") else BAD_JSON_RETRY))
+            return
+        offered = self._toolset(program_id)
+        if name not in offered.names:
+            self._quick_result(program_id, run_id, call, source, "error",
+                               "Unknown tool '%s'. Available tools: %s." % (name, ", ".join(sorted(offered.names))))
+            return
+        mcp_ref = offered.mcp.get(name)
+        if name == "ask_user":
+            await self._ask_user(state, run_id, call, source)
+            return
+        if name == "request_human":
+            await self._request_human(state, run_id, call, source)
+            return
+        tool = {"call_id": call["id"], "name": name, "args": args, "status": "running", "result": "",
+                "has_image": False}
+        if name in SCREEN_TOOLS and state.control == "user":
+            self._quick_result(program_id, run_id, call, source, "error", HUMAN_HAS_CONTROL, tool=tool)
+            return
+        program = self._program(program_id) or program          # allowed_tools may have changed during this run
+        slug = program["slug"]
+        checker = getattr(getattr(self.ctx, "mcp", None), "changed_tool", None) if mcp_ref is not None else None
+        if checker is not None:
+            # A tool whose definition changed during this run: not even an approval request.
+            blocked = checker(program_id, mcp_ref)
+            if isinstance(blocked, str) and blocked:
+                self._quick_result(program_id, run_id, call, source, "error", blocked, tool=tool)
+                return
+        mid: int | None = None
+        if needs_approval(program, name, args):
+            tool["status"] = "awaiting_approval"
+            mid = self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)["id"]
+            approval_id = self.ctx.db.x(
+                "INSERT INTO approvals(program_id, message_id, tool, args, status, created_at) VALUES(?,?,?,?,'pending',?)",
+                (program_id, mid, name, _dumps(args), now_iso()))
+            tool["approval_id"] = approval_id
+            self._update_message(mid, tool=tool)
+            row = self.ctx.db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
+            future: asyncio.Future = asyncio.get_running_loop().create_future()
+            state.approvals[approval_id] = future
+            self._publish("approval.created", {"approval": serialize_approval(row)})
+            await self._set_status(state, "waiting_approval", tool_summary(name, args))
+            try:
+                decision = await self._interruptible(state, asyncio.wait_for(future, APPROVAL_TTL_S))
+            except asyncio.TimeoutError:
+                decision = "expired"
+                state.approvals.pop(approval_id, None)
+                self.ctx.db.x("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
+                self._publish("approval.resolved", {"approval": serialize_approval(dict(row, status="expired"))})
+            finally:
+                if future.done() and not future.cancelled():
+                    state.approvals.pop(approval_id, None)
+            if decision != "approved":
+                text = DENIED_RESULT if decision == "denied" else "The approval request expired without an answer."
+                self._quick_result(program_id, run_id, call, source, "denied", text, mid=mid, tool=tool)
+                await self._set_status(state, "working", "thinking")
+                return
+            if name in SCREEN_TOOLS and state.control == "user":
+                self._quick_result(program_id, run_id, call, source, "error", HUMAN_HAS_CONTROL, mid=mid, tool=tool)
+                return
+        tool["status"] = "running"
+        if mid is None:
+            mid = self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)["id"]
+        else:
+            self._update_message(mid, tool=tool)
+        await self._set_status(state, "working", tool_summary(name, args))
+        if mcp_ref is not None:
+            # Server and tool only: arguments can carry whatever the model was given.
+            self._audit("program:%s" % slug, "tool.mcp", {"server": mcp_ref.resource_name, "tool": mcp_ref.tool,
+                                                      "name": name, "arg_keys": sorted(map(str, args))[:40],
+                                                      "run_id": run_id})
+        else:
+            self._audit("program:%s" % slug, "tool." + name, {"args": args, "run_id": run_id})
+        try:
+            if name in SERVER_TOOL_NAMES:
+                result = await self._interruptible(state, self.server_tools.execute(program, name, args))
+            elif mcp_ref is not None:
+                # Runs in this process (HTTP) or through programd (stdio); the manager applies the
+                # server's own timeout and never raises for a failing server.
+                result = await self._interruptible(state, self.ctx.mcp.call(program, mcp_ref, args))
+            else:
+                timeout = tool_timeout(name, args)
+                state.current_call = (slug, call["id"])
+                state.current_tool = name
+                result = await self._interruptible(state, asyncio.wait_for(
+                    _maybe_await(self.ctx.programd.call_tool(slug, call["id"], name, args, timeout)), timeout + 30))
+        except _Stop:
+            tool.update(status="cancelled", result=CANCELLED_RESULT)
+            self._update_message(mid, tool=tool)
+            raise
+        except asyncio.TimeoutError:
+            stopped = False
+            with contextlib.suppress(Exception):
+                stopped = await asyncio.wait_for(self._cancel_call(slug, call["id"]), 5)
+            result = {"ok": False, "text": "Tool %s timed out%s" % (
+                name, " and was cancelled." if stopped else
+                "; the tool daemon did not confirm that it was stopped, so it may still be running.")}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("tool %s for %s failed: %s", name, slug, exc)
+            result = {"ok": False, "text": "Tool %s could not run: %s. The desktop or its tool daemon may be "
+                                           "stopped." % (name, exc)}
+        finally:
+            state.current_call = None
+            state.current_tool = ""
+        if not isinstance(result, dict):
+            result = {"ok": False, "text": "Tool %s returned a malformed result." % name}
+        ok = bool(result.get("ok"))
+        text = str(result.get("text") or "")
+        if state.control_cancelled == call["id"]:
+            state.control_cancelled = ""
+            meta = result.get("meta")
+            if not ok and isinstance(meta, dict) and meta.get("cancelled"):
+                text = "%s was interrupted before it finished. %s" % (name, HUMAN_HAS_CONTROL)
+        if name in SCREEN_TOOLS and state.human_used:
+            state.human_used = False
+            text = HUMAN_USED_NOTE + text
+        image, mime = self._first_image(result.get("images"))
+        tool.update(status="ok" if ok else "error", result=clip_result(text), has_image=image is not None)
+        self._update_message(mid, tool=tool, image=image)
+        if image is not None:
+            self._prune_tool_images(state, len(image))
+        self._tool_result(program_id, run_id, call, text, image_mid=mid if image is not None else None, image_mime=mime)
+
+    def _prune_tool_images(self, state: _ProgramState, added: int) -> None:
+        """Keep the tool pictures stored for one program within TOOL_IMAGE_BUDGET_BYTES: the oldest
+        go first, never the newest MAX_IMAGES_IN_REQUEST (the model is still shown those). The
+        tool cards stay; they just have no picture any more. SQLite reuses the freed pages."""
+        db = self.ctx.db
+        program_id = state.program_id
+        if state.image_bytes is None:
+            row = db.one("SELECT COALESCE(SUM(LENGTH(image)), 0) AS n FROM messages WHERE program_id=? "
+                         "AND image IS NOT NULL", (program_id,))
+            state.image_bytes = int((row or {}).get("n") or 0)
+        else:
+            state.image_bytes += added
+        if state.image_bytes <= TOOL_IMAGE_BUDGET_BYTES:
+            return
+        keep = {row["id"] for row in db.q("SELECT id FROM messages WHERE program_id=? AND image IS NOT NULL "
+                                          "ORDER BY id DESC LIMIT ?", (program_id, MAX_IMAGES_IN_REQUEST))}
+        dropped: list[int] = []
+        while state.image_bytes > TOOL_IMAGE_BUDGET_BYTES:
+            rows = [row for row in db.q("SELECT id, LENGTH(image) AS n FROM messages WHERE program_id=? AND image "
+                                        "IS NOT NULL ORDER BY id LIMIT 100", (program_id,)) if row["id"] not in keep]
+            if not rows:
+                break
+            with db.tx():
+                for row in rows:
+                    if state.image_bytes <= TOOL_IMAGE_BUDGET_BYTES:
+                        break
+                    db.x("UPDATE messages SET image=NULL WHERE id=?", (row["id"],))
+                    state.image_bytes -= int(row["n"] or 0)
+                    dropped.append(row["id"])
+        for mid in dropped:
+            message = self._message(mid)
+            if message is not None:
+                self._publish("message.updated", {"message": message})
+
+    async def _cancel_call(self, slug: str, call_id: str) -> bool:
+        """Ask programd to stop a call. True only when programd says it actually stopped something."""
+        programd = self.ctx.programd
+        detail = getattr(programd, "cancel_detail", None)
+        if detail is not None:
+            return bool((await _maybe_await(detail(slug, call_id))).get("cancelled"))
+        await _maybe_await(programd.cancel(slug, call_id))
+        return False
+
+    @staticmethod
+    def _first_image(images: Any) -> tuple[bytes | None, str]:
+        for item in images if isinstance(images, list) else []:
+            if not isinstance(item, dict) or not item.get("b64"):
+                continue
+            try:
+                data = base64.b64decode(item["b64"], validate=False)
+            except (ValueError, TypeError):
+                continue
+            if data:
+                return data, str(item.get("mime") or "image/png")
+        return None, ""
+
+    async def _wait_for_user(self, state: _ProgramState, kind: str, detail: str) -> tuple[str, str, int | None]:
+        """``(how, text, message id)``: how = "message" (the user's reply and its UI message) or
+        "control" (the desktop was handed back)."""
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        state.waiter, state.waiter_kind = future, kind
+        await self._set_status(state, "waiting_user", detail)
+        try:
+            return await self._interruptible(state, future)
+        finally:
+            state.waiter, state.waiter_kind = None, ""
+
+    async def _ask_user(self, state: _ProgramState, run_id: int, call: dict, source: str) -> None:
+        program_id = state.program_id
+        question = call["args"].get("question")
+        if not isinstance(question, str) or not question.strip():
+            self._quick_result(program_id, run_id, call, source, "error", "ask_user needs a non-empty 'question'.")
+            return
+        question = question.strip()
+        self._add_message(program_id, run_id, "assistant", "question", content=question, source=source)
+        self._audit("program:%s" % ((self._program(program_id) or {}).get("slug") or program_id), "tool.ask_user", {"question": question[:500]})
+        # Always wait for an answer given after the question was shown. Whatever is queued was
+        # written before the question existed (or by a routine) and is not consent to anything;
+        # it stays queued and reaches the model as a normal message after this tool result.
+        _, answer, answer_mid = await self._wait_for_user(state, "ask", question)
+        self._tool_result(program_id, run_id, call, answer, attached=self._attached(answer_mid))
+        await self._set_status(state, "working", "thinking")
+
+    async def _request_human(self, state: _ProgramState, run_id: int, call: dict, source: str) -> None:
+        program_id = state.program_id
+        reason = call["args"].get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            self._quick_result(program_id, run_id, call, source, "error", "request_human needs a non-empty 'reason'.")
+            return
+        reason = reason.strip()
+        self._add_message(program_id, run_id, "assistant", "question", source=source, content=(
+            "**I need you at the desktop:** %s\n\nPress TAKE CONTROL, do this step, then HAND BACK — "
+            "or reply here if you would rather not." % reason))
+        self._audit("program:%s" % ((self._program(program_id) or {}).get("slug") or program_id), "tool.request_human", {"reason": reason[:500]})
+        how, text, answer_mid = await self._wait_for_user(state, "human", "Needs you at the desktop: " + reason)
+        if how == "control":
+            state.human_used = False
+            answer = ("The human used the desktop and handed control back. Take a fresh browser_snapshot or "
+                      "desktop_screenshot before continuing — the screen has changed.")
+        else:
+            answer = "The user replied instead of taking control: " + text
+        self._tool_result(program_id, run_id, call, answer, attached=self._attached(answer_mid))
+        await self._set_status(state, "working", "thinking")
