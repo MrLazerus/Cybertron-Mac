@@ -100,6 +100,9 @@ class Database:
         # isolation_level=None -> autocommit; transactions are explicit via tx().
         self._conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
+        # One damaged byte in a text must not stop the start, or every answer that shows its row. SQLite's
+        # own error also quotes the whole text, which can be a secret header, and it would end up in the log.
+        self._conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=30000")

@@ -13,7 +13,8 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Iterable
+from functools import cached_property
+from typing import Any, Iterable
 
 PROGRAM, UNIT = "program", "unit"
 SUBJECTS = (PROGRAM, UNIT)
@@ -41,6 +42,11 @@ TEMPLATES = {
 DEFAULT_TEMPLATE = "managers_peers"
 
 
+def _digest(value: Any) -> str:
+    # default=str: a damaged database can hold bytes where text belongs. They must differ, not fail.
+    return hashlib.sha256(json.dumps(value, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class Reach:
     """What a program can get at. Two programs that differ here need the user's confirmation."""
@@ -60,6 +66,14 @@ class Program:
     name: str = ""
     created_at: str | None = None
     reach: Reach = Reach()
+
+    @cached_property
+    def digest(self) -> str:
+        """Identity of this program with its reach; worked out once, because every pair needs it. The
+        slug and the creation time are part of it: the id of a deleted program can be given to a new one."""
+        reach = self.reach
+        return _digest([self.id, self.slug, self.created_at, reach.internet, reach.sudo, reach.local_network, reach.mcp,
+                        reach.approval, reach.provider])
 
 
 @dataclass(frozen=True)
@@ -128,11 +142,8 @@ def pair(a: int, b: int) -> tuple[int, int]:
 
 
 def fingerprint(a: Program, b: Program) -> str:
-    """Identity of "these two programs with this reach". The slug and the creation time are part of
-    it: the id of a deleted program can be given to a new one."""
-    both = [[p.id, p.slug, p.created_at, p.reach.internet, p.reach.sudo, p.reach.local_network, p.reach.mcp,
-             p.reach.approval, p.reach.provider] for p in sorted((a, b), key=lambda p: p.id)]
-    return hashlib.sha256(json.dumps(both, separators=(",", ":")).encode("utf-8")).hexdigest()
+    """Identity of "these two programs with this reach", in either order."""
+    return _digest([p.digest for p in sorted((a, b), key=lambda p: p.id)])
 
 
 # -- structure -----------------------------------------------------------------------------------

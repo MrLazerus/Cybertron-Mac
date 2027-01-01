@@ -274,12 +274,15 @@ def reconcile(db) -> None:
     programs = {r["id"]: (r["slug"], r.get("created_at")) for r in db.q("SELECT * FROM programs")}
     noted = {r["program_id"]: (r["slug"], r["created_at"])
              for r in db.q("SELECT program_id, slug, created_at FROM team_programs")}
+    # Only whole numbers mean a program. A rule or a manager with anything else there stays: it cannot be
+    # read, so nothing is allowed until the user has dealt with it. It could be a rule that forbids.
     used = {r["id"] for r in db.q(
-        "SELECT program_id AS id FROM team_members UNION SELECT manager_id FROM team_units WHERE manager_id IS NOT NULL "
-        "UNION SELECT from_id FROM team_rules WHERE from_kind='program' UNION SELECT to_id FROM team_rules "
-        "WHERE to_kind='program' UNION SELECT low_id FROM team_reach UNION SELECT high_id FROM team_reach")}
+        "SELECT program_id AS id FROM team_members UNION SELECT manager_id FROM team_units WHERE typeof(manager_id)='integer' "
+        "UNION SELECT from_id FROM team_rules WHERE from_kind='program' AND typeof(from_id)='integer' "
+        "UNION SELECT to_id FROM team_rules WHERE to_kind='program' AND typeof(to_id)='integer' "
+        "UNION SELECT low_id FROM team_reach UNION SELECT high_id FROM team_reach")}
     same = {program_id for program_id, who in noted.items() if programs.get(program_id) == who}
-    for program_id in (used | set(noted)) - same - {None}:      # a rule about NULL stays: unreadable, and the user deletes it
+    for program_id in (used | set(noted)) - same:
         remove_program(db, program_id)
     for program_id, (slug, created_at) in programs.items():
         if program_id not in same:
@@ -290,13 +293,16 @@ def reconcile(db) -> None:
 # changes
 # =============================================================================================
 _JOINERS = "\u200c\u200d"      # invisible, but some scripts and emoji need them
+# Control and format characters and halves of a pair. Not every "C": "unassigned" are also the emoji
+# that are newer than this Python.
+_UNSEEN = ("Cc", "Cf", "Cs")
 
 
 def _line(data: dict, key: str, max_len: int, required: bool = False) -> str:
     """One line of text: names and purposes are shown inside sentences of the server. Characters
     that nobody sees are left out; some of them turn the order of the text around them."""
     text = " ".join(as_str(data, key, max_len=max_len, required=required).split())
-    text = " ".join("".join(c for c in text if c in _JOINERS or unicodedata.category(c)[0] != "C").split())
+    text = " ".join("".join(c for c in text if c in _JOINERS or unicodedata.category(c) not in _UNSEEN).split())
     if required and not text.strip(_JOINERS + " "):
         raise ApiError(400, f"{key} is required")
     return text
@@ -603,8 +609,13 @@ class TeamService:
         return bool(at) and pair[0] in org.programs and pair[1] in org.programs and shown == self._fingerprint(org, pair)
 
     def summary(self) -> dict:
-        """The ``teams`` part of GET /api/state."""
-        return {"enabled": enabled(self.ctx.db), "needs_you": self._current()[1]}
+        """The ``teams`` part of GET /api/state. Never raises: a fault here must not hide everything else
+        that is shown there, such as the button that stops a program."""
+        try:
+            return {"enabled": enabled(self.ctx.db), "needs_you": self._current()[1]}
+        except Exception:
+            log.exception("could not read the teams")
+            return {"enabled": False, "needs_you": 1}
 
     def organisation(self) -> dict:
         """GET /api/teams."""

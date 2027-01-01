@@ -296,6 +296,12 @@ class StructureTests(Case):
                             Unit(3, "C", manager_id=ATLAS, members=(IRIS,))])
         self.assertEqual(set(manager_loop(beside)), {IRIS, ATLAS})
 
+    def test_many_ways_down_to_the_same_program(self):
+        """Every manager oversees both of the next layer: 2^31 ways down, which must not be walked one by one."""
+        programs = {n: Program(n) for n in range(1, 65)}
+        units = {n: Unit(n, manager_id=n, members=tuple(m for m in programs if (m - 1) // 2 == (n - 1) // 2 + 1)) for n in range(1, 63)}
+        self.assertIsNone(manager_loop(Org(programs, units)))
+
 
 class ReachTests(Case):
     def test_each_part_counts(self):
@@ -326,6 +332,9 @@ class ReachTests(Case):
         self.assertEqual(fingerprint(one, two), fingerprint(Program(1, "nova", "Renamed", "T1"), two))
         for other in (Program(1, "atlas", "Nova", "T1"), Program(1, "nova", "Nova", "T9"), Program(3, "nova", "Nova", "T1")):
             self.assertNotEqual(fingerprint(one, two), fingerprint(other, two))
+        # Bytes where text belongs (a damaged database) are different values too, not an error.
+        bytes_1, bytes_2 = (Program(1, "nova", "Nova", raw) for raw in (b"\x01", b"\x02"))
+        self.assertEqual(len({fingerprint(one, two), fingerprint(bytes_1, two), fingerprint(bytes_2, two)}), 3)
 
     def test_tools_that_act_are_the_ones_that_ask(self):
         """teams.acts() must follow the approval check of the runtime, also for tools added later."""

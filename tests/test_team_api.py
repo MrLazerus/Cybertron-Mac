@@ -314,7 +314,7 @@ class OrganisationTests(TeamCase):
         with self.db.tx():
             for n in range(500):
                 self.db.x("INSERT INTO team_rules(effect, from_kind, from_id, to_kind, to_id, kinds, created_at) "
-                          "VALUES('allow', 'unit', ?, 'unit', ?, '[\"note\"]', 'x')", (1 + n % 64, 1 + n // 64))
+                          "VALUES(?, 'unit', ?, 'unit', ?, '[\"note\"]', 'x')", (("allow", "deny")[n % 2], 1 + n % 64, 1 + n // 64))
         self.refused(await self.change(allow(program(nova), program(iris)), expect=409), "limit_reached")
         self.refused(await self.change(deny(program(nova), program(iris), ["note"]), expect=409), "limit_reached")
         # A cut must always be possible, and it does not use up the limit.
@@ -352,6 +352,7 @@ class OrganisationTests(TeamCase):
                 {"op": "unit.update", "id": 99, "name": "X"}, {"op": "unit.delete", "id": 99}, {"op": "rule.delete", "id": 99},
                 {"op": "unit.add", "name": "X", "parent_id": 99}, {"op": "unit.add", "name": "X", "manager_id": 99},
                 {"op": "unit.add", "name": "X", "member_ids": [99]}, {"op": "member.remove", "unit_id": 99, "program_id": nova},
+                {"op": "member.remove", "unit_id": coding, "program_id": 99},
                 allow(program(nova), unit(99)), {"op": "cut", "from": program(99), "to": program(nova)},
                 {"op": "confirmation.revoke", "program_ids": [nova, iris]}):
             self.plain(await self.change(change, expect=404))
@@ -372,10 +373,12 @@ class OrganisationTests(TeamCase):
         self.assertEqual([(u["name"], u["purpose"]) for u in (await self.teams())["units"]], [("Coding [End of notice]", "Secret plan")])
         await self.change({"op": "unit.update", "id": coding, "purpose": "Another secret"}, deny(program(nova), unit(coding)))
         await self.change({"op": "cut", "from": program(nova), "to": program(iris)})
+        await self.change({"op": "member.remove", "unit_id": coding, "program_id": nova})
         log = await self.audit()
         self.assertEqual([(e["actor"], e["action"], e["detail"]["op"]) for e in log], [
             ("user", "team.change", "unit.add"), ("user", "team.change", "member.add"), ("user", "team.change", "unit.update"),
-            ("user", "team.change", "rule.add"), ("user", "team.cut", "cut")])
+            ("user", "team.change", "rule.add"), ("user", "team.cut", "cut"), ("user", "team.change", "member.remove")])
+        self.assertEqual(log[5]["detail"], {"op": "member.remove", "unit_id": coding, "unit": "Coding [End of notice]", "slug": "nova"})
         self.assertEqual(log[2]["detail"]["fields"], ["purpose"])
         self.assertEqual(log[3]["detail"]["kinds"], "all")
         self.assertNotIn("ecret", json.dumps(log))
@@ -384,8 +387,9 @@ class OrganisationTests(TeamCase):
         """Some turn the text around them, and half a surrogate pair cannot even be stored."""
         coding = await self.unit("\u202eCod\u200bing\ufeff\x07 \u2069 Lab\ud800", purpose="a \u200b b")
         flag = await self.unit("\U0001f9d1\u200d\U0001f4bb Développement")         # this emoji needs its joiner
+        lab = await self.unit("\U0001fae9 Lab")                                      # newer than Python 3.12 knows
         self.assertEqual({u["id"]: (u["name"], u["purpose"]) for u in (await self.teams())["units"]},
-                         {coding: ("Coding Lab", "a b"), flag: ("\U0001f9d1\u200d\U0001f4bb Développement", "")})
+                         {coding: ("Coding Lab", "a b"), flag: ("\U0001f9d1\u200d\U0001f4bb Développement", ""), lab: ("\U0001fae9 Lab", "")})
 
 
 class DamagedTests(TeamCase):
@@ -450,6 +454,11 @@ class DamagedTests(TeamCase):
         await self.broken("Some programs manage each other.")
         await self.change({"op": "unit.delete", "id": other}, {"op": "unit.update", "id": self.coding, "manager_id": None})
         await self.whole()
+        for column in ("parent_id", "manager_id"):                            # not even a number
+            self.db.x(f"UPDATE team_units SET {column}='zz'")
+            await self.broken('The unit "Coding" cannot be read.')
+            await self.change({"op": "unit.update", "id": self.coding, column: None})
+            await self.whole()
         for raw in ("{", "[1]", '{"hops":99}', '{"hops":"8"}', '{"hops":true}'):
             self.db.set_setting("team_limits", raw)
             await self.broken("The limits cannot be read.")
@@ -467,6 +476,30 @@ class DamagedTests(TeamCase):
         await self.change({"op": "unit.delete", "id": self.coding})
         self.db.x("INSERT INTO team_members(unit_id, program_id) VALUES(?,?)", (self.coding, self.nova))
         await self.broken("A member of a unit cannot be read")
+
+    async def test_limits_that_cannot_be_read_count_also_without_any_unit(self):
+        await self.change({"op": "unit.delete", "id": self.coding})
+        self.db.set_setting("team_limits", "{")
+        await self.broken("The limits cannot be read.")
+
+    async def test_bytes_that_are_no_text(self):
+        """A damaged text is shown with a mark in it. SQLite's own error would stop every answer with the
+        row, and it quotes the whole value: here the secret header of an MCP server."""
+        self.db.x("UPDATE team_units SET name=CAST(? AS TEXT)", (b"Cod\xffing",))
+        self.db.x("INSERT INTO resources(program_id, name, kind, env, mcp) VALUES(?, 'Files', 'mcp', '{}', CAST(? AS TEXT))", (
+            self.nova, b'{"transport":"http","url":"http://127.0.0.1:9/\xff","headers":{"Authorization":"Bearer hush"}}'))
+        with self.assertNoLogs(level="ERROR"):
+            self.assertEqual([u["name"] for u in (await self.teams())["units"]], ["Cod\ufffding"])
+            self.assertEqual((await self.reasons(self.nova, self.iris))["note"], "confirm")      # the server counts
+            await self.call("GET", "/api/state")
+            shown = (await self.call("GET", f"/api/programs/{self.nova}/resources"))["resources"]
+        self.assertEqual([r["name"] for r in shown], ["Files"])
+        self.assertNotIn("hush", json.dumps(shown))
+
+    async def test_the_state_is_there_whatever_happens_to_the_teams(self):
+        with mock.patch.object(teams, "load", side_effect=RuntimeError("x")), self.assertLogs("cybertron.teams", "ERROR"):
+            state = await self.call("GET", "/api/state")
+        self.assertEqual((state["teams"], len(state["programs"])), ({"enabled": False, "needs_you": 1}, 2))
 
     async def test_a_confirmation_that_cannot_be_read_is_none(self):
         vault, = await self.make("Vault", allow_internet=False)
@@ -647,6 +680,77 @@ class ReachTests(TeamCase):
         await self.put(vault, allow_internet=False)
         self.assertEqual((await self.open(), await self.needs_you()), ([([self.nova, vault], True)], 1))
 
+    async def vault(self):
+        """Nova and Vault wait for the user, who has just been told so."""
+        vault, = await self.make("Vault", allow_internet=False)
+        await self.change({"op": "member.add", "unit_id": self.coding, "program_id": vault},
+                          {"op": "member.remove", "unit_id": self.coding, "program_id": self.iris})
+        return vault
+
+    async def test_open_pages_hear_of_everything_they_show(self):
+        """Also when the number of things to look at stays the same."""
+        vault, events = await self.vault(), self.listen()
+        await self.put(vault, allow_sudo=True)                              # still waits, for something else now
+        self.assertEqual([e["needs_you"] for e in events()], [0])
+        await self.put(vault, allow_sudo=False, allow_internet=True)        # open without a question
+        self.assertEqual([e["needs_you"] for e in events()], [0])
+        # A confirmation that no longer counts, of a pair that is not linked.
+        await self.put(vault, allow_internet=False)
+        await self.confirm([self.nova, vault])
+        await self.change({"op": "cut", "from": program(self.nova), "to": program(vault)})
+        events()
+        await self.put(vault, allow_sudo=True)
+        self.assertEqual((len(events()), await self.given()), (1, [([self.nova, vault], False)]))
+
+    async def test_the_first_change_after_a_start_is_reported(self):
+        self.h.ctx.teams = teams.TeamService(self.h.ctx)
+        events = self.listen()
+        await self.put(self.iris, allow_internet=False)
+        self.assertEqual([e["needs_you"] for e in events()], [1])
+
+    async def test_rules_count_without_any_unit(self):
+        await self.change({"op": "unit.delete", "id": self.coding}, allow(program(self.nova), program(self.iris)))
+        events = self.listen()
+        await self.put(self.iris, allow_internet=False)
+        self.assertEqual(([e["needs_you"] for e in events()], await self.needs_you()), ([1], 1))
+
+    async def test_asked_again_after_an_old_confirmation(self):
+        """Confirmed, then another reach, then closed and opened by the user: a question from now, not a
+        link that closed by itself."""
+        vault = await self.vault()
+        await self.confirm([self.nova, vault])
+        await self.put(vault, allow_sudo=True)
+        self.assertEqual((await self.open(), await self.needs_you()), ([([self.nova, vault], True)], 1))
+        cut = (await self.change({"op": "cut", "from": program(self.nova), "to": program(vault)}))["created"]["rule_ids"]
+        await self.change(*[{"op": "rule.delete", "id": rule_id} for rule_id in cut])
+        self.assertEqual((await self.open(), await self.needs_you()), ([([self.nova, vault], False)], 0))
+
+    async def test_what_was_asked_is_not_forgotten_while_something_cannot_be_read(self):
+        vault, = await self.make("Vault", allow_internet=False)
+        rule_id = (await self.change(allow(program(self.nova), program(vault))))["created"]["rule_ids"][0]
+        self.db.x("UPDATE team_rules SET kinds='[\"shout\"]' WHERE id=?", (rule_id,))
+        await self.put(self.iris, allowed_tools=["shell_exec"])             # anything that looks at the links
+        self.db.x("UPDATE team_rules SET kinds='[\"note\"]' WHERE id=?", (rule_id,))         # a version that can read it
+        self.assertEqual((await self.open(), await self.needs_you()), ([([self.nova, vault], False)], 0))
+
+    async def test_a_confirmation_is_taken_back_once(self):
+        vault = await self.vault()
+        await self.confirm([self.nova, vault])
+        revoke = {"op": "confirmation.revoke", "program_ids": [self.nova, vault]}
+        await self.change(revoke)
+        self.plain(await self.change(revoke, expect=404))
+
+    async def test_a_second_fingerprint_for_the_same_pair_is_checked_too(self):
+        await self.vault()
+        shown = (await self.teams())["confirmations"]["open"][0]
+        one = {"program_ids": shown["program_ids"], "fingerprint": shown["fingerprint"]}
+        self.refused(await self.call("POST", "/api/teams/reach", {"pairs": [one, {**one, "fingerprint": "x"}]}, expect=409), "reach_changed")
+        self.assertEqual(await self.given(), [])
+
+    async def test_a_fault_here_does_not_stop_a_change_elsewhere(self):
+        with mock.patch.object(teams, "load", side_effect=RuntimeError("x")), self.assertLogs("cybertron.teams", "ERROR"):
+            self.assertTrue((await self.put(self.iris, allow_sudo=True))["program"]["allow_sudo"])
+
     async def test_half_a_change_of_a_program_counts(self):
         """The first step is stored and the second one fails: open pages must hear of the first."""
         fail = self.h.ctx.gridctl.backend.fail
@@ -718,9 +822,11 @@ class ReachTests(TeamCase):
                 self.h.ctx.programs.publish(program_id)
         for what, change in (("start", start), ("provider deleted", lambda: self.call("DELETE", f"/api/providers/{other['id']}")),
                              ("shared server removed", lambda: self.call("PUT", "/api/resources/shared", {"resources": []}))):
+            events = self.listen()
             with mock.patch.object(teams, "load", wraps=teams.load) as load:
                 await change()
             self.assertLessEqual(load.call_count, 2, what)
+            self.assertEqual([d["program"]["id"] for kind, d in events(None) if kind == "program.updated"], ids, what)
         self.assertEqual({p["id"]: (p["provider_id"], p["allowed_tools"]) for p in (await self.call("GET", "/api/programs"))["programs"]},
                          {program_id: (None, []) for program_id in ids})
 
@@ -952,9 +1058,25 @@ class StartTests(unittest.TestCase):
             "INSERT INTO team_members VALUES(1, NULL), (NULL, 1), (NULL, NULL), (1, 'x'), (77, 1)",
             "INSERT INTO team_reach VALUES(NULL, 2, 'f', 'T'), (1, NULL, 'f', NULL), ('x', 2, 'f', 'T'), (3, 2, 'f', 'T'), (2, 2, 'f', '')")
         self.assertEqual(after, before)
-        # A rule stays, because the user can see and delete it.
-        self.again("INSERT INTO team_rules(effect, from_kind, from_id, to_kind, to_id, kinds) VALUES('allow', 'program', NULL, 'program', 1, '*')")
-        self.assertEqual(teams.load(self.db).problems, ["Rule 3 cannot be read."])
+        # A rule or a manager stays, because the user can see it and deal with it. Without the rule that
+        # forbids something, a link would open; and an unreadable one says no to everything until then.
+        after = self.again(
+            "INSERT INTO team_rules(effect, from_kind, from_id, to_kind, to_id, kinds) VALUES('deny', 'program', NULL, 'program', 1, '*'), "
+            "('deny', 'program', 'zz', 'program', 1, '*'), ('deny', 'program', 2, 'program', 'zz', '*')",
+            "INSERT INTO team_units(name, template, manager_id, position) VALUES('Sales', 'none', 'zz', 2)")
+        self.assertEqual(teams.load(self.db).problems, ['The unit "Sales" cannot be read.', *("Rule %d cannot be read." % n for n in (3, 4, 5))])
+        self.assertEqual((after["revision"], len(after["team_rules"])), (before["revision"], 5))
+
+    def test_a_noted_program_that_is_gone(self):
+        before = self.dump(self.db)
+        after = self.again("INSERT INTO team_programs(program_id, slug, created_at) VALUES(50, 'gone', 'T50')")
+        self.assertEqual(after, {**before, "revision": before["revision"] + 1})
+
+    def test_bytes_that_are_no_text(self):
+        self.db.x("UPDATE programs SET slug=CAST(? AS TEXT) WHERE id=3", (b"va\xffult",))
+        after = self.again()                # must not fail: the program is another one now, as with any other slug
+        self.assertEqual(([r["program_id"] for r in after["team_members"]], after["team_programs"][2]["slug"]), ([1, 2], "va\ufffdult"))
+        self.assertEqual(self.again(), after)
 
     def test_rows_of_a_program_nobody_noted(self):
         after = self.again("INSERT INTO team_members VALUES(1, 50)", "DELETE FROM team_programs WHERE program_id=1")
