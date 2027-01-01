@@ -896,6 +896,13 @@ class Runtime:
         updates = getattr(self.ctx, "updates", None)
         return updates.hold() if updates is not None else ""
 
+    def message_held(self, program_id: int, source: str = "user") -> str:
+        """``held`` for a message: what a program waits for always gets through, so that its run can finish."""
+        state = self._states.get(program_id)
+        if source == "user" and state is not None and state.waiter is not None and not state.waiter.done():
+            return ""
+        return self.held()
+
     def busy_programs(self) -> list[dict]:
         """The programs with a run, also one that waits for an answer or is paused. An upgrade waits for them."""
         out = []
@@ -927,7 +934,7 @@ class Runtime:
         text = text.strip()
         state = self._state(program_id)
         answers = state.waiter is not None and not state.waiter.done() and source == "user"
-        held = "" if answers else self.held()
+        held = self.message_held(program_id, source)
         if held:
             raise HoldError(held)
         if images:

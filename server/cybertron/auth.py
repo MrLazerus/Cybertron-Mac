@@ -41,8 +41,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from .api_util import ApiError, as_str, get_ctx, json_response, read_json
-from .gridctl import UPGRADE_RUNNING
+from .api_util import ApiError, as_str, get_ctx, json_response, read_json, refuse_while_frozen
 
 log = logging.getLogger("cybertron.auth")
 
@@ -79,12 +78,6 @@ NO_CSRF_HEADER = frozenset({"/api/setup", "/api/login"})
 # (api_update.py). Login and logout do not get that far, a ticket is only in memory, and the kill switch must
 # always work: api_core.post_kill refuses to switch it off. First setup is refused in post_setup.
 WHILE_FROZEN = frozenset({"/api/ticket", "/api/kill"})
-
-
-def refuse_while_frozen(ctx) -> None:
-    updates = getattr(ctx, "updates", None)
-    if updates is not None and updates.frozen():
-        raise ApiError(409, UPGRADE_RUNNING)
 
 
 # -- password hashing ------------------------------------------------------------------------
@@ -460,6 +453,7 @@ async def auth_middleware(request: web.Request, handler):
     if not auth.is_authenticated(request):
         raise ApiError(401, "Not authenticated")
     if request.method not in SAFE_METHODS and path not in WHILE_FROZEN:
+        request["changes"] = True       # asked once more when its body is there (api_util.body_is_read)
         refuse_while_frozen(get_ctx(request))
     return await handler(request)
 
@@ -535,6 +529,7 @@ async def post_setup(request: web.Request) -> web.Response:
     async with ctx.auth_lock:
         if not auth.setup_required:
             raise ApiError(409, "Setup has already been completed")
+        refuse_while_frozen(ctx)
         await auth.set_password(password)
     ctx.audit.log("user", "auth.setup", {"ip": ip})
     return _session_reply(request, auth, _wants_key(auth, data))
@@ -591,6 +586,7 @@ async def post_password(request: web.Request) -> web.Response:
         raise ApiError(403, "Current password is wrong")
     auth.password_limiter.reset(bucket)
     password = _new_password(data)
+    refuse_while_frozen(ctx)
     await auth.set_password(password)
     auth.drop_all_sessions()
     ctx.audit.log("user", "auth.password_changed", {"ip": ip})

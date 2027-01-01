@@ -17,7 +17,8 @@ from . import attachments, serialize
 from .programs import AVATAR_MAX_BYTES, AVATAR_TYPES
 from .api_core import kill_on
 from .api_util import (
-    ApiError, as_str, get_ctx, json_response, path_int, query_int, read_json, require_program, runtime_call,
+    ApiError, as_str, body_is_read, get_ctx, json_response, path_int, query_int, read_json, require_program,
+    runtime_call,
 )
 from .programd_client import ProgramdError, image_mime
 from .runtime import user_images_that_fit
@@ -105,6 +106,7 @@ async def put_avatar(request: web.Request) -> web.Response:
         data += chunk
         if len(data) > AVATAR_MAX_BYTES:
             raise ApiError(413, "The picture is larger than %s" % imagelib.human_size(AVATAR_MAX_BYTES))
+    body_is_read(request)
     if not data:
         raise ApiError(400, "The upload is empty")
     return _action_reply_program(ctx.programs.set_avatar(row["id"], bytes(data)))
@@ -172,6 +174,7 @@ async def post_clipboard(request: web.Request) -> web.Response:
             body += chunk
             if len(body) > imagelib.MAX_IMAGE_BYTES:
                 raise too_big
+        body_is_read(request)
         image = attachments.check_image(bytes(body), 1)
         data, mime = image["data"], image["mime"]
     else:
@@ -222,6 +225,16 @@ async def list_messages(request: web.Request) -> web.Response:
     return json_response({"messages": messages, "has_more": has_more})
 
 
+def _refuse_pictures(ctx, program_id: int) -> None:
+    """What Runtime.submit refuses too, but before megabytes are read, and before the pictures are put into the
+    program's inbox, for a message that it will not get."""
+    if kill_on(ctx):
+        raise ApiError(409, "The kill switch is on. Turn it off to run programs.")
+    held = ctx.runtime.message_held(program_id)
+    if held:
+        raise ApiError(409, held)
+
+
 async def post_message(request: web.Request) -> web.Response:
     """A chat message: JSON ``{"text"}``, or ``multipart/form-data`` with a ``text`` field and
     up to 8 ``image`` parts (SPEC 4.3). Multipart rather than base64 in JSON: pictures are
@@ -237,9 +250,9 @@ async def post_message(request: web.Request) -> web.Response:
         message = await runtime_call(ctx.runtime.submit(row["id"], text), "message")
         return json_response({"ok": True, "message": message})
 
-    if kill_on(ctx):                    # before megabytes are read for nothing
-        raise ApiError(409, "The kill switch is on. Turn it off to run programs.")
+    _refuse_pictures(ctx, row["id"])
     text, images = await attachments.read_multipart(request)
+    body_is_read(request)
     text = as_str({"text": text}, "text", max_len=MAX_MESSAGE_CHARS)
     if not images:
         if not text:
@@ -259,6 +272,7 @@ async def post_message(request: web.Request) -> web.Response:
         # The same rule the runtime applies to the newest message with pictures (select_images).
         seen = user_images_that_fit(
             [attachments.image_tokens(image["width"], image["height"]) for image in images], context_tokens)
+    _refuse_pictures(ctx, row["id"])
     reason = await attachments.deliver(ctx.programd, row["slug"], images)
     saved = sum(1 for image in images if image.get("path"))
     ctx.audit.log("user", "message.images", {

@@ -9,6 +9,8 @@ from typing import Any, Awaitable
 
 from aiohttp import web
 
+from .gridctl import UPGRADE_RUNNING
+
 log = logging.getLogger("cybertron.api")
 
 
@@ -37,12 +39,27 @@ def get_ctx(request: web.Request):
     return request.app["ctx"]
 
 
+def refuse_while_frozen(ctx: Any) -> None:
+    """While an upgrade copies the database or works on it, nothing is changed (api_update.py)."""
+    updates = getattr(ctx, "updates", None)
+    if updates is not None and updates.frozen():
+        raise ApiError(409, UPGRADE_RUNNING)
+
+
+def body_is_read(request: web.Request) -> None:
+    """Call this when the whole body of a change is there: receiving it takes as long as the browser likes, and
+    the upgrade may have got that far since auth_middleware looked."""
+    if request.get("changes"):
+        refuse_while_frozen(get_ctx(request))
+
+
 async def read_json(request: web.Request, *, allow_empty: bool = False) -> dict:
     """Parse a JSON object body. Size is bounded by the app's client_max_size."""
     try:
         raw = await request.read()
     except web.HTTPRequestEntityTooLarge:
         raise ApiError(413, "Request body too large")
+    body_is_read(request)
     if not raw.strip():
         if allow_empty:
             return {}

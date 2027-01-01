@@ -36,6 +36,7 @@ export const platformName = (platform) => PLATFORMS[platform] || PLATFORMS.linux
 /** One line for each step: {label, state}, with state 'done' | 'now' | 'next' | 'failed'. */
 export function progressRows(status) {
   const here = status.interrupted ? 'failed' : 'now'; // nobody is working on it any more
+  if (status.state === 'unknown') return [{ label: 'The upgrade is under way, but how far it is cannot be read', state: here }];
   if (GOING_BACK.includes(status.state)) {
     return [
       { label: `The upgrade to ${wanted(status)} did not work`, state: 'failed' },
@@ -109,35 +110,44 @@ export function checkResult(check) {
   };
 }
 
-// A command of the grid machine, run from the computer that hosts it.
+// A command of the grid machine, run from the computer that hosts it, and how to get a shell there.
 const FROM_HOST = {
-  lima: { where: 'To switch them on, run this once in Terminal on the Mac:', run: (c) => `~/.cybertron/bin/cybertron shell ${c}` },
+  lima: { where: 'in Terminal on the Mac', shell: '~/.cybertron/bin/cybertron shell', run: (c) => `~/.cybertron/bin/cybertron shell ${c}` },
   wsl: {
-    where: 'To switch them on, run this once in Windows PowerShell (if your distribution has another name, wsl -l -v shows it):',
+    where: 'in Windows PowerShell (if your distribution has another name, wsl -l -v shows it)',
+    shell: 'wsl -d Cybertron -u root',
     run: (c) => `wsl -d Cybertron -u root ${c.replace(/^sudo /, '')}`,
   },
-  linux: { where: 'To switch them on, run this once on the grid machine:', run: (c) => c },
+  linux: { where: 'on the grid machine', shell: '', run: (c) => c },
 };
+
+/** A command of the grid machine as it is typed where the user is: {where, command}. */
+export function onHost(command, platform) {
+  const host = FROM_HOST[platform] || FROM_HOST.linux;
+  return { where: host.where, command: host.run(command) };
+}
 
 /** Why there is no Upgrade button although a release could be there: {title, text, where, command}, or null. */
 export function policyHelp(policy, platform, auth) {
   if (!policy || policy.allowed) return null;
   if (!policy.command) return { title: 'Upgrades from the web are not possible here', text: policy.reason, where: '', command: '', note: '' };
-  const host = FROM_HOST[platform] || FROM_HOST.linux;
+  const { where, command } = onHost(policy.command, platform);
   return {
     title: 'Upgrades from the web are off',
     text: 'You can look for a new version here, but not install it. Only somebody who administers the grid machine can change that.',
-    where: host.where,
-    command: host.run(policy.command),
+    where: `To switch them on, run this once ${where}. It restarts the server, so do it while no program is working:`,
+    command,
     note: auth === 'none'
       ? 'This grid has no login, so everybody who can open this page could then start an upgrade, but only to the newest signed release.'
       : '',
   };
 }
 
-/** A hint about the command for an interrupted upgrade or the like, in the words of the host. */
-export function onHost(command, platform) {
-  return (FROM_HOST[platform] || FROM_HOST.linux).run(command);
+/** A message can name a command in the middle of a sentence. On a Mac or PC: how to get to where it runs, or null. */
+export function shellHint(text, platform) {
+  const host = FROM_HOST[platform] || FROM_HOST.linux;
+  if (!host.shell || !/\b(sudo|journalctl|gridctl|provision\.sh)\b/.test(text)) return null;
+  return { text: `The commands in this message are for the grid machine. To open a shell there, run this ${host.where}:`, command: host.shell };
 }
 
 /** The launcher on the Mac or PC is not touched by an upgrade from the web: {text, command}, or null. */
@@ -145,11 +155,11 @@ export function launcherText(note) {
   if (!note) return null;
   const computer = note.kind === 'mac' ? 'Mac' : 'PC';
   const what = note.version
-    ? `The Cybertron launcher on your ${computer} is version ${note.version}, and this grid needs ${note.wanted} or newer.`
+    ? `The Cybertron launcher on your ${computer} is version ${note.version}, and the newest release needs ${note.wanted} or newer.`
     : `It is not known which version of the Cybertron launcher your ${computer} has.`;
   const where = note.kind === 'mac' ? 'in Terminal' : 'in Windows PowerShell';
   return {
-    text: `${what} An upgrade from the web does not change it. To renew it, run this ${where}, in an up-to-date Cybertron folder:`,
+    text: `${what} An upgrade from the web does not change it. To renew it, run this ${where}, in an up-to-date Cybertron folder. It also installs the version in that folder on the grid:`,
     command: note.command,
   };
 }

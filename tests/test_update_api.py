@@ -171,6 +171,10 @@ class Case(unittest.IsolatedAsyncioTestCase):
         web.mkdir()
         (web / "index.html").write_text("<!doctype html><title>APP</title>")
         (self.tmp / "token").write_text(TOKEN + "\n")
+        for name in ("LOOK_SECONDS", "IDLE_SECONDS"):       # the tests look themselves, with tick()
+            slow = mock.patch.object(api_update, name, 3600.0)
+            slow.start()
+            self.addCleanup(slow.stop)
         self.world = World(self.tmp / "machine", SIGNERS)
         self.client = None
         self.addAsyncCleanup(self.stop)
@@ -255,13 +259,30 @@ class InfoTests(Case):
         self.assertEqual(policy, {"allowed": False, "reason": "Upgrades from the web are not switched on.",
                                   "command": api_update.SWITCH_ON_COMMAND})
         self.world.policy("off")
+        self.world.ticks += 5
         policy = (await self.call("GET", "/api/update"))["policy"]
         self.assertEqual(policy, {"allowed": False, "reason": "Upgrades from the web are switched off on this grid.",
                                   "command": api_update.SWITCH_ON_COMMAND})
         os.unlink(self.world.root / "usr/local/lib/cybertron-update/current")
+        self.world.ticks += 5
         policy = (await self.call("GET", "/api/update"))["policy"]
         self.assertEqual((policy["allowed"], policy["command"]), (False, ""))
         self.assertIn("The updater is not installed", policy["reason"])
+
+    async def test_root_is_not_asked_for_every_page(self):
+        await self.boot()
+        await asyncio.gather(*(self.call("GET", "/api/update") for _ in range(5)))
+        self.world.ticks += 4
+        await self.call("GET", "/api/update")
+        self.assertEqual(self.world.calls, [("update-policy",)])
+        self.world.ticks += 1
+        await self.call("GET", "/api/update")
+        self.assertEqual(self.world.calls, [("update-policy",)] * 2)
+        await self.check()
+        await self.call("GET", "/api/update")           # "allowed" is remembered now
+        self.world.policy("off")
+        self.assertEqual(await self.apply(expect=403), "Upgrades from the web are switched off on this grid.")
+        self.assertEqual(self.world.commands(), [])
 
     async def test_the_command_is_the_one_gridctl_names(self):
         self.world.policy("")
@@ -324,7 +345,7 @@ class CheckTests(Case):
                 ({"min_from": "0.2.5"}, "manual", "Upgrade by hand"),
                 ({"min_updater": "0.3.0"}, "manual", "needs updater 0.3.0"),
                 (long_ago, "expired", "expired on 2026-12-01"),
-                ({"released_at": "2027-03-01T00:00:00Z"}, "future", "Check this machine's clock")):
+                ({"released_at": "2027-03-01T00:00:00Z"}, "future", "Check the clock of the grid machine.")):
             with self.subTest(outcome=outcome, changes=changes):
                 self.ctx.db.set_setting("update_seen", None)
                 self.world.offer(**changes)
@@ -692,7 +713,8 @@ class ApplyTests(Case):
         await self.tick()
         status = await self.status()
         self.assertEqual((status["state"], status["active"], status["tag"]), ("failed", False, "v0.3.0"))
-        self.assertIn("did not start", status["message"])
+        self.assertEqual((status["message"], status["command"]), (
+            "The upgrade did not start: the updater gave no sign of life.", api_update.LOG_COMMAND))
         await self.no_hold()
         self.assertEqual(self.runtime.calls.count(("start_queued",)), before + 1)
         self.assertEqual(self.audit()[-1][0], "update.result")
@@ -709,6 +731,41 @@ class ApplyTests(Case):
         await self.tick()
         self.assertEqual((await self.status())["message"], "There is not enough space.")
         await self.no_hold()
+
+    async def no_sign(self):
+        await self.apply()
+        await self.tick(61)
+        self.assertIn("did not start", (await self.status())["message"])
+
+    async def test_what_the_command_line_does_after_that(self):
+        """The page shows it, and not what happened before."""
+        self.world.finish("failed", "From the last time.")
+        await self.tick()
+        await self.no_sign()
+        self.world.ticks += 60
+        self.world.finish("failed", "There is not enough space.", started_at="2027-02-01T12:05:00Z")
+        status = await self.status()
+        self.assertEqual((status["message"], "command" in status), ("There is not enough space.", False))
+        await self.no_sign()
+        self.runtime.busy = BUSY
+        self.world.gridctl.cmd_update_wait("v0.3.0")
+        for _ in range(2):                      # before the server has noticed it, and after that
+            status = await self.status()
+            self.assertEqual((status["state"], status["active"]), ("waiting", True))
+            await self.tick()
+
+    async def test_an_upgrade_that_began_in_the_same_moment(self):
+        """On the command line: gridctl refuses this one, and the page shows the other one."""
+        real = self.world.run
+
+        async def run(cmd, args, stdin):
+            if cmd == "update-apply":
+                self.world.at("preflight")
+            return await real(cmd, args, stdin)
+
+        self.world.run = run
+        self.assertIn("The upgrade could not be started.", await self.apply(expect=409))
+        self.assertEqual(((await self.status())["state"], self.updates.hold()), ("preflight", RUNNING))
 
 
 class WaitTests(Case):
@@ -758,11 +815,55 @@ class WaitTests(Case):
         await self.no_hold()
 
     async def test_asked_for_on_the_command_line(self):
+        """It is not a wait from before a restart, and it counts from the moment it is in the file."""
         await self.call("POST", "/api/update/cancel")
         self.world.ticks += 5
         self.world.gridctl.cmd_update_wait("v0.3.0")
+        self.world.calls.clear()
+        for _ in range(2):                      # before the server has noticed it, and after that
+            status = await self.status()
+            self.assertEqual((status["state"], status["resumed"], status["starts_in"], status["running"]),
+                             ("waiting", False, 0, BUSY))
+            self.assertEqual(self.updates.hold(), api_update.UPGRADE_WAITING)
+            self.assertEqual(await self.apply(running="wait", expect=409), "An upgrade is already waiting.")
+            await self.tick()
+        self.assertEqual(self.audit()[-1], ("update.apply", {"tag": "v0.3.0", "from_version": "0.2.0", "running": "wait"}))
+        self.assertEqual(self.actions().count("update.apply"), 2)
+        self.assertEqual(self.world.commands(), [])
+        self.runtime.busy = []
         await self.tick()
-        self.assertEqual(((await self.status())["state"], self.updates.hold()), ("waiting", api_update.UPGRADE_WAITING))
+        self.assertEqual(self.world.commands(), ["update-apply v0.3.0"])
+
+    async def test_cancelled_here_before_the_server_has_noticed_it(self):
+        await self.call("POST", "/api/update/cancel")
+        self.world.ticks += 5
+        self.world.gridctl.cmd_update_wait("v0.3.0")
+        self.assertEqual((await self.call("POST", "/api/update/cancel"))["status"]["state"], "cancelled")
+        self.runtime.busy = []
+        await self.tick()
+        self.assertEqual(self.world.commands(), ["update-cancel"] * 2)
+
+    async def test_a_cancellation_while_it_is_being_started(self):
+        """One after the other: what has started cannot be cancelled."""
+        self.runtime.busy = []
+        begun, go_on, real = asyncio.Event(), asyncio.Event(), self.world.run
+
+        async def run(cmd, args, stdin):
+            if cmd == "update-apply":
+                begun.set()
+                await go_on.wait()
+            return await real(cmd, args, stdin)
+
+        self.world.run = run
+        start = asyncio.create_task(self.updates.tick())
+        await begun.wait()
+        cancel = asyncio.create_task(self.call("POST", "/api/update/cancel", expect=409))
+        await asyncio.sleep(0.05)
+        self.assertFalse(cancel.done())
+        go_on.set()
+        await start
+        self.assertIn("already started", (await cancel)["error"])
+        self.assertEqual(self.world.commands(), ["update-apply v0.3.0"])
 
     async def test_the_end_of_the_server_is_not_an_idle_grid(self):
         runtime = self.runtime
@@ -896,7 +997,7 @@ class RestartTests(Case):
         self.assertEqual(self.world.commands()[-2:], ["update-cancel", "update-apply v0.3.0"])
 
     async def test_in_the_middle_of_an_upgrade(self):
-        for state in api_update.LATE:
+        for state in api_update.EARLY + api_update.LATE:
             with self.subTest(state=state):
                 self.held_at_start.clear()
                 self.world.at(state)
@@ -911,6 +1012,22 @@ class RestartTests(Case):
                 self.assertIn(("start_queued",), self.runtime.calls)
                 await self.stop()
                 shutil.rmtree(self.tmp / "data")
+
+    async def test_the_real_runtime(self):
+        """An upgrade on the command line that is over before the server has looked. A message that was refused
+        or queued in the meantime is a reason to start the queue then."""
+        await self.boot(Runtime)
+        program = (await self.call("POST", "/api/programs", {"name": "Scout"}, expect=201))["program"]["id"]
+        self.world.at("preflight")
+        message = await self.call("POST", "/api/programs/%d/messages" % program, {"text": "Hello"}, expect=409)
+        self.assertEqual(message["error"], RUNNING)
+        self.assertEqual(self.runtime.routine_blocked(program), "an upgrade is waiting or running")
+        self.world.finish("failed", "There is not enough space.")
+        with mock.patch.object(self.runtime, "start_queued", side_effect=self.runtime.start_queued) as start:
+            await self.tick()
+            await self.tick()
+        self.assertEqual(start.call_count, 1)
+        self.assertIsNone(self.runtime.routine_blocked(program))
 
     async def test_env_files_wait_for_the_end(self):
         await self.boot()
@@ -1016,6 +1133,94 @@ class FreezeTests(Case):
         self.assertLessEqual(allowed, seen)
         for path in ("/api/state", "/api/update", "/api/update/status", "/api/audit"):
             await self.call("GET", path)
+
+    async def slow_request(self, method, path, body, content_type="application/json"):
+        """The first half of the body arrives, then the copy of the database begins, then the second half."""
+        self.world.finish("failed")             # nothing is frozen when the request begins
+        half = len(body) // 2
+        arrived = asyncio.Event()
+
+        async def parts():
+            yield body[:half]
+            await arrived.wait()
+            yield body[half:]
+
+        request = asyncio.create_task(self.client.request(
+            method, path, data=parts(), headers={**H, "Content-Type": content_type}))
+        frozen, looks = self.updates.frozen, []
+        with mock.patch.object(self.updates, "frozen", side_effect=lambda: looks.append(frozen()) or looks[-1]):
+            await S.wait_until(lambda: looks)   # the check when the request arrives
+            self.world.at("backing_up")
+            arrived.set()
+            answer = await request
+        self.assertEqual(looks, [False, True], path)
+        return answer.status, (await answer.json())["error"]
+
+    async def test_a_request_that_takes_longer(self):
+        program = (await self.call("POST", "/api/programs", {"name": "Scout"}, expect=201))["program"]["id"]
+        self.runtime.live[program] = {"status": "idle", "status_detail": "", "control": "user"}
+        png = b"\x89PNG\r\n\x1a\n" + b"x" * 100
+        before = [dict(row) for row in self.ctx.db.q("SELECT * FROM programs")]
+        for method, path, body, content_type in (
+                ("PUT", "/api/programs/%d", b'{"name": "Late"}', "application/json"),
+                ("PUT", "/api/programs/%d/avatar", png, "image/png"),
+                ("POST", "/api/programs/%d/clipboard", png, "image/png"),
+                ("POST", "/api/programs/%d/brain/import?filename=a.zip", b"PK" * 50, "application/zip"),
+                ("POST", "/api/programs/%d/messages",
+                 b'--b\r\nContent-Disposition: form-data; name="text"\r\n\r\nHello\r\n--b--\r\n',
+                 "multipart/form-data; boundary=b")):
+            with self.subTest(path=path, content_type=content_type):
+                self.assertEqual(await self.slow_request(method, path % program, body, content_type), (409, RUNNING))
+        self.assertEqual([dict(row) for row in self.ctx.db.q("SELECT * FROM programs")], before)
+        self.assertNotIn("submit", [call[0] for call in self.runtime.calls])
+
+    async def test_pictures_are_not_put_into_the_inbox_for_nothing(self):
+        program = (await self.call("POST", "/api/programs", {"name": "Scout"}, expect=201))["program"]["id"]
+        self.world.gridctl.cmd_update_wait("v0.3.0")
+
+        async def send():
+            body = (b'--b\r\nContent-Disposition: form-data; name="image"; filename="a.png"\r\nContent-Type: image/png\r\n'
+                    b"\r\nno picture\r\n--b--\r\n")
+            answer = await self.client.post("/api/programs/%d/messages" % program, data=body, headers={
+                **H, "Content-Type": "multipart/form-data; boundary=b"})
+            return answer.status, (await answer.json())["error"]
+
+        with mock.patch("cybertron.attachments.deliver") as deliver:
+            self.assertEqual(await send(), (409, api_update.UPGRADE_WAITING))
+            self.runtime.asking.add(program)        # it waits for an answer, which may be a picture
+            status, error = await send()
+            self.assertEqual(status, 400, error)    # so this one was read
+            self.assertNotIn("upgrade", error)
+            pictures = [{"size": 1, "width": 1, "height": 1, "name": "a.png"}]
+            self.runtime.asking.clear()
+            self.runtime.vision_info = lambda program_id: (False, "openai", 1000)
+
+            async def read(request):                # the upgrade is asked for while the pictures are on their way
+                self.world.gridctl.cmd_update_wait("v0.3.0")
+                return "", pictures
+
+            self.world.gridctl.cmd_update_cancel()
+            self.world.ticks += 5
+            with mock.patch("cybertron.attachments.read_multipart", read):
+                self.assertEqual(await send(), (409, api_update.UPGRADE_WAITING))
+        deliver.assert_not_called()
+        self.assertEqual(self.audit("message."), [])
+
+    async def test_a_brain_review_waits(self):
+        review = self.ctx.review
+        review.settle_seconds, review.poll_seconds, review.wait_seconds = 0, 0.01, 1
+        program = (await self.call("POST", "/api/programs", {"name": "Scout", "brain_review": True}, expect=201))["program"]["id"]
+        self.ctx.brain.write(program, "notes.md", "# Notes\n")
+        pending = lambda: self.ctx.db.one("SELECT brain_review FROM programs")["brain_review"]  # noqa: E731
+        self.assertEqual(pending(), "pending")
+        self.world.gridctl.cmd_update_wait("v0.3.0")
+        with mock.patch.object(review, "start") as start, mock.patch.object(review, "_set") as written:
+            await review._first_start(program)
+        start.assert_not_called()
+        written.assert_not_called()
+        self.world.gridctl.cmd_update_cancel()
+        await review._first_start(program)
+        self.assertEqual(pending(), "done")
 
     async def test_the_kill_switch(self):
         self.world.at("installing")
@@ -1161,18 +1366,24 @@ class AgreementTests(unittest.TestCase):
 
 
 class UnitsTests(unittest.IsolatedAsyncioTestCase):
-    async def answer(self, text, code=0):
+    async def answer(self, text, code=0, more=""):
         with tempfile.TemporaryDirectory() as folder:
-            U.put(Path(folder) / "systemctl", "#!/bin/sh\nprintf '%%s\\n' \"$*\" > \"$0.log\"\nprintf '%s'\nexit %d\n" % (text, code), 0o755)
+            U.put(Path(folder) / "systemctl", "#!/bin/sh\nprintf '%%s\\n' \"$*\" > \"$0.log\"\n%sprintf '%s'\nexit %d\n"
+                  % (more, text, code), 0o755)
             with mock.patch.dict(os.environ, {"PATH": folder + ":/usr/bin:/bin"}):
                 found = await api_update._units_active()
-            self.assertIn("show -p ActiveState --value cybertron-update.service", (Path(folder) / "systemctl.log").read_text())
+            if not more:
+                self.assertIn("show -p ActiveState --value cybertron-update.service", (Path(folder) / "systemctl.log").read_text())
             return found
 
     async def test_systemctl(self):
         self.assertFalse(await self.answer(r"inactive\n\ninactive\n\nfailed\n"))
         self.assertTrue(await self.answer(r"inactive\n\nactivating\n\ninactive\n"))
         self.assertFalse(await self.answer("", 1))
+
+    async def test_a_systemctl_that_does_not_answer(self):
+        with mock.patch.object(api_update, "SYSTEMCTL_SECONDS", 0.5):
+            self.assertTrue(await self.answer(r"inactive\n\ninactive\n\ninactive\n", more="exec sleep 30\n"))
 
     async def test_without_systemctl(self):
         with mock.patch.dict(os.environ, {"PATH": "/nowhere"}):
@@ -1344,6 +1555,17 @@ class HoldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runs(), ["done"])
         self.assertIn("Blue it is.", [m["content"] for m in S.timeline(self.ctx.db, self.program)])
 
+    async def test_a_message_for_a_run_that_goes_on(self):
+        """It would be more work for a run that the upgrade waits for."""
+        go = await self.busy()
+        self.reason = "An upgrade is waiting."
+        with self.assertRaises(HoldError):
+            await self.rt.submit(self.program, "and this too")
+        go.set()
+        await self.quiet()
+        self.assertEqual(self.runs(), ["done"])
+        self.assertNotIn("and this too", [m["content"] for m in S.timeline(self.ctx.db, self.program)])
+
     async def test_a_program_that_is_paused_in_a_run_is_not_idle(self):
         go = await self.busy()
         await self.rt.set_paused(self.program, True)
@@ -1352,6 +1574,16 @@ class HoldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rt.busy_programs()[0]["status"], "paused")
         await self.rt.stop(self.program)
         self.assertEqual(self.rt.busy_programs(), [])
+
+    async def test_the_kill_switch_ends_what_an_upgrade_waits_for(self):
+        """It stops the runs, so a waiting upgrade starts then (SPEC section 12)."""
+        go = await self.busy()
+        self.reason = "An upgrade is waiting."
+        await self.rt.set_kill(True)
+        self.assertEqual(self.rt.busy_programs(), [])
+        go.set()
+        await self.quiet()
+        self.assertEqual(self.runs(), ["stopped"])
 
     async def test_routines(self):
         self.reason = "An upgrade is waiting."

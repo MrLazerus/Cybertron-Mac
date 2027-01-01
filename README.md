@@ -795,7 +795,8 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
 - **Settings > Updates** shows what is installed and looks for a new version when you press the button; Cybertron
   never looks by itself. You see the release notes, and once upgrades from the web are on, a button to install it.
   - Before it starts you are asked once more. If programs are working, choose whether to wait for them (at most two
-    hours; you can cancel) or to stop them. From then on no new work starts, and routines are skipped.
+    hours; you can cancel) or to stop them. From then on no new work starts, and routines are skipped. The kill
+    switch ends the work of all programs, so an upgrade that waits for them starts then.
   - While the upgrade works, nothing can be changed in the UI; only the kill switch can be switched on. The page
     loses its connection when the server restarts, and then goes on by itself. Afterwards, reload it.
   - In the VM the same is `sudo /opt/cybertron/vm/gridctl update-apply vX.Y.Z`, and `journalctl -u cybertron-update -f`
@@ -803,8 +804,9 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   - If the page says that a version has to be installed by hand, get the new Cybertron folder and update in place as
     described above.
 - **When such an upgrade fails, the old version comes back by itself**, also after a power cut in the middle.
-  **Your data then is as it was just before the upgrade, and everything after that is lost**: chats, settings and
-  other changes made while the upgrade was running. Two things are kept: a kill switch that was switched on stays
+  **Your data then is as it was just before the upgrade, and everything after that is lost.** That is not much,
+  because the UI refuses changes during that time: new logins, and the chats of programs that were still working when
+  the upgrade was started in the VM. Two things are kept: a kill switch that was switched on stays
   on, and a session that was ended stays ended. Brain files, uploads and the programs' own files are not put back.
   The newer database is kept in `/var/lib/cybertron/update/replaced` until the next upgrade. How it went is in
   Settings > Updates and in `/var/lib/cybertron-update/status.json`, and the details are in `update.log` next to it

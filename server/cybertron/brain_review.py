@@ -150,6 +150,11 @@ class BrainReviewer:
         value = self.ctx.db.one("SELECT value FROM settings WHERE key='kill'")
         return str((value or {}).get("value") or "").strip().lower() in ("1", "true", "on", "yes")
 
+    def _held(self) -> bool:
+        """An upgrade is waiting or running, so no new work starts."""
+        held = getattr(getattr(self.ctx, "runtime", None), "held", None)
+        return bool(held()) if held is not None else False
+
     def has_material(self, program: dict) -> bool:
         """Is there anything to review: a brain file beyond the two every program starts with, or
         an imported archive?"""
@@ -269,6 +274,8 @@ class BrainReviewer:
             await asyncio.sleep(self.poll_seconds)
         if program_id in self._gone:
             return                      # being deleted (deleting is also what made it "free")
+        if self._held():
+            return                      # nothing is started or written down now; stays pending
         program = self._row(program_id)
         if program is None or program.get("brain_review") != "pending":
             return

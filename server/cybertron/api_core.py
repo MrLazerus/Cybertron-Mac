@@ -10,8 +10,9 @@ import socket
 from aiohttp import web
 
 from . import __version__, api_speech, serialize
-from .api_util import ApiError, as_bool, get_ctx, json_response, path_int, query_int, read_json, runtime_call
-from .auth import refuse_while_frozen
+from .api_util import (
+    ApiError, as_bool, get_ctx, json_response, path_int, query_int, read_json, refuse_while_frozen, runtime_call,
+)
 
 log = logging.getLogger("cybertron.api")
 

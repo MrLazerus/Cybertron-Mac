@@ -411,8 +411,8 @@ def check_fresh(manifest: Manifest, *, clock: datetime, installed_released_at: d
     ``clock`` is the time of this machine. For the expiry the latest of all known times counts, so a clock
     that was set back does not make an old release valid again."""
     if manifest.released_at > clock + MAX_AHEAD:
-        raise ReleaseError("future", "The newest release is dated %s, which is in the future. Check this machine's "
-                                     "clock." % format_time(manifest.released_at))
+        raise ReleaseError("future", "The newest release is dated %s, which is in the future. Check the clock of "
+                                     "the grid machine." % format_time(manifest.released_at))
     known = [clock, installed_released_at or clock, seen.released_at if seen else clock]
     if manifest.expires_at <= max(known):
         raise ReleaseError("expired", "Could not confirm the latest release. The newest one offered (%s) expired on "
@@ -562,8 +562,8 @@ def _stream(url: str, limit: int, seconds: float) -> Iterator[bytes]:
     except TimeoutError:
         raise ReleaseError("timeout", "GitHub did not answer in time.") from None
     except ssl.SSLCertVerificationError:
-        raise ReleaseError("certificate", "The certificate of the download server could not be confirmed. Check this "
-                                          "machine's clock.") from None
+        raise ReleaseError("certificate", "The certificate of the download server could not be confirmed. Check the "
+                                          "clock of the grid machine.") from None
     except (OSError, http.client.HTTPException, ValueError) as exc:
         raise ReleaseError("network", "GitHub could not be reached (%s)." % type(exc).__name__) from None
     raise ReleaseError("redirect", "GitHub redirected the download too often.")

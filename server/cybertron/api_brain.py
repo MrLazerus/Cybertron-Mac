@@ -12,7 +12,9 @@ from aiohttp import web
 
 from . import audience, brain_import
 from .api_core import kill_on
-from .api_util import ApiError, as_bool, get_ctx, json_response, read_json, require_program, runtime_call
+from .api_util import (
+    ApiError, as_bool, body_is_read, get_ctx, json_response, read_json, require_program, runtime_call,
+)
 from .brain import BUDGET_CHARS, MODES, BrainError, BrainNotFound, valid_name
 
 log = logging.getLogger("cybertron.api")
@@ -174,6 +176,7 @@ async def import_brain(request: web.Request) -> web.Response:
                     fh.write(chunk)
             if size == 0:
                 raise ApiError(400, "Not a zip archive (the upload is empty)")
+            body_is_read(request)
             try:
                 # One import per scope at a time: names are derived from a snapshot of the scope.
                 async with ctx.review.import_lock(program_id):

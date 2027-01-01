@@ -8,11 +8,13 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_foundation_support import H, PASSWORD, TOKEN, Harness  # noqa: E402
 
 import aiohttp  # noqa: E402
+from aiohttp import StreamReader  # noqa: E402
 
 from cybertron import vnc  # noqa: E402
 from cybertron.programd_client import ProgramdError  # noqa: E402
@@ -654,9 +656,20 @@ class FileTests(ApiCase):
         self.addCleanup(writer.close)
         writer.write(b"PUT /api/programs/%d/file?path=big HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Cybertron: 1\r\n"
                      b"Content-Length: %d\r\n\r\n" % (program["id"], length))
-        for part in parts:
-            writer.write(b"x" * part)
-            await asyncio.sleep(0.1)
+        feed, received = StreamReader.feed_data, []
+
+        def count(stream, data, *more):
+            received.append(len(data))
+            return feed(stream, data, *more)
+
+        with mock.patch.object(StreamReader, "feed_data", count):
+            sent = 0
+            for part in parts:
+                writer.write(b"x" * part)
+                sent += part
+                async with asyncio.timeout(10):         # the server has it, however busy this machine is
+                    while sum(received) < sent:
+                        await asyncio.sleep(0.01)
         arrived.set()
         head = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)).lower()
         self.assertIn(b" 502 ", head.split(b"\r\n")[0])

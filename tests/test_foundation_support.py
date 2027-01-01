@@ -43,6 +43,7 @@ class FakeRuntime:
         self.kill = False
         self.live: dict[int, dict] = {}
         self.busy: list[dict] = []      # what busy_programs answers
+        self.asking: set[int] = set()   # the programs that wait for an answer
         self.fail: dict[str, Exception] = {}
         self.llm_texts: list = []
 
@@ -65,6 +66,13 @@ class FakeRuntime:
 
     def start_queued(self):
         self._note("start_queued")
+
+    def held(self):
+        updates = getattr(self.ctx, "updates", None)
+        return updates.hold() if updates is not None else ""
+
+    def message_held(self, program_id, source="user"):
+        return "" if program_id in self.asking else self.held()
 
     async def submit(self, program_id, text, source="user", *, llm_text=None):
         self._note("submit", program_id, text, source)

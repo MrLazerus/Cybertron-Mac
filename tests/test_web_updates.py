@@ -46,6 +46,10 @@ for (const state of ['rolling_back', 'recovering']) {
   rows = m.progressRows(at(state));
   check(`going_back_${state}`, rows.length === 2 && rows[0].state === 'failed' && rows[1].state === 'now' && rows[1].label.includes('0.2.0'), rows);
 }
+for (const interrupted of [false, true]) {
+  rows = m.progressRows(at('unknown', { interrupted }));
+  check(`unreadable_${interrupted}`, rows.length === 1 && rows[0].state === (interrupted ? 'failed' : 'now') && rows[0].label.includes('cannot be read'), rows);
+}
 check('installer_line', m.installerLine(at('installing', { lines: ['a', '[cybertron] Installing packages'] })) === 'Installing packages');
 check('no_installer_line', m.installerLine(at('checking', { lines: ['a'] })) === '' && m.installerLine(at('installing')) === '');
 
@@ -83,12 +87,23 @@ check('policy_mac', m.policyHelp(off, 'lima', 'password').command === '~/.cybert
 check('policy_windows', m.policyHelp(off, 'wsl', 'password').command === 'wsl -d Cybertron -u root bash /opt/x.sh --on');
 check('policy_linux', m.policyHelp(off, 'linux', 'password').command === off.command);
 check('policy_no_login', m.policyHelp(off, 'linux', 'none').note.includes('no login') && m.policyHelp(off, 'linux', 'password').note === '');
+check('policy_says_where', m.policyHelp(off, 'lima', 'none').where === 'To switch them on, run this once in Terminal on the Mac. It restarts the server, so do it while no program is working:');
 c = m.policyHelp({ allowed: false, reason: 'Not on this computer.', command: '' }, 'linux', 'none');
 check('policy_without_command', c.command === '' && c.text === 'Not on this computer.', c);
 
+// commands of the grid machine, seen from the computer that hosts it
+const log = 'sudo journalctl -u x';
+check('on_host_mac', m.onHost(log, 'lima').command === '~/.cybertron/bin/cybertron shell sudo journalctl -u x' && m.onHost(log, 'lima').where === 'in Terminal on the Mac');
+check('on_host_windows', m.onHost(log, 'wsl').command === 'wsl -d Cybertron -u root journalctl -u x' && m.onHost(log, 'wsl').where.includes('PowerShell'));
+check('on_host_linux', ['linux', 'zzz'].every((p) => m.onHost(log, p).command === log && m.onHost(log, p).where === 'on the grid machine'));
+check('shell_hint', m.shellHint('Free some space, then run: sudo apt clean', 'lima').command === '~/.cybertron/bin/cybertron shell'
+  && m.shellHint('See journalctl -u x.', 'wsl').command === 'wsl -d Cybertron -u root' && m.shellHint('See journalctl -u x.', 'wsl').text.includes('PowerShell'));
+check('no_shell_hint', m.shellHint('See journalctl -u x.', 'linux') === null && m.shellHint('The new version did not start.', 'lima') === null);
+
 // launcher and programs
-check('launcher', m.launcherText(null) === null && m.launcherText({ kind: 'mac', version: '0.1.0', wanted: '0.2.0', command: 'x' }).text.includes('version 0.1.0')
+check('launcher', m.launcherText(null) === null && m.launcherText({ kind: 'mac', version: '0.1.0', wanted: '0.2.0', command: 'x' }).text.includes('is version 0.1.0, and the newest release needs 0.2.0')
   && m.launcherText({ kind: 'windows', version: '', wanted: '0.2.0', command: 'x' }).text.includes('not known'));
+check('launcher_installs_too', m.launcherText({ kind: 'mac', version: '0.1.0', wanted: '0.2.0', command: 'x' }).text.includes('It also installs the version in that folder on the grid'));
 const ada = { name: 'Ada', status: 'working', queued: 0 };
 const bob = { name: 'Bob', status: 'waiting_user', queued: 2 };
 check('doing', m.doing(ada) === 'working' && m.doing(bob) === 'waiting for your answer, 2 messages queued', m.doing(bob));
@@ -132,7 +147,8 @@ class El {
   }
   removeChild(node) { this.childNodes = this.childNodes.filter((n) => n !== node); node.parentNode = null; return node; }
   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
-  contains(node) { return this.childNodes.some((n) => n === node || (n instanceof El && n.contains(node))); }
+  contains(node) { return node === this || this.childNodes.some((n) => n === node || (n instanceof El && n.contains(node))); }
+  closest() { let n = this; while (n && !n.hidden) n = n.parentNode; return n; } // only asked for '[hidden]'
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   fire(type) { for (const fn of this.listeners[type] || []) fn({ type, target: this, preventDefault() {} }); }
   focus() { focused = this; }
@@ -147,7 +163,8 @@ const body = new El('body');
 globalThis.document = {
   body, createElement: (tag) => new El(tag), createElementNS: (_, tag) => new El(tag), getElementById: () => null,
   querySelectorAll: () => [], querySelector: () => null, addEventListener() {}, visibilityState: 'visible',
-  get activeElement() { return focused && !focused.disabled ? focused : body; }, // disabling a button takes its focus
+  // what is removed or disabled loses the focus
+  get activeElement() { return focused && !focused.disabled && body.contains(focused) ? focused : body; },
 };
 globalThis.window = globalThis;
 globalThis.location = { reload() { reloaded += 1; }, hash: '', pathname: '/', href: 'http://grid/' };
@@ -164,6 +181,8 @@ const poll = async () => { const [id, t] = [...timers].find(([, x]) => x.ms === 
 const sent = [];
 let down = false;
 let refuse = null; // [status, error] for the next POST
+let broken = 0; // the status of every GET
+let gate = null; // POST /api/update/apply waits for it
 const idle = { state: 'none', active: false, frozen: false, interrupted: false, installed: '0.2.0', warnings: [], lines: [] };
 const grid = {
   installed: { version: '0.2.0', platform: 'linux', commit: '0123456789abcdef0123456789abcdef01234567', installed_at: '2027-01-01T08:00:00Z' },
@@ -175,15 +194,16 @@ const upgrade = (state, more = {}) => ({ ...idle, state, active: true, frozen: t
 globalThis.fetch = async (url, init = {}) => {
   const method = init.method || 'GET';
   const data = init.body ? JSON.parse(init.body) : null;
-  sent.push({ url: String(url), method, data });
+  sent.push({ url: String(url), method, data, signal: init.signal });
   if (down) throw new TypeError('no connection');
   const answer = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
   if (method === 'POST' && refuse) { const [status, error] = refuse; refuse = null; return answer({ error }, status); }
+  if (method === 'GET' && broken) return answer({ error: 'Not now' }, broken);
   switch (`${method} ${url}`) {
     case 'GET /api/update': return answer(grid);
     case 'GET /api/update/status': return answer(grid.status);
     case 'POST /api/update/check': grid.last_check = available; return answer({ last_check: available });
-    case 'POST /api/update/apply': grid.status = upgrade('starting'); return answer({ status: grid.status }, 202);
+    case 'POST /api/update/apply': await gate; grid.status = upgrade('starting'); return answer({ status: grid.status }, 202);
     case 'POST /api/update/cancel': grid.status = { ...idle, state: 'cancelled', tag: 'v0.3.0', message: '', finished_at: new Date().toISOString() }; return answer({ status: grid.status });
     default: return answer({ error: `no route ${method} ${url}` }, 404);
   }
@@ -196,12 +216,14 @@ const { mountUpdates } = await mod('views/updates.js');
 store.applySnapshot({ version: '0.2.0', auth: 'none' });
 const shown = (node) => (node.hidden ? '' : node.childNodes.map((n) => (n instanceof El ? shown(n) : n.textContent)).join(' '));
 const page = new El('div');
+body.append(page);
 const text = () => shown(page);
 const buttonOf = (node, label) => node.all().find((n) => n.tagName === 'BUTTON' && shown(n).includes(label));
 const offered = (label) => { const b = buttonOf(page, label); let n = b; while (n) { if (n.hidden) return null; n = n.parentNode; } return b; };
-const click = async (node) => { node.fire('click'); await flush(); };
+const click = async (node) => { if (!node.disabled) node.fire('click'); await flush(); };
 const dialog = () => body.children.find((n) => n.tagName === 'DIALOG');
 const posts = () => sent.filter((s) => s.method === 'POST');
+const spoken = () => page.all().find((n) => n.attrs.role === 'status').textContent;
 
 // --- what is installed -----------------------------------------------------------------------
 const view = mountUpdates(page);
@@ -213,12 +235,14 @@ check('no_offer_before_a_check', !offered('Upgrade to'));
 check('slow_poll', polls().length === 1 && polls()[0].ms === 10000, polls());
 
 // --- a check that finds something; its notes are text, not HTML -------------------------------
+offered('Check for updates').focus();
 await click(offered('Check for updates'));
 check('available', text().includes('Version 0.3.0 is available') && text().includes('Released Jan 1, 2027. Valid until Apr 1, 2027.'), text());
-check('focus_after_check', focused === offered('Check for updates'));
-check('spoken_after_check', page.all().find((n) => n.attrs.role === 'status').textContent === 'Version 0.3.0 is available');
+check('focus_after_check', document.activeElement === offered('Check for updates'));
+check('spoken_after_check', spoken() === 'Version 0.3.0 is available');
 const notes = page.all().find((n) => n.tagName === 'PRE');
 check('notes_are_text', notes && notes.textContent === evil && notes.children.length === 0 && !page.all().some((n) => n.tagName === 'IMG'));
+check('notes_have_a_name', notes.attrs['aria-label'] === 'Release notes', notes.attrs);
 check('offer', Boolean(offered('Upgrade to 0.3.0')));
 
 // --- web upgrades off ---------------------------------------------------------------------------
@@ -227,6 +251,19 @@ await click(offered('Check for updates'));
 check('off_no_offer', !offered('Upgrade to') && text().includes('Upgrades from the web are off') && text().includes('sudo bash /opt/x.sh --on'), text());
 check('off_still_shows_version', text().includes('Version 0.3.0 is available'));
 grid.policy = { allowed: true, reason: '', command: '' };
+grid.launcher = { kind: 'mac', version: '0.1.0', wanted: '0.2.0', command: 'bash mac/cybertron upgrade' };
+store.emit('resync'); // the server was restarted, which switching upgrades on does
+await flush();
+check('on_after_a_restart', !text().includes('Upgrades from the web are off') && Boolean(offered('Upgrade to 0.3.0')), text());
+check('launcher_note', text().includes('The Cybertron launcher on your Mac is version 0.1.0') && text().includes('bash mac/cybertron upgrade'), text());
+grid.launcher = null;
+
+// --- an offer that is gone: the server has forgotten it with a restart -------------------------------
+grid.last_check = null;
+await click(offered('Upgrade to 0.3.0'));
+check('offer_is_gone', !dialog() && !offered('Upgrade to') && shown(body).includes('Something has changed since this page was loaded'), shown(body));
+check('focus_after_that', document.activeElement === offered('Check for updates'));
+await click(offered('Check for updates'));
 
 // --- a check that fails ----------------------------------------------------------------------------
 refuse = [502, 'GitHub could not be reached.'];
@@ -240,10 +277,10 @@ await click(offered('Upgrade to 0.3.0'));
 let d = dialog();
 check('asks_first', d && d.open && posts().every((p) => p.url !== '/api/update/apply'), posts());
 check('says_it_goes_back', shown(d).includes('goes back to version 0.2.0 by itself') && shown(d).includes('the data from just before the upgrade'), shown(d));
-check('careful_focus', focused === buttonOf(d, 'Not now'));
+check('careful_focus', document.activeElement === buttonOf(d, 'Not now'));
 await click(buttonOf(d, 'Not now'));
 check('not_now_sends_nothing', !dialog() && posts().every((p) => p.url !== '/api/update/apply'));
-check('focus_after_not_now', focused === offered('Upgrade to 0.3.0'));
+check('focus_after_not_now', document.activeElement === offered('Upgrade to 0.3.0'));
 
 grid.running = [{ id: 1, name: 'Ada', status: 'working', queued: 1 }];
 await click(offered('Upgrade to 0.3.0'));
@@ -252,38 +289,59 @@ check('lists_programs', shown(d).includes('One program is working:') && shown(d)
 refuse = [409, 'Another release is the newest one now.'];
 await click(buttonOf(d, 'Upgrade to 0.3.0'));
 check('refusal_is_shown', dialog() === d && shown(d).includes('Another release is the newest one now.'), shown(d));
+check('focus_after_a_refusal', document.activeElement === buttonOf(d, 'Upgrade to 0.3.0'));
 check('asked_to_wait', JSON.stringify(posts().at(-1).data) === JSON.stringify({ tag: 'v0.3.0', confirm: true, running: 'wait' }), posts().at(-1));
 const stop = d.all().filter((n) => n.tagName === 'INPUT').find((n) => n.value === 'stop');
 stop.checked = true;
 stop.fire('change');
 check('stop_is_explained', shown(d).includes('Their work ends now, as with Stop.'), shown(d));
 grid.running = [];
+let letGo;
+gate = new Promise((resolve) => { letGo = resolve; });
 await click(buttonOf(d, 'Upgrade to 0.3.0'));
+d.fire('cancel'); // Esc
+await click(buttonOf(d, 'Not now'));
+check('cannot_be_closed_while_it_is_sent', dialog() === d && buttonOf(d, 'Not now').disabled);
+gate = null;
+letGo();
+await flush();
 check('started', !dialog() && JSON.stringify(posts().at(-1).data) === JSON.stringify({ tag: 'v0.3.0', confirm: true, running: 'stop' }), posts().at(-1));
 
 // --- progress, also while the server is away --------------------------------------------------------
 check('progress', text().includes('Upgrading to 0.3.0') && text().includes('Start the updater'), text());
 check('nothing_else_offered', !offered('Check for updates') && !offered('Upgrade to'));
 check('fast_poll', polls().length === 1 && polls()[0].ms === 2000, polls());
+check('focus_after_the_start', page.contains(document.activeElement) && document.activeElement.className === 'update-part', document.activeElement.className);
 grid.status = upgrade('installing', { lines: ['[cybertron] <b>Packages</b>'] });
 await poll();
 check('installer_line_is_text', text().includes('<b>Packages</b>') && !page.all().some((n) => n.tagName === 'B'), text());
+check('steps_are_said', page.all().filter((n) => n.className === 'sr-only' && n.textContent === 'Done: ').length === 4 && spoken() === 'Install the new version', spoken());
+check('a_poll_gives_up', sent.at(-1).url === '/api/update/status' && sent.at(-1).signal instanceof AbortSignal);
 down = true;
 await poll();
 check('restarting', text().includes('Restarting. This page goes on by itself.') && polls().length === 1, text());
+check('restarting_is_said', spoken() === 'The server is restarting', spoken());
 const realNow = Date.now;
 Date.now = () => realNow() + 6 * 60 * 1000;
 await poll();
 check('long_gone', text().includes('has not answered for some minutes') && text().includes('journalctl') && !text().includes('Restarting.'), text());
+check('long_gone_is_said', spoken() === 'The server has not answered for some minutes', spoken());
 Date.now = realNow;
 down = false;
+grid.status = upgrade('unknown');
+await poll();
+check('unreadable', text().includes('how far it is cannot be read') && !text().includes('Restarting'), text());
+broken = 403;
+await poll();
+check('a_refusal_is_no_restart', !text().includes('Restarting') && polls().length === 1, text());
+broken = 0;
 grid.status = upgrade('checking');
 await poll();
 check('back_again', !text().includes('Restarting') && page.all().filter((n) => n.attrs['aria-current'] === 'step').length === 1, text());
 check('not_interrupted', !text().includes('was interrupted'));
 grid.status = upgrade('checking', { interrupted: true, command: 'sudo systemctl start x.service' });
 await poll();
-check('interrupted', text().includes('The upgrade was interrupted') && text().includes('sudo systemctl start x.service'), text());
+check('interrupted', text().includes('The upgrade was interrupted') && text().includes('Run this on the grid machine:') && text().includes('sudo systemctl start x.service'), text());
 check('interrupted_is_not_going_on', !text().includes('the upgrade goes on') && !page.all().some((n) => n.className.includes('spinner'))
   && page.all().filter((n) => n.className.includes('is-failed')).length === 1, text());
 
@@ -300,17 +358,37 @@ check('reload', reloaded === 1);
 grid.status = upgrade('rolling_back');
 await poll();
 check('going_back', text().includes('The upgrade to 0.3.0 did not work') && text().includes('Go back to 0.2.0'), text());
-grid.installed = { ...grid.installed, version: '0.2.0' };
+grid.installed = { ...grid.installed, version: '0.2.0', platform: 'lima' };
 grid.status = { ...idle, state: 'rolled_back', tag: 'v0.3.0', from_version: '0.2.0', message: 'The new version did not start.', finished_at: new Date().toISOString() };
 await poll();
-check('rolled_back', text().includes('went back to 0.2.0') && text().includes('The new version did not start.') && text().includes('Version 0.2.0 is running.') && !offered('Reload'), text());
+check('rolled_back', text().includes('went back to 0.2.0') && text().includes('The new version did not start.') && text().includes('Version 0.2.0 is installed.') && !offered('Reload'), text());
+check('no_command_no_hint', !text().includes('To open a shell there'), text());
+grid.status = { ...grid.status, state: 'rollback_failed', message: 'Run: sudo bash /opt/x.sh' };
+await poll();
+check('a_command_in_the_message', text().includes('To open a shell there, run this in Terminal on the Mac:'), text());
+grid.installed = { ...grid.installed, platform: 'linux' };
+grid.status = { ...idle, state: 'failed', tag: 'v0.3.0', message: 'The upgrade did not start.', command: 'sudo journalctl -u x', finished_at: new Date().toISOString() };
+store.emit('resync');
+await flush();
+check('did_not_start', text().includes('The upgrade to 0.3.0 failed') && text().includes('To see why, run this on the grid machine:') && text().includes('sudo journalctl -u x'), text());
 
 // --- waiting and its Cancel -----------------------------------------------------------------------------
 grid.status = upgrade('waiting', { frozen: false, running: [{ id: 2, name: 'Bob', status: 'waiting_user', queued: 0 }], deadline: '2027-01-01T12:00:00Z', starts_in: 0 });
 await poll();
 check('waiting', text().includes('Upgrade to 0.3.0 is waiting') && text().includes('Bob') && text().includes('waiting for your answer'), text());
-await click(offered('Cancel the upgrade'));
+check('waiting_and_the_kill_switch', text().includes('The kill switch ends their work, so the upgrade starts then too.') && !text().includes('The server was restarted'), text());
+const cancelButton = offered('Cancel the upgrade');
+cancelButton.focus();
+grid.status = { ...grid.status, running: [], resumed: true, starts_in: 58 };
+await poll();
+check('waiting_after_a_restart', text().includes('The server was restarted in the meantime') && text().includes('it starts within a minute') && !text().includes('kill switch'), text());
+check('focus_stays_on_cancel', document.activeElement === cancelButton && offered('Cancel the upgrade') === cancelButton);
+grid.status = { ...grid.status, starts_in: 0 };
+await poll();
+check('waiting_no_longer', text().includes('It starts now.'), text());
+await click(cancelButton);
 check('cancelled', text().includes('The upgrade to 0.3.0 was cancelled') && posts().at(-1).url === '/api/update/cancel', text());
+check('focus_after_cancel', page.contains(document.activeElement) && document.activeElement.className === 'update-part', document.activeElement.className);
 
 // --- an upgrade that this page slept through ----------------------------------------------------------------
 grid.installed = { ...grid.installed, version: '0.3.0' };
@@ -322,6 +400,10 @@ grid.installed = { ...grid.installed, version: '0.2.0' };
 // --- an old result goes below; leaving the tab ends the polling --------------------------------------------
 view.destroy();
 check('no_poll_after_leaving', polls().length === 0, polls());
+const before = sent.length;
+store.emit('resync');
+await flush();
+check('nothing_after_leaving', sent.length === before && polls().length === 0);
 const page2 = new El('div');
 grid.status = { ...grid.status, state: 'done', finished_at: '2026-12-01T10:00:00Z' };
 const view2 = mountUpdates(page2);
@@ -334,9 +416,11 @@ down = true;
 const page3 = new El('div');
 const view3 = mountUpdates(page3);
 await flush();
-check('load_error', Boolean(buttonOf(page3, 'Try again')), shown(page3));
+const again = buttonOf(page3, 'Try again');
+await click(again);
+check('load_error', Boolean(again) && buttonOf(page3, 'Try again') === again, shown(page3));
 down = false;
-await click(buttonOf(page3, 'Try again'));
+await click(again);
 check('load_again', shown(page3).includes('Installed'), shown(page3));
 view3.destroy();
 console.log(JSON.stringify(results));
@@ -371,14 +455,14 @@ class UpdateTextTests(_Harness):
     SOURCE = TEXTS
 
     def test_all(self):
-        self.check_all(48)
+        self.check_all(57)
 
 
 class UpdateViewTests(_Harness):
     SOURCE = VIEW
 
     def test_all(self):
-        self.check_all(38)
+        self.check_all(66)
 
 
 class UpdateTabStaticTests(unittest.TestCase):

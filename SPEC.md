@@ -375,32 +375,39 @@ GET  /api/host                          → {"platform":"lima|wsl|linux","cpus":
                                         Origin/Host checks as every /api route. Not part of /api/state.
 
 GET  /api/update                        → {"installed":{"version","platform":"lima|wsl|linux","launcher":{"kind","version"}|null,
-                                           "commit","source","installed_at","released_at"},
+                                           "commit","source","installed_at","released_at" (each null when not recorded)},
                                            "policy":{"allowed":bool,"reason":str,"command":str},"last_check":Check|null,
                                            "launcher":{"kind","version":str|null,"wanted":str|null,"command"}|null,
                                            "running":[{"id","name","status","queued":int}],"status":UpdateStatus}
                                         Settings > Updates (server/cybertron/api_update.py, §12). Sends nothing to the
                                         internet. policy.command = what root runs to allow upgrades ("" = something else is
-                                        in the way). launcher = the one on the Mac or PC when it is older than the newest
-                                        release wants, or unknown. running = the programs with a run.
+                                        in the way); gridctl is asked for the policy at most every 5 s. launcher = the one on
+                                        the Mac or PC when it is older than the newest release wants, or unknown.
+                                        running = the programs with a run.
 POST /api/update/check {}               asks GitHub for the newest release and checks its signature → {"last_check":Check}
                                         Check = {"at","outcome","message","tag"?,"version"?,"notes"?,"released_at"?,"expires_at"?}
                                         outcome: "available"; "current", "older", "none" (no release), "expired", "replay",
                                           "future" (the newest release cannot be confirmed), "manual" (by hand only),
                                           "no_key". In last_check also "error", the message of a check that answered with:
-                                        409 = not genuine, or not made for this grid; 502 = GitHub was not reached.
+                                        409 = not genuine, not made for this grid, or the files that say what this grid trusts
+                                          cannot be read; 502 = the check could not be made (GitHub was not reached, its
+                                          certificate or answer could not be used, ssh-keygen is missing).
                                         Also 409 during an upgrade or another check, 429 within 10 s of the last one.
 POST /api/update/apply {"tag","confirm":true,"running":"refuse|wait|stop"}  → 202 {"status":UpdateStatus}
                                         tag = the one the last check offered. Default "refuse": 409 while programs work;
                                           "wait" = start when they have finished, "stop" = stop them now.
-                                        400 no confirmation or a malformed tag, 403 upgrades are switched off, 409 another tag,
-                                          or an upgrade waits or runs already, 502 gridctl could not start it.
-POST /api/update/cancel {}              ends a wait → {"status":UpdateStatus}; 409 when none waits or the upgrade has started
+                                        400 no confirmation, a malformed tag or another value of running, 403 upgrades are
+                                          switched off, 409 another tag, or an upgrade waits or runs already, 502 gridctl
+                                          could not start it.
+POST /api/update/cancel {}              ends a wait → {"status":UpdateStatus}; 409 when none waits or the upgrade has started,
+                                          502 gridctl could not cancel it
 GET  /api/update/status                 → UpdateStatus = {"state","active":bool,"frozen":bool,"interrupted":bool,
                                            "installed":version,"warnings":[str],"lines":[str]} and, when known, "tag","version",
                                            "from_version","started_at","finished_at","message","requested_at","deadline",
-                                           "heartbeat"; while waiting "resumed":bool,"starts_in":seconds,"running"; when
-                                           interrupted "command". state: "none", "waiting", "cancelled", "starting", or one of §12.
+                                           "heartbeat"; while waiting "resumed":bool,"starts_in":seconds,"running"; "command" for
+                                           root when interrupted (starts the recovery) or never begun (shows the updater's log).
+                                           state: "none", "waiting", "cancelled", "starting", one of §12, or "unknown" = an
+                                           upgrade is going on, but status.json cannot be read.
                                         Polled: there is no SSE event, because the server restarts in the middle.
 
 GET/POST /api/providers                 PUT/DELETE /api/providers/{id}
@@ -1204,20 +1211,22 @@ setting `update_seen`, so that an older release shown later is noticed. Everythi
 `status.json` and the marker for each request, so a restarted server, and the new one during `checking`, do the same.
 
 *Hold*: from the moment an upgrade is asked for until a final state, or Cancel, no new work starts. Apart from the kill
-switch, and in four places:
+switch, and in five places:
 
 | Place | Effect |
 |---|---|
-| `Runtime.submit` | 409. An answer to a program that waits for one still goes through, so that its run can finish |
+| `Runtime.submit` | 409. An answer to a program that waits for one still goes through, so that its run can finish (`message_held`). Pictures are refused before they are read, and again before they are put into the inbox |
 | `Runtime._worker` | no next run from the queue, also when a program is un-paused |
 | `Runtime.routine_blocked` | routines are skipped, with the reason |
+| `BrainReviewer._first_start` | the review stays `pending`, and the next probe of the desktop tries again |
 | `Gridctl.run`, from `backing_up` on | the changes of programs that `gridctl` refuses too get a clearer 409; the retry of env files after a start waits |
 
 When a hold ends without a restart, queued messages start. After a restart they are in the conversation and do not start by
 themselves, as after every restart.
 
 *Freeze*: from `backing_up` to a final state every request that is not `GET`, `HEAD` or `OPTIONS` gets 409, because a
-rollback would lose what it saves. Allowed are login, logout, `POST /api/ticket` and switching the kill switch **on**;
+rollback would lose what it saves. `auth_middleware` asks when the request arrives, and `api_util.body_is_read` once more
+when its body is there. Allowed are login, logout, `POST /api/ticket` and switching the kill switch **on**;
 `post_kill` refuses "off" and `post_setup` the first setup. Neither hold nor freeze ends after some time. When the last
 heartbeat is 10 minutes old and none of the three units is at work, the upgrade counts as interrupted: both stay, and the
 page shows the command that starts the recovery.
@@ -1226,28 +1235,35 @@ page shows the command that starts the recovery.
 the upgrade when no program has a run. A program that waits for an answer or an approval, or is paused in the middle of a
 run, has one; the page names it. After a restart of the server the wait goes on with the same deadline, when it is the same
 boot and the same installed version, but starts nothing for 60 seconds, because a restart ends all runs and the grid is
-idle at once. Otherwise it is cancelled, and the page says why.
+idle at once. Otherwise it is cancelled, and the page says why. The kill switch ends all runs, so a waiting upgrade starts
+then; the page says that while it waits. `gridctl update-wait` on the command line does the same as the page: the server
+takes that wait over within 10 seconds, and it can be cancelled on the page.
 
 *Audit*: `update.check`, `update.apply`, `update.cancel`, `update.wait_resumed`, `update.wait_cancelled`, and once for
-each upgrade `update.result`, also when it ended while the server was off.
+each upgrade `update.result`, also when it ended while the server was off. `update.apply` by `system` is a wait that was
+asked for on the command line; an upgrade that was started there has only its result.
 
 **The page** (`web/js/views/updates.js`, its texts in `web/js/update-texts.js`). Before an upgrade starts it asks once more,
 with the running programs and the choice to wait for them or to stop them, and says that nothing can be changed meanwhile
 and that a failed upgrade goes back by itself, with the data from just before. There is no button to go back: after a failed
 upgrade that is automatic, and after a good one nothing goes back from the web. While the server restarts the page says so,
 and goes on by itself. Afterwards it offers to reload itself, because its own files are still the old ones. When upgrades
-are switched off it shows the command for this host, and no button.
+are switched off it shows the command for this host, and no button. Commands are shown as they are typed on the computer
+that hosts the grid (Terminal on the Mac, PowerShell, or the grid machine itself).
 
 **Tests** run the real updater on a grid in a temporary folder (`CYBERTRON_UPDATE_ROOT`, only together with `DRY_RUN=1`) and
 play systemd, `provision.sh`, GitHub and the clock. `tests/test_update_recovery.py` ends it before each kind of change it
 makes (of a row of equal ones, like the files of one copy, before some) and lets it recover.
 
-**Limits.** Changes made in the UI after the copy of the database was taken are lost by a rollback. A program with sudo is
-root and can do anything, here too. Once upgrades are switched on, whoever can use the UI can
+**Limits.** A rollback loses what was written to the database after the copy was taken. The UI refuses changes from then on,
+so that is the rest of a request that was being worked on at that moment, new logins, and what programs still do when the
+upgrade was started on the command line, which does not wait for them. A program with sudo is root and can do anything,
+here too. Once upgrades are switched on, whoever can use the UI can
 start one, but only to the newest signed release; a server that was taken over can do that without the page. A program that
 takes the server's port while the server restarts makes the health check fail. The env file of a program that `gridctl`
 refuses to write during an upgrade is written with the next change of resources or the next start of the server. Networks
-that need a proxy are not supported.
+that need a proxy are not supported. `gridctl update-cancel` on the command line in the same moment in which the last program
+finishes can come too late without saying so: the upgrade then starts. Cancel on the page does not have this gap.
 
 ## Deviations
 
@@ -1381,7 +1397,7 @@ that need a proxy are not supported.
 - **Requests answered before their body was read** (a refused upload, for example; `app.py`, `_leave_no_body`): what has
   arrived completely is thrown away; while the body is still arriving the reply says `Connection: close`. aiohttp does
   neither when more than 128 KB are waiting, and the next request on that connection then hung until it was reset.
-- **Settings > Updates** — additions to §4.3 (`/api/update`, `/api/update/check|apply|cancel|status`), §4.6 and §5; the rules
-  are in §12. A change of a program that `gridctl` would refuse because of an upgrade answers 409 instead of 502
+- **Settings > Updates** — additions to §4.3 (`/api/update`, `/api/update/check|apply|cancel|status`), §4.5 (three settings),
+  §4.6 and §5; the rules are in §12. A change of a program that `gridctl` would refuse because of an upgrade answers 409 instead of 502
   (`GridctlBusy`), and a program whose creation was refused that way is not rolled back: nothing was made. `make run-fake`
   shows the page as on a grid where upgrades are switched off; a simulated grid never contacts GitHub.
