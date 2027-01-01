@@ -519,8 +519,18 @@ The desktop pane is view-only until you press **TAKE CONTROL**. From then on you
 keyboard drive the program's desktop and the program's screen tools are refused (shell and file tools
 keep working), so you can sign in to a site, solve a CAPTCHA or fix something by hand. **HAND
 BACK** returns control; the program is told a human used the desktop and re-inspects it. A program can
-also ask for this itself ("request human"). Fullscreen gives the desktop the whole window; the
-paste button sends your clipboard text into the desktop.
+also ask for this itself ("request human"). Fullscreen gives the desktop the whole window.
+
+**Pasting from your computer.** While you have control, **Ctrl+V** (**Cmd+V** on a Mac) with the
+desktop focused pastes your own clipboard there: text (up to 400,000 bytes) or a screenshot / image
+(PNG, JPEG, GIF or WebP, up to 10 MB). The **Paste** button only places it on the desktop's
+clipboard; press Ctrl+V in the desktop afterwards (Ctrl+Shift+V in its terminal). Where the
+browser does not let the page read your clipboard, the button opens a dialog to paste, type, drop or
+choose. After you copy something *inside* the desktop with Ctrl+C, Ctrl+V pastes that, until you
+leave the browser window; on a Mac, Ctrl+V always pastes the desktop's own clipboard. After a copy
+from a menu inside the desktop, paste from the menu too. Every pasted
+image is also saved in the program's `~/.cybertron/inbox`, for apps that take no pasted images; those
+files stay until you or the program delete them.
 
 Logins you perform stay in that program's browser profile (`~/.cybertron/chrome-profile`).
 
@@ -630,6 +640,8 @@ What it does **not** protect against - read this before giving a program real cr
   if it is set; remove the line (and run `sudo /opt/cybertron/vm/gridctl firewall-sync && sudo
   systemctl restart cybertron`) to open a password-protected UI to a whole LAN. `--auth none`
   switches back.
+- **What you paste into a desktop, its program can read.** Programs are untrusted: do not paste a password or
+  a screenshot you would not give to that program. Pasted images also stay in its inbox until deleted.
 - **The firewall is the only thing between a program and the UI.** A program is a local process: it
   connects over loopback like you do, and the server cannot tell the two apart. What keeps programs
   out is the nft rule on their user ids, nothing else.

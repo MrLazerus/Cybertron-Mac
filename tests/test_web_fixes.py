@@ -42,24 +42,20 @@ class DesktopTests(unittest.TestCase):
         self.src = js("desktop.js")
 
     def test_clipboard_needs_control(self):
-        # noVNC 1.3 clipboardPasteFrom() returns silently while viewOnly: the button is gated on
-        # control and the send handler re-checks before the call and before the success toast.
+        # The button is gated on control and the dialog's send handler checks again before it sends
+        # (the server refuses too, see test_desktop_paste.py).
         self.assertIn("pasteBtn.disabled = !(liveNow && mine)", self.src)
         self.assertNotIn("pasteBtn.disabled = !liveNow;", self.src)
         self.assertRegex(self.src, r"canPaste = \(\) => Boolean\(rfb && !rfb\.viewOnly")
-        handler = body_of(self.src, "sendBtn.addEventListener('click', () => {")
-        guard = handler.index("if (!canPaste())")
-        paste = handler.index("rfb.clipboardPasteFrom(")
-        success = handler.index("Sent to the desktop clipboard.")
-        self.assertLess(guard, paste)
-        self.assertLess(paste, success)
+        handler = body_of(self.src, "sendBtn.addEventListener('click', async () => {")
+        guard = handler.index("!canPaste()")
+        send = handler.index("await deliver(")
+        self.assertLess(guard, send)
         # The refusal keeps the dialog (and the typed text) open.
-        refusal = handler[guard:paste]
+        refusal = handler[guard:send]
         self.assertIn("return;", refusal)
         self.assertNotIn("modal.close()", refusal)
-        self.assertNotIn("Take control and press Ctrl+V", self.src)
-        # Never flip viewOnly just to paste (it would bypass the control model).
-        self.assertNotIn("viewOnly = false;\n        rfb.clipboardPasteFrom", self.src)
+        self.assertLess(handler.index("if (!sent) return;"), handler.index("modal.close()"))
 
     def test_narrow_breakpoint_hands_control_back(self):
         handler = body_of(self.src, "narrow.addEventListener('change', () => {")

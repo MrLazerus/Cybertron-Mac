@@ -108,6 +108,8 @@ aiohttp server on the unix socket. JSON in/out.
 - `GET /v1/screenshot?max_width=640&format=jpeg` → image bytes (used for thumbnails).
 - `GET /v1/files?path=` → `{"path":..,"entries":[{"name","type":"file|dir","size","mtime"}]}`;
   `GET /v1/file?path=` → bytes; `PUT /v1/file?path=` body bytes (default dir `~/.cybertron/inbox`).
+- `POST /v1/clipboard` raw body, `text/plain` (UTF-8, ≤ 400 000 bytes) or an image (≤ 10 MiB) → sets the X
+  clipboard: `{"ok":true,"size":int,"saved_path":str|null}`; see Deviations "Desktop paste".
 
 - stdio MCP servers (`cybertron_programd/mcp.py`; see Deviations "MCP servers and shared resources").
   programd only starts the processes (as the program's user) and shuttles JSON-RPC lines; the protocol
@@ -367,6 +369,12 @@ GET/PUT/DELETE /api/programs/{id}/avatar   the program's picture, shown instead 
                                         GET: the bytes, ETag = avatar_version, If-None-Match → 304; 404 = none.
 POST /api/programs/{id}/desktop {"action":"start|stop|restart"}
 POST /api/programs/{id}/control {"holder":"user|program"}
+POST /api/programs/{id}/clipboard       puts the user's clipboard on the desktop's: {"text"} (JSON, ≤ 400 000 bytes of
+                                          UTF-8) or a raw image body (Content-Type image/png|jpeg|gif|webp, type
+                                          judged by content, ≤ 10 MiB) → {"ok":true,"type":mime,"size":int,
+                                          "saved_path":str|null} (the image's copy in the inbox). 409 = the user does
+                                          not have control, 400 = empty, NUL, not Unicode / not an acceptable image,
+                                          413 = too large, 415 = another type, 503 = desktop not running.
 GET  /api/programs/{id}/vnc             WebSocket (binary) ↔ vnc.sock, raw RFB byte proxy; cookie auth
 GET  /api/programs/{id}/screenshot      JPEG thumbnail (proxied from programd, cached ≥2 s); 503 if desktop down
 
@@ -603,7 +611,9 @@ Single page, Tron look (see `web/css/tron.css` seed tokens below). Layout:
   HAND BACK calls `{"holder":"program"}`. Leaving the program/closing the pane hands back automatically.
   Reconnect with backoff when the socket drops; show state when the desktop is stopped with a
   START button. Fullscreen mode gives the desktop the whole window.
-  Clipboard: paste button sends text via `rfb.clipboardPasteFrom`.
+  Clipboard: while the user has control, the browser's paste shortcut (Ctrl+V, Cmd+V on a Mac) and the
+  Paste button send the user's text or image to `POST /api/programs/{id}/clipboard`; after the shortcut the
+  UI then presses Ctrl+V on the desktop. See Deviations "Desktop paste".
 - **Grid view**: tiles of every program with a live thumbnail (`/screenshot`, refresh 3 s), status,
   current activity; click opens the program. Tiles follow the order of the sidebar list.
 - **Program order**: in the sidebar list the user drags a program to another place (the dragged
@@ -897,3 +907,10 @@ writes the record as the first thing on the machine, on every run.
   (2) **Missing model** (`llm.is_model_missing`, `llm.explain_error`): a 400 or 404 whose own words (`llm.server_said`) say that the model does not exist is explained by the setting it came from, the program's Model override or the provider's model, followed by the endpoint's text (at most 240 characters). Applies to runs, condense calls and both tests. A condense call that fails this way ends the run and leaves the history untouched instead of falling back to the mechanical digest. Any other 404 keeps the base URL hint; a host name that does not resolve gets one too.
   (3) **UI** (`web/js/model-choice.js`, `forms.modelField`, `provider-presets.localGuide`): names are compared as Ollama does (`x` = `x:latest`). A name missing from a non-empty list is warned about and confirmed once, never refused; an empty list means unknown. Program settings sends provider and override only when they were edited there, so an open tab cannot undo a change made by the setup guide. The Local preset picks its text by `platform` of `GET /api/host` (`lima`, `wsl`, other); with the password login it says that the command prints the values for the form.
   (4) **`cybertron local-llm`**: a downloaded tag counts as table tag `T` when it is `T`, or `T-...` with a size within 15 % of the table's; the `cybertron-*` aliases never count. A build that Ollama says cannot call tools does not count either. The default choice is the model an earlier run set up (`MODEL` and `CONTEXT` in `$CYBERTRON_HOME/local-llm`) while Ollama still has it, listed after the tier's models when it is none of them; else the first downloaded model of the tier, else model 1. A provider is broken when its model list is empty and its test fails; it is tested only when the list is empty, because cloud tests cost money. A provider whose own model is missing from its non-empty list is named without a test; its programs are offered for the switch only when it uses the same Ollama, whose list is complete. A working default provider and all programs change only after a yes; `--yes` prints what to do instead. The steps are subcommands of `mac/register-provider.py`, which prints text from the grid on one line without control characters. A grid without the model-test route skips that step.
+- **Desktop paste** — additions to §3, §4.3, §5; the UI no longer uses `rfb.clipboardPasteFrom`. Code: `common/cybertron_common/clipboard.py` (text rules), `programd/cybertron_programd/clipboard.py`, `web/js/desktop-paste.js`.
+  (1) **`POST /api/programs/{id}/clipboard`**: text moved here from the VNC clipboard so that both kinds take one path, whose control check is the server's: `Runtime.status(id)["control"]` must be `"user"`, checked before the body is read and again before it is used. An image is read from the stream under its own 10 MiB cap (`client_max_size`, 4 MB, bounds `request.read()` only) and checked with `attachments.check_image`. Text is not trimmed. Audit `clipboard.paste {"slug","type","size"}`; the content is never logged or audited.
+  (2) **Known gap, not changed here**: only this route checks control. The VNC proxy relays keyboard, mouse and `ClientCutText` from every connected viewer whoever has control; view-only is a setting of the browser. So the desktop as a whole is not protected by the control state against a client of its own making.
+  (3) **xclip**: started without a shell, in its own session, with the program's `DISPLAY` and without resource secrets. It forks to serve the selection; only its parent is waited for (10 s), and stderr is a file because the forked process keeps it open. The process ends when another client takes the selection or the X server stops. It is in programd's cgroup, but that unit has `KillMode=process`, so it outlives a restart of programd; stopping the desktop ends it. After each new paste programd also ends what is left of the previous xclip's process group, only processes that `/proc` still shows as `xclip` in that group.
+  (4) **Inbox**: each pasted image is also written to `~/.cybertron/inbox/paste-<UTC yyyymmdd-hhmmss>-<6 hex>.<ext>`, because many apps take only `image/png` from the clipboard, or no image. Nothing deletes these files. If saving fails the paste still counts: `saved_path: null`.
+  (5) **Shortcut**: a capture-phase `keydown` listener around the canvas keeps the V from noVNC without `preventDefault`, so the browser fires its `paste` event (this also works on plain http, where `navigator.clipboard` does not exist). After the reply the UI presses Ctrl+V with `rfb.sendKey`, only if the same connection still has control and the desktop still has the focus. Without a paste event within 300 ms it does what the button does: `navigator.clipboard.read()`, else the dialog. Keys typed while an upload is under way reach the desktop before the paste.
+  (6) **Latest copy wins**: after Ctrl+C / Ctrl+X in the desktop, or content placed with the button or dialog, the shortcut goes straight through and pastes the desktop's clipboard, until the browser window loses focus or something is copied elsewhere on the page. A copy made from a menu inside the desktop is not noticed. On a Mac only Cmd+V is held back; Ctrl+V always reaches the desktop.

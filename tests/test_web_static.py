@@ -274,7 +274,7 @@ API_ROUTES = [
     r"/api/programs", r"/api/programs/order", r"/api/programs/{}", r"/api/programs/{}/desktop", r"/api/programs/{}/control",
     r"/api/programs/{}/avatar(\?v={})?", r"/api/programs/{}/vnc", r"/api/programs/{}/screenshot(\?t={})?",
     r"/api/programs/{}/messages", r"/api/programs/{}/messages/{}/image", r"/api/programs/{}/messages/{}/images/{}",
-    r"/api/programs/{}/(stop|pause|resume|reset|model-test|{})",
+    r"/api/programs/{}/(stop|pause|resume|reset|model-test|clipboard|{})",
     r"/api/approvals", r"/api/approvals/{}",
     r"/api/programs/{}/brain", r"/api/programs/{}/brain/{}", r"/api/brain/shared", r"/api/brain/shared/{}",
     r"/api/programs/{}/brain/(import|review)", r"/api/brain/shared/import",
@@ -362,7 +362,7 @@ class ApiContractTests(unittest.TestCase):
     def test_rfb_usage_matches_novnc_13(self):
         desktop = strip_js_comments(read(WEB / "js" / "desktop.js"))
         for needle in ("new RFB(screen, url, { shared: true })", "scaleViewport = true",
-                       "resizeSession = false", ".viewOnly =", "clipboardPasteFrom(",
+                       "resizeSession = false", ".viewOnly =",
                        "addEventListener('connect'", "addEventListener('disconnect'",
                        "addEventListener('credentialsrequired'", ".focus()"):
             self.assertIn(needle, desktop)

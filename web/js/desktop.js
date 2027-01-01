@@ -13,6 +13,10 @@ import { api, errorText, ticketUrl, imageUrl } from './api.js';
 import { add, h, button, icon, clear, replace, storage, setBlobImage } from './dom.js';
 import { getProgram, programList, on, emit } from './store.js';
 import { openModal, confirmDialog, toast, toastError } from './modal.js';
+import { ACCEPT, filesOf, pastedImages } from './attachments.js';
+import {
+  contentOf, contentOfItems, isDesktopCopy, isMac, isPasteShortcut, pasteMessage, pressPaste, sendToClipboard,
+} from './desktop-paste.js';
 
 const NOVNC_URL = '/novnc/core/rfb.js';
 const KEY_WIDTH = 'cybertron.pane.width';
@@ -24,6 +28,7 @@ const NARROW = '(max-width: 1100px)';
 const RETRY_MIN = 1000;
 const RETRY_MAX = 15000;
 const THUMB_MS = 3000;
+const PASTE_EVENT_MS = 300; // the browser's paste event follows its shortcut at once, or not at all
 
 /**
  * Hand the desktop back to every program the user currently controls and wait for the server
@@ -73,7 +78,7 @@ export function initComputerPane(pane, app) {
   const title = h('h2', { class: 'pane-title', text: 'Computer' });
   const live = h('span', { class: 'live-chip is-off' }, h('span', { class: 'dot' }), h('span', { class: 'live-text', text: 'Offline' }));
   const controlBtn = button('Take control', { icon: 'hand', cls: 'warn' });
-  const pasteBtn = button('Send clipboard text', { icon: 'clipboard', iconOnly: true, cls: 'ghost' });
+  const pasteBtn = button('Paste', { icon: 'clipboard', iconOnly: true, cls: 'ghost' });
   const fullBtn = button('Fullscreen', { icon: 'expand', iconOnly: true, cls: 'ghost' });
   const restartBtn = button('Restart desktop', { icon: 'restart', iconOnly: true, cls: 'ghost' });
   const closeBtn = button('Close computer pane', { icon: 'close', iconOnly: true, cls: 'ghost' });
@@ -434,10 +439,9 @@ export function initComputerPane(pane, app) {
     controlBtn.title = mine
       ? 'Return the desktop to the program'
       : liveNow ? 'Use the mouse and keyboard on this desktop' : 'Available when the live view is connected';
-    // noVNC drops clipboard text without a word while the viewer is view-only, so sending
-    // needs control first (and a viewer who only watches must not write the program's clipboard).
+    // A viewer who only watches must not write the program's clipboard (the server refuses too).
     pasteBtn.disabled = !(liveNow && mine);
-    pasteBtn.title = liveNow && !mine ? 'Take control first to send clipboard text' : 'Send clipboard text';
+    pasteBtn.title = liveNow && !mine ? 'Take control first to paste into the desktop' : 'Paste your clipboard (text or image) into the desktop';
     if (liveNow) setLive(mine ? 'control' : 'live', mine ? 'You control' : 'Live');
   }
 
@@ -527,47 +531,173 @@ export function initComputerPane(pane, app) {
 
   const canPaste = () => Boolean(rfb && !rfb.viewOnly && link === 'live' && getProgram(programId)?.control === 'user');
 
-  pasteBtn.addEventListener('click', async () => {
-    if (!canPaste()) return;
-    const area = h('textarea', { class: 'paste-area', rows: 6, placeholder: 'Text to place on the desktop clipboard…', 'aria-label': 'Clipboard text' });
-    try {
-      // Works only with permission on a secure origin; otherwise the user pastes manually.
-      const text = await navigator.clipboard.readText();
-      if (text) area.value = text;
-    } catch {
-      /* clipboard read not permitted */
+  // --- paste (SPEC §5 "Desktop") ---
+  // The paste shortcut is held back from the desktop, which would paste its old clipboard: the
+  // browser's paste event brings the content, it goes to the desktop's clipboard, and only then
+  // is Ctrl+V pressed there.
+  const mac = isMac();
+  let pasteTimer = 0; // running: a shortcut was held back and its paste event is due
+  let pasting = false;
+  let ctrlHeld = false;
+  // The latest copy wins: after a copy made inside the desktop, or content placed there with the
+  // Paste button, the shortcut pastes that. Copying elsewhere means leaving the window first.
+  let desktopNewer = false;
+
+  function disarmPaste() {
+    window.clearTimeout(pasteTimer);
+    pasteTimer = 0;
+  }
+
+  /** Send `content`; with `press` also press Ctrl+V there. Resolves to whether it was sent. */
+  async function deliver(content, { press = false } = {}) {
+    if (pasting) return false;
+    if (!canPaste()) {
+      toast('Take control of the desktop first, then paste again.', { kind: 'error' });
+      return false;
     }
-    const sendBtn = button('Send to desktop', { icon: 'clipboard', cls: 'primary' });
-    const modal = openModal({
-      title: 'Send clipboard text',
-      cls: 'modal-sm',
-      body: [
-        h('p', { class: 'modal-text', text: 'The text is placed on the desktop\'s clipboard. Press Ctrl+V on the desktop to paste it.' }),
-        area,
-      ],
-      actions: [sendBtn],
+    const id = programId;
+    const gen = generation;
+    pasting = true;
+    try {
+      const reply = await sendToClipboard(id, content);
+      // The user may have moved on during the upload: never type into something else.
+      const here = programId === id && gen === generation && canPaste();
+      const pressed = press && here && screen.contains(document.activeElement);
+      if (pressed) pressPaste(rfb, { mac, ctrlHeld });
+      else if (here) desktopNewer = true;
+      toast(pasteMessage(getProgram(id)?.name || 'the program', content, reply, pressed), { kind: 'ok' });
+      return true;
+    } catch (err) {
+      toast(`Not pasted: ${errorText(err)}`, { kind: 'error' });
+      return false;
+    } finally {
+      pasting = false;
+    }
+  }
+
+  /** Read the clipboard directly (secure origins, with permission); otherwise ask in a dialog. */
+  async function pasteFromClipboard(options) {
+    let content = null;
+    try {
+      content = await contentOfItems(await navigator.clipboard.read());
+    } catch {
+      /* not available on plain http, or not permitted */
+    }
+    if (content) {
+      if (await deliver(content, options) && !options?.press && canPaste()) rfb.focus();
+    } else if (canPaste()) {
+      openPasteDialog();
+    }
+  }
+
+  function openPasteDialog() {
+    const id = programId;
+    let image = null;
+    const area = h('textarea', { class: 'paste-area', rows: 6, placeholder: 'Paste text or an image here…', 'aria-label': 'Clipboard text or image' });
+    const picker = h('input', { type: 'file', accept: ACCEPT, hidden: true });
+    const picked = h('p', { text: 'Drop an image here' });
+    const choose = (files) => {
+      if (!files.length) return;
+      [image] = files;
+      picked.textContent = `Image: ${image.name || 'from the clipboard'}`;
+      area.disabled = true;
+      clearBtn.hidden = false;
+    };
+    const clearBtn = button('Remove image', { cls: 'small ghost', onClick: () => {
+      image = null;
+      picked.textContent = 'Drop an image here';
+      area.disabled = false;
+      clearBtn.hidden = true;
+    } });
+    clearBtn.hidden = true;
+    const drop = h('div', { class: 'dropzone' }, icon('upload'), picked,
+      h('div', { class: 'drop-actions' }, button('Choose image', { cls: 'small', onClick: () => picker.click() }), clearBtn), picker);
+    const form = h('div', { class: 'paste-form' },
+      h('p', { class: 'modal-text', text: 'Places text or an image on the desktop\'s clipboard. Then press Ctrl+V on the desktop.' }),
+      area, drop);
+    picker.addEventListener('change', () => {
+      choose(Array.from(picker.files || []));
+      picker.value = '';
     });
-    sendBtn.addEventListener('click', () => {
-      if (!rfb || link !== 'live') {
-        toast('The desktop is no longer connected.', { kind: 'error' });
-        return;
-      }
-      // Control can be lost while this dialog is open. clipboardPasteFrom returns nothing
-      // either way, so this check is the only way to know the text was really sent. The
-      // dialog stays open so the typed text is not lost.
-      if (!canPaste()) {
+    area.addEventListener('paste', (e) => {
+      const files = pastedImages(e.clipboardData);
+      if (!files.length) return; // text: the browser inserts it
+      e.preventDefault();
+      choose(files);
+    });
+    const carriesFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+    form.addEventListener('dragover', (e) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      drop.classList.add('is-drag');
+    });
+    form.addEventListener('dragleave', () => drop.classList.remove('is-drag'));
+    form.addEventListener('drop', (e) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      drop.classList.remove('is-drag');
+      choose(filesOf(e.dataTransfer));
+    });
+    const sendBtn = button('Send to desktop', { icon: 'clipboard', cls: 'primary' });
+    const modal = openModal({ title: 'Paste into the desktop', cls: 'modal-sm', body: [form], actions: [sendBtn] });
+    sendBtn.addEventListener('click', async () => {
+      // Control can be lost while this dialog is open. It stays open then, so nothing is lost.
+      if (programId !== id || !canPaste()) {
         toast('Take control of the desktop first, then send again.', { kind: 'error' });
         return;
       }
-      try {
-        rfb.clipboardPasteFrom(area.value);
-        toast('Sent to the desktop clipboard.', { kind: 'ok' });
-        modal.close();
-      } catch (err) {
-        toast(`Clipboard failed: ${errorText(err)}`, { kind: 'error' });
-      }
+      sendBtn.disabled = true;
+      const sent = await deliver(image ? { image } : { text: area.value });
+      sendBtn.disabled = false;
+      if (!sent) return;
+      modal.close();
+      if (canPaste()) rfb.focus();
     });
     area.focus();
+  }
+
+  pasteBtn.addEventListener('click', () => {
+    if (canPaste()) pasteFromClipboard();
+  });
+
+  // Capture phase on the element around noVNC's canvas: runs before noVNC sees the key.
+  screen.addEventListener('keydown', (e) => {
+    if (e.code === 'ControlLeft') ctrlHeld = true;
+    if (!canPaste()) return;
+    if (!mac && isDesktopCopy(e)) desktopNewer = true;
+    if (!isPasteShortcut(e, mac) || (desktopNewer && !mac)) return;
+    e.stopImmediatePropagation();
+    if (e.repeat || pasting || pasteTimer) {
+      e.preventDefault();
+      return;
+    }
+    // Not prevented: the paste event is the browser's default action for this key. Should a
+    // browser not fire one over a canvas, read the clipboard the way the button does.
+    pasteTimer = window.setTimeout(() => {
+      pasteTimer = 0;
+      if (canPaste()) pasteFromClipboard({ press: true });
+    }, PASTE_EVENT_MS);
+  }, true);
+  screen.addEventListener('keyup', (e) => {
+    if (e.code === 'ControlLeft') ctrlHeld = false;
+  }, true);
+  document.addEventListener('paste', (e) => {
+    if (!pasteTimer) return; // not ours: the chat box, a dialog
+    disarmPaste();
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const content = contentOf(e.clipboardData);
+    if (content) deliver(content, { press: true });
+    else toast('Your clipboard has no text or image to paste.', { kind: 'error' });
+  }, true);
+  const copiedElsewhere = () => {
+    desktopNewer = false;
+  };
+  document.addEventListener('copy', copiedElsewhere);
+  document.addEventListener('cut', copiedElsewhere);
+  window.addEventListener('blur', () => {
+    ctrlHeld = false;
+    copiedElsewhere();
   });
 
   fullBtn.addEventListener('click', () => setFull(!full));
@@ -615,6 +745,8 @@ export function initComputerPane(pane, app) {
       stopThumbs();
       showNotice('');
       link = 'idle';
+      disarmPaste();
+      desktopNewer = false;
       programId = next;
       if (programId == null) full = false;
       applyLayout();

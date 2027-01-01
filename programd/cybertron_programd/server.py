@@ -14,6 +14,10 @@ from pathlib import Path
 
 from aiohttp import web
 
+from cybertron_common import images as imagelib
+from cybertron_common.clipboard import MAX_TEXT_BYTES, ClipboardTextError, check_text_bytes
+
+from .clipboard import Clipboard, ClipboardError
 from .config import Config
 from .files import PathOutsideHome, confine_to_home, list_entries
 from .mcp import McpBadRequest, McpGone, McpLimit, McpSupervisor
@@ -26,6 +30,7 @@ UPLOAD_MAX_BYTES = 200 * 1024 * 1024
 RUNNER_KEY: web.AppKey = web.AppKey("runner", ToolRunner)
 CONFIG_KEY: web.AppKey = web.AppKey("config", Config)
 MCP_KEY: web.AppKey = web.AppKey("mcp", McpSupervisor)
+CLIPBOARD_KEY: web.AppKey = web.AppKey("clipboard", Clipboard)
 
 
 def _err(status: int, message: str) -> web.Response:
@@ -210,6 +215,38 @@ async def handle_file_put(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "path": str(path), "size": total})
 
 
+async def handle_clipboard(request: web.Request) -> web.Response:
+    """Raw body: text/plain (UTF-8) or a picture, which is judged by its bytes. Read from the
+    stream under its own cap, which the app's client_max_size does not touch."""
+    board: Clipboard = request.app[CLIPBOARD_KEY]
+    is_text = request.content_type == "text/plain"
+    if not is_text and not request.content_type.startswith("image/"):
+        return _err(415, "the clipboard takes text/plain or an image")
+    limit = MAX_TEXT_BYTES if is_text else imagelib.MAX_IMAGE_BYTES
+    data = bytearray()
+    async for chunk in request.content.iter_chunked(256 * 1024):
+        data += chunk
+        if len(data) > limit:
+            return _err(413, "too large for the clipboard (limit %s)" % imagelib.human_size(limit))
+    body = bytes(data)
+    saved = None
+    try:
+        if is_text:
+            await board.set(check_text_bytes(body))
+        else:
+            info = imagelib.inspect(body)
+            await board.set(body, info.mime)
+            try:
+                saved = str(board.save(body, info))
+            except (OSError, PathOutsideHome) as exc:       # the clipboard is set all the same
+                log.warning("pasted image not saved to the inbox: %s", exc)
+    except (ClipboardTextError, imagelib.ImageError) as exc:
+        return _err(400, str(exc))
+    except ClipboardError as exc:
+        return _err(exc.status, str(exc))
+    return web.json_response({"ok": True, "size": len(body), "saved_path": saved})
+
+
 # -- stdio MCP servers (mcp.py): programd starts them and shuttles JSON-RPC lines, nothing more ------
 async def handle_mcp_start(request: web.Request) -> web.Response:
     sup: McpSupervisor = request.app[MCP_KEY]
@@ -282,6 +319,7 @@ def create_app(cfg: Config) -> web.Application:
     app[CONFIG_KEY] = cfg
     app[RUNNER_KEY] = ToolRunner(cfg)
     app[MCP_KEY] = McpSupervisor(cfg)
+    app[CLIPBOARD_KEY] = Clipboard(cfg)
     app.router.add_get("/v1/health", handle_health)
     app.router.add_post("/v1/tool", handle_tool)
     app.router.add_post("/v1/cancel", handle_cancel)
@@ -289,6 +327,7 @@ def create_app(cfg: Config) -> web.Application:
     app.router.add_get("/v1/files", handle_files)
     app.router.add_get("/v1/file", handle_file_get)
     app.router.add_put("/v1/file", handle_file_put)
+    app.router.add_post("/v1/clipboard", handle_clipboard)
     app.router.add_post("/v1/mcp/start", handle_mcp_start)
     app.router.add_post("/v1/mcp/request", handle_mcp_request)
     app.router.add_post("/v1/mcp/stop", handle_mcp_stop)

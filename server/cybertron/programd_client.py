@@ -421,6 +421,12 @@ class _RealBackend:
             clean["size"] = max(0, out["size"])
         return clean
 
+    async def set_clipboard(self, slug, data, mime) -> dict:
+        out = await self._json(slug, "POST", "/v1/clipboard", timeout=30, data=data,
+                               headers={"Content-Type": mime})
+        saved = out.get("saved_path") if isinstance(out, dict) else None
+        return {"ok": True, "saved_path": saved[:4096] if isinstance(saved, str) and saved else None}
+
     # -- stdio MCP servers (programd /v1/mcp/*): programd shuttles JSON-RPC lines, see cybertron/mcp.py --
     async def mcp_start(self, slug, spec) -> dict:
         out = await self._json(slug, "POST", "/v1/mcp/start", timeout=30, json=spec)
@@ -509,6 +515,7 @@ class FakeBackend:
         self.files: dict[str, dict[str, tuple[bytes, float]]] = {}
         self.dirs: dict[str, set[str]] = {}
         self.calls: list[tuple] = []          # (slug, name, args) for tests
+        self.clipboard: dict[str, tuple[str, bytes]] = {}     # slug -> (mime, data) set last
         self.cancelled: list[tuple] = []      # (slug, call_id)
         self.down: set[str] = set()           # slugs whose programd should look unreachable
         self.tool_delay = 0.0
@@ -771,6 +778,17 @@ class FakeBackend:
         self.put(slug, full, body)
         return {"ok": True, "path": full, "size": len(body)}
 
+    async def set_clipboard(self, slug, data, mime) -> dict:
+        self._check_up(slug)
+        self.clipboard[slug] = (mime, bytes(data))
+        if not mime.startswith("image/"):
+            return {"ok": True, "saved_path": None}
+        name = "paste-%s-%s.%s" % (time.strftime("%Y%m%d-%H%M%S", time.gmtime()), os.urandom(3).hex(),
+                                   _images.EXTENSIONS[mime])
+        full = f"{self.home(slug)}/.cybertron/inbox/{name}"
+        self.put(slug, full, data)
+        return {"ok": True, "saved_path": full}
+
     async def close(self) -> None:
         sups, self._mcp = list(self._mcp.values()), {}
         for sup in sups:
@@ -786,6 +804,7 @@ class FakeBackend:
             with contextlib.suppress(Exception):
                 await sup.close()
         self.files.pop(slug, None)
+        self.clipboard.pop(slug, None)
         self.dirs.pop(slug, None)
         self.down.discard(slug)
 
@@ -865,6 +884,11 @@ class ProgramdClient:
 
     async def write_file(self, slug: str, path: str, data: bytes | AsyncIterable[bytes]) -> dict:
         return await self.backend.write_file(slug, path, data)
+
+    async def set_clipboard(self, slug: str, data: bytes, mime: str) -> dict:
+        """Put ``data`` (``text/plain`` as UTF-8, or an image) on the desktop's clipboard.
+        ``saved_path``: where an image was also saved (None for text, or if that failed)."""
+        return await self.backend.set_clipboard(slug, data, mime)
 
     # -- stdio MCP servers. These raise ProgramdError; cybertron/mcp.py turns it into an MCP error. --
     async def mcp_start(self, slug: str, spec: dict) -> dict:

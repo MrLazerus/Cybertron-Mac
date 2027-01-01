@@ -243,6 +243,7 @@ th.file-size, th.file-time { text-align: right; }
 .upload-list { display: grid; gap: var(--s1); }
 .upload-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: var(--s2); align-items: center; padding: 2px var(--s2); }
 .paste-area { min-height: 120px; }
+.paste-form { display: grid; gap: var(--s3); }
 .upload-size { display: inline-flex; align-items: center; gap: var(--s2); }
 .skip-list { display: grid; gap: var(--s1); max-height: 50vh; overflow: auto; }
 .skip-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s3); align-items: baseline; padding: 2px var(--s2); border-bottom: 1px solid var(--line-dim); }

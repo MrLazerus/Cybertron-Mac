@@ -11,6 +11,7 @@ from urllib.parse import quote
 from aiohttp import web
 
 from cybertron_common import images as imagelib
+from cybertron_common.clipboard import ClipboardTextError, encode_text
 
 from . import attachments, serialize
 from .programs import AVATAR_MAX_BYTES, AVATAR_TYPES
@@ -138,6 +139,48 @@ async def post_control(request: web.Request) -> web.Response:
     ctx.vnc.control_changed(ctx, row["id"], row["slug"], holder)
     ctx.programs.publish(row["id"])
     return _action_reply(ctx, row["id"])
+
+
+def _require_user_control(ctx, program_id: int) -> None:
+    if ctx.runtime.status(program_id).get("control") != "user":
+        raise ApiError(409, "Take control of the desktop first")
+
+
+async def post_clipboard(request: web.Request) -> web.Response:
+    """The user's clipboard onto the desktop's: JSON ``{"text"}``, or a picture as the raw body.
+    The picture is read from the stream under its own 10 MiB cap (the app's 4 MB limit is for
+    request.read()). Its content is never logged or audited."""
+    ctx = get_ctx(request)
+    row = require_program(request)
+    _require_user_control(ctx, row["id"])       # before megabytes are read for nothing
+    if request.content_type == "application/json":
+        text = (await read_json(request)).get("text")
+        if not isinstance(text, str):
+            raise ApiError(400, "text must be a string")
+        try:
+            data, mime = encode_text(text), "text/plain"
+        except ClipboardTextError as exc:
+            raise ApiError(413 if exc.too_large else 400, str(exc))
+    elif request.content_type in imagelib.EXTENSIONS:
+        too_big = ApiError(413, "The image is larger than %s" % imagelib.human_size(imagelib.MAX_IMAGE_BYTES))
+        if request.content_length is not None and request.content_length > imagelib.MAX_IMAGE_BYTES:
+            raise too_big
+        body = bytearray()
+        async for chunk in request.content.iter_chunked(_CHUNK):
+            body += chunk
+            if len(body) > imagelib.MAX_IMAGE_BYTES:
+                raise too_big
+        image = attachments.check_image(bytes(body), 1)
+        data, mime = image["data"], image["mime"]
+    else:
+        raise ApiError(415, "Only text and %s images can be pasted" % imagelib.ACCEPTED)
+    _require_user_control(ctx, row["id"])       # it may have been handed back during the upload
+    try:
+        result = await ctx.programd.set_clipboard(row["slug"], data, mime)
+    except ProgramdError as exc:
+        raise _programd_api_error(exc)
+    ctx.audit.log("user", "clipboard.paste", {"slug": row["slug"], "type": mime, "size": len(data)})
+    return json_response({"ok": True, "type": mime, "size": len(data), "saved_path": result.get("saved_path")})
 
 
 async def get_screenshot(request: web.Request) -> web.Response:
@@ -481,6 +524,7 @@ def setup_routes(app: web.Application) -> None:
     r.add_delete(r"/api/programs/{id:\d+}/avatar", delete_avatar)
     r.add_post(r"/api/programs/{id:\d+}/desktop", post_desktop)
     r.add_post(r"/api/programs/{id:\d+}/control", post_control)
+    r.add_post(r"/api/programs/{id:\d+}/clipboard", post_clipboard)
     r.add_get(r"/api/programs/{id:\d+}/screenshot", get_screenshot)
     r.add_get(r"/api/programs/{id:\d+}/messages", list_messages)
     r.add_post(r"/api/programs/{id:\d+}/messages", post_message)
