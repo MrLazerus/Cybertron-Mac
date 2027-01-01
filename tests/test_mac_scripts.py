@@ -422,9 +422,15 @@ class TestCliDry(unittest.TestCase):
               ' "source": "release", "installed_at": "2027-01-01T00:00:00Z", "released_at": null,\n'
               ' "launcher": {"kind": "mac", "version": "0.2.0"}}')
 
+    def ui_answers(self, yes):
+        stub = self.bin / "curl"
+        stub.write_text("#!/bin/sh\nexit %d\n" % (0 if yes else 7))
+        stub.chmod(0o755)
+
     def test_status_tells_the_grid_and_the_launcher_apart(self):
         """An upgrade in the web UI changes the grid, and this Mac does not hear about it."""
         self.fake_install()
+        self.ui_answers(True)
         running = {"STUB_STATE": "Running", "STUB_RECORD": self.RECORD}
         text = self.run_cli("status", **running).stdout
         self.assertRegex(text, r"(?m)^  Grid: +version 0\.3\.0$")
@@ -442,9 +448,14 @@ class TestCliDry(unittest.TestCase):
                 self.assertRegex(proc.stdout, r"(?m)^  Grid: +" + words + "$")
                 self.assertNotIn("\x1b", proc.stdout)
                 self.assertIsNone(json.loads(self.run_cli("status", "--json", **extra).stdout)["grid_version"])
-        self.log.unlink()
-        self.run_cli("status", STUB_RECORD=self.RECORD)
-        self.assertFalse([call for call in self.calls() if call.startswith("shell")])      # a VM that is off is not asked
+        # a VM that is off or does not answer is not asked: that could take for ever
+        for up, extra, words in ((True, {"STUB_RECORD": self.RECORD}, "version shown while the VM runs"),
+                                 (False, running, "version not known while the UI does not answer")):
+            with self.subTest(words=words):
+                self.ui_answers(up)
+                self.log.unlink()
+                self.assertRegex(self.run_cli("status", **extra).stdout, r"(?m)^  Grid: +" + words + "$")
+                self.assertFalse([call for call in self.calls() if call.startswith("shell")])
 
     def test_status_reads_the_record_that_provision_sh_writes(self):
         """The launcher looks for the words of version_record_write in vm/provision.sh."""
@@ -452,6 +463,7 @@ class TestCliDry(unittest.TestCase):
         written = re.search(r"printf '(\{\"schema\": 1, .*?)\\n'", body).group(1)
         self.assertEqual(written.count("%s"), 3)
         self.fake_install()
+        self.ui_answers(True)
         record = written % ("mac", "1.22.333", "unknown")
         found = self.run_cli("status", "--json", STUB_STATE="Running", STUB_RECORD=record).stdout
         self.assertEqual(json.loads(found)["grid_version"], "1.22.333")

@@ -113,8 +113,9 @@ Update the Cybertron folder, then run `bash mac/cybertron upgrade` in it.
   installs it anyway; the older version may not understand the newer version's database and
   settings. A folder from before this check existed (without `vm/COMMIT`) is not checked. If the
   launcher does not know the installed version (after `uninstall --keep-vm`, a run that failed
-  half-way, or a change made inside the VM), only the VM can refuse: `install --port` has moved
-  the port by then, and the next install from an up-to-date folder puts that right.
+  half-way, an upgrade in the web UI, or a change made inside the VM), only the VM can refuse:
+  `install --port` has moved the port by then, and the next install from an up-to-date folder puts
+  that right.
 - **What is installed** is in `/opt/cybertron/VERSION.json` inside the VM:
   `cybertron shell cat /opt/cybertron/VERSION.json`. The commit is known when the folder is a git
   checkout and git is installed on the Mac, or when it is a ZIP downloaded from GitHub.

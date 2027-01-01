@@ -21,7 +21,8 @@
 #   start      [--no-open] [--quiet]   Start the VM if needed and open the UI.
 #   stop       [--force]               Stop the VM (all programs stop).
 #   restart                            Stop, then start (hands memory back to macOS).
-#   status     [--json]                VM state, sizes, UI health, memory use.
+#   status     [--json]                Versions of the grid and of this launcher, VM
+#              state, sizes, UI health, memory use.
 #   open       [--print]               Open the UI in a browser window.
 #   upgrade    [--fast] [--restart-programs] [--allow-downgrade] [--verbose] [--yes]
 #              Copy this checkout into the VM again and re-provision.
@@ -1686,9 +1687,11 @@ cmd_status() {
         local sizes; sizes="$(vm_sizes)"
         cpus="$(echo "$sizes" | awk '{print $1}')"; mem="$(echo "$sizes" | awk '{print $2}')"; disk="$(echo "$sizes" | awk '{print $3}')"
         if [ "$state" = "Running" ]; then
-            ui_up "$p" && ui=true
+            if ui_up "$p"; then
+                ui=true
+                grid_ver="$(guest_version)"     # a VM that hangs is not asked: that has no time limit
+            fi
             hostmem="$(vm_host_memory_mb)"
-            grid_ver="$(guest_version)"
         fi
         if [ -f "$LLM_STATE" ]; then
             llm_alias="$(llm_get ALIAS)"
@@ -1727,8 +1730,10 @@ cmd_status() {
     say "${C_BOLD}Cybertron${C_OFF}"
     if [ -n "$grid_ver" ]; then
         say "  Grid:       version $grid_ver"
-    elif [ "$state" = "Running" ]; then
+    elif [ "$ui" = true ]; then
         say "  Grid:       version not recorded"
+    elif [ "$state" = "Running" ]; then
+        say "  Grid:       version not known while the UI does not answer"
     else
         say "  Grid:       version shown while the VM runs"
     fi
