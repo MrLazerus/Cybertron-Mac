@@ -215,7 +215,7 @@ class Machine:
         self.during_provision = lambda: None
         self.before_restart = lambda: None          # update_end in provision.sh
         self.server_starts: list[tuple[str, bool, bool]] = []       # (version, data of the new version, no data at all)
-        self.helper_errors: dict[str, str] = {}
+        self.helper_errors: dict[str, str | tuple[str, str]] = {}       # command -> text, or text and detail
         self.by_hand = False
         self.real_self_check = True
         self.step = lambda: None                    # before everything that changes something; raises Crash in some tests
@@ -368,7 +368,8 @@ class Machine:
         self.step()
         self.log.append("database " + " ".join(arguments[:1]))
         if arguments[0] in self.helper_errors:
-            raise self.module.Stop(self.helper_errors[arguments[0]])
+            error = self.helper_errors[arguments[0]]
+            raise self.module.Stop(*([error] if isinstance(error, str) else error))
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.module.helper_database(arguments)

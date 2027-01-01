@@ -388,7 +388,8 @@ POST /api/update/check {}               asks GitHub for the newest release and c
                                         Check = {"at","outcome","message","tag"?,"version"?,"notes"?,"released_at"?,"expires_at"?}
                                         outcome: "available"; "current", "older", "none" (no release), "expired", "replay",
                                           "future" (the newest release cannot be confirmed), "manual" (by hand only),
-                                          "no_key". In last_check also "error", the message of a check that answered with:
+                                          "no_key". In last_check also "error", the message of a check that answered with one
+                                          of these. It is in plain words; what the system reported is only in the server's log.
                                         409 = not genuine, not made for this grid, or the files that say what this grid trusts
                                           cannot be read; 502 = the check could not be made (GitHub was not reached, its
                                           certificate or answer could not be used, ssh-keygen is missing).
@@ -402,11 +403,12 @@ POST /api/update/apply {"tag","confirm":true,"running":"refuse|wait|stop"}  → 
 POST /api/update/cancel {}              ends a wait → {"status":UpdateStatus}; 409 when none waits or the upgrade has started,
                                           502 gridctl could not cancel it
 GET  /api/update/status                 → UpdateStatus = {"state","active":bool,"frozen":bool,"interrupted":bool,
-                                           "installed":version,"warnings":[str],"lines":[str]} and, when known, "tag","version",
-                                           "from_version","started_at","finished_at","message","requested_at","deadline",
-                                           "heartbeat"; while waiting "resumed":bool,"starts_in":seconds,"running"; "command" for
-                                           root when interrupted (starts the recovery), or never begun or "starting" for more
-                                           than a minute (shows the updater's log).
+                                           "installed":version,"warnings":[str],"details":[str],"lines":[str]} and, when known,
+                                           "tag","version","from_version","started_at","finished_at","message","requested_at",
+                                           "deadline","heartbeat"; while waiting "resumed":bool,"starts_in":seconds,"running";
+                                           "command" for root when interrupted (starts the recovery), or never begun or "starting"
+                                           for more than a minute (shows the updater's log).
+                                           details: what message and warnings leave out, §12. The page folds it away.
                                            state: "none", "waiting", "cancelled", "starting", one of §12, or "unknown" = an
                                            upgrade is going on, but status.json cannot be read.
                                         Polled: there is no SSE event, because the server restarts in the middle.
@@ -1040,7 +1042,8 @@ them raises `min_updater`, and another format has another `schema`, which is ref
   `README.md` and `tests/test_release_signers.py` name the fingerprints. Without a key no release is accepted.
 - `docs/releases/vX.Y.Z.md` (the notes) and `docs/releases/limits.json` (`min_from`, `min_updater`, `launcher_min`).
 
-**Order of the checks.** Each step raises `ReleaseError(code, message)`; the first one ends it.
+**Order of the checks.** Each step raises `ReleaseError(code, message, detail)`; the first one ends it. The message is
+for everybody, the detail (an exception, an HTTP status) for a log, a terminal or the `details` of section 12.
 1. `fetch_latest`: `https://github.com/<repo>/releases/latest/download/manifest.json` and its signatures, `<repo>`
    from `vm/release.json`. The signature is checked over the bytes as received, by `/usr/bin/ssh-keygen -Y verify`
    with the one key that the signature names and that is in the signers file; only then is the manifest parsed.
@@ -1142,6 +1145,12 @@ Final states: `done`, `failed` (the old version was never replaced, or an instal
 interrupted upgrade or a failed rollback; the message says which), `rolled_back`, `rollback_failed`. In between there is
 `rolling_back`, or `recovering` for a rollback after an interruption (`rolling_back` in the marker). Before the updater
 starts, `status.json` can also say `waiting` or `cancelled`.
+
+`message` and `warnings` are for everybody who can open the page. They say in plain words what happened; what the system
+reported (the name of an exception, the output of a command) and where the newer database is kept are in `details` and
+`update.log`. A helper process writes both to stderr: the detail, and then the message as its last line. When no database
+could be put in place, or putting back the code stopped halfway, no server runs, and the message is read on the machine.
+That one says everything.
 
 **Options of `provision.sh`.** What is in `cybertron.env` stays: port, address, login, allow-list. The upgrade is refused
 when `CYBERTRON_PORT`, `CYBERTRON_BIND` or `CYBERTRON_AUTH` is missing there, or `CYBERTRON_ALLOW_FROM` on a grid without

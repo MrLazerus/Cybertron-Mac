@@ -502,6 +502,12 @@ class CommandTests(MakeReleaseTestCase):
             status, _, errors = self.run_main("v0.2.0")
         self.assertEqual(status, 1)
         self.assertIn("Stopped: [Errno 28] No space left on device", errors)
+        self.assertEqual(self.run_main("v0.2.0")[0], 0)
+        self.sign()
+        with mock.patch.object(make_release.release, "open_release", side_effect=make_release.release.ReleaseError(
+                "no_tool", "It cannot be checked.", "OSError: [Errno 28] No space left on device")):
+            status, _, errors = self.run_main("--verify", str(self.dist))
+        self.assertEqual((status, errors), (1, "Stopped: It cannot be checked. [OSError: [Errno 28] No space left on device]\n"))
 
     def test_does_not_sign_and_uses_no_network(self):
         for name in ("make_release.py", "check_compat.py"):

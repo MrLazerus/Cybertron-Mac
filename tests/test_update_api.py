@@ -408,17 +408,32 @@ class CheckTests(Case):
             self.assertEqual((last["outcome"], last["message"]), ("error", "No answer (%s)." % code))
 
     async def test_a_damaged_description_is_explained(self):
-        """What the parser says about it are notes for whoever wrote the release, not sentences."""
+        """What the parser says about it are notes for whoever wrote the release. They are in the log."""
         for changes, detail in (({"layout": 0}, "layout is out of range"), ({"min_from": "1.2"}, "is not a version number like 1.2.3")):
             self.world.offer(**changes)
-            error = await self.check(expect=409)
-            self.assertTrue(error.startswith("The description of the newest release cannot be used ("), error)
-            self.assertIn(detail, error)
-            self.assertTrue(error.endswith(")."), error)
+            with self.assertLogs("cybertron.update", "WARNING") as logged:
+                self.assertEqual(await self.check(expect=409), "The description of the newest release cannot be used.")
+            self.assertIn(detail, "\n".join(logged.output))
+
+    async def test_what_went_wrong_technically_is_only_in_the_log(self):
+        """The page and the audit log get a sentence for everybody."""
+        sentence = "The update server could not be reached. Check the internet connection and try again."
+
+        def without_the_internet(identity, signers):        # the code that really asks GitHub, up to the connection
+            with mock.patch.object(release, "_dial", side_effect=ConnectionRefusedError(111, "Connection refused")):
+                return release.fetch_latest(identity, signers)
+
+        with mock.patch.object(self.updates, "fetch", without_the_internet), self.assertLogs("cybertron.update", "WARNING") as logged:
+            self.assertEqual(await self.check(expect=502), sentence)
+        self.assertEqual(len(logged.output), 1)
+        self.assertIn(sentence + " [ConnectionRefusedError: [Errno 111] Connection refused]", logged.output[0])
+        info = await self.call("GET", "/api/update")
+        self.assertEqual((info["last_check"]["outcome"], info["last_check"]["message"]), ("error", sentence))
+        self.assertNotRegex(json.dumps([info, self.audit()]), "ConnectionRefused|Errno")
 
     async def test_a_failed_check_withdraws_the_offer(self):
         await self.check()
-        self.world.problem = release.ReleaseError("network", "GitHub could not be reached.")
+        self.world.problem = release.ReleaseError("network", "It could not be reached.")
         await self.check(expect=502)
         self.assertEqual(await self.apply(expect=409), api_update.NOT_OFFERED)
 
@@ -442,8 +457,14 @@ class CheckTests(Case):
     async def test_damaged_files_of_this_installation(self):
         U.put(self.world.root / "usr/local/lib/cybertron-update/0.2.0/release-signers", "nonsense\n")
         self.assertIn("release keys", await self.check(expect=409))
-        (self.world.root / "opt/cybertron/vm/release.json").unlink()
-        self.assertIn("does not say where its releases come from", await self.check(expect=409))
+        identity = self.world.root / "opt/cybertron/vm/release.json"
+        for prepare, detail in ((lambda: U.put(identity, "{"), "JSONDecodeError: "), (identity.unlink, "FileNotFoundError: "),
+                                (lambda: U.put(identity, '{"schema": 9}'), "vm/release.json has an unknown format")):
+            prepare()
+            with self.assertLogs("cybertron.update", "WARNING") as logged:
+                self.assertEqual(await self.check(expect=409), "This installation does not say where its releases come from. "
+                                                               "Upgrade by hand.")
+            self.assertIn(detail, logged.output[0])
         self.assertEqual(self.world.fetched, 0)
 
     async def test_not_too_often(self):
@@ -1501,14 +1522,17 @@ class ResultTests(Case):
     async def test_what_the_browser_gets(self):
         self.world.install("0.3.0")
         self.world.finish("done", "Cybertron 0.3.0 is installed.", warnings=["One.", 2], lines=["[cybertron] a line"],
-                          database="restoring", secret="not for the browser")
+                          details=["/var/lib/x", None], database="restoring", secret="not for the browser")
         await self.boot()
         status = await self.status()
         self.assertEqual(status, {
             "state": "done", "active": False, "frozen": False, "interrupted": False, "installed": "0.3.0", "tag": "v0.3.0",
             "version": "0.3.0", "from_version": "0.2.0", "started_at": "2027-02-01T12:00:00Z",
             "finished_at": "2027-02-01T12:00:00Z", "heartbeat": "2027-02-01T12:00:00Z",
-            "message": "Cybertron 0.3.0 is installed.", "warnings": ["One."], "lines": ["[cybertron] a line"]})
+            "message": "Cybertron 0.3.0 is installed.", "warnings": ["One."], "details": ["/var/lib/x"],
+            "lines": ["[cybertron] a line"]})
+        self.world.finish("done", details="not a list")
+        self.assertEqual((await self.status())["details"], [])      # as from an updater that does not know them
 
     async def test_an_interrupted_upgrade(self):
         self.world.at("installing")

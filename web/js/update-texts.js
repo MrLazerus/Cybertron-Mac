@@ -56,10 +56,10 @@ export function installerLine(status) {
   return String(lines[lines.length - 1] || '').replace(/^\[cybertron\]\s*/, '');
 }
 
-/** How an upgrade ended: {kind: 'ok' | 'info' | 'warn' | 'error', title, text, warnings}, or null. */
+/** How an upgrade ended: {kind: 'ok' | 'info' | 'warn' | 'error', title, text, warnings, details}, or null. */
 export function resultOf(status) {
   const to = wanted(status);
-  const base = { text: status.message || '', warnings: status.warnings || [] };
+  const base = { text: status.message || '', warnings: status.warnings || [], details: status.details || [] };
   switch (status.state) {
     case 'done':
       return { ...base, kind: 'ok', title: `The upgrade to ${to} is done`, text: '' };

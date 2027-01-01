@@ -681,7 +681,10 @@ class ByHandTests(RecoveryCase):
         self.by_hand(machine)
         self.assertEqual(self.messages(machine), [BEFORE, AFTER])
         self.assertIsNone(machine.marker())
-        self.assertRegex(machine.status()["message"], r"then installed by hand\. Your data is as it was at 2027-\d\d-\d\d .*replaced")
+        self.assertIn("/var/lib/cybertron/update/replaced", problems.getvalue())        # in a terminal, for whoever installs by hand
+        status = machine.status()
+        self.assertRegex(status["message"], r"then installed by hand\. Your data is as it was at 2027-\d\d-\d\d .* were lost\.\Z")
+        self.assertEqual(status["details"], ["The newer database is kept in /var/lib/cybertron/update/replaced until the next upgrade."])
 
     def test_an_installation_by_hand_that_fails(self):
         """Until the next try, or the rest of the rollback, the server stays off, whoever starts it. What the new
@@ -879,6 +882,7 @@ class ByHandTests(RecoveryCase):
         self.assertIsNotNone(machine.marker())
         self.assertEqual(machine.start_server(), "activating")
         self.assertIn("first put another copy in place: delete grid.db-wal", machine.status()["message"])
+        self.assertIn(" The old version is not there any more. The database could not be put back", machine.status()["message"])
         os.rename(machine.root / "elsewhere", machine.root / DATA / "grid.db")
         machine.boot()
         self.assertEqual((self.messages(machine), machine.units["cybertron.service"]), ([BEFORE, AFTER], "active"))

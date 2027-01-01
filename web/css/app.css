@@ -324,7 +324,7 @@ dialog.audience-modal .modal-body { display: grid; gap: var(--s2); }
 .update-step.is-next .update-sign { border: 1px solid var(--line-soft); border-radius: 50%; width: 12px; height: 12px; margin: 3px; }
 .update-step.is-failed { color: var(--text); }
 .update-step.is-failed .update-sign { color: var(--yellow); }
-.update-line, .update-message { overflow-wrap: anywhere; }
+.update-line, .update-message, .update-points { overflow-wrap: anywhere; }
 .update-restart { display: flex; align-items: center; gap: var(--s3); }
 .update-programs, .update-points { display: grid; gap: var(--s1); padding-left: var(--s4); list-style: square; }
 .update-programs { max-height: 180px; overflow: auto; overflow-wrap: anywhere; }

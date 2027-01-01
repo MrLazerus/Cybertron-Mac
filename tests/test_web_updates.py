@@ -57,6 +57,7 @@ check('no_installer_line', m.installerLine(at('checking', { lines: ['a'] })) ===
 check('result_done', m.resultOf(at('done', { warnings: ['x'] })).kind === 'ok' && m.resultOf(at('done', { warnings: ['x'] })).warnings[0] === 'x');
 let r = m.resultOf(at('rolled_back', { message: 'The new version did not start.' }));
 check('result_rolled_back', r.kind === 'warn' && r.title.includes('went back to 0.2.0') && r.text === 'The new version did not start.', r);
+check('result_details', r.details.length === 0 && m.resultOf(at('rolled_back', { details: ['x'] })).details[0] === 'x', r);
 r = m.resultOf(at('rollback_failed', { message: 'Do this.' }));
 check('result_rollback_failed', r.kind === 'error' && r.title.includes('so did going back') && r.text === 'Do this.', r);
 check('result_failed', m.resultOf(at('failed')).kind === 'error');
@@ -298,10 +299,11 @@ check('focus_when_it_cannot_ask', !dialog() && document.activeElement === offere
 [broken, brokenUrl] = [0, ''];
 
 // --- a check that fails ----------------------------------------------------------------------------
-refuse = [502, 'GitHub could not be reached.'];
-grid.last_check = { at: '2027-01-01T11:00:00Z', outcome: 'error', message: 'GitHub could not be reached.' };
+const unreachable = 'The update server could not be reached. Check the internet connection and try again.';
+refuse = [502, unreachable];
+grid.last_check = { at: '2027-01-01T11:00:00Z', outcome: 'error', message: unreachable };
 await click(offered('Check for updates'));
-check('check_failed', text().includes('The check did not work') && text().includes('GitHub could not be reached. Nothing was changed.') && !offered('Upgrade to'), text());
+check('check_failed', text().includes('The check did not work') && text().includes(unreachable + ' Nothing was changed.') && !offered('Upgrade to'), text());
 await click(offered('Check for updates'));
 silent = 'POST /api/update/check';
 await click(offered('Check for updates'));
@@ -467,6 +469,15 @@ grid.status = { ...idle, state: 'rolled_back', tag: 'v0.3.0', from_version: '0.2
 await poll();
 check('rolled_back', text().includes('went back to 0.2.0') && text().includes('The new version did not start.') && text().includes('Version 0.2.0 is installed.') && !offered('Reload'), text());
 check('no_command_no_hint', !text().includes('To open a shell there'), text());
+const folded = () => page.all().find((n) => n.tagName === 'DETAILS');
+check('no_details_no_fold', !folded());
+const kept = 'The newer database is kept in /var/lib/cybertron/update/replaced. To see it: sudo ls <b>there</b>';
+grid.status = { ...grid.status, details: [kept] };
+await poll();
+check('details_are_folded_away', folded() && !folded().open && shown(folded()).startsWith('Technical details'), text());
+check('details_are_plain_text', folded()?.all().find((n) => n.tagName === 'LI')?.textContent === kept && !folded().all().some((n) => n.tagName === 'B'), text());
+check('details_are_not_in_the_message', !shown(page.all().find((n) => n.className === 'update-message')).includes('/var/lib'), text());
+check('a_command_in_the_details_needs_no_hint', !text().includes('To open a shell there'), text());
 grid.status = { ...grid.status, state: 'rollback_failed', message: 'Run: sudo bash /opt/x.sh' };
 await poll();
 check('a_command_in_the_message', text().includes('To open a shell there, run this in Terminal on the Mac:'), text());
@@ -565,14 +576,14 @@ class UpdateTextTests(_Harness):
     SOURCE = TEXTS
 
     def test_all(self):
-        self.check_all(57)
+        self.check_all(58)
 
 
 class UpdateViewTests(_Harness):
     SOURCE = VIEW
 
     def test_all(self):
-        self.check_all(92)
+        self.check_all(97)
 
 
 class UpdateTabStaticTests(unittest.TestCase):

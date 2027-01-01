@@ -62,6 +62,18 @@ class UpdateCase(unittest.TestCase):
         found = rows(machine.root / DATA / "grid.db", "SELECT value FROM settings WHERE key='%s'" % key)
         return found[0][0] if found else None
 
+    def assert_plain(self, status):
+        """The page shows this to everybody: no exception, and no folder of the data. Only a refusal can name one,
+        for whoever has to free some space there, for example."""
+        path = "" if status["message"].endswith("Nothing was changed.") else "|/var/lib"
+        for text in [status["message"], *status["warnings"]]:
+            self.assertNotRegex(text, r"\w(Error|Exception)\b|Errno|Traceback|exit code" + path)
+
+    def assert_detail(self, machine, expected):
+        """What was left out of the message is in the folded part of the page, and in the log."""
+        self.assertRegex("\n".join(machine.status()["details"]), expected)
+        self.assertRegex((machine.root / STATE / "update.log").read_text(), expected)
+
     def assert_clean(self, machine):
         """Nothing is left of an upgrade that is over."""
         self.assertIsNone(machine.marker())
@@ -231,7 +243,8 @@ class RefusedTests(UpdateCase):
         status = machine.upgrade(tag)
         self.assertEqual(status["state"], "failed", status)
         self.assertRegex(status["message"], expected)
-        self.assertRegex(status["message"], r"Nothing was changed\.\Z")
+        self.assertRegex(status["message"], r"[.!?] Nothing was changed\.\Z")
+        self.assert_plain(status)
         self.assertEqual(picture(machine.root, *SYSTEM), before)
         self.assertEqual(self.messages(machine), messages)
         self.assertEqual(machine.server_starts, [])
@@ -283,7 +296,7 @@ class RefusedTests(UpdateCase):
         self.refused(machine, "switched off")
         self.settings(machine, "CYBERTRON_WEB_UPDATES=off", "CYBERTRON_WEB_UPDATES=on")
         with mock.patch.object(machine.module.shutil, "copytree", side_effect=OSError(errno.ENOSPC, "No space left on device")):
-            self.refused(machine, "No space left on device", downloaded=True)
+            self.refused(machine, "The disk of the grid machine is full", downloaded=True)
         installed = picture(machine.root, "opt/cybertron")
         machine.helper_errors = {"snapshot": "no"}
         self.assertEqual(machine.upgrade()["state"], "failed")
@@ -412,11 +425,77 @@ class RefusedTests(UpdateCase):
         self.refused(machine, "not enough free disk space", downloaded=True)
 
     def test_a_backup_that_fails(self):
-        machine = self.machine(helper_errors={"snapshot": "the copy of the database is damaged (x)"})
-        self.refused(machine, "the copy of the database is damaged", downloaded=True)
+        machine = self.machine(helper_errors={"snapshot": ("The copy of the database is damaged.", "row 7 missing")})
+        self.refused(machine, r"\AThe copy of the database is damaged\. Nothing", downloaded=True)
+        self.assert_detail(machine, "row 7 missing")
+        for error, expected in ((OSError(errno.ENOSPC, "No space left on device"), "The disk of the grid machine is full"),
+                                (OSError(errno.EIO, "Input/output error"), "There was an unexpected error on the grid machine"),
+                                (ValueError("a mistake in the updater"), "There was an unexpected error on the grid machine")):
+            with self.subTest(error):
+                machine = self.machine()
+                with mock.patch.object(machine.module.shutil, "copytree", side_effect=error):
+                    self.refused(machine, expected, downloaded=True)
+                self.assert_detail(machine, r"\b%s: .*%s" % (type(error).__name__, error.args[-1]))
+
+    def test_a_disk_that_is_full_is_called_that(self):
+        """However it is reported: for a whole folder, and by SQLite."""
         machine = self.machine()
-        with mock.patch.object(machine.module.shutil, "copytree", side_effect=OSError(errno.ENOSPC, "No space left on device")):
-            self.refused(machine, "No space left on device", downloaded=True)
+        shutil_copy, count = machine.module.shutil.copy2, []
+
+        def copy(source, target, **options):
+            count.append(source)
+            if len(count) > 2:
+                raise OSError(errno.ENOSPC, "No space left on device", str(target))
+            return shutil_copy(source, target, **options)
+        copytree = machine.module.shutil.copytree
+
+        def whole_folder(source, target, *more, **options):     # it calls itself for what is in there, with ``more``
+            return copytree(source, target, *more, **options, **({} if more else {"copy_function": copy}))
+        with mock.patch.object(machine.module.shutil, "copytree", whole_folder):
+            self.refused(machine, r"\AThe disk of the grid machine is full\. Nothing", downloaded=True)
+        self.assertGreater(len(count), 2)
+        self.assert_detail(machine, r"\bError: .*\[Errno 28\]")
+        with contextlib.closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute("PRAGMA page_size=512")
+            connection.execute("CREATE TABLE t(x)")
+            connection.execute("PRAGMA max_page_count=3")
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                connection.execute("INSERT INTO t VALUES(zeroblob(5000))")
+            with contextlib.closing(sqlite3.connect(":memory:")) as source, \
+                    self.assertRaises(sqlite3.OperationalError) as copying:     # as snapshot() does it
+                source.execute("PRAGMA page_size=512")
+                source.execute("CREATE TABLE t AS SELECT zeroblob(5000)")
+                source.commit()
+                source.backup(connection)
+        for error in (caught.exception, copying.exception):
+            self.assertEqual(machine.module.in_words(error),
+                             ("The disk of the grid machine is full.", "OperationalError: database or disk is full"))
+
+    def test_a_damaged_description_of_this_installation(self):
+        machine = self.machine()
+        put(machine.root / "opt/cybertron/vm/release.json", "{")
+        self.refused(machine, r"\Avm/release\.json cannot be read\. Nothing was changed")
+        self.assert_detail(machine, r"\bJSONDecodeError: ")
+
+    def test_an_error_of_the_installer_that_is_a_command(self):
+        machine = self.machine(provision_error={NEW: "after"})
+
+        def provision(tree, options, seconds, line, original=machine.provision):
+            return original(tree, options, seconds, lambda text: line(text.replace(
+                "the disk is full", "provisioning failed at line 1333 (exit 73): systemd-tmpfiles --create /etc/tmpfiles.d/x.conf")))
+        machine.provision = provision
+        status = machine.upgrade()
+        self.assertEqual(status["state"], "rolled_back")
+        self.assertRegex(status["message"], r"\AThe installation failed\. The previous version 0\.2\.0 and its data were restored\.")
+        self.assert_detail(machine, r"provisioning failed at line 1333 \(exit 73\): systemd-tmpfiles")
+
+    def test_details_of_the_upgrade_before(self):
+        """They are not those of the next one."""
+        machine = self.machine(helper_errors={"snapshot": ("No.", "a reason")})
+        self.assertEqual(self.refused(machine, "No", downloaded=True)["details"], ["a reason"])
+        machine.helper_errors = {}
+        status = machine.upgrade()
+        self.assertEqual((status["state"], status["details"]), ("done", []))
 
     def test_a_damaged_database_is_noticed_before_anything_is_changed(self):
         machine = self.machine()
@@ -457,6 +536,7 @@ class RollbackTests(UpdateCase):
         status = machine.upgrade()
         self.assertEqual(status["state"], state, status)
         self.assertRegex(status["message"], expected)
+        self.assert_plain(status)
         self.assert_restored(machine, before)
         self.assert_clean(machine)
         return status
@@ -473,10 +553,13 @@ class RollbackTests(UpdateCase):
         self.assertEqual(machine.version(), OLD)
         self.assertEqual(self.messages(machine), ["from before the upgrade"])
         self.assertEqual(machine.server_starts, [(NEW, False, False), (OLD, False, False)])
-        self.assertRegex(status["message"], r"back on 0\.2\.0\. Your data is as it was at 2027-02-01 12:\d\d UTC, just before "
-                                            r"the upgrade\. Changes made after that were lost\.")
+        self.assertRegex(status["message"], r"\AThe new version did not work\. The server did not answer within 90 seconds\. The "
+                                            r"previous version 0\.2\.0 and its data were restored\. Your data is as it was at "
+                                            r"2027-02-01 12:\d\d UTC, just before the upgrade\. Changes made after that were lost\.\Z")
         self.assertEqual(machine.provision_runs[1], ("/opt/cybertron/vm/provision.sh", ["--browser", "chromium", "--skip-packages"]))
-        # the newer database is kept until the next upgrade
+        # the newer database is kept until the next upgrade, and where that is only the details say
+        self.assertEqual(status["details"], ["The newer database is kept in /var/lib/cybertron/update/replaced until the next upgrade."])
+        self.assert_detail(machine, "/var/lib/cybertron/update/replaced")
         kept = machine.root / DATA / "update/replaced/grid.db"
         self.assertIn(("written by the new version",), rows(kept, "SELECT content FROM messages"))
 
@@ -571,13 +654,13 @@ class RollbackTests(UpdateCase):
                 connection.execute("INSERT INTO messages(program_id, content) VALUES(1, 'meanwhile')")
             return original(tree, options, seconds, line)
         machine.provision = provision
-        status = self.rolled_back(machine, r"The installation failed: no network Cybertron 0\.2\.0 is still installed, and your "
+        status = self.rolled_back(machine, r"The installation failed: no network\. Cybertron 0\.2\.0 is still installed, and your "
                                            r"data was not changed", "failed")
         self.assertEqual(self.messages(machine), ["from before the upgrade", "meanwhile"])
         self.assertEqual((machine.server_starts, len(machine.provision_runs)), ([], 1))
         self.assertEqual([text for text in machine.log if re.match("systemctl (stop|restart|start) ", text)], [])
         self.assertIn("dpkg --force-confdef --force-confold --configure -a", machine.log)
-        self.assertEqual(status["warnings"], [])
+        self.assertEqual((status["warnings"], status["details"]), ([], []))
 
     def test_an_installation_that_hangs(self):
         machine = self.machine(provision_error={NEW: "hang"})
@@ -630,7 +713,8 @@ class RollbackTests(UpdateCase):
             return full, mock.patch.object(machine.module, "write_file", write_file)
 
         # provision.sh fails because of it, or the updater itself right after it
-        for error, expected in (({NEW: "after"}, "the disk is full"), ({}, "No space left on device")):
+        for error, expected, detail in (({NEW: "after"}, "the disk is full", "/update/replaced"),
+                                        ({}, "The disk of the grid machine is full", r"OSError: .*No space left on device")):
             with self.subTest(expected):
                 machine = self.machine(provision_error=error)
                 full, patch = fill(machine)
@@ -638,6 +722,7 @@ class RollbackTests(UpdateCase):
                 with patch:
                     self.rolled_back(machine, expected)
                 self.assertTrue(full)
+                self.assert_detail(machine, detail)
         # after the health check nothing is rolled back any more, and the upgrade still comes to its end
         machine = self.machine()
         full, patch = fill(machine)
@@ -668,7 +753,9 @@ class RollbackTests(UpdateCase):
                     if state != "done":
                         status = machine.upgrade()
                         self.assertEqual(status["state"], "failed")
-                        self.assertIn("Input/output error", status["message"])
+                        self.assertIn("There was an unexpected error on the grid machine.", status["message"])
+                        self.assert_plain(status)
+                        self.assert_detail(machine, "OSError: .*Input/output error")
                         self.assertIsNone(machine.marker())
                 if state != "done":
                     machine.broken, machine.provision_error = set(), {}
@@ -693,6 +780,18 @@ class RollbackTests(UpdateCase):
                      "try-restart cybertron-programd@*.service", "start cybertron-firewall-check.timer"):
             self.assertIn("systemctl " + text, machine.log)
         self.assertEqual(machine.units["cybertron-firewall-check.timer"], "active")
+        self.assert_plain(status)
+
+    def test_services_of_the_old_version_that_do_not_start(self):
+        machine = self.machine(broken={NEW}, provision_error={OLD: "before"},
+                               failing={"systemctl try-restart": 1, "systemctl start cybertron-firewall-check": 5})
+        status = machine.upgrade()
+        self.assertEqual(status["state"], "rolled_back")
+        self.assert_plain(status)
+        self.assertEqual(status["warnings"].count("Not every service of Cybertron could be started."), 1)
+        self.assertFalse([text for text in status["warnings"] if "systemctl" in text])
+        self.assert_detail(machine, r"systemctl try-restart cybertron-programd@\*\.service failed \(exit 1\)")
+        self.assert_detail(machine, r"systemctl start cybertron-firewall-check\.timer failed \(exit 5\)")
 
     def test_an_old_installation_with_another_layout_is_not_started(self):
         machine = self.machine(broken={NEW})
@@ -726,7 +825,9 @@ class RollbackTests(UpdateCase):
                 machine.during_provision = change
                 status = machine.upgrade()
                 self.assertEqual((status["state"], machine.version()), ("rollback_failed", NEW))
-                self.assertIn("The old version is not in /opt/cybertron.prev any more", status["message"])
+                self.assertIn("The old version is not there any more", status["message"])
+                self.assert_plain(status)
+                self.assert_detail(machine, "not in /opt/cybertron.prev any more")
                 self.assertIn("written by the new version", self.messages(machine))     # it keeps its own data
                 self.assertEqual([start[0] for start in machine.server_starts], [NEW, NEW])     # it was stopped, and started again
                 self.assertIsNone(machine.marker())
@@ -735,6 +836,35 @@ class RollbackTests(UpdateCase):
         machine = self.machine(broken={NEW}, failing={"dpkg --force": 1})
         status = self.rolled_back(machine)
         self.assertTrue([text for text in status["warnings"] if "dpkg --configure -a" in text])
+
+    def test_system_files_that_cannot_be_put_back(self):
+        """One sentence for all of them. Which ones, and why, is a detail."""
+        machine = self.machine(broken={NEW})
+        restore = machine.module.restore_system_file
+
+        def fails(folder, entry):
+            if entry["path"].startswith("/etc/systemd/"):
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return restore(folder, entry)
+        with mock.patch.object(machine.module, "restore_system_file", fails):
+            status = machine.upgrade()
+        self.assertEqual(status["state"], "rolled_back")
+        self.assert_plain(status)
+        self.assertEqual(status["warnings"].count("Some system files could not be put back to the way they were before the upgrade."), 1)
+        self.assert_detail(machine, r"/etc/systemd/system/cybertron\.service could not be restored: PermissionError: .*not permitted")
+
+    def test_settings_that_the_new_version_damaged(self):
+        machine = self.machine()
+        machine.during_provision = lambda: put(machine.root / "etc/cybertron/cybertron.env", "CYBERTRON_PORT=many\n")
+        self.rolled_back(machine, r"\AThe new version did not work\. The settings of the server cannot be read\. The previous version")
+        self.assert_detail(machine, r"/etc/cybertron/cybertron\.env cannot be read: ValueError: .*many")
+
+    def test_an_installation_that_cannot_be_started(self):
+        machine = self.machine()
+        with mock.patch.object(machine, "provision", side_effect=FileNotFoundError(errno.ENOENT, "No such file", "/bin/bash")):
+            self.rolled_back(machine, r"\AThe installation could not be started\. There was an unexpected error on the grid "
+                                      r"machine\. Cybertron 0\.2\.0 is still installed", "failed")
+        self.assert_detail(machine, "FileNotFoundError: .*/bin/bash")
 
 
 class DatabaseTests(UpdateCase):
@@ -823,6 +953,8 @@ class DatabaseTests(UpdateCase):
                 self.assertEqual((self.setting(machine, "kill"), self.sessions(machine)), ("1", set()))
                 self.assertEqual(self.messages(machine), ["from before the upgrade"])
                 self.assertTrue([text for text in status["warnings"] if "could not be read" in text and "kill" in text], status)
+                self.assert_plain(status)
+                self.assert_detail(machine, r"The newer database could not be read: \w")
 
     def test_a_snapshot_that_cannot_be_used(self):
         """The newer data stays, with a warning. An older snapshot is never taken instead."""
@@ -838,7 +970,7 @@ class DatabaseTests(UpdateCase):
             shutil.copyfile(path, path.with_name("x"))
             os.replace(path.with_name("x"), path)
 
-        for what in (delete, damage, other):
+        for what, detail in ((delete, "is missing"), (damage, "is damaged: |DatabaseError: "), (other, "not the one that was made for")):
             with self.subTest(what.__name__):
                 machine = self.machine(broken={NEW})
                 work = machine.root / DATA / "update"
@@ -849,13 +981,19 @@ class DatabaseTests(UpdateCase):
                 self.assertEqual((status["state"], machine.version()), ("rolled_back", OLD))
                 self.assertIn("with the data of the newer version", status["message"])
                 self.assertTrue([text for text in status["warnings"] if "could not be restored to the time before" in text])
+                self.assert_plain(status)
+                self.assert_detail(machine, detail)
+                self.assertNotIn("update/replaced", "".join(status["details"]))     # nothing was moved there
                 self.assertEqual(self.messages(machine), ["from before the upgrade", "written by the new version"])
                 self.assertFalse([start for start in machine.server_starts if start[2]])
 
     def test_a_restore_that_keeps_failing(self):
-        machine = self.machine(broken={NEW}, helper_errors={"restore": "OSError: Input/output error"})
+        machine = self.machine(broken={NEW}, helper_errors={
+            "restore": ("There was an unexpected error on the grid machine.", "OSError: Input/output error")})
         status = machine.upgrade()
         self.assertEqual(status["state"], "rolled_back")
+        self.assert_plain(status)
+        self.assert_detail(machine, "OSError: Input/output error")
         self.assertEqual(self.messages(machine), ["from before the upgrade", "written by the new version"])
         self.assertEqual(machine.log.count("database restore"), 2)
         self.assertIsNone(machine.marker())

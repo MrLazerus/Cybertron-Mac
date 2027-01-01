@@ -26,12 +26,14 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 for part in ("common", "server", "programd", "scripts", "tests"):
@@ -109,8 +111,10 @@ def serve(folder: Path, root: Path, port: int) -> int:
     def fetch(identity, signers):
         time.sleep(0.7)
         offered = scenario(folder)["release"]
-        if offered == "unreachable":
-            raise release.ReleaseError("network", "GitHub could not be reached (ClientConnectorError).")
+        if offered == "unreachable":        # the real code, on a machine without the internet
+            failure = socket.gaierror(-3, "Temporary failure in name resolution")
+            with mock.patch.object(release, "_dial", side_effect=failure):
+                return release.fetch_latest(identity, signers)
         if offered == "none":
             raise release.ReleaseError("none", "There is no release that can be installed from the web yet.")
         source = folder / "releases" / ("newer" if offered == "tampered" else offered)

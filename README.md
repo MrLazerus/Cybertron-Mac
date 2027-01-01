@@ -801,6 +801,8 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
     loses its connection when the server restarts, and then goes on by itself. Afterwards, reload it.
   - In the VM the same is `sudo /opt/cybertron/vm/gridctl update-apply vX.Y.Z`, and `journalctl -u cybertron-update -f`
     to watch it. That does not wait for programs: their work is interrupted when the server restarts.
+  - If a check did not work, the page says why in plain words. The technical reason is in the server log
+    (`journalctl -u cybertron`).
   - If the page says that a version has to be installed by hand, get the new Cybertron folder and update in place as
     described above.
 - **When such an upgrade fails, the old version comes back by itself**, also after a power cut in the middle.
@@ -809,8 +811,9 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   the upgrade was started in the VM. Two things are kept: a kill switch that was switched on stays
   on, and a session that was ended stays ended. Brain files, uploads and the programs' own files are not put back.
   The newer database is kept in `/var/lib/cybertron/update/replaced` until the next upgrade. How it went is in
-  Settings > Updates and in `/var/lib/cybertron-update/status.json`, and the details are in `update.log` next to it
-  (readable by root). After an upgrade that worked there is no way back from the UI; see "Older versions are refused".
+  Settings > Updates, with more under "Technical details" there, and in `/var/lib/cybertron-update/status.json`.
+  Everything is in `update.log` next to it (readable by root). After an upgrade that worked there is no way back from
+  the UI; see "Older versions are refused".
 - **When the page says that the upgrade was interrupted**, nobody is working on it any more, and nothing can be changed
   until it is finished or undone. Restart the machine with the grid, or run the command on the page
   (`sudo systemctl start cybertron-update-recover.service` in the VM). Cybertron then does one or the other by itself.

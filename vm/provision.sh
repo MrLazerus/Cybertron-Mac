@@ -935,7 +935,7 @@ install -d -m 0750 -o cybertron -g cybertron "$DATA_DIR"
 # The server can put a link in the place of everything below this folder, and root would
 # give it whatever that points to. So these are made with the server's own rights.
 runuser -u cybertron -- install -d -m 0750 "$DATA_DIR/brain" "$DATA_DIR/brain/shared" "$DATA_DIR/programs" \
-    || warn "the folders in $DATA_DIR could not be prepared (the reason is above). They must belong to the user cybertron."
+    || warn "the folders for the data could not be prepared; the output of this installation says why. They must belong to the user cybertron."
 # <<< data_folders
 
 # --- who may reach the UI ------------------------------------------------------

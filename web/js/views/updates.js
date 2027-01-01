@@ -236,6 +236,9 @@ export function mountUpdates(container) {
         paragraph(r.text, 'update-message'),
         r.warnings.length ? h('ul', { class: 'update-points' }, r.warnings.map((text) => h('li', { text }))) : null,
         h('p', { class: 'hint', text: [`Version ${status.installed} is installed.`, when && `Finished: ${when}.`].filter(Boolean).join(' ') })),
+      r.details.length ? h('details', { class: 'advanced' },
+        h('summary', { text: 'Technical details' }),
+        h('ul', { class: 'update-points' }, r.details.map((text) => h('li', { text })))) : null,
       status.command ? hostCommand('To see why, run this', status.command) : shellFor([r.text, ...r.warnings].join(' ')),
       stale ? h('div', { class: 'form-actions' }, h('span', { class: 'hint', text: 'This page is still the one from before.' }),
         button('Reload', { icon: 'restart', cls: 'primary', onClick: () => window.location.reload() })) : null);

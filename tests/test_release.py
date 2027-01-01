@@ -41,8 +41,10 @@ class ReleaseTestCase(unittest.TestCase):
     def refused(self, code, function, *args, **kwargs):
         with self.assertRaises(release.ReleaseError) as caught:
             function(*args, **kwargs)
-        self.assertEqual(caught.exception.code, code, str(caught.exception))
-        return str(caught.exception)
+        text, self.detail = str(caught.exception), caught.exception.detail
+        self.assertEqual(caught.exception.code, code, text)
+        self.assertNotRegex(text, r"\w(Error|Exception)\b|Errno|status \d")     # the page shows it to everybody
+        return text
 
 
 class VersionTests(ReleaseTestCase):
@@ -184,8 +186,8 @@ class SignatureTests(ReleaseTestCase):
     def test_a_full_disk_is_never_a_yes(self):
         signature = self.key.sign(self.raw)
         with mock.patch.object(release.tempfile, "TemporaryDirectory", side_effect=OSError(28, "No space left on device")):
-            text = self.refused("no_tool", release.verify_signature, self.raw, [signature], self.key.signers)
-        self.assertIn("No space left on device", text)
+            self.refused("no_tool", release.verify_signature, self.raw, [signature], self.key.signers)
+        self.assertIn("No space left on device", self.detail)
 
     def key_signature(self):
         return subprocess.run(["/usr/bin/ssh-keygen", "-Y", "sign", "-f", str(self.key.path), "-n",
@@ -428,7 +430,9 @@ class ArchiveTests(ReleaseTestCase):
         tarball = pack(write_tree(self.tmp / "tree"), TOP)
         for raw in (b"no archive at all", tarball[:200], tarball[:-20], tarball[:60] + b"\x00" * 40 + tarball[100:]):
             with self.subTest(len(raw)):
-                self.archive_refused(raw, unpacked_size=100000, entries=100)
+                self.assertEqual(self.archive_refused(raw, unpacked_size=100000, entries=100),
+                                 "The release file is not acceptable: it is damaged.")
+                self.assertRegex(self.detail, r"\A\w+: \w")
 
     def test_rights_in_the_archive_are_not_taken_over(self):
         member = tarfile.TarInfo(TOP + "/a")
@@ -687,7 +691,15 @@ class DownloadTests(ReleaseTestCase):
         stranger = Server(other)
         self.addCleanup(stranger.close)
         self.limits(CA_FILE=str(stranger.certificate))
-        self.refused("certificate", self.fetch)
+        text = self.refused("certificate", self.fetch)
+        self.assertTrue(text.startswith("The certificate of the update server could not be confirmed. Something in this network"), text)
+        self.assertIn("CERTIFICATE_VERIFY_FAILED", self.detail)
+        for code in (9, 10):        # not valid yet, and expired: then it can be the clock
+            expired = ssl.SSLCertVerificationError(1, "not valid now")
+            expired.verify_code = code
+            self.limits(_connect=mock.Mock(side_effect=expired))
+            self.assertEqual(self.refused("certificate", self.fetch),
+                             "The certificate of the update server could not be confirmed. Check the clock of the grid machine.")
 
     def test_no_certificates_on_this_machine(self):
         """Then nothing is downloaded. OpenSSL's variables do not name others."""
@@ -717,13 +729,30 @@ class DownloadTests(ReleaseTestCase):
             self.refused("tarball", release.download_tarball, self.manifest, io.BytesIO())
 
     def test_broken_answers(self):
-        for answer in (reply(b"", 500), reply(b"", 403), reply(self.raw[:50], content_length=str(len(self.raw))), b"", b"garbage\r\n\r\n",
-                       reply(self.raw, content_encoding="gzip"), reply(b"zz\r\n", content_length=None, transfer_encoding="chunked")):
+        for answer, detail in ((reply(b"", 500), "answered with status 500"), (reply(b"", 403), "answered with status 403"),
+                               (reply(self.raw[:50], content_length=str(len(self.raw))), "bytes were still to come"),
+                               (b"", "RemoteDisconnected|Error"), (b"garbage\r\n\r\n", "BadStatusLine"),
+                               (reply(self.raw, content_encoding="gzip"), "Content-Encoding"),
+                               (reply(b"zz\r\n", content_length=None, transfer_encoding="chunked"), r"^\w+")):
             with self.subTest(answer[:60]):
                 self.server.routes[self.ASSETS + "1?sig=a%2Fb"] = answer
-                self.refused("network", self.fetch)
-        self.limits(_dial=mock.Mock(side_effect=ConnectionRefusedError()))
-        self.refused("network", self.fetch)
+                text = self.refused("network", self.fetch)
+                self.assertRegex(text, r"\AThe (connection to the )?update server .*(Check the internet connection and try again|Try "
+                                       r"again later)\.\Z")
+                self.assertRegex(self.detail, detail)
+
+    def test_no_connection(self):
+        """In words for everybody. What the system calls it is for the log."""
+        for problem, detail in ((ConnectionRefusedError(111, "Connection refused"), "ConnectionRefusedError: [Errno 111] Connection refused"),
+                                (socket.gaierror(-3, "Temporary failure in name resolution"),
+                                 "gaierror: [Errno -3] Temporary failure in name resolution"),
+                                (ConnectionResetError(), "ConnectionResetError"),
+                                (OSError(0, "one\nFAKE line of the log\x1b[2J"), "OSError: [Errno 0] one FAKE line of the log [2J")):
+            with self.subTest(detail):
+                self.limits(_dial=mock.Mock(side_effect=problem))
+                self.assertEqual(self.refused("network", self.fetch),
+                                 "The update server could not be reached. Check the internet connection and try again.")
+                self.assertEqual(self.detail, detail)
 
     def slowly(self, parts, pause):
         def answer(secure):
@@ -751,8 +780,10 @@ class DownloadTests(ReleaseTestCase):
     def test_no_answer(self):
         self.limits(SMALL_SECONDS=0.5)
         self.server.routes[self.ASSETS + "1?sig=a%2Fb"] = self.slowly([b""], 3)
-        seconds, _ = self.timed(self.fetch)
+        seconds, text = self.timed(self.fetch)
         self.assertLess(seconds, 2.5)
+        self.assertEqual(text, "The update server did not answer in time. Check the internet connection and try again.")
+        self.assertIn("TimeoutError", self.detail)
 
     def test_no_tls_handshake(self):
         self.limits(CONNECT_SECONDS=0.5)

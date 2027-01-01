@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -122,7 +123,11 @@ if DRY:
 
 
 class Stop(Exception):
-    """This cannot go on. The text is for the user."""
+    """This cannot go on. The text is for the user, ``detail`` for somebody who looks after the machine."""
+
+    def __init__(self, message: str, detail: str = ""):
+        super().__init__(message)
+        self.detail = detail
 
 
 class CodeLost(Stop):
@@ -131,6 +136,29 @@ class CodeLost(Stop):
 
 class DatabaseLost(Stop):
     """No database is in place, and none can be put there."""
+
+
+UNEXPECTED = "There was an unexpected error on the grid machine."
+
+
+def in_words(exc: BaseException) -> tuple[str, str]:
+    """(what the user reads about this error, what it says itself, or "" when that is the same)"""
+    if isinstance(exc, (Stop, release.ReleaseError)):
+        return str(exc), exc.detail
+    text, full = UNEXPECTED, (errno.ENOSPC, errno.EDQUOT)
+    if isinstance(exc, sqlite3.Error):
+        text = "The database could not be read or written."
+        no_space = getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+    elif isinstance(exc, shutil.Error):     # of a whole folder: the errors of its files, as text
+        no_space = any("[Errno %d]" % number in str(exc) for number in full)
+    else:
+        no_space = isinstance(exc, OSError) and exc.errno in full
+    return "The disk of the grid machine is full." if no_space else text, release.technical(exc)
+
+
+def ended(text: str) -> str:
+    """With a full stop, because another sentence follows. What provision.sh, gridctl or a release says may have none."""
+    return text if text.endswith((".", "!", "?")) else text + "."
 
 
 # --- files ------------------------------------------------------------------------------------
@@ -611,7 +639,8 @@ def _open_database(path: Path) -> sqlite3.Connection:
 def _check_database(connection: sqlite3.Connection) -> None:
     found = connection.execute("PRAGMA quick_check(1)").fetchall()
     if found != [("ok",)]:
-        raise Stop("the copy of the database is damaged (%s)" % plain(str(found[0][0] if found else "no answer"), 200))
+        raise Stop("The copy of the database is damaged.",
+                   "the copy of the database is damaged: %s" % plain(str(found[0][0] if found else "no answer"), 200))
 
 
 def _is_on(value: object) -> bool:
@@ -660,7 +689,7 @@ class DatabaseWork:
         os.chmod(self.work, 0o700)
         self.discard()
         if not self.live.is_file():
-            raise Stop("there is no database")
+            raise Stop("There is no database.")
         new = self.work / "snapshot.tmp"
         with contextlib.closing(_open_database(self.live)) as live, \
                 contextlib.closing(sqlite3.connect(new, isolation_level=None)) as copy:
@@ -686,7 +715,7 @@ class DatabaseWork:
             with contextlib.closing(_open_database(self.snapshot_file)) as connection:
                 _check_database(connection)
         except (Stop, sqlite3.Error) as exc:
-            return {"state": "unusable", "reason": str(exc)}
+            return {"state": "unusable", "reason": in_words(exc)[1]}
         return {"state": "ready"}
 
     def restore(self, expected: int) -> dict:
@@ -726,7 +755,7 @@ class DatabaseWork:
                     os.rename(self.replaced / name, self.data / name)
         sync_folder(self.data)
         if not self.live.is_file():
-            raise Stop("there is no database")
+            raise Stop("There is no database.")
         return {"state": "kept"}
 
     def keep(self) -> dict:
@@ -795,7 +824,7 @@ class Machine:
     def must(self, command: list[str], seconds: float = 120) -> str:
         code, output = self.run(command, seconds)
         if code:
-            raise Stop("%s failed (exit %d): %s" % (" ".join(command[:3]), code, plain(output[-300:])))
+            raise Stop(UNEXPECTED, "%s failed (exit %d): %s" % (" ".join(command[:3]), code, plain(output[-300:])))
         return output
 
     def unit(self, name: str) -> dict[str, str]:
@@ -961,8 +990,10 @@ class Machine:
                     os.killpg(process.pid, signal.SIGKILL)
                 raise
         if code:
-            last = problem.decode("utf-8", "replace").strip().split("\n")[-1]
-            raise Stop(plain(last) or "It ended with exit code %d." % code)
+            lines = [plain(line) for line in problem.decode("utf-8", "replace").strip().split("\n")]    # as main() writes them
+            if code != 1 or not lines[-1]:          # not from main(): it was ended, or Python did not get that far
+                raise Stop(UNEXPECTED, ("A part of the updater ended with exit code %d. %s" % (code, lines[-1])).rstrip())
+            raise Stop(lines[-1], *lines[-2:-1])
 
     def database(self, arguments: list[str], beat: Callable[[], None]) -> dict:
         """DatabaseWork, as the user of the server."""
@@ -1000,6 +1031,7 @@ class Machine:
 COLOURS_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 TOKEN_RE = re.compile(r"([Ss]etup token:\s*)\S+")       # in the report at the end of provision.sh
 BY_HAND = "sudo bash %s/vm/provision.sh --skip-packages" % INSTALL
+KEPT = "The newer database is kept in %s/update/replaced until the next upgrade." % DATA
 
 
 def readable_time(text: str) -> str:
@@ -1069,12 +1101,30 @@ class Updater:
     def finish(self, state: str, message: str) -> None:
         """The final state is on the disk before the marker goes."""
         self.machine.sync()
+        if self.restored_note():
+            self.detail(KEPT)
         self.say("%s: %s" % (state, message))
         self.show(state, message=message, finished_at=release.format_time(self.machine.now()), database=None,
-                  warnings=self.marker.get("warnings", []))
+                  warnings=self.marker.get("warnings", []), details=self.marker.get("details", []))
         remove(P(STATE + "/in-progress.json"))
         sync_folder(P(STATE))
         self.marker = None
+
+    def detail(self, text: str) -> None:
+        """For the log, and for the part of the result that the page folds away: an error as the system says it, or a
+        path. The message has to say in plain words what happened, without it."""
+        text = plain(text)
+        self.say("detail: %s" % text)
+        details = self.marker.setdefault("details", [])
+        if text not in details and len(details) < 30:
+            details.append(text)
+
+    def explain(self, exc: BaseException) -> str:
+        """An error for the message. What it says itself is a detail."""
+        text, detail = in_words(exc)
+        if detail:
+            self.detail(detail)
+        return text
 
     def warn(self, text: str) -> None:
         text = plain(text)
@@ -1118,7 +1168,7 @@ class Updater:
         try:
             return self.machine.database([str(argument) for argument in arguments], self.beat)
         except OSError as exc:              # the process could not be started, for example
-            raise Stop("%s: %s" % (type(exc).__name__, exc)) from None
+            raise Stop(*in_words(exc)) from None
 
     # --- cybertron-update.service ---
 
@@ -1141,8 +1191,8 @@ class Updater:
             return 1
         self.marker = {"schema": 1, "state": "preflight", "tag": tag, "version": version,
                        "from_version": installed_version(), "started_at": release.format_time(self.machine.now()),
-                       "warnings": []}
-        self.status = {"schema": 1, "lines": [], "warnings": [],
+                       "warnings": [], "details": []}
+        self.status = {"schema": 1, "lines": [], "warnings": [], "details": [],
                        **{name: self.marker[name] for name in ("tag", "version", "from_version", "started_at")}}
         self.enter("preflight")
         remove(P(STATE + "/request.json"))
@@ -1154,13 +1204,12 @@ class Updater:
         except Exception as exc:
             if not isinstance(exc, (Stop, release.ReleaseError, OSError)):
                 self.log(traceback.format_exc())
-            self.give_up(str(exc) if isinstance(exc, (Stop, release.ReleaseError)) else
-                         "%s: %s" % (type(exc).__name__, exc))
+            self.give_up(self.explain(exc))
             return 0
         try:
             problem = self.install() or self.check()
         except OSError as exc:              # a full disk, for example
-            problem = "%s: %s" % (type(exc).__name__, exc)
+            problem = self.explain(exc)
         if problem:
             self.say(problem)
             self.roll_back(problem)
@@ -1177,7 +1226,8 @@ class Updater:
             raise Stop("This is not the installed updater.")
         policy = json.loads(self.machine.must([str(P(INSTALL + "/vm/gridctl")), "update-policy"]).strip().split("\n")[-1])
         if policy.get("allowed") is not True:
-            raise Stop(plain(str(policy.get("reason") or "Upgrades from the web are not allowed on this grid.")))
+            reason = plain(str(policy.get("reason") or "upgrades from the web are not allowed on this grid"))
+            raise Stop(reason[:1].upper() + reason[1:])
         if not self.marker["from_version"]:
             raise Stop("The installed version cannot be read. Upgrade by hand.")
         system = dict(line.split("=", 1) for line in P("/etc/os-release").read_text("utf-8", "replace").splitlines()
@@ -1332,8 +1382,8 @@ class Updater:
         try:
             self.database("discard")
         except (Stop, OSError) as exc:
-            self.warn("The copy of the database could not be deleted: %s" % exc)
-        self.finish("failed", "%s Nothing was changed." % reason)
+            self.warn("The copy of the database could not be deleted: %s" % self.explain(exc))
+        self.finish("failed", "%s Nothing was changed." % ended(reason))
 
     def clean_up(self, by_hand: bool = False, strict: bool = False) -> None:
         """Everything that is only needed during an upgrade, and the folders that a provision.sh left behind. Not
@@ -1357,8 +1407,13 @@ class Updater:
         except subprocess.TimeoutExpired:
             return "The installation did not finish within %d minutes and was stopped." % (seconds // 60)
         except OSError as exc:
-            return "The installation could not be started (%s)." % exc
-        return "The installation failed: %s" % (self.last_error or "exit code %d" % code) if code else ""
+            return "The installation could not be started. %s" % self.explain(exc)
+        if not code:
+            return ""
+        if not self.last_error or re.match(r"provisioning failed at line \d", self.last_error):     # its ERR trap: a command
+            self.detail(self.last_error or "provision.sh ended with exit code %d" % code)
+            return "The installation failed."
+        return "The installation failed: %s" % ended(self.last_error)
 
     def install(self) -> str:
         self.before = self.machine.unit(SERVER)
@@ -1368,8 +1423,10 @@ class Updater:
     def check(self) -> str:
         self.enter("checking")
         if self.machine.unit(SERVER).get("InvocationID") == self.before.get("InvocationID"):
-            return "The server was not restarted."
-        return self.health(self.marker["version"])
+            problem = "The server was not restarted."
+        else:
+            problem = self.health(self.marker["version"])
+        return problem and "The new version did not work. " + problem
 
     def health(self, version: str) -> str:
         """"" when this version is running and works."""
@@ -1378,8 +1435,9 @@ class Updater:
         try:
             settings = server_settings()
             address, port = settings.get("CYBERTRON_BIND", "127.0.0.1"), int(settings.get("CYBERTRON_PORT", "7717"))
-        except (OSError, ValueError):
-            return "%s/cybertron.env cannot be read." % ETC
+        except (OSError, ValueError) as exc:
+            self.detail("%s/cybertron.env cannot be read: %s" % (ETC, release.technical(exc)))
+            return "The settings of the server cannot be read."
         # Bound to one address of a network, the server may refuse this machine itself. That is an answer too.
         expected = (200,) if is_loopback(address) or address in ("0.0.0.0", "::") else (200, 403)
         address = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(address, address)
@@ -1414,12 +1472,12 @@ class Updater:
                 replace_trust(trust_content(self.tree()), self.marker["version"], lambda folder: self.machine.must(
                     [PYTHON, "-I", str(folder / "cybertron-update"), "--self-check", str(P(STATE + "/staging"))]))
             except (Stop, release.ReleaseError, OSError) as exc:
-                self.warn("The updater itself could not be renewed, so the old one stays: %s" % exc)
+                self.warn("The updater itself could not be renewed, so the old one stays: %s" % self.explain(exc))
             else:
                 try:
                     install_units(self.machine, trust_folder())
                 except (Stop, OSError) as exc:
-                    self.warn("The units of the updater could not be renewed: %s" % exc)
+                    self.warn("The units of the updater could not be renewed: %s" % self.explain(exc))
             self.save(trust_done=True)
         if describe_browser() != self.marker["browser"]:
             self.warn("The browser of the programs has changed. Before: %s. Now: %s."
@@ -1427,7 +1485,7 @@ class Updater:
         try:
             self.database("keep")
         except Stop as exc:
-            self.warn("The copy of the database could not be put away: %s" % exc)
+            self.warn("The copy of the database could not be put away: %s" % self.explain(exc))
         self.clean_up()
         self.finish("done", "Cybertron %s is installed." % self.marker["version"])
 
@@ -1447,13 +1505,13 @@ class Updater:
             try:                            # an installation by hand that was cut off can have moved the database away
                 found = self.database("put-back", self.marker["inodes"]["snapshot"]).get("state")
             except Stop as problem:
-                self.stay_off(problem)
+                self.stay_off(problem, " " + self.explain(exc))
                 return
             # The version that is there goes on with the data that is there. That is decided before it starts: if this
             # is interrupted, a later try may find the old version after all, and must leave the data alone.
             self.save(database="restored" if found == "complete" else "kept")
             self.show(database=None)
-            self.start_another(str(exc))
+            self.start_another(self.explain(exc))
             return
         except DatabaseLost as exc:
             self.stay_off(exc)
@@ -1469,15 +1527,16 @@ class Updater:
         self.finish("rollback_failed", "%s %s %s%s Install Cybertron by hand from an up-to-date folder."
                     % (self.marker["reason"], why, there, self.restored_note()))
 
-    def stay_off(self, problem: Stop) -> None:
+    def stay_off(self, problem: Stop, code: str = "") -> None:
         """The marker stays, and the flag that keeps the server from making an empty database is set. No server has
-        run since, so trying again at the next start loses nothing."""
-        message = ("%s The database could not be put back in place (%s). The server stays off, so that no empty grid "
+        run since, so trying again at the next start loses nothing. Without a server there is no page: this message is
+        read on the machine, so it says everything."""
+        message = ("%s%s The database could not be put back in place (%s). The server stays off, so that no empty grid "
                    "takes its place. The files are in %s/update. If they are gone, first put another copy in place: delete "
                    "grid.db-wal and grid.db-shm in %s and in its folder update/replaced, and put one of yours, or "
                    "update/previous.db from an earlier upgrade, there as grid.db, which the user cybertron must own. To try "
                    "again restart this machine, or run: %s"
-                   % (self.marker["reason"], problem, DATA, DATA, BY_HAND))
+                   % (self.marker["reason"], code, problem.detail or problem, DATA, DATA, BY_HAND))
         self.say(message)
         self.show("rollback_failed", message=message, finished_at=release.format_time(self.machine.now()),
                   database="restoring")
@@ -1486,9 +1545,8 @@ class Updater:
         """For the message at the end, whoever put the database back: what that means. Starts with a space."""
         if self.marker.get("database") != "restored":
             return ""
-        return (" Your data is as it was at %s, just before the upgrade. Changes made after that were lost. The newer "
-                "database is kept in %s/update/replaced until the next upgrade."
-                % (readable_time(self.marker["snapshot_at"]), DATA))
+        return (" Your data is as it was at %s, just before the upgrade. Changes made after that were lost."
+                % readable_time(self.marker["snapshot_at"]))
 
     def swapped(self) -> bool:
         """The code was replaced, or is gone. Otherwise the new version never ran. (manual_begin writes it down.)"""
@@ -1536,7 +1594,7 @@ class Updater:
         try:
             if installed != known["previous"]:
                 if inode(P(PREVIOUS)) != known["previous"]:
-                    raise CodeLost("The old version is not in %s any more." % PREVIOUS)
+                    raise CodeLost("The old version is not there any more.", "It is not in %s any more." % PREVIOUS)
                 if installed is not None:
                     remove(P(REPLACED))
                     os.rename(P(INSTALL), P(REPLACED))
@@ -1550,7 +1608,7 @@ class Updater:
                                       "this machine, or install Cybertron by hand from an up-to-date folder."
                                       % (self.marker["reason"], exc))
                 raise
-            raise CodeLost("The old version could not be put back (%s)." % exc) from None
+            raise CodeLost("The old version could not be put back.", release.technical(exc)) from None
         self.say("the code of %s is back" % self.marker["from_version"])
 
     def put_back_database(self) -> None:
@@ -1571,7 +1629,7 @@ class Updater:
                 outcome = "restored"
                 break
             except Stop as exc:
-                problem = str(exc)
+                problem = exc.detail or str(exc)
                 self.say("the database was not restored: %s" % problem)
         if not outcome:
             try:
@@ -1579,16 +1637,18 @@ class Updater:
             except (Stop, KeyError) as exc:
                 raise DatabaseLost(problem or str(exc)) from None
         if outcome == "kept":
-            self.warn("Your data could not be restored to the time before the upgrade (%s). The data of the new "
-                      "version is still in use." % problem)
+            self.detail(problem)
+            self.warn("Your data could not be restored to the time before the upgrade. The data of the new version is "
+                      "still in use.")
         self.save(database=outcome)
         self.say("database: %s" % outcome)
 
     def note_carried(self, result: dict) -> None:
         unreadable = plain(str(result.get("unreadable") or ""), 200)
         if unreadable:
-            self.warn("The newer database could not be read (%s). To be safe, all programs are stopped with the kill "
-                      "switch, and everybody has to sign in again." % unreadable)
+            self.detail("The newer database could not be read: %s" % unreadable)
+            self.warn("The newer database could not be read. To be safe, all programs are stopped with the kill switch, "
+                      "and everybody has to sign in again.")
         elif result.get("kill") is True:
             self.warn("The kill switch is on, as it was before the rollback.")
 
@@ -1613,7 +1673,8 @@ class Updater:
                     self.say("restored %s" % entry["path"])
                 remove(P(entry["path"]).with_name(TEMPORARY))
             except OSError as exc:
-                self.warn("%s could not be restored (%s)." % (entry["path"], exc.strerror or type(exc).__name__))
+                self.detail("%s could not be restored: %s" % (entry["path"], release.technical(exc)))
+                self.warn("Some system files could not be put back to the way they were before the upgrade.")
         if self.machine.run(["visudo", "-c"])[0]:
             self.warn("The sudo configuration has an error (run: sudo visudo -c).")
         self.machine.run(["systemctl", "daemon-reload"])
@@ -1626,7 +1687,8 @@ class Updater:
             return
         code, output = self.machine.run(["dpkg", "--force-confdef", "--force-confold", "--configure", "-a"], 20 * 60)
         if code:
-            self.warn("Some packages are not completely installed (run: sudo dpkg --configure -a): %s" % output[-200:])
+            self.detail("dpkg --configure -a: %s" % output[-200:])
+            self.warn("Some packages are not completely installed (run: sudo dpkg --configure -a).")
         # When the code was never replaced, the old server is still running, and programs may be working.
         if swapped or self.health(version):
             problem = self.old_layout_problem() or self.provision(
@@ -1667,7 +1729,8 @@ class Updater:
         elif self.marker.get("database") == "unchanged":
             self.finish("rolled_back", "%s Cybertron is back on %s, and your data was not changed." % (reason, version))
         else:
-            self.finish("rolled_back", "%s Cybertron is back on %s.%s" % (reason, version, self.restored_note()))
+            self.finish("rolled_back", "%s The previous version %s and its data were restored.%s"
+                        % (reason, version, self.restored_note()))
 
     def old_layout_problem(self) -> str:
         """The old provision.sh refuses another layout. It is not even started then."""
@@ -1675,7 +1738,7 @@ class Updater:
             expected = release.read_layout(release.folder_reader(P(INSTALL)))
             found = recorded_layout()
         except (Stop, release.ReleaseError) as exc:
-            return str(exc)
+            return self.explain(exc)
         return "" if found == expected else "The layout record says %d, and version %s needs %d." % (
             found, self.marker["from_version"], expected)
 
@@ -1690,7 +1753,8 @@ class Updater:
                         ["start", FIREWALL_TIMER]):
             code, output = self.machine.run(["systemctl", *command])
             if code:
-                self.warn("systemctl %s failed: %s" % (" ".join(command), plain(output[-200:])))
+                self.detail("systemctl %s failed (exit %d): %s" % (" ".join(command), code, output[-200:]))
+                self.warn("Not every service of Cybertron could be started.")
 
     # --- after an interruption ---
 
@@ -1758,7 +1822,7 @@ class Updater:
                      % (" while it was going back" if back else "", self.marker.get("from_version"),
                         "" if stays else ", with the data from before the upgrade"), True)
                 if self.restored_note():
-                    tell(self.restored_note().strip(), True)
+                    tell("%s %s" % (self.restored_note().strip(), KEPT), True)
         elif self.status.get("database"):
             # No marker any more, and the server waits for its database. What was moved away goes back. The flag stays
             # until manual_end: this can be the newer database, and the code that is there the old one.
@@ -1793,7 +1857,7 @@ class Updater:
             try:
                 self.database(work)
             except Stop as exc:             # the next upgrade does it then
-                self.say("the copy of the database could not be put away: %s" % exc)
+                self.say("the copy of the database could not be put away: %s" % (exc.detail or exc))
         return 0
 
 
@@ -1875,8 +1939,8 @@ def helper_database(arguments: list[str]) -> int:
                "release": work.release}
     try:
         print(json.dumps(actions[command](*[int(word) for word in rest])))
-    except (sqlite3.Error, OSError) as exc:
-        raise Stop("%s: %s" % (type(exc).__name__, exc)) from None
+    except sqlite3.Error as exc:
+        raise Stop(*in_words(exc)) from None
     return 0
 
 
@@ -1935,10 +1999,11 @@ def main(arguments: list[str]) -> int:
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
         with only_one():
             return actions[command]()
-    except (Stop, release.ReleaseError) as exc:
-        print("%s" % exc, file=sys.stderr)
-    except OSError as exc:
-        print("%s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+    except Exception as exc:
+        if not isinstance(exc, (Stop, release.ReleaseError, OSError)):
+            traceback.print_exc()
+        text, detail = in_words(exc)
+        print("\n".join(filter(None, (detail, text))), file=sys.stderr)     # Machine.helper reads both
     return 1
 
 

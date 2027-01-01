@@ -93,11 +93,23 @@ _KEY_TYPE = b"ssh-ed25519"
 
 
 class ReleaseError(Exception):
-    """A release that is not accepted. ``code`` is a fixed word for programs, the text is for the user."""
+    """A release that is not accepted. ``code`` is a fixed word for programs, the text is for the user, and
+    ``detail`` is for a log, or folded away: it says more, but only to somebody who knows Python or HTTP."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, detail: str = ""):
         super().__init__(message)
         self.code = code
+        self.detail = detail
+
+    def in_full(self) -> str:
+        """Both, for a log or a terminal."""
+        return "%s [%s]" % (self, self.detail) if self.detail else str(self)
+
+
+def technical(exc: BaseException) -> str:
+    """An exception as one line of a log. Part of its text can come from a server."""
+    text = "%s: %s" % (type(exc).__name__, exc)
+    return "".join(c if c.isprintable() else " " for c in text)[:300].rstrip(" :")
 
 
 # --- versions, times, identity ----------------------------------------------------------------
@@ -227,8 +239,7 @@ def _signature_is_valid(raw: bytes, signature: bytes, signer: Signer) -> bool:
     except subprocess.TimeoutExpired:
         raise ReleaseError("no_tool", "%s did not finish." % SSH_KEYGEN) from None
     except OSError as exc:              # a full disk, for example
-        raise ReleaseError("no_tool", "The signature of a release cannot be checked on this machine now (%s)."
-                           % (exc.strerror or type(exc).__name__)) from None
+        raise ReleaseError("no_tool", "The signature of a release cannot be checked at the moment.", technical(exc)) from None
     return done.returncode == 0
 
 
@@ -307,7 +318,7 @@ def _load_json(raw: bytes, what: str) -> dict:
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_float=_no_number,
                           parse_constant=_no_number)
     except (ValueError, RecursionError) as exc:
-        raise ReleaseError("manifest", "%s cannot be read: %s" % (what, exc)) from None
+        raise ReleaseError("manifest", "%s cannot be read" % what, technical(exc)) from None
     _expect(isinstance(data, dict), "%s is not a JSON object" % what)
     return data
 
@@ -550,22 +561,28 @@ def _stream(url: str, limit: int, seconds: float) -> Iterator[bytes]:
                 if response.status == 404:
                     raise ReleaseError("missing", "GitHub does not have this file.")
                 if response.status != 200:
-                    raise ReleaseError("network", "GitHub answered with status %d. Try again later." % response.status)
+                    raise ReleaseError("network", "The update server cannot answer at the moment. Try again later.",
+                                       "%s answered with status %d" % (host, response.status))
                 if (response.getheader("Content-Encoding") or "identity").lower() != "identity":
-                    raise ReleaseError("network", "GitHub sent the file in a form that was not asked for.")
+                    raise ReleaseError("network", "The update server sent something that cannot be used. Try again later.",
+                                       "%s sent a Content-Encoding that was not asked for" % host)
                 yield from _body(response, limit)
                 return
             finally:
                 if response is not None:
                     response.close()
                 connection.close()
-    except TimeoutError:
-        raise ReleaseError("timeout", "GitHub did not answer in time.") from None
-    except ssl.SSLCertVerificationError:
-        raise ReleaseError("certificate", "The certificate of the download server could not be confirmed. Check the "
-                                          "clock of the grid machine.") from None
+    except TimeoutError as exc:
+        raise ReleaseError("timeout", "The update server did not answer in time. Check the internet connection and try "
+                                      "again.", technical(exc)) from None
+    except ssl.SSLCertVerificationError as exc:
+        why = ("Check the clock of the grid machine." if exc.verify_code in (9, 10) else        # not valid yet, expired
+               "Something in this network, a sign-in page or a firewall for example, may have answered in its place.")
+        raise ReleaseError("certificate", "The certificate of the update server could not be confirmed. " + why,
+                           technical(exc)) from None
     except (OSError, http.client.HTTPException, ValueError) as exc:
-        raise ReleaseError("network", "GitHub could not be reached (%s)." % type(exc).__name__) from None
+        raise ReleaseError("network", "The update server could not be reached. Check the internet connection and try "
+                                      "again.", technical(exc)) from None
     raise ReleaseError("redirect", "GitHub redirected the download too often.")
 
 
@@ -590,7 +607,8 @@ def _body(response: http.client.HTTPResponse, limit: int) -> Iterator[bytes]:
             since, recent = now, 0
         yield chunk
     if response.length:
-        raise ReleaseError("network", "The connection to GitHub ended too early.")
+        raise ReleaseError("network", "The connection to the update server ended too early. Check the internet connection "
+                                      "and try again.", "%d bytes were still to come" % response.length)
 
 
 def _small_file(url: str, limit: int) -> bytes:
@@ -695,8 +713,8 @@ class _Limited(io.RawIOBase):
         return data
 
 
-def _archive_error(what: str) -> ReleaseError:
-    return ReleaseError("archive", "The release file is not acceptable: %s." % what)
+def _archive_error(what: str, detail: str = "") -> ReleaseError:
+    return ReleaseError("archive", "The release file is not acceptable: %s." % what, detail)
 
 
 def measure(tarball: BinaryIO) -> tuple[int, int]:
@@ -752,7 +770,7 @@ def extract(tarball: BinaryIO, manifest: Manifest, target: Path) -> Path:
     except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile, ValueError, LookupError, ArithmeticError,
             RecursionError, FileExistsError, NotADirectoryError, IsADirectoryError) as exc:
         shutil.rmtree(target, ignore_errors=True)
-        raise _archive_error("it is damaged (%s)" % type(exc).__name__) from None
+        raise _archive_error("it is damaged", technical(exc)) from None
     except BaseException:               # also a full disk: the caller gets that error as it is
         shutil.rmtree(target, ignore_errors=True)
         raise

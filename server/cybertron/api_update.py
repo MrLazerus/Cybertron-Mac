@@ -315,16 +315,16 @@ class Updates:
         """In a worker thread: the manifest and its signatures, nothing else. Without a key nobody is asked."""
         try:
             identity = release.parse_identity(self.identity_file.read_bytes())
-        except (OSError, release.ReleaseError):
-            raise release.ReleaseError("signers", "This installation does not say where its releases come from. "
-                                                  "Upgrade by hand.") from None
+        except (OSError, release.ReleaseError) as exc:
+            raise release.ReleaseError("signers", "This installation does not say where its releases come from. Upgrade by "
+                                                  "hand.", getattr(exc, "detail", "") or release.technical(exc)) from None
         try:
             signers = release.parse_signers(self.signers_file.read_bytes())
         except FileNotFoundError:
             signers = ()
         except OSError as exc:
-            raise release.ReleaseError("signers", "The file with the release keys cannot be read (%s)."
-                                       % (exc.strerror or type(exc).__name__)) from None
+            raise release.ReleaseError("signers", "The file with the release keys of this grid cannot be read.",
+                                       release.technical(exc)) from None
         if not signers:
             raise release.ReleaseError("no_key", "No release key is installed on this grid, so releases cannot be "
                                                  "checked. Upgrade by hand once from an up-to-date folder.")
@@ -372,9 +372,12 @@ class Updates:
         except release.ReleaseError as exc:
             message, outcome = str(exc), ANSWERS.get(exc.code, "error")
             if outcome == "error":
-                message = _sentence(message)
+                message, detail = _sentence(message), exc.detail
                 if exc.code in ("manifest", "version"):     # these say what is wrong with it, in the words of its author
-                    message = "The description of the newest release cannot be used (%s)." % str(exc).rstrip(".")
+                    message, detail = "The description of the newest release cannot be used.", exc.in_full()
+                # Only here: the page and the audit log are read by people to whom an exception says nothing.
+                log.warning("the check for a release did not work (%s): %s%s", exc.code, message,
+                            " [%s]" % detail if detail else "")
                 manifest = None
                 status = 409 if exc.code in NOT_GENUINE else 502
         except BaseException:
@@ -687,7 +690,7 @@ class Updates:
         out: dict[str, Any] = {name: source[name] for name in (
             "tag", "version", "from_version", "started_at", "finished_at", "message", "requested_at", "deadline",
             "heartbeat") if isinstance(source.get(name), str)}
-        for name in ("warnings", "lines"):
+        for name in ("warnings", "details", "lines"):
             value = source.get(name)
             out[name] = [line for line in value if isinstance(line, str)] if isinstance(value, list) else []
         if state == "waiting":

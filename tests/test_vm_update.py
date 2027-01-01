@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -612,7 +613,9 @@ class ProvisionTextTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="ct-messages-") as folder:
             module = load_updater(Path(folder))
             (Path(folder) / STATE).mkdir(parents=True)
-            for end, reason in (('die "no network"', "no network"), ("false", "provisioning failed at line")):
+            for end, reason, told, details in (
+                    ('die "no network"', "no network", "The installation failed: no network.", r"\A\Z"),
+                    ("false", "provisioning failed at line", "The installation failed.", r"\Aprovisioning failed at line \d+ \(exit 1\): false\Z")):
                 script = "set -Eeuo pipefail\n%slog \"installing\"\necho other output\nwarn \"be careful\"\n%s\n" % (functions, end)
                 done = subprocess.run([BASH, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 self.assertEqual(done.returncode, 1)
@@ -625,6 +628,11 @@ class ProvisionTextTests(unittest.TestCase):
                 self.assertTrue(updater.last_error.startswith(reason), updater.last_error)
                 self.assertEqual(updater.status["lines"][:2], ["[cybertron] installing", "[cybertron] WARNING: be careful"])
                 self.assertEqual(len(updater.status["lines"]), 3)
+                # and what becomes of them in the result: the command that failed is a detail
+                with mock.patch.object(updater.machine, "stream", lambda command, seconds, line, beat: [
+                        line(text) for text in done.stdout.splitlines()] and 1):
+                    self.assertEqual(updater.provision(Path("provision.sh"), [], 60), told)
+                self.assertRegex("\n".join(updater.marker.get("details", [])), details)
 
     @unittest.skipUnless(BASH, "bash not available")
     def test_root_does_not_follow_links_of_the_server(self):
@@ -997,8 +1005,9 @@ class ProcessTests(FolderCase):
             self.assertEqual(self.machine.run(["/nowhere/command"])[0], 127)
             self.assertEqual(self.machine.run(["/bin/sleep", "20"], 0.2)[0], 124)
             self.assertEqual(self.machine.must(["/bin/echo", "fine"]), "fine\n")
-            with self.assertRaisesRegex(self.module.Stop, r"/bin/sh -c .* failed \(exit 1\): really"):
+            with self.assertRaisesRegex(self.module.Stop, "^There was an unexpected error on the grid machine.$") as caught:
                 self.machine.must(["/bin/sh", "-c", "echo really; exit 1"])
+            self.assertRegex(caught.exception.detail, r"/bin/sh -c .* failed \(exit 1\): really")
         self.assertEqual(self.machine.run(["/bin/sh", "-c", "exit 3"]), (0, ""))        # not in a test
 
     def test_the_state_of_a_unit(self):
@@ -1131,15 +1140,40 @@ class ProcessTests(FolderCase):
     def test_helpers(self):
         source = put(self.root / "source", "given")
         self.assertEqual(self.helper("print(sys.stdin.read(), sys.argv[1:])", source=source), b"given ['x']\n")
-        for script, options, expected in (
-                ("sys.stdout.write('x' * 1001)", {}, "More data arrived than is allowed"),
-                ("print('x', file=sys.stderr); print('the reason', file=sys.stderr); sys.exit(1)", {}, "^the reason$"),
-                ("sys.exit(3)", {}, "exit code 3"),
-                ("time.sleep(30)", {"seconds": 0.5}, "took too long"),
-                ("import os; os.close(1); os.close(2); time.sleep(30)", {}, "did not end and was stopped")):
+        for script, options, expected, detail in (
+                ("sys.stdout.write('x' * 1001)", {}, "More data arrived than is allowed", "^$"),
+                ("print('what it says', file=sys.stderr); print('the reason', file=sys.stderr); sys.exit(1)", {}, "^the reason$",
+                 "^what it says$"),
+                ("print('the reason', file=sys.stderr); sys.exit(1)", {}, "^the reason$", "^$"),
+                ("sys.exit(3)", {}, "^There was an unexpected error on the grid machine.$", "exit code 3\\.$"),
+                ("print(\"can't open file '/x'\", file=sys.stderr); sys.exit(2)", {},      # Python itself
+                 "^There was an unexpected error on the grid machine.$", "exit code 2\\. can't open file '/x'$"),
+                ("sys.stderr.write(chr(0)); sys.exit(4)", {}, "^There was an unexpected error on the grid machine.$", "exit code 4"),
+                ("time.sleep(30)", {"seconds": 0.5}, "took too long", "^$"),
+                ("import os; os.close(1); os.close(2); time.sleep(30)", {}, "did not end and was stopped", "^$")):
             self.machine.PATIENCE = 0.5 if "close" in script else 10
-            with self.subTest(script), self.assertRaisesRegex(self.module.Stop, expected):
-                self.helper(script, **options)
+            with self.subTest(script):
+                with self.assertRaisesRegex(self.module.Stop, expected) as caught:
+                    self.helper(script, **options)
+                self.assertRegex(caught.exception.detail, detail)
+
+    def test_errors_from_a_process_to_the_page(self):
+        """What main() writes is what helper() reads: the last line for the user, the one before it for the log."""
+        self.addCleanup(os.umask, os.umask(0o022))      # main() sets another one
+        for error, expected, detail in (
+                (self.module.release.ReleaseError("network", "It could not be reached.", "gaierror: [Errno -3] no name"),
+                 "It could not be reached.", "gaierror: [Errno -3] no name"),
+                (self.module.Stop("A sentence."), "A sentence.", ""),
+                (OSError(28, "No space left on device"), "The disk of the grid machine is full.", "OSError: [Errno 28] No space left on device"),
+                (sqlite3.OperationalError("disk I/O error"), "The database could not be read or written.", "OperationalError: disk I/O error"),
+                (MemoryError(), "There was an unexpected error on the grid machine.", "MemoryError")):
+            with self.subTest(expected):
+                problems = io.StringIO()
+                with mock.patch.object(self.module, "helper_manifest", side_effect=error), contextlib.redirect_stderr(problems):
+                    self.assertEqual(self.module.main(["helper-manifest", "a/b", "mac"]), 1)
+                with self.assertRaises(self.module.Stop) as caught:
+                    self.helper("sys.stderr.write(%r); sys.exit(1)" % problems.getvalue())
+                self.assertEqual((str(caught.exception), caught.exception.detail), (expected, detail))
 
     def test_a_helper_that_talks_without_end_about_its_problem(self):
         with self.assertRaises(self.module.Stop) as caught:
@@ -1173,7 +1207,7 @@ class ProcessTests(FolderCase):
         self.assertEqual(self.machine.database(["restore", str(number)], self.beat), {"kill": False, "sessions_ended": 0, "unreadable": ""})
         self.assertEqual(self.machine.database(["check", str(number)], self.beat), {"state": "complete"})
         os.unlink(data / "grid.db")
-        with self.assertRaisesRegex(self.module.Stop, "there is no database"):
+        with self.assertRaisesRegex(self.module.Stop, "^There is no database.$"):
             self.machine.database(["snapshot"], self.beat)
 
     def test_which_users(self):

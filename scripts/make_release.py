@@ -222,7 +222,7 @@ def verify(repo: Path, dist: Path, *, clock: Callable[[], datetime] = now, say: 
         # After an upgrade this file decides about the next release, and the updater checks this one with it.
         release.verify_signature(found.raw, list(signatures.values()), contained)
     except release.ReleaseError as exc:
-        raise Stop("the release does not match the keys it contains (%s): %s" % (release.SIGNERS_FILE, exc)) from None
+        raise Stop("the release does not match the keys it contains (%s): %s" % (release.SIGNERS_FILE, exc.in_full())) from None
 
     known, strangers = contained, []
     from_web = [] if manifest.manual else same_layout(
@@ -242,7 +242,7 @@ def verify(repo: Path, dist: Path, *, clock: Callable[[], datetime] = now, say: 
         try:
             signer = release.verify_signature(found.raw, [signature], known)
         except release.ReleaseError as exc:
-            raise Stop("%s: %s" % (name, exc)) from None
+            raise Stop("%s: %s" % (name, exc.in_full())) from None
         say("%s: signed with %s" % (name, signer.fingerprint))
     say("%s (%s, commit %s) is in order. Released %s, expires %s.%s" % (
         manifest.tag, manifest.repo, manifest.commit, release.format_time(manifest.released_at)[:10],
@@ -308,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             build(REPO, args.tag, args.dist, manual=(args.manual or "").strip(), valid_days=args.valid_days)
     except (Stop, Failed, release.ReleaseError, OSError) as exc:
-        print("Stopped: %s" % exc, file=sys.stderr)
+        print("Stopped: %s" % (exc.in_full() if isinstance(exc, release.ReleaseError) else exc), file=sys.stderr)
         return 1
     print("\nNext, with the release key:\n"
           "  ssh-keygen -Y sign -f <key> -n %s \"%s\"\n"
