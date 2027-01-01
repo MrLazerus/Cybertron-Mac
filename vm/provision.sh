@@ -348,7 +348,7 @@ version_record_write() {
     fi
     commit="$(source_commit)"
     # the repository the code came from, not the machine it runs on
-    [ ! -f "$1/mac/cybertron" ] || edition=mac
+    if grep -qs '"edition": *"mac"' "$1/vm/release.json"; then edition=mac; fi
     if [ -n "$OPT_RELEASE_DATE" ]; then origin=release; released="\"$OPT_RELEASE_DATE\""; fi
     launcher="$OPT_LAUNCHER"
     [ -n "$launcher" ] || launcher="$(recorded launcher)"

@@ -1,0 +1,2 @@
+# Public keys that sign Cybertron releases (SPEC section 11). Changing them: docs/RELEASING.md.
+release@cybertron ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIID84PHgE6YutmBHs6BGuV2CBCzbZh0zG3MFdb4dpVyo

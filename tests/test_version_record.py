@@ -46,8 +46,8 @@ def block(text: str, name: str) -> str:
     return match.group(1)
 
 
-def write_tree(root: Path, version: str | None, mac: bool = False) -> None:
-    """A minimal Cybertron folder."""
+def write_tree(root: Path, version: str | None, edition: str = "windows") -> None:
+    """A minimal Cybertron folder, with the vm/release.json of that edition (none when it is empty)."""
     (root / "server" / "cybertron").mkdir(parents=True, exist_ok=True)
     (root / "vm").mkdir(exist_ok=True)
     line = "" if version is None else '__version__ = "%s"\n' % version
@@ -55,9 +55,11 @@ def write_tree(root: Path, version: str | None, mac: bool = False) -> None:
     (root / "vm" / "gridctl").write_text("#!/usr/bin/env python3\n")
     (root / "vm" / "COMMIT").write_text(PLACEHOLDER + "\n")
     shutil.copyfile(REPO / "vm" / "source-files.sh", root / "vm" / "source-files.sh")
-    if mac:
-        (root / "mac").mkdir(exist_ok=True)
-        (root / "mac" / "cybertron").write_text("#!/bin/bash\n")
+    if edition:
+        text = (REPO / "vm" / "release.json").read_text(encoding="utf-8")
+        text, count = re.subn(r'("edition": )"[a-z]+"', r'\1"%s"' % edition, text)
+        assert count == 1, "vm/release.json names no edition"
+        (root / "vm" / "release.json").write_text(text)
 
 
 class VersionsMatchTests(unittest.TestCase):
@@ -161,11 +163,21 @@ class VersionRecordTests(ProvisionRunner):
         self.assertEqual([p.name for p in self.opt.parent.iterdir()], ["cybertron"])
 
     def test_edition_is_the_repository_the_code_came_from(self):
-        write_tree(self.src, "0.2.0", mac=True)
+        write_tree(self.src, "0.2.0", "mac")
         # a Cybertron-Mac folder installed from Windows is still the mac edition
         self.assert_installed(self.provision(launcher="windows:0.2.0"))
         self.assertEqual(self.record()["edition"], "mac")
         self.assertEqual(self.record()["launcher"], {"kind": "windows", "version": "0.2.0"})
+        write_tree(self.src, "0.2.0", "windows")
+        self.assert_installed(self.provision())
+        self.assertEqual(self.record()["edition"], "windows")
+
+    def test_edition_of_a_folder_that_does_not_say_it(self):
+        write_tree(self.src, "0.2.0", "")
+        proc = self.provision()
+        self.assert_installed(proc)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(self.record()["edition"], "windows")
 
     def test_options_of_a_release(self):
         write_tree(self.src, "0.2.0")

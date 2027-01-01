@@ -1,0 +1,5 @@
+{
+  "min_from": "0.2.0",
+  "min_updater": "0.2.0",
+  "launcher_min": {"mac": "0.2.0", "windows": "0.2.0"}
+}

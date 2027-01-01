@@ -750,6 +750,24 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   `.git/info/exclude` for your copy alone). Any other folder, such as an unpacked ZIP, is copied whole
   except for `.env` files, databases and logs, so keep nothing private in it. The same happens, with a
   warning, when git is not installed or refuses to read the checkout.
+- **Releases are signed**, from v0.2.0 on. A release on GitHub has a `manifest.json` with a signature and
+  the SHA-256 of the tarball. The public key is in `vm/release-signers`, and its fingerprint is
+  `SHA256:XEpSLUmPj7NugY0r8onCKLl6u4ws/bpmcYMkWCnWupg`. To check a release by hand, download its files
+  into one folder and run this there. `<folder>` is a Cybertron folder you already have and trust, not the
+  one you are checking:
+
+  ```bash
+  ssh-keygen -Y verify -f <folder>/vm/release-signers -I release@cybertron -n cybertron-release \
+    -s manifest.json.sig < manifest.json
+  shasum -a 256 cybertron-*.tar.gz
+  ```
+
+  The first command must say `Good "cybertron-release" signature` and show that fingerprint. The second must
+  print the `sha256` in `manifest.json`. Also look at `repo` and `version` there, which must be the ones you
+  wanted, and at `expires_at`, which must not have passed: an old release is still correctly signed. If your
+  folder is from before v0.2.0, it has no `vm/release-signers`; take that file from this repository and
+  compare the fingerprint. GitHub's own "Source code" downloads are not signed. Upgrading from Settings is
+  not possible yet.
 
 ## Operating it
 

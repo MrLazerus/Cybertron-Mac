@@ -7,6 +7,8 @@
 *.nft       text eol=lf
 *.svg       text eol=lf
 vm/gridctl  text eol=lf
+vm/release-signers  text eol=lf
+vm/release.json     text eol=lf
 Makefile    text eol=lf
 *.ps1       text eol=crlf
 *.ico       binary

@@ -23,13 +23,14 @@ keep the interface and note the deviation at the bottom under "Deviations".
 
 ```
 SPEC.md  README.md
-common/cybertron_common/      toolspecs.py (program tool schemas), paths.py (constants below)
+docs/                         screenshots/ RELEASING.md releases/ (notes and limits of releases, §11)
+common/cybertron_common/      toolspecs.py (program tool schemas), paths.py (constants below), release.py (§11)
 server/cybertron/             control server package  (python3 -m cybertron)
 programd/cybertron_programd/  per-program tool daemon  (python3 -m cybertron_programd)
 web/                          index.html login.html css/tron.css js/*.js
 vm/                           provision.sh gridctl systemd/*.service session/* nft/*
 windows/                      Install-Cybertron.ps1 Start-Cybertron.ps1 README.md
-scripts/                      mock_llm.py dev-parallels.sh
+scripts/                      mock_llm.py dev-parallels.sh make_release.py check_compat.py
 tests/                        pytest (stdlib unittest style is fine; run with python3 -m pytest)
 ```
 
@@ -822,7 +823,8 @@ writes the record as the first thing on the machine, on every run.
  "launcher": {"kind": "mac", "version": "0.1.0"}}
 ```
 
-- `edition`: the repository the code came from, `mac` when the folder has `mac/cybertron`, else `windows`.
+- `edition`: the repository the code came from, `mac` when the folder's `vm/release.json` (§11) says so, else
+  `windows`.
 - `version`: `__version__` of `server/cybertron`. The three packages (common, server, programd) always
   have the same one (`tests/test_version_record.py`).
 - `commit`: `--source-commit <sha>[-dirty]`; else `HEAD` of the folder's own `.git`; else `vm/COMMIT`,
@@ -875,6 +877,92 @@ Programs can read `/opt/cybertron`, so private files in the source folder must n
 `scripts/dev-parallels.sh` (which uses tar for a checkout, so that nothing an earlier sync copied stays in the
 VM's `~/cybertron-src`, and rsync for other folders). `Get-PackFolder` in `windows/Install-Cybertron.ps1` does
 the same in PowerShell: it copies these files to a temporary folder and packs that.
+
+## 11. Signed releases (`common/cybertron_common/release.py`)
+
+How a release on GitHub looks, and what has to be true before its code may be installed from the web. Nothing in
+the grid uses this yet: the updater and its page in Settings come later. The module uses the standard library only
+and imports nothing else of Cybertron, because the updater will keep a copy of this one file. It never runs
+anything from a download. How a release is made: `docs/RELEASING.md`.
+
+**Files of a release** `vX.Y.Z` (three numbers without leading zeros, at most four digits each; nothing after them):
+
+| File | Content |
+|---|---|
+| `cybertron-<edition>-vX.Y.Z.tar.gz` | `git archive` of the tag, everything in one folder with that name |
+| `manifest.json` | the description below, at most 256 KB |
+| `manifest.json.sig` | its signature: `ssh-keygen -Y sign -n cybertron-release`, at most 4 KB |
+| `manifest.json.sig2` | optional, by a second key, to change keys. One valid signature is enough |
+
+```json
+{"schema": 1, "repo": "MrLazerus/Cybertron-Mac", "edition": "mac", "tag": "v0.2.0", "version": "0.2.0",
+ "commit": "<40 hex>", "released_at": "2027-01-10T12:00:00Z", "expires_at": "2027-07-09T12:00:00Z",
+ "tarball": {"name": "cybertron-mac-v0.2.0.tar.gz", "size": 1234567, "sha256": "<64 hex>",
+             "unpacked_size": 4567890, "entries": 321},
+ "layout": 2, "manual": false, "manual_reason": "", "min_from": "0.2.0", "min_updater": "0.2.0",
+ "launcher_min": {"mac": "0.2.0", "windows": "0.2.0"}, "notes": "plain text"}
+```
+
+Strict JSON: every field is required and checked for type, size and form; a name that occurs twice, a number that is
+not whole and control characters are refused. Unknown fields are ignored: a release that needs an updater that knows
+them raises `min_updater`, and another format has another `schema`, which is refused. `layout` is that of §8.
+`unpacked_size` and `entries` count the bytes in all files, and the files and folders.
+
+**Files in the source folder**
+- `vm/release.json`: `{"schema": 1, "edition": "mac", "repo": "MrLazerus/Cybertron-Mac"}` here, `windows` and
+  `MrLazerus/Cybertron` in the other repository. The only repository this code is updated from. §9 takes `edition`
+  from it.
+- `vm/release-signers`: the release keys, one line `release@cybertron ssh-ed25519 <key>` each, and `#` comments.
+  Wildcards, certificate authorities, options and other key types are refused. The same file in both repositories;
+  `README.md` and `tests/test_release_signers.py` name the fingerprints. Without a key no release is accepted.
+- `docs/releases/vX.Y.Z.md` (the notes) and `docs/releases/limits.json` (`min_from`, `min_updater`, `launcher_min`).
+
+**Order of the checks.** Each step raises `ReleaseError(code, message)`; the first one ends it.
+1. `fetch_latest`: `https://github.com/<repo>/releases/latest/download/manifest.json` and its signatures, `<repo>`
+   from `vm/release.json`. The signature is checked over the bytes as received, by `/usr/bin/ssh-keygen -Y verify`
+   with the one key that the signature names and that is in the signers file; only then is the manifest parsed.
+   `repo`, `edition` and, when the caller asked for one, the tag must match.
+2. `check_fresh`: refused when `expires_at` is not later than the latest known time (the clock, the installed
+   release's `released_at`, that of the highest release seen), when the version is lower than the highest one seen, or
+   when `released_at` is more than 48 hours ahead of the clock.
+3. `check_upgrade`: newer than what is installed, not `manual`, the same `layout`, installed version at least
+   `min_from`, updater at least `min_updater`.
+4. `download_tarball`: from the address made of the verified `repo`, `tag` and name; exactly the signed size and
+   SHA-256.
+5. `extract`, into a new folder: checks the size and SHA-256 of the open file itself, then accepts only regular
+   files and folders, all in the one folder `cybertron-<edition>-vX.Y.Z`, each after the folder it is in, no path
+   twice, exactly `entries` and `unpacked_size`, Python's `data` filter. After an error nothing stays.
+6. `check_tree`: version (of all three packages), repository, edition, layout and `vm/COMMIT` in the code are those
+   of the manifest.
+
+A process that installs as root and lets another one download (`download_manifest`, `download_tarball`) does steps 1
+(`open_release`), 2, 3, 5 and 6 itself, on data and files that nobody else can write.
+
+**Downloads.** HTTPS on port 443 with the system's certificates, TLS 1.2 or newer, to `github.com` and
+`*.githubusercontent.com` only, also after a redirect (at most 5). Proxy settings are ignored. A connection may take
+10 s, a small file 30 s and the tarball 15 min in total, and the tarball is given up when it stays below 10 KB/s for
+60 s. Sizes are counted, not taken from a header. The request names no version and nothing about the grid.
+
+**Limits.** The signature says who made a release, not that it is good. Somebody who controls the GitHub account but
+not the key cannot make a release that is accepted, only hold releases back, and after `expires_at` that shows. But
+they can add commits and tags, so the owner tags the commit that was reviewed, not whatever is on `main`
+(`docs/RELEASING.md`). Somebody with a listed key can make releases that are accepted. The fingerprint in an
+"unknown key" message comes from the unchecked signature and must never be offered as the key to trust.
+
+**Tools** (Python 3.12; neither signs, tags, uploads or uses the network):
+- `scripts/make_release.py vX.Y.Z` makes the files in `dist/` from an annotated tag, `--verify dist/` checks them
+  with the steps above, `--refresh vX.Y.Z` gives a published manifest a new expiry date. Making and refreshing stop
+  when there is a tag of a later version. Making also stops when a release from `min_from` on is not in the history
+  of the new one, because it could not be compared, unless the new one is `manual`.
+- `scripts/check_compat.py`: a failed upgrade puts the old code and the old data back, and a successful one may be
+  undone by hand, so an older version must work with data the new one has used. Every release from `min_from` on, as
+  far as it is in the history of the new one and has its layout, makes the data of a simulated grid, the new version
+  changes and adds to it, and the old one is started on it again and must show all of it and run programs; then once
+  more with the database as it was before, and on a grid that the new version made from nothing. `make_release.py`
+  runs it and stops when it fails, unless the release is `manual`.
+
+**Tests** make throw-away keys in a temporary folder. No private key is ever in the repository, and
+`tests/test_release_signers.py` looks for one in every tracked file.
 
 ## Deviations
 
