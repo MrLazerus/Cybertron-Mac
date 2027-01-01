@@ -85,6 +85,22 @@ export function initComputerPane(pane, app) {
   const banner = h('div', { class: 'control-banner', hidden: true, role: 'status' },
     icon('hand'), h('span', { text: 'You have control' }),
     h('span', { class: 'banner-sub', text: 'The program cannot use the screen until you hand back.' }));
+  // Shown while the paste shortcut pastes the desktop's own clipboard, not the user's.
+  const pasteHint = h('span', {
+    class: 'paste-hint', hidden: true, text: 'Ctrl+V: desktop\'s clipboard',
+    title: 'You copied in the desktop, or sent something to its clipboard. To paste from your computer again, click outside the browser window and come back, or use the Paste button.',
+  });
+  add(banner, pasteHint);
+  // The latest copy wins: after a copy made inside the desktop, or content placed there with the
+  // Paste button, the shortcut pastes that. Copying elsewhere means leaving the window first.
+  // Not on a Mac, where Cmd+V is the user's clipboard and Ctrl+V the desktop's.
+  const mac = isMac();
+  let desktopNewer = false;
+  let timesAway = 0; // how often the user left the window or copied elsewhere on the page
+  function setDesktopNewer(value) {
+    desktopNewer = value && !mac;
+    pasteHint.hidden = !desktopNewer;
+  }
   const screen = h('div', { class: 'screen', 'aria-label': 'Live desktop' });
   const thumb = h('img', { class: 'screen-thumb', alt: 'Desktop snapshot', hidden: true });
   const overlay = h('div', { class: 'screen-state' });
@@ -429,6 +445,7 @@ export function initComputerPane(pane, app) {
     if (rfb) rfb.viewOnly = !mine;
     pane.classList.toggle('has-control', mine);
     banner.hidden = !mine;
+    if (!mine) setDesktopNewer(false); // the program may copy something else meanwhile
     const controlLabel = mine ? 'Hand back' : 'Take control';
     replace(controlBtn, icon(mine ? 'monitor' : 'hand'), h('span', { class: 'btn-label', text: controlLabel }));
     // The label is hidden in a narrow pane (icon only): keep the name for assistive tech.
@@ -501,6 +518,7 @@ export function initComputerPane(pane, app) {
     stopThumbs();
     showNotice('');
     link = 'idle';
+    setDesktopNewer(false); // its clipboard is gone with it; control may survive a restart
     applyControl();
     if (program.desktop === 'starting') {
       setLive('wait', 'Booting');
@@ -535,13 +553,9 @@ export function initComputerPane(pane, app) {
   // The paste shortcut is held back from the desktop, which would paste its old clipboard: the
   // browser's paste event brings the content, it goes to the desktop's clipboard, and only then
   // is Ctrl+V pressed there.
-  const mac = isMac();
   let pasteTimer = 0; // running: a shortcut was held back and its paste event is due
   let pasting = false;
   let ctrlHeld = false;
-  // The latest copy wins: after a copy made inside the desktop, or content placed there with the
-  // Paste button, the shortcut pastes that. Copying elsewhere means leaving the window first.
-  let desktopNewer = false;
 
   function disarmPaste() {
     window.clearTimeout(pasteTimer);
@@ -557,6 +571,7 @@ export function initComputerPane(pane, app) {
     }
     const id = programId;
     const gen = generation;
+    const away = timesAway;
     pasting = true;
     try {
       const reply = await sendToClipboard(id, content);
@@ -564,7 +579,7 @@ export function initComputerPane(pane, app) {
       const here = programId === id && gen === generation && canPaste();
       const pressed = press && here && screen.contains(document.activeElement);
       if (pressed) pressPaste(rfb, { mac, ctrlHeld });
-      else if (here) desktopNewer = true;
+      else if (here && away === timesAway) setDesktopNewer(true); // else there may be a newer copy
       toast(pasteMessage(getProgram(id)?.name || 'the program', content, reply, pressed), { kind: 'ok' });
       return true;
     } catch (err) {
@@ -664,8 +679,8 @@ export function initComputerPane(pane, app) {
   screen.addEventListener('keydown', (e) => {
     if (e.code === 'ControlLeft') ctrlHeld = true;
     if (!canPaste()) return;
-    if (!mac && isDesktopCopy(e)) desktopNewer = true;
-    if (!isPasteShortcut(e, mac) || (desktopNewer && !mac)) return;
+    if (isDesktopCopy(e)) setDesktopNewer(true);
+    if (!isPasteShortcut(e, mac) || desktopNewer) return;
     e.stopImmediatePropagation();
     if (e.repeat || pasting || pasteTimer) {
       e.preventDefault();
@@ -684,6 +699,7 @@ export function initComputerPane(pane, app) {
   document.addEventListener('paste', (e) => {
     if (!pasteTimer) return; // not ours: the chat box, a dialog
     disarmPaste();
+    if (!screen.contains(document.activeElement)) return; // the focus moved on: this paste goes there
     e.preventDefault();
     e.stopImmediatePropagation();
     const content = contentOf(e.clipboardData);
@@ -691,7 +707,8 @@ export function initComputerPane(pane, app) {
     else toast('Your clipboard has no text or image to paste.', { kind: 'error' });
   }, true);
   const copiedElsewhere = () => {
-    desktopNewer = false;
+    timesAway += 1;
+    setDesktopNewer(false);
   };
   document.addEventListener('copy', copiedElsewhere);
   document.addEventListener('cut', copiedElsewhere);
@@ -746,7 +763,7 @@ export function initComputerPane(pane, app) {
       showNotice('');
       link = 'idle';
       disarmPaste();
-      desktopNewer = false;
+      setDesktopNewer(false);
       programId = next;
       if (programId == null) full = false;
       applyLayout();

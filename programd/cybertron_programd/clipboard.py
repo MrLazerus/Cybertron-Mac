@@ -37,20 +37,22 @@ class ClipboardError(Exception):
         self.status = status
 
 
-def xclip_pids(pgid: int, proc_root: str = "/proc") -> list[int]:
-    """Processes of group ``pgid`` that really are xclip. The number alone proves nothing: once
-    the group is gone the kernel may give it to an unrelated process."""
-    found = []
+def xclip_processes(pgid: int, proc_root: str = "/proc") -> set[tuple[int, int]]:
+    """The xclip processes of group ``pgid``, each as (pid, start time in clock ticks since boot).
+    A pid alone proves nothing: once its process is gone the kernel may give it to another one,
+    even to another xclip. The start time tells them apart."""
+    found = set()
     with contextlib.suppress(OSError):
         for name in os.listdir(proc_root):
             if not name.isdigit():
                 continue
             with contextlib.suppress(OSError, ValueError, IndexError):
                 stat = Path(proc_root, name, "stat").read_text(encoding="utf-8", errors="replace")
-                # "pid (comm) state ppid pgrp ..."; comm may itself contain spaces and ")"
+                # "pid (comm) state ppid pgrp ... starttime" (field 22); comm may itself contain spaces and ")"
                 comm = stat[stat.index("(") + 1:stat.rindex(")")]
-                if comm == "xclip" and int(stat[stat.rindex(")") + 1:].split()[2]) == pgid:
-                    found.append(int(name))
+                rest = stat[stat.rindex(")") + 1:].split()
+                if comm == "xclip" and int(rest[2]) == pgid:
+                    found.add((int(name), int(rest[19])))
     return found
 
 
@@ -58,7 +60,8 @@ class Clipboard:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self._lock = asyncio.Lock()     # pastes take effect in the order they arrive
-        self._pgid: int | None = None   # process group of the xclip that serves the last paste
+        # The xclip that serves the last paste: its process group and the processes seen in it then.
+        self._owner: tuple[int, set[tuple[int, int]]] | None = None
 
     async def set(self, data: bytes, mime: str | None = None) -> None:
         """``mime`` None: UTF-8 text, otherwise an image of that type."""
@@ -71,10 +74,12 @@ class Clipboard:
         if mime:
             argv += ["-t", mime]
         async with self._lock:
-            previous, self._pgid = self._pgid, await self._start(argv, data)
-            # Normally gone already: losing the selection ends it.
-            if previous is not None:
-                for pid in xclip_pids(previous):
+            pgid = await self._start(argv, data)
+            previous, self._owner = self._owner, (pgid, xclip_processes(pgid))
+            # Normally gone already: losing the selection ends it. Only what this programd started
+            # and still finds unchanged is ended; same group id = the old one is gone, its id reused.
+            if previous is not None and previous[0] != pgid:
+                for pid, _start_time in previous[1] & xclip_processes(previous[0]):
                     with contextlib.suppress(OSError):
                         os.kill(pid, signal.SIGTERM)
 

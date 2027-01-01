@@ -212,6 +212,10 @@ body.is-resizing .screen-frame, body.is-resizing .centre { pointer-events: none;
   font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; font-size: 11px; text-shadow: 0 0 8px rgba(255, 138, 0, 0.6);
 }
 .banner-sub { color: var(--text); font-weight: 400; letter-spacing: 0.02em; text-transform: none; text-shadow: none; opacity: 0.8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* One line whatever shows in it: a taller banner would resize the desktop below. The sentence gives way first. */
+.control-banner > span { white-space: nowrap; flex: none; }
+.control-banner > .banner-sub { flex: 0 1000 auto; min-width: 0; }
+.control-banner > .paste-hint { margin-left: auto; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; margin-block: -2px; padding: 1px 8px; border: 1px solid currentColor; border-radius: 999px; font-size: 10.5px; letter-spacing: 0.02em; text-transform: none; text-shadow: none; }
 .screen-frame {
   position: relative; flex: 1; min-height: 0; margin: var(--s3); border: 1px solid var(--line); border-radius: var(--radius);
   background: #02060a; overflow: hidden; box-shadow: 0 0 24px rgba(0, 229, 255, 0.1), inset 0 0 60px rgba(0, 0, 0, 0.8);

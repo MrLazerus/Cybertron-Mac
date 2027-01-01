@@ -526,9 +526,11 @@ desktop focused pastes your own clipboard there: text (up to 400,000 bytes) or a
 (PNG, JPEG, GIF or WebP, up to 10 MB). The **Paste** button only places it on the desktop's
 clipboard; press Ctrl+V in the desktop afterwards (Ctrl+Shift+V in its terminal). Where the
 browser does not let the page read your clipboard, the button opens a dialog to paste, type, drop or
-choose. After you copy something *inside* the desktop with Ctrl+C, Ctrl+V pastes that, until you
-leave the browser window; on a Mac, Ctrl+V always pastes the desktop's own clipboard. After a copy
-from a menu inside the desktop, paste from the menu too. Every pasted
+choose. After you copy something *inside* the desktop with Ctrl+C, or fill its clipboard with the
+Paste button, Ctrl+V pastes that until you leave the browser window; the bar above the desktop says so
+while it lasts. After a copy from a menu inside the desktop, paste from the menu too. On a Mac, use
+**Ctrl+C and Ctrl+V** for copying and pasting inside the desktop (it is a Linux desktop: Cmd+C does not
+copy there), and Cmd+V for what you copied on the Mac. Every pasted
 image is also saved in the program's `~/.cybertron/inbox`, for apps that take no pasted images; those
 files stay until you or the program delete them.
 

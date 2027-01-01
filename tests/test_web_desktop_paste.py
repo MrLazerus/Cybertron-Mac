@@ -103,6 +103,22 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("programId === id && gen === generation && canPaste()", deliver)
         self.assertIn("screen.contains(document.activeElement)", deliver)
 
+    def test_hint_follows_the_mode(self):
+        # desktopNewer changes only in the setter, which also shows or hides the hint.
+        self.assertEqual(len(re.findall(r"desktopNewer = ", self.src)), 2)       # declaration, setter
+        setter = self.src[self.src.index("function setDesktopNewer("):]
+        self.assertIn("pasteHint.hidden = !desktopNewer;", setter[:setter.index("\n  }")])
+        self.assertIn("if (!mine) setDesktopNewer(false);", self.src)
+        stopped = self.src[self.src.index("// Not running: no viewer"):]
+        self.assertIn("setDesktopNewer(false);", stopped[:stopped.index("applyControl();")])
+        # A send that ends after the user left the window must not hide a newer copy.
+        self.assertIn("else if (here && away === timesAway) setDesktopNewer(true);", self.src)
+
+    def test_paste_aimed_elsewhere_is_left_alone(self):
+        handler = self.src[self.src.index("document.addEventListener('paste'"):]
+        handler = handler[:handler.index("}, true);")]
+        self.assertLess(handler.index("if (!screen.contains(document.activeElement)) return;"), handler.index("e.preventDefault()"))
+
     def test_old_path_is_gone(self):
         self.assertIsNone(re.search(r"clipboardPasteFrom", self.src))
 

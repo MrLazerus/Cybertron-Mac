@@ -143,40 +143,71 @@ class ClipboardTests(unittest.IsolatedAsyncioTestCase):
         self.cfg.display = ""
         await self.post(b"x", "text/plain", 503)
 
-    async def test_previous_xclip_is_ended(self):
-        await self.post(b"one", "text/plain")
-        first = self.call()["child"]
-        seen = []
+    async def paste_twice(self, before, after, same_group=False):
+        """Two pastes, with /proc showing the first xclip as ``before`` and later ``after``
+        (start times; None = not there). Returns the pids of the two."""
+        pids, groups = [], []
 
-        def pids(pgid):
-            seen.append(pgid)
-            return [first]
-        with mock.patch.object(C, "xclip_pids", pids):
+        def processes(pgid):
+            groups.append(pgid)
+            if len(groups) == 1:                            # after the first paste
+                pids.append(self.call()["child"])
+                return {(pids[0], before)}
+            if len(groups) == 2:                            # the second paste's own
+                pids.append(self.call()["child"])
+                return {(pids[1], 999)}
+            self.assertEqual(pgid, groups[0])
+            return set() if after is None else {(pids[0], after)}
+        start = C.Clipboard._start
+
+        async def one_group(board, argv, data):
+            await start(board, argv, data)
+            return 4242
+        with mock.patch.object(C, "xclip_processes", processes), \
+                mock.patch.object(C.Clipboard, "_start", one_group if same_group else start):
+            await self.post(b"one", "text/plain")
             await self.post(b"two", "text/plain")
-        second = self.call()["child"]
-        self.assertEqual(len(seen), 1)
-        for _ in range(100):
+        return pids
+
+    async def gone(self, pid):
+        for _ in range(50):
             try:
-                os.kill(first, 0)
+                os.kill(pid, 0)
             except ProcessLookupError:
-                break
+                return True
             await asyncio.sleep(0.02)
-        else:
-            self.fail("the previous xclip is still running")
+        return False
+
+    async def test_previous_xclip_is_ended(self):
+        first, second = await self.paste_twice(100, 100)
+        self.assertTrue(await self.gone(first))
+        os.kill(second, 0)
+
+    async def test_reused_pid_is_left_alone(self):
+        # Same pid, same name, same group, but started later: not the one this programd started.
+        first, second = await self.paste_twice(100, 200)
+        self.assertFalse(await self.gone(first))
+        os.kill(second, 0)
+
+    async def test_reused_group_id_is_left_alone(self):
+        first, second = await self.paste_twice(100, 100, same_group=True)
+        self.assertFalse(await self.gone(first))
         os.kill(second, 0)
 
 
-class PidTests(unittest.TestCase):
+class ProcTests(unittest.TestCase):
     def test_only_xclip_in_the_group_counts(self):
         with tempfile.TemporaryDirectory() as root:
             for pid, comm, pgrp in ((10, "xclip", 9), (11, "bash", 9), (12, "xclip", 8), (13, "a) S 1 9", 9)):
                 Path(root, str(pid)).mkdir()
-                Path(root, str(pid), "stat").write_text(f"{pid} ({comm}) S 1 {pgrp} {pgrp} 0 -1")
+                # state ppid pgrp session, then fields 7-21, then 22 = start time
+                fields = ["S", "1", str(pgrp), str(pgrp)] + ["0"] * 15 + [str(pid * 1000), "7", "7"]
+                Path(root, str(pid), "stat").write_text(f"{pid} ({comm}) " + " ".join(fields))
             Path(root, "14").mkdir()        # gone while looking
             Path(root, "meminfo").touch()
-            self.assertEqual(C.xclip_pids(9, root), [10])
-            self.assertEqual(C.xclip_pids(99, root), [])
-        self.assertEqual(C.xclip_pids(9, "/nonexistent"), [])
+            self.assertEqual(C.xclip_processes(9, root), {(10, 10000)})
+            self.assertEqual(C.xclip_processes(99, root), set())
+        self.assertEqual(C.xclip_processes(9, "/nonexistent"), set())
 
 
 if __name__ == "__main__":
