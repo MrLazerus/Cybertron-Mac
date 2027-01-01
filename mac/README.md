@@ -118,6 +118,8 @@ Update the Cybertron folder, then run `bash mac/cybertron upgrade` in it.
 - **What is installed** is in `/opt/cybertron/VERSION.json` inside the VM:
   `cybertron shell cat /opt/cybertron/VERSION.json`. The commit is known when the folder is a git
   checkout and git is installed on the Mac, or when it is a ZIP downloaded from GitHub.
+- **Private files** that git ignores are not copied into the VM from a git checkout. Any other folder
+  is copied whole; see [Updating](../README.md#updating).
 
 ## What it changes on the Mac
 

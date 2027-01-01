@@ -522,6 +522,47 @@ function Get-TarExcludeArguments {
     return ($parts -join ' ')
 }
 
+# The folder that is packed for the grid. $Root is a git checkout: a copy, below
+# $Stage, of the files git does not ignore, tracked ones and new ones. What git
+# ignores can be private, and every program can read the installed code. Any
+# other folder, such as a downloaded ZIP: $Root itself. The same, with a warning,
+# when git cannot tell. vm/source-files.sh does this on the other systems.
+function Get-PackFolder([string]$Root, [string]$Stage) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Root '.git'))) { return $Root }
+    $names = @()
+    if (Get-Command 'git.exe' -ErrorAction SilentlyContinue) {
+        # Into a file: a PowerShell 5.1 pipeline would re-encode the names. With
+        # --full-name the list shows when git answers for a checkout around $Root,
+        # because .git is damaged: the names then start with the way to $Root.
+        $listFile = Join-Path $Stage 'files.txt'
+        $env:CYBERTRON_LIST = $listFile
+        try {
+            $code = Invoke-CmdLine 'git.exe --no-optional-locks -c core.fsmonitor=false ls-files -z --full-name --cached --others --exclude-standard > "%CYBERTRON_LIST%"' $Root
+        }
+        finally { Remove-Item Env:\CYBERTRON_LIST -ErrorAction SilentlyContinue }
+        if ($code -eq 0) {
+            $names = @([IO.File]::ReadAllText($listFile).Split([char]0) | Where-Object { $_ -ne '' })
+        }
+    }
+    if ($names -notcontains 'vm/provision.sh') {
+        Write-Warning 'git cannot list the files of this checkout, so files that git ignores are copied to the grid too. Programs can read them there.'
+        return $Root
+    }
+    $folder = Join-Path $Stage 'files'
+    foreach ($name in $names) {
+        $relative = $name.Replace('/', '\')
+        $from = Join-Path $Root $relative
+        # not a tracked file that was deleted, and not a checkout inside this one ("name/")
+        if (-not [IO.File]::Exists($from)) { continue }
+        # not a link: the copy would be the file it points to, which git may ignore
+        if ((Get-Item -LiteralPath $from -Force).LinkType -eq 'SymbolicLink') { continue }
+        $to = Join-Path $folder $relative
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to))
+        [IO.File]::Copy($from, $to, $true)
+    }
+    return $folder
+}
+
 # ---------------------------------------------------------------------------
 # WSL
 # ---------------------------------------------------------------------------
@@ -784,8 +825,8 @@ function Send-RepoToDistro([string]$Distro) {
         $env:CYBERTRON_BOOT = Join-Path $stage 'cybertron-bootstrap.sh'
         Write-UnixFile $env:CYBERTRON_BOOT $BootstrapScript
 
-        # tar.exe runs inside the repository and writes to stdout: it never sees a path.
-        $code = Invoke-CmdLine ('tar.exe -cf - ' + (Get-TarExcludeArguments) + ' . > "%CYBERTRON_TAR%"') $RepoRoot
+        # tar.exe runs inside the packed folder and writes to stdout: it never sees a path.
+        $code = Invoke-CmdLine ('tar.exe -cf - ' + (Get-TarExcludeArguments) + ' . > "%CYBERTRON_TAR%"') (Get-PackFolder $RepoRoot $stage)
         if ($code -ne 0) { Stop-Install "tar failed (exit code $code)." }
 
         [void](Invoke-WslCaptured $Distro @('rm', '-rf', $LinuxWork, $LinuxBootstrap))
@@ -953,7 +994,7 @@ function Install-ViaSsh($Settings) {
     try {
         $env:CYBERTRON_TAR = Join-Path $stage 'cybertron-src.tgz'
         Write-UnixFile (Join-Path $stage 'cybertron-bootstrap.sh') $BootstrapScript
-        $code = Invoke-CmdLine ('tar.exe -czf - ' + (Get-TarExcludeArguments) + ' . > "%CYBERTRON_TAR%"') $RepoRoot
+        $code = Invoke-CmdLine ('tar.exe -czf - ' + (Get-TarExcludeArguments) + ' . > "%CYBERTRON_TAR%"') (Get-PackFolder $RepoRoot $stage)
         if ($code -ne 0) { Stop-Install "tar failed (exit code $code)." }
 
         Write-Step "Copying to $sshHost (you may be asked for the VM password)"

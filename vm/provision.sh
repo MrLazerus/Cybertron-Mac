@@ -1131,12 +1131,13 @@ if [ "$SRC_DIR" != "$INSTALL_DIR" ]; then
     staging="${INSTALL_DIR}.new.$$"
     rm -rf "$staging"
     install -d -m 0755 "$staging"
-    tar -C "$SRC_DIR" \
+    # from a git checkout only what git does not ignore: programs can read all of this
+    bash "$SRC_DIR/vm/source-files.sh" "$SRC_DIR" | TAR_OPTIONS=--no-unquote tar -C "$SRC_DIR" \
         --exclude=./.git --exclude=./.venv --exclude=./.pytest_cache --exclude=./node_modules \
         --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
         --exclude='.env' --exclude='.env.*' --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' \
         --exclude='*.log' \
-        -cf - . | tar -C "$staging" --no-same-owner -xf -
+        --null -T - -cf - | tar -C "$staging" --no-same-owner -xf -
     [ -f "$staging/vm/gridctl" ] || die "copy to $staging is incomplete"
     version_record_write "$staging"
     old="${INSTALL_DIR}.old.$$"

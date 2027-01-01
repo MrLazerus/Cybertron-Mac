@@ -58,17 +58,21 @@ excludes=(.git .venv .pytest_cache node_modules __pycache__ .DS_Store)
 
 echo ">> syncing $repo -> $target:~/$remote_dir"
 ssh "${ssh_opts[@]}" "$target" "mkdir -p ~/$remote_dir"
-if command -v rsync >/dev/null 2>&1 && ssh "${ssh_opts[@]}" "$target" 'command -v rsync >/dev/null 2>&1'; then
+# From a git checkout only what git does not ignore (vm/source-files.sh), with tar: it replaces the
+# whole folder on the VM, while rsync --delete keeps excluded files that an earlier sync left there.
+if [ ! -e "$repo/.git" ] && command -v rsync >/dev/null 2>&1 &&
+    ssh "${ssh_opts[@]}" "$target" 'command -v rsync >/dev/null 2>&1'; then
     rsync_excludes=()
     for name in "${excludes[@]}"; do rsync_excludes+=(--exclude "$name"); done
     rsync -az --delete "${rsync_excludes[@]}" -e "ssh -p $ssh_port -o ConnectTimeout=10" \
         "$repo/" "$target:$remote_dir/"
 else
-    echo "   (rsync not available on both sides: using tar over ssh)"
+    [ -e "$repo/.git" ] || echo "   (rsync not available on both sides: using tar over ssh)"
     tar_excludes=()
     for name in "${excludes[@]}"; do tar_excludes+=(--exclude "$name"); done
-    # COPYFILE_DISABLE keeps macOS tar from adding ._AppleDouble files
-    COPYFILE_DISABLE=1 tar -C "$repo" "${tar_excludes[@]}" -czf - . \
+    # COPYFILE_DISABLE keeps macOS tar from adding ._AppleDouble files; TAR_OPTIONS: see source-files.sh
+    bash "$repo/vm/source-files.sh" "$repo" \
+        | COPYFILE_DISABLE=1 TAR_OPTIONS=--no-unquote tar -C "$repo" --no-xattrs "${tar_excludes[@]}" --null -T - -czf - \
         | ssh "${ssh_opts[@]}" "$target" "rm -rf ~/$remote_dir && mkdir -p ~/$remote_dir && tar -C ~/$remote_dir -xzf -"
 fi
 

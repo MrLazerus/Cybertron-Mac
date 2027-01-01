@@ -166,12 +166,49 @@ class TestCliFile(unittest.TestCase):
         self.assertIn("mkdir -m 0700 -p '$GUEST_SRC.new'", body)
         self.assertIn("chmod 0700 '$GUEST_SRC.new'", body)
         provision = (REPO / "vm" / "provision.sh").read_text()
-        copy = provision.split('tar -C "$SRC_DIR"', 1)[1].split("-cf - .", 1)[0]
+        copy = provision.split('tar -C "$SRC_DIR"', 1)[1].split("--null -T -", 1)[0]
         for pattern in patterns:
             self.assertIn("--exclude=%s" % (pattern if pattern.startswith("'") else "'%s'" % pattern), copy)
         gitignore = (REPO / ".gitignore").read_text().split()
         for pattern in (".env", ".env.*", "*.db", "*.db-wal", "*.db-shm", "*.log"):
             self.assertIn(pattern, gitignore)
+
+    @unittest.skipUnless(IS_MAC and shutil.which("git"), "uses macOS's tar, and git")
+    def test_code_copy_of_a_git_checkout(self):
+        """Nothing that git ignores reaches the VM. copy_code runs for real; its `guest` keeps the archive."""
+        tmp = Path(tempfile.mkdtemp(prefix="ct copy-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = tmp / "repo"
+        for name in ("vm/provision.sh", "mac/cybertron", "-rf.txt", "run.log", "private/notes.txt", ".env",
+                     "docs/screenshots/a.png", "server/__pycache__/m.pyc"):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text("x\n")
+        shutil.copyfile(REPO / "vm" / "source-files.sh", repo / "vm" / "source-files.sh")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(HOME=str(tmp), CYBERTRON_HOME=str(tmp / "home"), GIT_CONFIG_GLOBAL="/dev/null",
+                   GIT_CONFIG_NOSYSTEM="1")
+        code = {"vm/provision.sh", "vm/source-files.sh", "mac/cybertron", "-rf.txt"}
+
+        def copy(warning=""):
+            script = 'source "%s"; REPO="$1"; guest() { cat > "$REPO.tar"; }; copy_code' % CLI
+            proc = subprocess.run([SYSTEM_BASH, "-c", script, "cybertron", str(repo)], env=env, capture_output=True,
+                                  text=True, timeout=60)
+            self.assertEqual((proc.returncode, bool(proc.stderr)), (0, bool(warning)), proc.stderr)
+            self.assertIn(warning, proc.stderr)
+            out = tmp / "out"
+            shutil.rmtree(out, True)
+            out.mkdir()
+            subprocess.run(["/usr/bin/tar", "-C", str(out), "-xf", str(repo) + ".tar"], check=True)
+            return {str(p.relative_to(out)) for p in out.rglob("*") if p.is_file()}
+
+        self.assertEqual(copy(), code | {"private/notes.txt"})             # no checkout: as before
+        subprocess.run(["git", "init", "-q"], cwd=str(repo), env=env, check=True)
+        (repo / ".git" / "info").mkdir(exist_ok=True)
+        (repo / ".git" / "info" / "exclude").write_text("private/\n")
+        self.assertEqual(copy(), code)
+        (repo / "vm" / "source-files.sh").unlink()                         # an older folder
+        self.assertEqual(copy(warning="this older Cybertron folder cannot leave out what git ignores"),
+                         (code | {"private/notes.txt"}) - {"vm/source-files.sh"})
 
     def test_ui_url_is_the_ipv4_literal(self):
         """Lima forwards only 127.0.0.1:<P>; `localhost` tries [::1] first, where any other

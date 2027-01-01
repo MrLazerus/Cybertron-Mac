@@ -745,6 +745,11 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   `bash mac/cybertron upgrade --allow-downgrade`, `Install-Cybertron.ps1 -AllowDowngrade`, or
   `sudo bash vm/provision.sh --allow-downgrade`. The check is part of the folder you install from:
   a folder from before it existed (without `vm/COMMIT`) is installed without a question.
+- **Private files in the Cybertron folder**: the installers copy the folder into the grid, where every
+  program can read it. From a git checkout they leave out what git ignores (`.gitignore`, or
+  `.git/info/exclude` for your copy alone). Any other folder, such as an unpacked ZIP, is copied whole
+  except for `.env` files, databases and logs, so keep nothing private in it. The same happens, with a
+  warning, when git is not installed or refuses to read the checkout.
 
 ## Operating it
 

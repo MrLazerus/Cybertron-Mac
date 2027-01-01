@@ -220,6 +220,41 @@ class TestUnrecognisedInstallation(unittest.TestCase):
             self.assertIn(needle, flow)
 
 
+class TestPackedFiles(unittest.TestCase):
+    """From a git checkout nothing that git ignores is packed: programs can read the installed code.
+    vm/source-files.sh does the same on the other systems (tests/test_source_files.py). The behaviour
+    is covered by windows/tests/Test-CybertronScripts.ps1 (run on Windows)."""
+
+    def setUp(self):
+        self.text = read("Install-Cybertron.ps1")
+
+    def test_both_modes_pack_only_that_folder(self):
+        for name in ("Send-RepoToDistro", "Install-ViaSsh"):
+            lines = [line for line in function_body(self.text, name).splitlines() if re.search(r"tar\.exe -cz?f - ", line)]
+            self.assertEqual(len(lines), 1, name)
+            self.assertTrue(lines[0].endswith(" (Get-PackFolder $RepoRoot $stage)"), lines[0])
+
+    def test_same_question_to_git_as_on_the_other_systems(self):
+        body = function_body(self.text, "Get-PackFolder")
+        script = (REPO / "vm" / "source-files.sh").read_text()
+        for needle in ("ls-files -z --full-name --cached --others --exclude-standard",
+                       "--no-optional-locks -c core.fsmonitor=false", "vm/provision.sh",
+                       "so files that git ignores are copied to the grid too"):
+            self.assertIn(needle, body)
+            self.assertIn(needle, script)
+        # the names never go through a PowerShell 5.1 pipeline, which would re-encode them
+        self.assertIn('> "%CYBERTRON_LIST%"\' $Root', body)
+        self.assertEqual(body.count("return $Root"), 2)
+
+    def test_powershell_tests_cover_it(self):
+        unit = (WINDOWS / "tests" / "Test-CybertronScripts.ps1").read_text(encoding="ascii")
+        for needle in ("pack: no checkout", "pack: what git ignores", "pack: git refuses"):
+            self.assertIn(needle, unit)
+        flow = (WINDOWS / "tests" / "Test-InstallFlow.ps1").read_text(encoding="ascii")
+        for needle in ("13 wsl: only what git lists is packed", "13b ssh: the same"):
+            self.assertIn(needle, flow)
+
+
 class TestVersionOptions(unittest.TestCase):
     """The installer tells provision.sh the commit, its own version and, only when the user asked for
     it, --allow-downgrade. The behaviour is covered by windows/tests/*.ps1 (run on Windows)."""

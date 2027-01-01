@@ -52,6 +52,8 @@ function Reset-World($Version) {
         provisionFailCode = 0           # not 0: provision.sh fails with this code before it changes anything
         sshRuns = New-Object System.Collections.ArrayList     # remote command lines given to ssh.exe
         sshFailCode = 0                 # not 0: ssh.exe cannot reach the VM and ends with this code
+        gitFiles = $null                # what git lists, when the repository is a git checkout
+        packed = New-Object System.Collections.ArrayList      # then: the files that each tar run found
     }
     # (test folders below the sandbox, never a real installation)
     Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Cybertron') -Recurse -Force -ErrorAction SilentlyContinue
@@ -169,6 +171,8 @@ function Invoke-Streamed([string]$Exe, [string[]]$Arguments) {
 # (Invoke-Streamed above stands in for them).
 function ssh.exe { throw 'ssh.exe must not be run directly' }
 function scp.exe { throw 'scp.exe must not be run directly' }
+# Asked for the commit, which stays unknown; the list of files is in Invoke-CmdLine.
+function git.exe { $global:LASTEXITCODE = 128 }
 # Shortcuts land below the sandbox, as plain files.
 function Get-ShortcutPath([string]$Folder, [string]$Name) {
     $directory = Join-Path (Join-Path $sandbox 'shell') $Folder
@@ -181,7 +185,17 @@ function New-GridShortcut([string]$Path, [string]$Arguments, [string]$Descriptio
 function Invoke-CmdLine([string]$CommandLine, [string]$WorkingDirectory) {
     [void]$W.log.Add('CMD ' + $CommandLine)
     if ($CommandLine -match '^tar\.exe -c(z)?f - .* \. > "%CYBERTRON_TAR%"$') {
+        if ($null -ne $W.gitFiles) {
+            $names = @(Get-ChildItem -LiteralPath $WorkingDirectory -Recurse -Force | Where-Object { -not $_.PSIsContainer } | ForEach-Object { $_.Name } | Sort-Object)
+            [void]$W.packed.Add($names -join ' ')
+            return 0
+        }
         if ($WorkingDirectory -ne $RepoRoot) { throw 'tar must run inside the repository' }
+        return 0
+    }
+    if ($CommandLine -match '^git\.exe .* ls-files -z .* > "%CYBERTRON_LIST%"$') {
+        if ($WorkingDirectory -ne $RepoRoot) { throw 'git must run inside the repository' }
+        [IO.File]::WriteAllText($env:CYBERTRON_LIST, (($W.gitFiles + '') -join [string][char]0))
         return 0
     }
     if ($CommandLine -match '^wsl\.exe -d (\S+) -u root --exec tar -xf - -C /opt/cybertron-src --no-same-owner --no-same-permissions < "%CYBERTRON_TAR%"$') {
@@ -395,6 +409,18 @@ try {
     Reset-World '2.5.9'
     $err = Invoke-Installer @{ Mode = 'ssh'; SshHost = 'grid@10.0.0.5'; AllowDowngrade = $true }
     Check '12e ssh: same options on the remote command line' @($err, (@($W.sshRuns | Where-Object { $_ -like '* --launcher windows:0.4.2 --allow-downgrade ; rc=*' }).Count)) @('', 1)
+
+    # 13. the folder is a git checkout: what git does not list is not packed
+    [void](New-Item -ItemType Directory -Path (Join-Path $RepoRoot '.git'))
+    Set-Content -LiteralPath (Join-Path $RepoRoot 'private.txt') -Encoding ASCII -Value 'x'
+    Reset-World '2.5.9'
+    $W.gitFiles = @('gone.txt', 'server/cybertron/__init__.py', 'vm/provision.sh')
+    $err = Invoke-Installer @{}
+    Check '13 wsl: only what git lists is packed' @($err, @($W.packed | Select-Object -Unique)) @('', @('__init__.py provision.sh'))
+    Reset-World '2.5.9'
+    $W.gitFiles = @('server/cybertron/__init__.py', 'vm/provision.sh')
+    $err = Invoke-Installer @{ Mode = 'ssh'; SshHost = 'grid@10.0.0.5' }
+    Check '13b ssh: the same' @($err, @($W.packed)) @('', @('__init__.py provision.sh'))
 }
 finally {
     $env:LOCALAPPDATA = $realLocalAppData

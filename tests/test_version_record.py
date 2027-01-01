@@ -54,6 +54,7 @@ def write_tree(root: Path, version: str | None, mac: bool = False) -> None:
     (root / "server" / "cybertron" / "__init__.py").write_text('"""Cybertron."""\n\n' + line)
     (root / "vm" / "gridctl").write_text("#!/usr/bin/env python3\n")
     (root / "vm" / "COMMIT").write_text(PLACEHOLDER + "\n")
+    shutil.copyfile(REPO / "vm" / "source-files.sh", root / "vm" / "source-files.sh")
     if mac:
         (root / "mac").mkdir(exist_ok=True)
         (root / "mac" / "cybertron").write_text("#!/bin/bash\n")

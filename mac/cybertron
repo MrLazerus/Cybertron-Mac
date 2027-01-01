@@ -787,13 +787,21 @@ copy_code() {
     # Root-owned, no macOS metadata (._ files, xattrs), nothing from the Mac's user ids, and
     # none of the files .gitignore keeps out because they hold secrets or data (.env, *.db,
     # *.log): programs can read /opt. The copy itself is root-only (mode 0700) inside the VM.
-    COPYFILE_DISABLE=1 /usr/bin/tar -C "$REPO" --no-xattrs --no-mac-metadata --uid 0 --gid 0 \
+    # Of a git checkout only what git does not ignore (source-files.sh; an older folder has none).
+    {
+        if [ -f "$REPO/vm/source-files.sh" ]; then
+            /bin/bash "$REPO/vm/source-files.sh" "$REPO"
+        else
+            [ ! -e "$REPO/.git" ] || warn "this older Cybertron folder cannot leave out what git ignores: such files are copied to the grid too, and programs can read them there."
+            printf '.\0'
+        fi
+    } | COPYFILE_DISABLE=1 /usr/bin/tar -C "$REPO" --no-xattrs --no-mac-metadata --uid 0 --gid 0 \
         --exclude ./.git --exclude .git --exclude .venv --exclude venv --exclude node_modules \
         --exclude __pycache__ --exclude .pytest_cache --exclude '*.pyc' --exclude .DS_Store \
         --exclude ./.dev --exclude ./docs/screenshots \
         --exclude .env --exclude '.env.*' --exclude '*.db' --exclude '*.db-wal' --exclude '*.db-shm' \
         --exclude '*.log' \
-        -cf - . |
+        --null -T - -cf - |
         guest sudo bash -c "set -e; rm -rf '$GUEST_SRC.new'; mkdir -m 0700 -p '$GUEST_SRC.new';
             tar -C '$GUEST_SRC.new' --no-same-owner -xf -; chmod 0700 '$GUEST_SRC.new';
             rm -rf '$GUEST_SRC'; mv '$GUEST_SRC.new' '$GUEST_SRC'"

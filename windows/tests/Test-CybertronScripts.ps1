@@ -176,6 +176,47 @@ finally {
     Remove-Item -LiteralPath $checkout -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# what is packed for the grid: nothing that git ignores (with the real git.exe, when there is one)
+$stage = Join-Path $env:TEMP ('cybertron-p' + [char]0x00E9 + ' ' + [Guid]::NewGuid().ToString('N'))
+$source = Join-Path $stage 'src'
+[void](New-Item -ItemType Directory -Path (Join-Path $source 'vm'))
+[void](New-Item -ItemType Directory -Path (Join-Path $source 'private'))
+try {
+    $newName = 'n' + [char]0x00E9 + 'w file.txt'
+    [IO.File]::WriteAllText((Join-Path $source 'vm\provision.sh'), 'x')
+    [IO.File]::WriteAllText((Join-Path $source 'gone.txt'), 'x')
+    [IO.File]::WriteAllText((Join-Path $source $newName), 'x')
+    [IO.File]::WriteAllText((Join-Path $source 'private\notes.txt'), 'x')
+    [IO.File]::WriteAllText((Join-Path $source 'run.log'), 'x')
+    [IO.File]::WriteAllText((Join-Path $source '.gitignore'), "*.log`n")
+    Check 'pack: no checkout' ((Get-PackFolder $source $stage) -eq $source) $true
+    $haveGit = [bool](Get-Command 'git.exe' -ErrorAction SilentlyContinue)
+    if ($haveGit) {
+        Check 'pack: git init' (Invoke-CmdLine 'git.exe init -q' $source) 0
+        Check 'pack: git add' (Invoke-CmdLine 'git.exe add vm .gitignore gone.txt' $source) 0
+        [void][IO.Directory]::CreateDirectory((Join-Path $source '.git\info'))
+        [IO.File]::WriteAllText((Join-Path $source '.git\info\exclude'), "private/`n")
+        Remove-Item -LiteralPath (Join-Path $source 'gone.txt')
+        $packed = Get-PackFolder $source $stage
+        Check 'pack: a copy' ($packed -eq (Join-Path $stage 'files')) $true
+        foreach ($name in @('.gitignore', $newName, 'vm\provision.sh')) {
+            Check "pack: $name is there" ([IO.File]::Exists((Join-Path $packed $name))) $true
+        }
+        # not run.log, private\notes.txt, gone.txt or anything of .git
+        Check 'pack: what git ignores stays behind' @(Get-ChildItem -LiteralPath $packed -Recurse -Force | Where-Object { -not $_.PSIsContainer }).Count 3
+    }
+    else { Write-Host 'SKIP  pack: git.exe is not installed' -ForegroundColor Yellow }
+    # a .git that git cannot read: everything, as for a downloaded ZIP, and a warning
+    Remove-Item -LiteralPath (Join-Path $source '.git') -Recurse -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText((Join-Path $source '.git'), 'damaged')
+    $answer = @(Get-PackFolder $source $stage 3>&1)
+    Check 'pack: git refuses' @(($answer[-1] -eq $source), (($answer -join ' ') -like '*files that git ignores are copied*')) @($true, $true)
+    Check 'pack: no variable left' (Test-Path Env:\CYBERTRON_LIST) $false
+}
+finally {
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # who may reach the UI (it has no login): ssh mode tells provision.sh
 Check 'allow-from: default is a hint only' (Get-AllowFromOption '') '--allow-from-default=${SSH_CLIENT%% *}'
 Check 'allow-from: auto replaces with this PC' (Get-AllowFromOption 'auto') '--allow-from=${SSH_CLIENT%% *}'

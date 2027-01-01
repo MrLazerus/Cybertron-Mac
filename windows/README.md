@@ -379,6 +379,9 @@ virtioproxy) and to VPNs that put the distribution's default route somewhere els
   the older version may not understand the newer version's database and settings. The option is
   never saved. A folder from before this check existed (without `vm\COMMIT`) is not checked. If you
   had also typed `-Port`, type it again the next time: the shortcut already uses the new number.
+- **Private files in the folder:** from a git checkout the installer does not copy what git ignores,
+  provided that git is installed on this PC. Any other folder is copied whole; see
+  [Updating](../README.md#updating).
 
 ## Removing Cybertron
 
@@ -429,8 +432,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\Test-Cybertr
 powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\Test-InstallFlow.ps1
 ```
 
-`Test-CybertronScripts.ps1` checks the settings logic, the binary-safe file transfer and the pure
-logic of `Setup-LocalLLM.ps1` (model tiers, GPU classification, the firewall address ranges);
+`Test-CybertronScripts.ps1` checks the settings logic, the binary-safe file transfer, what is packed
+from a git checkout (with `git.exe`, if it is installed) and the pure logic of `Setup-LocalLLM.ps1`
+(model tiers, GPU classification, the firewall address ranges);
 `Test-InstallFlow.ps1` runs install / update / uninstall (WSL and ssh mode, custom distribution
 name, failed provisioning, an unrecognised installation, a refused and a requested downgrade,
 re-run) against a simulated `wsl.exe`.
