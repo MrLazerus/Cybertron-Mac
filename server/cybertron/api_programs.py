@@ -495,29 +495,33 @@ async def put_file(request: web.Request) -> web.Response:
     length = request.content_length
     if length is not None and length > MAX_UPLOAD:
         raise ApiError(413, "File is larger than 200 MB")
-    state = {"too_big": False, "size": 0}
+    state: dict = {"refused": None, "size": 0}
 
     async def body():
-        async for chunk in request.content.iter_chunked(_CHUNK):
-            state["size"] += len(chunk)
-            if state["size"] > MAX_UPLOAD:
-                state["too_big"] = True
-                raise ApiError(413, "File is larger than 200 MB")
-            yield chunk
+        try:
+            async for chunk in request.content.iter_chunked(_CHUNK):
+                state["size"] += len(chunk)
+                if state["size"] > MAX_UPLOAD:
+                    raise ApiError(413, "File is larger than 200 MB")
+                yield chunk
+            body_is_read(request)           # before the end: the program keeps nothing of an upload that breaks off
+        except ApiError as exc:
+            state["refused"] = exc          # the client may turn it into an error of its own
+            raise
 
     try:
         result = await ctx.programd.write_file(row["slug"], path, body())
     except ProgramdError as exc:
-        if state["too_big"]:
-            raise ApiError(413, "File is larger than 200 MB")
+        if state["refused"]:
+            raise state["refused"]
         raise _programd_api_error(exc)
     except ApiError:
         raise
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        if state["too_big"]:
-            raise ApiError(413, "File is larger than 200 MB")
+        if state["refused"]:
+            raise state["refused"]
         log.exception("upload to %s failed", row["slug"])
         raise ApiError(502, f"Upload failed: {exc}")
     ctx.audit.log("user", "file.upload", {"slug": row["slug"], "path": path, "size": state["size"]})

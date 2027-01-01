@@ -176,10 +176,10 @@ async def import_brain(request: web.Request) -> web.Response:
                     fh.write(chunk)
             if size == 0:
                 raise ApiError(400, "Not a zip archive (the upload is empty)")
-            body_is_read(request)
             try:
                 # One import per scope at a time: names are derived from a snapshot of the scope.
                 async with ctx.review.import_lock(program_id):
+                    body_is_read(request)           # in here: the import before this one may have taken a while
                     result = await loop.run_in_executor(None, brain_import.import_zip, ctx.brain, program_id, tmp, archive)
             except brain_import.ImportRejected as exc:
                 raise ApiError(400, str(exc))

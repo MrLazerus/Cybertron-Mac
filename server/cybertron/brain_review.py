@@ -225,6 +225,9 @@ class BrainReviewer:
         """Enqueue the review run through the normal message path. Raises what ``submit`` raises
         (kill switch on -> RuntimeError)."""
         await self.deliver(program)
+        return await self._submit(program, manual)
+
+    async def _submit(self, program: dict, manual: bool) -> dict:
         if program["id"] in self._gone:
             raise RuntimeError("The program is being deleted")
         message = await self.ctx.runtime.submit(
@@ -285,10 +288,15 @@ class BrainReviewer:
             return
         if self._kill():
             return                      # never start work with the kill switch on; stays pending
+        # First, because it can take minutes: "done" must not be in the copy of the database that an upgrade
+        # makes in the meantime, when the review has not been started.
+        await self.deliver(program)
+        if program_id in self._gone or self._held() or self._kill():
+            return
         if not self._set(program_id, "done", only_from="pending"):
             return                      # somebody else took it
         try:
-            await self.start(program)
+            await self._submit(program, False)
         except asyncio.CancelledError:
             self._set(program_id, "pending", only_from="done")
             raise

@@ -264,11 +264,16 @@ class Updates:
     async def policy(self) -> dict:
         """For the page. apply() asks root itself."""
         async with self._policy_lock:
-            if self._policy is None or self.monotonic() >= self._policy[0]:
-                self._policy = (self.monotonic() + POLICY_SECONDS, await self._ask_policy())
-            return self._policy[1]
+            if self._policy is not None and self.monotonic() < self._policy[0]:
+                return self._policy[1]
+            return await self._ask_policy()
 
     async def _ask_policy(self) -> dict:
+        answer = await self._read_policy()
+        self._policy = (self.monotonic() + POLICY_SECONDS, answer)
+        return answer
+
+    async def _read_policy(self) -> dict:
         try:
             reply = await self.ctx.gridctl.run("update-policy")
         except GridctlError as exc:
@@ -404,6 +409,7 @@ class Updates:
             policy = await self._ask_policy()
             if not policy["allowed"]:
                 raise ApiError(403, policy["reason"])
+            self._refuse_while_busy()           # the answer took a moment, and root may have asked for one meanwhile
             if self._offer is None or self._offer.tag != tag:
                 raise ApiError(409, NOT_OFFERED)
             # From here on no work starts, so what is counted now cannot grow.
@@ -522,7 +528,11 @@ class Updates:
         (``resumed``), or somebody asked for it on the command line."""
         if self._started is not None or not self._waits(found):
             return
-        if self._wait is not None and self._wait[:2] == self._wait_key(found.status):
+        key = self._wait_key(found.status)
+        if self._wait is not None and self._wait[:2] == key:
+            return
+        if self._drop_reason(found.status):     # cancelled before a restart of this server; gridctl was not told yet
+            self._dropped[key] = 0.0
             return
         if not self._adopt(found, own=False, resumed=resumed):
             self._drop(found.status, self._why_not(found.status, own=False))
@@ -663,6 +673,8 @@ class Updates:
         command = RECOVER_COMMAND if found.active and self._interrupted else ""
         if self._started is not None and not found.active:
             state, source = "starting", {"tag": self._started[1], "from_version": self.version()}
+            if self.monotonic() >= self._started[0]:
+                command = LOG_COMMAND           # it takes longer than it should
         elif (never_began := self._never_began(found)) is not None:
             state, source = never_began["state"], never_began
             command = LOG_COMMAND
@@ -674,8 +686,10 @@ class Updates:
             out[name] = [line for line in value if isinstance(line, str)] if isinstance(value, list) else []
         if state == "waiting":
             if self._waits(found):
-                out["resumed"] = self._wait is not None and self._wait.resumed
-                out["starts_in"] = max(0, round(self._wait.not_before - self.monotonic())) if self._wait else 0
+                # root can have replaced the wait that this server knows by another one a moment ago
+                wait = self._wait if self._wait and self._wait[:2] == self._wait_key(source) else None
+                out["resumed"] = wait is not None and wait.resumed
+                out["starts_in"] = max(0, round(wait.not_before - self.monotonic())) if wait else 0
                 out["running"] = self.ctx.runtime.busy_programs()
             else:
                 state = "cancelled"

@@ -6,6 +6,7 @@ below returns a local release. Nothing here contacts anybody.
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import json
@@ -283,6 +284,21 @@ class InfoTests(Case):
         self.world.policy("off")
         self.assertEqual(await self.apply(expect=403), "Upgrades from the web are switched off on this grid.")
         self.assertEqual(self.world.commands(), [])
+        self.assertFalse((await self.call("GET", "/api/update"))["policy"]["allowed"])     # and the page knows it too
+
+    async def test_a_slow_answer_counts_from_when_it_is_there(self):
+        await self.boot()
+        real = self.world.run
+
+        async def run(cmd, args, stdin):
+            self.world.ticks += 15
+            return await real(cmd, args, stdin)
+
+        self.world.run = run
+        await self.call("GET", "/api/update")
+        self.world.ticks += 4
+        await self.call("GET", "/api/update")
+        self.assertEqual(self.world.calls, [("update-policy",)])
 
     async def test_the_command_is_the_one_gridctl_names(self):
         self.world.policy("")
@@ -584,6 +600,34 @@ class LoginTests(Case):
         self.assertEqual((await self.call("POST", "/api/providers", {}, expect=409))["error"], RUNNING)
         self.assertEqual((await self.call("POST", "/api/password", {}, expect=409))["error"], RUNNING)
 
+    async def test_the_freeze_begins_while_a_password_is_checked(self):
+        """That takes a moment on purpose, so these two ask once more right before they write."""
+        await self.boot()
+        auth = self.ctx.auth
+        token, password = auth.check_setup_token, auth.check_password
+
+        def check_token(value):
+            self.world.at("backing_up")
+            return token(value)
+
+        async def check_password(value):
+            self.world.at("backing_up")
+            return await password(value)
+
+        first = {"token": TOKEN, "password": PASSWORD}
+        with mock.patch.object(auth, "check_setup_token", check_token):
+            self.assertEqual((await self.call("POST", "/api/setup", first, expect=409))["error"], RUNNING)
+        self.world.finish("failed")
+        self.assertTrue(auth.setup_required)
+        await self.call("POST", "/api/setup", first)
+        stored = self.ctx.db.get_setting("admin_pw")
+        change = {"current": PASSWORD, "password": PASSWORD + "-2"}
+        with mock.patch.object(auth, "check_password", check_password):
+            self.assertEqual((await self.call("POST", "/api/password", change, expect=409))["error"], RUNNING)
+        self.assertEqual(self.ctx.db.get_setting("admin_pw"), stored)
+        self.world.finish("failed")
+        await self.call("POST", "/api/password", change)
+
 
 class ApplyTests(Case):
     async def asyncSetUp(self):
@@ -705,10 +749,13 @@ class ApplyTests(Case):
         before = self.runtime.calls.count(("start_queued",))
         await self.apply()
         await self.tick(59)
-        self.assertEqual((await self.status())["state"], "starting")
+        status = await self.status()
+        self.assertEqual((status["state"], "command" in status), ("starting", False))
         self.world.units = True                 # it is at work, only slowly
         await self.tick(2)
-        self.assertEqual((await self.status())["state"], "starting")
+        status = await self.status()
+        self.assertEqual((status["state"], status["command"]), ("starting", api_update.LOG_COMMAND))
+        self.assertEqual(self.updates.hold(), RUNNING)
         self.world.units = False
         await self.tick()
         status = await self.status()
@@ -766,6 +813,26 @@ class ApplyTests(Case):
         self.world.run = run
         self.assertIn("The upgrade could not be started.", await self.apply(expect=409))
         self.assertEqual(((await self.status())["state"], self.updates.hold()), ("preflight", RUNNING))
+
+    async def test_what_root_does_while_it_is_asked_whether_this_is_allowed(self):
+        """That takes a moment. What was asked for on the command line stays, and no program is stopped."""
+        self.runtime.busy = BUSY
+        real = self.world.run
+        for act, error in ((lambda: self.world.gridctl.cmd_update_wait("v0.3.0"), "An upgrade is already waiting."),
+                           (lambda: self.world.at("preflight"), "An upgrade is already running.")):
+            async def run(cmd, args, stdin, act=act):
+                if cmd == "update-policy":
+                    act()
+                return await real(cmd, args, stdin)
+
+            self.world.run = run
+            self.assertEqual(await self.apply(running="stop", expect=409), error)
+            self.world.run = real
+            self.assertTrue((await self.status())["active"])
+            if self.updates.hold() == api_update.UPGRADE_WAITING:
+                self.world.gridctl.cmd_update_cancel()
+        self.assertEqual(self.world.commands(), [])
+        self.assertNotIn("stop", [call[0] for call in self.runtime.calls])
 
 
 class WaitTests(Case):
@@ -854,11 +921,17 @@ class WaitTests(Case):
                 await go_on.wait()
             return await real(cmd, args, stdin)
 
-        self.world.run = run
+        asked, really_cancel = asyncio.Event(), self.updates.cancel
+
+        async def cancel_it():
+            asked.set()
+            await really_cancel()
+
+        self.world.run, self.updates.cancel = run, cancel_it
         start = asyncio.create_task(self.updates.tick())
         await begun.wait()
         cancel = asyncio.create_task(self.call("POST", "/api/update/cancel", expect=409))
-        await asyncio.sleep(0.05)
+        await asked.wait()
         self.assertFalse(cancel.done())
         go_on.set()
         await start
@@ -910,6 +983,21 @@ class RestartTests(Case):
         self.assertEqual(self.world.commands(), [])
         await self.tick(1)
         self.assertEqual(self.world.commands(), ["update-apply v0.3.0"])
+
+    async def test_another_wait_in_its_place(self):
+        """Root cancels the one from before the restart and asks for a new one: that is not a resumed one."""
+        self.waiting()
+        self.world.ticks += 5
+        await self.boot()
+        self.runtime.busy = BUSY
+        self.assertTrue((await self.status())["resumed"])
+        self.world.gridctl.cmd_update_cancel()
+        self.world.ticks += 5
+        self.waiting()
+        for _ in range(2):                      # before the server has noticed it, and after that
+            status = await self.status()
+            self.assertEqual((status["state"], status["resumed"], status["starts_in"]), ("waiting", False, 0))
+            await self.updates.tick()
 
     async def test_it_can_be_cancelled_then(self):
         self.waiting()
@@ -983,6 +1071,24 @@ class RestartTests(Case):
         self.assertEqual(self.world.status()["state"], "waiting")
         await self.tick(30)
         self.assertEqual(self.world.status()["state"], "cancelled")
+
+    async def test_what_was_cancelled_stays_cancelled(self):
+        """It could not be started, which is what the page says; and gridctl could not be told before a restart."""
+        self.waiting()
+        await self.boot()
+        self.world.refuse = {"update-apply": "the disk is full", "update-cancel": "the disk is full"}
+        await self.tick(60)
+        with self.assertLogs("cybertron.update", "WARNING"):
+            await self.tick()
+        self.assertEqual(self.world.status()["state"], "waiting")
+        self.world.refuse.clear()
+        await self.restart()
+        await self.tick(3600)
+        status = await self.status()
+        self.assertEqual((status["state"], status["message"]), ("cancelled", "The disk is full."))
+        self.assertEqual(self.world.commands(), ["update-apply v0.3.0", "update-cancel", "update-cancel"])
+        self.assertEqual(self.actions(), ["update.wait_resumed", "update.wait_cancelled"])
+        await self.no_hold()
 
     async def test_a_new_request_while_that_is_not_done(self):
         self.waiting()
@@ -1166,6 +1272,7 @@ class FreezeTests(Case):
                 ("PUT", "/api/programs/%d/avatar", png, "image/png"),
                 ("POST", "/api/programs/%d/clipboard", png, "image/png"),
                 ("POST", "/api/programs/%d/brain/import?filename=a.zip", b"PK" * 50, "application/zip"),
+                ("PUT", "/api/programs/%d/file?path=late.bin", b"late" * 50, "application/octet-stream"),
                 ("POST", "/api/programs/%d/messages",
                  b'--b\r\nContent-Disposition: form-data; name="text"\r\n\r\nHello\r\n--b--\r\n',
                  "multipart/form-data; boundary=b")):
@@ -1173,6 +1280,25 @@ class FreezeTests(Case):
                 self.assertEqual(await self.slow_request(method, path % program, body, content_type), (409, RUNNING))
         self.assertEqual([dict(row) for row in self.ctx.db.q("SELECT * FROM programs")], before)
         self.assertNotIn("submit", [call[0] for call in self.runtime.calls])
+        inbox = await self.call("GET", "/api/programs/%d/files?path=.cybertron/inbox" % program)
+        self.assertEqual(inbox["entries"], [])
+        self.assertEqual(self.audit("file."), [])
+
+    def test_every_body_that_is_read_in_pieces(self):
+        """read_json asks once more when the body is there. Whoever reads it in another way has to do that too."""
+        helpers = {"_leave_no_body", "read_multipart", "_read_audio"}   # not a change, or its caller asks
+        seen = set()
+        for path in sorted((U.REPO / "server/cybertron").glob("*.py")):
+            for node in ast.parse(path.read_text("utf-8")).body:
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                source = ast.unparse(node)
+                if re.search(r"\brequest\.(content\b|multipart\(|post\(|read\()|\bread_multipart\(", source):
+                    seen.add(node.name)
+                    if node.name not in helpers:
+                        self.assertIn("body_is_read(request)", source, "%s in %s" % (node.name, path.name))
+        self.assertLessEqual(helpers, seen)
+        self.assertLessEqual({"read_json", "put_avatar", "put_file", "post_clipboard", "post_message", "import_brain"}, seen)
 
     async def test_pictures_are_not_put_into_the_inbox_for_nothing(self):
         program = (await self.call("POST", "/api/programs", {"name": "Scout"}, expect=201))["program"]["id"]
@@ -1208,19 +1334,31 @@ class FreezeTests(Case):
 
     async def test_a_brain_review_waits(self):
         review = self.ctx.review
-        review.settle_seconds, review.poll_seconds, review.wait_seconds = 0, 0.01, 1
         program = (await self.call("POST", "/api/programs", {"name": "Scout", "brain_review": True}, expect=201))["program"]["id"]
         self.ctx.brain.write(program, "notes.md", "# Notes\n")
         pending = lambda: self.ctx.db.one("SELECT brain_review FROM programs")["brain_review"]  # noqa: E731
         self.assertEqual(pending(), "pending")
         self.world.gridctl.cmd_update_wait("v0.3.0")
-        with mock.patch.object(review, "start") as start, mock.patch.object(review, "_set") as written:
+        review.settle_seconds, review.poll_seconds, review.wait_seconds = 0, 0.01, 1
+        with mock.patch.object(review, "_submit") as start, mock.patch.object(review, "_set") as written:
             await review._first_start(program)
-        start.assert_not_called()
-        written.assert_not_called()
+            self.world.gridctl.cmd_update_cancel()
+            self.world.ticks += 5
+
+            async def deliver(row):             # takes a while, and the upgrade is asked for meanwhile
+                self.world.gridctl.cmd_update_wait("v0.3.0")
+                return True
+
+            with mock.patch.object(review, "deliver", side_effect=deliver) as delivered:
+                await review._first_start(program)
+            delivered.assert_called_once()
+            start.assert_not_called()
+            written.assert_not_called()
+        self.assertEqual(pending(), "pending")
         self.world.gridctl.cmd_update_cancel()
         await review._first_start(program)
         self.assertEqual(pending(), "done")
+        self.assertEqual([call[0] for call in self.runtime.calls].count("submit"), 1)
 
     async def test_the_kill_switch(self):
         self.world.at("installing")

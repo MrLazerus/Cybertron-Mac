@@ -405,7 +405,8 @@ GET  /api/update/status                 → UpdateStatus = {"state","active":boo
                                            "installed":version,"warnings":[str],"lines":[str]} and, when known, "tag","version",
                                            "from_version","started_at","finished_at","message","requested_at","deadline",
                                            "heartbeat"; while waiting "resumed":bool,"starts_in":seconds,"running"; "command" for
-                                           root when interrupted (starts the recovery) or never begun (shows the updater's log).
+                                           root when interrupted (starts the recovery), or never begun or "starting" for more
+                                           than a minute (shows the updater's log).
                                            state: "none", "waiting", "cancelled", "starting", one of §12, or "unknown" = an
                                            upgrade is going on, but status.json cannot be read.
                                         Polled: there is no SSE event, because the server restarts in the middle.
@@ -1226,7 +1227,8 @@ themselves, as after every restart.
 
 *Freeze*: from `backing_up` to a final state every request that is not `GET`, `HEAD` or `OPTIONS` gets 409, because a
 rollback would lose what it saves. `auth_middleware` asks when the request arrives, and `api_util.body_is_read` once more
-when its body is there. Allowed are login, logout, `POST /api/ticket` and switching the kill switch **on**;
+when its body is there (an upload to a program is then ended in the middle, and the program keeps nothing of it). Allowed
+are login, logout, `POST /api/ticket` and switching the kill switch **on**;
 `post_kill` refuses "off" and `post_setup` the first setup. Neither hold nor freeze ends after some time. When the last
 heartbeat is 10 minutes old and none of the three units is at work, the upgrade counts as interrupted: both stay, and the
 page shows the command that starts the recovery.
@@ -1249,7 +1251,9 @@ and that a failed upgrade goes back by itself, with the data from just before. T
 upgrade that is automatic, and after a good one nothing goes back from the web. While the server restarts the page says so,
 and goes on by itself. Afterwards it offers to reload itself, because its own files are still the old ones. When upgrades
 are switched off it shows the command for this host, and no button. Commands are shown as they are typed on the computer
-that hosts the grid (Terminal on the Mac, PowerShell, or the grid machine itself).
+that hosts the grid (Terminal on the Mac, PowerShell, or the grid machine itself). Each of its requests has a time limit,
+because a port forward can take a connection although no server is there. When the start of an upgrade gets no answer, the
+page looks whether it has begun.
 
 **Tests** run the real updater on a grid in a temporary folder (`CYBERTRON_UPDATE_ROOT`, only together with `DRY_RUN=1`) and
 play systemd, `provision.sh`, GitHub and the clock. `tests/test_update_recovery.py` ends it before each kind of change it

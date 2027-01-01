@@ -182,7 +182,12 @@ const sent = [];
 let down = false;
 let refuse = null; // [status, error] for the next POST
 let broken = 0; // the status of every GET
+let brokenUrl = ''; // or only of this one
+let silent = ''; // method and path of what takes the connection and never answers
 let gate = null; // POST /api/update/apply waits for it
+const limits = []; // the time limits of the requests; the test lets them end itself
+AbortSignal.timeout = (ms) => { const c = new AbortController(); limits.push({ ms, end: () => c.abort(new DOMException('too late', 'TimeoutError')) }); return c.signal; };
+const tooLate = async (limit = limits.at(-1)) => { limit.end(); await flush(); };
 const idle = { state: 'none', active: false, frozen: false, interrupted: false, installed: '0.2.0', warnings: [], lines: [] };
 const grid = {
   installed: { version: '0.2.0', platform: 'linux', commit: '0123456789abcdef0123456789abcdef01234567', installed_at: '2027-01-01T08:00:00Z' },
@@ -196,9 +201,10 @@ globalThis.fetch = async (url, init = {}) => {
   const data = init.body ? JSON.parse(init.body) : null;
   sent.push({ url: String(url), method, data, signal: init.signal });
   if (down) throw new TypeError('no connection');
+  if (silent === `${method} ${url}`) return new Promise((_, reject) => { init.signal.addEventListener('abort', () => reject(init.signal.reason)); });
   const answer = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
   if (method === 'POST' && refuse) { const [status, error] = refuse; refuse = null; return answer({ error }, status); }
-  if (method === 'GET' && broken) return answer({ error: 'Not now' }, broken);
+  if (method === 'GET' && broken && (!brokenUrl || brokenUrl === url)) return answer({ error: 'Not now' }, broken);
   switch (`${method} ${url}`) {
     case 'GET /api/update': return answer(grid);
     case 'GET /api/update/status': return answer(grid.status);
@@ -256,6 +262,17 @@ store.emit('resync'); // the server was restarted, which switching upgrades on d
 await flush();
 check('on_after_a_restart', !text().includes('Upgrades from the web are off') && Boolean(offered('Upgrade to 0.3.0')), text());
 check('launcher_note', text().includes('The Cybertron launcher on your Mac is version 0.1.0') && text().includes('bash mac/cybertron upgrade'), text());
+[broken, brokenUrl] = [503, '/api/update'];
+grid.launcher = { ...grid.launcher, version: '0.1.5' };
+store.emit('resync');
+await flush();
+await poll();
+check('asked_again_soon', text().includes('is version 0.1.0') && polls().length === 1 && polls()[0].ms === 2000, polls());
+broken = 0;
+await poll();
+check('until_it_works', text().includes('is version 0.1.5') && polls()[0].ms === 10000, polls());
+await poll();
+check('and_then_no_more', sent.at(-1).url === '/api/update/status', sent.at(-1));
 grid.launcher = null;
 
 // --- an offer that is gone: the server has forgotten it with a restart -------------------------------
@@ -264,6 +281,21 @@ await click(offered('Upgrade to 0.3.0'));
 check('offer_is_gone', !dialog() && !offered('Upgrade to') && shown(body).includes('Something has changed since this page was loaded'), shown(body));
 check('focus_after_that', document.activeElement === offered('Check for updates'));
 await click(offered('Check for updates'));
+grid.policy = { allowed: false, reason: 'They are switched off.', command: '' };
+await click(offered('Upgrade to 0.3.0'));
+check('not_allowed_any_more', !dialog() && shown(body).includes('Upgrades from the web are not allowed any more, so nothing was started.'), shown(body));
+grid.policy = { allowed: true, reason: '', command: '' };
+await click(offered('Check for updates'));
+grid.status = upgrade('preflight');
+await click(offered('Upgrade to 0.3.0'));
+check('somebody_else_was_first', !dialog() && shown(body).includes('An upgrade was started in the meantime') && text().includes('Upgrading to 0.3.0'), shown(body));
+grid.status = idle;
+await poll();
+broken = 503;
+offered('Upgrade to 0.3.0').focus();
+await click(offered('Upgrade to 0.3.0'));
+check('focus_when_it_cannot_ask', !dialog() && document.activeElement === offered('Upgrade to 0.3.0'), document.activeElement.className);
+[broken, brokenUrl] = [0, ''];
 
 // --- a check that fails ----------------------------------------------------------------------------
 refuse = [502, 'GitHub could not be reached.'];
@@ -271,6 +303,15 @@ grid.last_check = { at: '2027-01-01T11:00:00Z', outcome: 'error', message: 'GitH
 await click(offered('Check for updates'));
 check('check_failed', text().includes('The check did not work') && text().includes('GitHub could not be reached. Nothing was changed.') && !offered('Upgrade to'), text());
 await click(offered('Check for updates'));
+silent = 'POST /api/update/check';
+await click(offered('Check for updates'));
+const checkLimit = limits.at(-1);
+check('a_check_can_take_a_while', checkLimit.ms === 180000 && spoken() === '', checkLimit.ms);
+await poll();
+check('nothing_old_is_said_meanwhile', spoken() === '', spoken());
+await tooLate(checkLimit);
+check('a_check_gives_up', !offered('Check for updates').disabled && shown(body).includes('Cannot reach the Grid') && spoken() === 'Version 0.3.0 is available', spoken());
+silent = '';
 
 // --- the question before it starts ------------------------------------------------------------------
 await click(offered('Upgrade to 0.3.0'));
@@ -281,6 +322,28 @@ check('careful_focus', document.activeElement === buttonOf(d, 'Not now'));
 await click(buttonOf(d, 'Not now'));
 check('not_now_sends_nothing', !dialog() && posts().every((p) => p.url !== '/api/update/apply'));
 check('focus_after_not_now', document.activeElement === offered('Upgrade to 0.3.0'));
+
+// without an answer nobody knows whether it has begun: the page looks, and the dialog does not stay locked
+silent = 'POST /api/update/apply';
+await click(offered('Upgrade to 0.3.0'));
+await click(buttonOf(dialog(), 'Upgrade to 0.3.0'));
+check('locked_for_a_minute', buttonOf(dialog(), 'Not now').disabled && limits.at(-1).ms === 60000, limits.at(-1).ms);
+await tooLate();
+check('no_answer', shown(dialog()).includes('There was no answer. The upgrade may still start') && !buttonOf(dialog(), 'Not now').disabled, shown(dialog()));
+await click(buttonOf(dialog(), 'Upgrade to 0.3.0'));
+grid.status = upgrade('starting');
+await tooLate();
+check('no_answer_but_it_began', !dialog() && text().includes('Upgrading to 0.3.0'), text());
+silent = '';
+grid.status = idle;
+await poll();
+await click(offered('Upgrade to 0.3.0'));
+grid.status = upgrade('preflight');
+refuse = [409, 'An upgrade is already running.'];
+await click(buttonOf(dialog(), 'Upgrade to 0.3.0'));
+check('already_running', !dialog() && shown(body).includes('An upgrade is already running.') && text().includes('Upgrading to 0.3.0'), text());
+grid.status = idle;
+await poll();
 
 grid.running = [{ id: 1, name: 'Ada', status: 'working', queued: 1 }];
 await click(offered('Upgrade to 0.3.0'));
@@ -312,11 +375,21 @@ check('progress', text().includes('Upgrading to 0.3.0') && text().includes('Star
 check('nothing_else_offered', !offered('Check for updates') && !offered('Upgrade to'));
 check('fast_poll', polls().length === 1 && polls()[0].ms === 2000, polls());
 check('focus_after_the_start', page.contains(document.activeElement) && document.activeElement.className === 'update-part', document.activeElement.className);
+grid.status = upgrade('starting', { command: 'sudo journalctl -u y' });
+await poll();
+check('slow_to_start', text().includes('To see what has happened so far, run this on the grid machine:') && text().includes('sudo journalctl -u y'), text());
 grid.status = upgrade('installing', { lines: ['[cybertron] <b>Packages</b>'] });
 await poll();
 check('installer_line_is_text', text().includes('<b>Packages</b>') && !page.all().some((n) => n.tagName === 'B'), text());
 check('steps_are_said', page.all().filter((n) => n.className === 'sr-only' && n.textContent === 'Done: ').length === 4 && spoken() === 'Install the new version', spoken());
-check('a_poll_gives_up', sent.at(-1).url === '/api/update/status' && sent.at(-1).signal instanceof AbortSignal);
+silent = 'GET /api/update/status';
+await poll();
+check('a_poll_waits', limits.at(-1).ms === 10000 && polls().length === 0 && !text().includes('Restarting'), limits.at(-1).ms);
+await tooLate();
+check('a_poll_gives_up', text().includes('Restarting. This page goes on by itself.') && polls().length === 1, text());
+silent = '';
+await poll();
+check('and_asks_again', !text().includes('Restarting'), text());
 down = true;
 await poll();
 check('restarting', text().includes('Restarting. This page goes on by itself.') && polls().length === 1, text());
@@ -334,6 +407,11 @@ check('unreadable', text().includes('how far it is cannot be read') && !text().i
 broken = 403;
 await poll();
 check('a_refusal_is_no_restart', !text().includes('Restarting') && polls().length === 1, text());
+down = true;
+await poll();
+down = false;
+await poll();
+check('a_refusal_ends_a_restart', !text().includes('Restarting'), text());
 broken = 0;
 grid.status = upgrade('checking');
 await poll();
@@ -349,8 +427,12 @@ check('interrupted_is_not_going_on', !text().includes('the upgrade goes on') && 
 grid.installed = { ...grid.installed, version: '0.3.0' };
 grid.last_check = { ...available, outcome: 'current' };
 grid.status = { ...idle, state: 'done', tag: 'v0.3.0', version: '0.3.0', from_version: '0.2.0', installed: '0.3.0', warnings: ['Look at the clock.'], finished_at: new Date().toISOString() };
+[broken, brokenUrl] = [503, '/api/update'];
 await poll();
-check('done', text().includes('The upgrade to 0.3.0 is done') && text().includes('Look at the clock.') && text().includes('Cybertron is up to date'), text());
+check('done_is_shown_at_once', text().includes('The upgrade to 0.3.0 is done') && !text().includes('Restarting') && polls()[0].ms === 2000, text());
+[broken, brokenUrl] = [0, ''];
+await poll();
+check('done', text().includes('The upgrade to 0.3.0 is done') && text().includes('Look at the clock.') && text().includes('Cybertron is up to date') && polls()[0].ms === 10000, text());
 await click(offered('Reload'));
 check('reload', reloaded === 1);
 
@@ -396,6 +478,11 @@ grid.status = { ...idle, state: 'done', tag: 'v0.3.0', version: '0.3.0', install
 await poll();
 check('missed_upgrade', text().includes('The upgrade to 0.3.0 is done') && !text().includes('0.2.0') && Boolean(offered('Reload')), text());
 grid.installed = { ...grid.installed, version: '0.2.0' };
+await click(offered('Check for updates'));
+check('the_check_is_said', spoken() === 'Version 0.3.0 is available', spoken());
+grid.status = { ...idle, state: 'failed', tag: 'v0.3.0', message: 'The disk is full.', finished_at: new Date(Date.now() + 1000).toISOString() };
+await poll();
+check('missed_upgrade_is_said', spoken() === 'The upgrade to 0.3.0 failed', spoken());
 
 // --- an old result goes below; leaving the tab ends the polling --------------------------------------------
 view.destroy();
@@ -423,6 +510,7 @@ down = false;
 await click(again);
 check('load_again', shown(page3).includes('Installed'), shown(page3));
 view3.destroy();
+check('every_request_has_a_limit', sent.every((s) => s.signal instanceof AbortSignal) && limits.length === sent.length, sent.filter((s) => !s.signal));
 console.log(JSON.stringify(results));
 """
 
@@ -462,7 +550,7 @@ class UpdateViewTests(_Harness):
     SOURCE = VIEW
 
     def test_all(self):
-        self.check_all(66)
+        self.check_all(88)
 
 
 class UpdateTabStaticTests(unittest.TestCase):

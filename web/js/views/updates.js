@@ -14,9 +14,17 @@ import {
 
 const ACTIVE_MS = 2000;
 const IDLE_MS = 10000; // an upgrade can also be started in another browser
-const ANSWER_MS = 10000; // a port forward can take a connection although no server is there
 const LONG_GONE_MS = 5 * 60 * 1000; // no answer for this long is more than a restart
 const RECENT_MS = 60 * 60 * 1000; // a result stays at the top for this long
+
+// How long to wait for an answer: a port forward can take a connection although no server is there.
+const ANSWER_MS = 10000;
+const LOOK_MS = 30000; // the server asks root what is allowed, which can take 20 s
+const ACT_MS = 60000;
+const CHECK_MS = 3 * 60 * 1000; // the server waits for GitHub
+const within = (ms) => ({ signal: AbortSignal.timeout(ms) });
+
+const LOG_COMMAND = 'sudo journalctl --no-pager -n 50 -u cybertron-update';
 
 const ICONS = { ok: 'check', info: 'clock', warn: 'warn', error: 'warn' };
 
@@ -82,11 +90,16 @@ function askForUpgrade(info, check) {
         cancel.disabled = true;
         try {
           const body = { tag: check.tag, confirm: true, running: running.length ? choice.value : 'refuse' };
-          started = (await api.post('/api/update/apply', body)).status;
+          started = (await api.post('/api/update/apply', body, within(ACT_MS))).status;
         } catch (err) {
-          error.textContent = errorText(err);
-          try { // a program may have started to work since the dialog was opened
-            running = (await api.get('/api/update')).running;
+          error.textContent = err.status ? errorText(err) : 'There was no answer. The upgrade may still start; this page shows it then.';
+          try { // a program may have started to work since the dialog was opened, or an upgrade
+            const next = await api.get('/api/update', within(LOOK_MS));
+            if (next.status.active) {
+              started = next.status;
+              if (err.status) toastError(err);
+            }
+            running = next.running;
             drawRunning();
           } catch {
             // the error above says enough
@@ -109,6 +122,8 @@ export function mountUpdates(container) {
   let status = null; // GET /api/update/status, newer than info.status
   let sawIt = false; // this page has seen the upgrade whose result is there now
   let checked = false; // somebody has pressed Check here
+  let checking = false;
+  let due = false; // GET /api/update has not worked since it was needed, so `info` can be old
   let lostSince = 0;
   const drawn = new Map(); // element → what it shows: a part is only built again when that changes
 
@@ -151,7 +166,7 @@ export function mountUpdates(container) {
   function cancel() {
     return busy(cancelBtn, async () => {
       try {
-        take((await api.post('/api/update/cancel')).status);
+        take((await api.post('/api/update/cancel', {}, within(ACT_MS))).status);
       } catch (err) {
         toastError(err);
         if (!dead) await poll();
@@ -199,14 +214,15 @@ export function mountUpdates(container) {
       h('h2', { text: `Upgrading to ${plainVersion(status.tag) || 'the new version'}` }),
       h('ol', { class: 'update-steps' }, progressRows(status).map(step)),
       paragraph(line, 'hint mono update-line'),
-      longGone() ? [notice('warn', 'The server has not answered for some minutes',
-        paragraph('If this does not change, restart the machine with the grid. An upgrade that was interrupted then finishes or goes back by itself.')),
-      hostCommand('To see what has happened so far, run this', 'sudo journalctl --no-pager -n 50 -u cybertron-update')]
+      longGone() ? notice('warn', 'The server has not answered for some minutes',
+        paragraph('If this does not change, restart the machine with the grid. An upgrade that was interrupted then finishes or goes back by itself.'))
         : lostSince ? h('p', { class: 'update-restart' }, h('span', { class: 'spinner small' }), 'Restarting. This page goes on by itself.') : null,
       status.interrupted ? [notice('warn', 'The upgrade was interrupted',
         paragraph('Nobody is working on it any more. Restart the machine with the grid, or run the command below. Cybertron then finishes the upgrade, or goes back to the version from before with its data. Until then nothing can be changed here.')),
       hostCommand('Run this', status.command)]
-        : h('p', { class: 'hint', text: 'Nothing can be changed until it has finished. You can close this page; the upgrade goes on.' }));
+        : [longGone() || status.command
+          ? hostCommand('To see what has happened so far, run this', status.command || LOG_COMMAND) : null,
+        h('p', { class: 'hint', text: 'Nothing can be changed until it has finished. You can close this page; the upgrade goes on.' })]);
   }
 
   function result(live) {
@@ -242,10 +258,11 @@ export function mountUpdates(container) {
 
   async function check() {
     let failure = null;
-    spoken.textContent = ''; // so that the same answer is said again
     await busy(checkBtn, async () => {
+      checking = true;
+      spoken.textContent = ''; // so that the same answer is said again
       try {
-        await api.post('/api/update/check');
+        await api.post('/api/update/check', {}, within(CHECK_MS));
       } catch (err) {
         failure = err;
       }
@@ -256,6 +273,7 @@ export function mountUpdates(container) {
         failure = failure || err;
       }
       checked = true;
+      checking = false;
       render();
     });
     if (dead) return;
@@ -264,19 +282,29 @@ export function mountUpdates(container) {
     if (failure && info.last_check?.message !== errorText(failure)) toastError(failure);
   }
 
+  /** Why this release cannot be had any more; '' when it can. */
+  function gone(check) {
+    if (status.active) return 'An upgrade was started in the meantime, so this one was not.';
+    if (!info.policy.allowed) return 'Upgrades from the web are not allowed any more, so nothing was started.';
+    const last = info.last_check;
+    return last && last.outcome === 'available' && last.tag === check.tag ? ''
+      : 'Something has changed since this page was loaded, so nothing was started. Check for updates again.';
+  }
+
   function upgradeButton(check) {
     const btn = button(`Upgrade to ${check.version}`, { icon: 'download', cls: 'primary' });
     btn.addEventListener('click', async () => {
       try {
         await busy(btn, refresh); // which programs are working now, and whether this can still be had
       } catch (err) {
-        if (!dead) toastError(err);
+        if (dead) return;
+        toastError(err);
+        refocus(btn);
         return;
       }
       if (dead) return;
-      const last = info.last_check;
-      if (status.active || !info.policy.allowed || !last || last.outcome !== 'available' || last.tag !== check.tag) {
-        toast('Something has changed since this page was loaded, so nothing was started. Check for updates again.');
+      if (gone(check)) {
+        toast(gone(check));
         refocus(checkBtn);
         return;
       }
@@ -338,16 +366,16 @@ export function mountUpdates(container) {
       draw(findings, [info.last_check, info.policy, info.installed.platform, state.auth], foundParts);
     }
     if (focused) refocus(focused);
-    const text = whatToSay(live) || '';
+    const text = checking ? '' : whatToSay(live) || '';
     if (spoken.textContent !== text) spoken.textContent = text;
   }
 
   function take(next) {
     const begins = next.active && !status?.active;
+    if (begins || next.finished_at !== status?.finished_at) checked = false; // now the upgrade is what there is to say
     status = next;
     if (begins) {
       sawIt = true;
-      checked = false;
       schedule();
     }
     render();
@@ -355,29 +383,35 @@ export function mountUpdates(container) {
 
   function schedule() {
     window.clearTimeout(timer);
-    if (!dead) timer = window.setTimeout(loop, status?.active ? ACTIVE_MS : IDLE_MS);
+    if (!dead) timer = window.setTimeout(loop, status?.active || (info && due) ? ACTIVE_MS : IDLE_MS);
   }
 
   async function refresh() {
-    const next = await api.get('/api/update');
+    due = true;
+    const next = await api.get('/api/update', within(LOOK_MS));
     if (dead) return;
+    if (!next?.status) throw new Error('The answer of the Grid broke off. Try again.');
+    due = false;
     info = next;
     take(next.status);
   }
 
   async function poll() {
-    const was = status;
     try {
-      const next = await api.get('/api/update/status', { signal: AbortSignal.timeout(ANSWER_MS) });
+      const next = await api.get('/api/update/status', within(ANSWER_MS));
       if (dead) return;
       lostSince = 0;
       // another version may be installed now, also by an upgrade that this page did not see
-      if ((was.active && !next.active) || next.installed !== info.installed.version) await refresh();
-      else take(next);
+      if (due || (status.active && !next.active) || next.installed !== info.installed.version) {
+        await refresh().catch(() => { // still due, so the next poll tries again
+          if (!dead) take(next);
+        });
+      } else {
+        take(next);
+      }
     } catch (err) {
       if (dead || !status.active) return; // the page itself shows that the connection is gone
-      if (err.status >= 400 && err.status < 500) return; // the server is there
-      lostSince = lostSince || Date.now();
+      lostSince = err.status >= 400 && err.status < 500 ? 0 : lostSince || Date.now(); // with a 4xx the server is there
       render();
     }
   }

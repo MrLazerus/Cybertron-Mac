@@ -206,6 +206,23 @@ class ProgramdSlugHeaderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r.status, 200)
                 self.assertEqual((await r.json())["slug"], "scout")
 
+    async def test_an_upload_that_breaks_off_leaves_nothing_behind(self):
+        """The server ends one in the middle when it is too large, or when an upgrade has begun (put_file)."""
+        uid, path = os.getuid(), str(self.cfg.socket_path)
+        client = ProgramdClient(fake=False, peer_uid=lambda slug: uid, socket_path=lambda slug: path)
+        self.addAsyncCleanup(client.close)
+
+        async def parts(whole):
+            for _ in range(20):
+                yield b"x" * 50_000
+            if not whole:
+                raise RuntimeError("no more")
+
+        with self.assertRaises(Exception):
+            await client.write_file("scout", "half.bin", parts(False))
+        self.assertEqual((await client.write_file("scout", "whole.bin", parts(True)))["size"], 1_000_000)
+        await S.wait_until(lambda: os.listdir(self.cfg.inbox_dir) == ["whole.bin"])
+
     async def test_the_real_client_sends_the_header_and_reports_a_foreign_daemon_as_down(self):
         uid = os.getuid()
         path = str(self.cfg.socket_path)
