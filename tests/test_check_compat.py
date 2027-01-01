@@ -10,9 +10,11 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -156,6 +158,28 @@ class CompatTests(unittest.TestCase):
         old = self.changed_copy("__main__.py", start, start + "    raise SystemExit('no aiohttp here')\n")
         with self.assertRaisesRegex(check_compat.NotChecked, "the old version on its own data: .*\n.*no aiohttp here"):
             check_compat.compare(old, REPO, self.tmp / "grid")
+
+    def test_sigterm_ends_the_test_servers_too(self):
+        folder = self.tmp / "server"
+        folder.mkdir()
+        script = ("import contextlib, os, sys, time; from pathlib import Path; sys.path[:0] = [%r, %r]\n"
+                  "import check_compat\n"
+                  "check_compat.stop_everything_on_sigterm()\n"
+                  "with check_compat.process('x', ['/bin/sh', '-c', 'echo $$ > number; exec sleep 60'], {}, Path(%r),\n"
+                  "                          lambda: time.sleep(0.5)):\n"
+                  "    print('ready', flush=True)\n"
+                  "    time.sleep(60)\n" % (str(REPO / "scripts"), str(REPO / "common"), str(folder)))
+        with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True) as running:
+            self.assertEqual(running.stdout.readline(), "ready\n")
+            number = int((folder / "number").read_text())
+            os.kill(number, 0)
+            running.terminate()
+            self.assertEqual(running.wait(30), 128 + signal.SIGTERM)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(number, 0)
+        for name in ("check_compat.py", "make_release.py"):
+            start = (REPO / "scripts" / name).read_text().split('if __name__ == "__main__":\n')[1]
+            self.assertRegex(start, r"\A    (check_compat\.)?stop_everything_on_sigterm\(\)\n    sys\.exit\(main\(\)\)\n\Z")
 
 
 @unittest.skipUnless(GIT, "git not available")

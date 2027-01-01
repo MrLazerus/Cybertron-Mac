@@ -318,4 +318,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    check_compat.stop_everything_on_sigterm()
     sys.exit(main())

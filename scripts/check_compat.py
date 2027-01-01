@@ -34,6 +34,7 @@ import http.client
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -471,6 +472,11 @@ def need_python() -> None:
                  "virtual environment: .venv/bin/python %s ..." % os.path.relpath(sys.argv[0]))
 
 
+def stop_everything_on_sigterm() -> None:
+    """As with Ctrl-C: the test servers end too, and the temporary folder goes. Without this only this process ends."""
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+
+
 def main(argv: list[str] | None = None) -> int:
     need_python()
     parser = argparse.ArgumentParser(description="Check that older releases work with the data of a newer version.")
@@ -495,4 +501,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    stop_everything_on_sigterm()
     sys.exit(main())
