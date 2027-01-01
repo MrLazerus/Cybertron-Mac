@@ -15,6 +15,7 @@ from test_foundation_support import H, PASSWORD, TOKEN, Harness  # noqa: E402
 import aiohttp  # noqa: E402
 
 from cybertron import vnc  # noqa: E402
+from cybertron.programd_client import ProgramdError  # noqa: E402
 
 
 class ApiCase(unittest.IsolatedAsyncioTestCase):
@@ -635,6 +636,51 @@ class FileTests(ApiCase):
             api_programs.MAX_UPLOAD = old
         inbox = await self.call("GET", f"/api/programs/{program['id']}/files?path=.cybertron/inbox")
         self.assertEqual(inbox["entries"], [])
+
+    async def _after_a_refused_upload(self, length: int, *parts: int):
+        """Send parts of an upload of ``length`` bytes, which is then refused. Returns the headers of the reply
+        and the connection."""
+        h = await Harness.start(auth_mode="none")
+        self.addAsyncCleanup(h.close)
+        program = await h.make_program()
+        arrived = asyncio.Event()
+
+        async def refuse(slug, path, chunks):
+            await arrived.wait()
+            raise ProgramdError(507, "the disk of the program is full")
+
+        h.ctx.programd.write_file = refuse
+        reader, writer = await asyncio.open_connection("127.0.0.1", h.client.port)
+        self.addCleanup(writer.close)
+        writer.write(b"PUT /api/programs/%d/file?path=big HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Cybertron: 1\r\n"
+                     b"Content-Length: %d\r\n\r\n" % (program["id"], length))
+        for part in parts:
+            writer.write(b"x" * part)
+            await asyncio.sleep(0.1)
+        arrived.set()
+        head = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)).lower()
+        self.assertIn(b" 502 ", head.split(b"\r\n")[0])
+        self.assertIn(b"disk", await reader.readexactly(int(head.split(b"content-length: ")[1].split(b"\r\n")[0])))
+        return head, reader, writer
+
+    async def test_the_connection_is_usable_after_a_refused_upload(self):
+        """All of it has arrived when the reply is made, and it is more than aiohttp reads ahead (128 KB): the
+        next request on this connection used to wait for 75 seconds and then failed. The second part is small
+        enough to arrive in one piece, so that aiohttp stops reading with nothing left to read."""
+        head, reader, writer = await self._after_a_refused_upload(132_000, 120_000, 12_000)
+        self.assertNotIn(b"connection: close", head)
+        writer.write(b"GET /api/auth HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        self.assertIn(b" 200 ", await asyncio.wait_for(reader.readline(), 5))
+
+    async def test_an_upload_that_is_refused_half_way_ends_the_connection(self):
+        """The client is told not to use it again, and what it still sends is not taken for a request."""
+        head, reader, writer = await self._after_a_refused_upload(400_000, 20_000)
+        self.assertIn(b"connection: close", head)
+        writer.write(b"x" * 380_000 + b"GET /api/auth HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        try:
+            self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        except ConnectionResetError:
+            pass                            # closed while the rest was still on its way
 
 
 class EventStreamTests(ApiCase):

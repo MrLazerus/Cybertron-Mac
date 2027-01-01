@@ -145,7 +145,22 @@ async def error_middleware(request: web.Request, handler):
         return web.Response(status=500, text="Internal server error")
 
 
+def _leave_no_body(request: web.Request, response: web.StreamResponse) -> None:
+    """A request that is answered before its body was read (an upload that is too large, for example) must
+    not block the next one on the same connection. aiohttp stops reading from a connection while more than
+    128 KB wait in it, and when all of the body has arrived it does not throw it away: the next request was
+    then never read, and ended after 75 seconds with a reset connection."""
+    if not request.can_read_body or isinstance(response, web.WebSocketResponse):
+        return
+    if request.content.is_eof() and request.content.exception() is None:
+        request.content.read_nowait()       # everything is here: drop it, which also starts reading again
+    else:
+        response.force_close()              # still arriving: aiohttp reads on for a while, then closes
+        response.headers["Connection"] = "close"    # the headers were made before this is called
+
+
 async def _on_prepare(request: web.Request, response: web.StreamResponse) -> None:
+    _leave_no_body(request, response)
     for name, value in SECURITY_HEADERS.items():
         response.headers.setdefault(name, value)
     if request.path.startswith("/api/"):

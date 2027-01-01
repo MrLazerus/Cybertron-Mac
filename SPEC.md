@@ -1297,3 +1297,6 @@ that need a proxy are not supported.
   (3) **A program that could not be created** leaves nothing behind: messages, resources (with the header values of MCP servers), routines, picture, brain files and a run that had begun are removed like those of a deleted one, and `program.deleted` is sent. Brain files that were there before the create stay. Its id goes to the next program.
   (4) **Resources and grants**: a changed or removed MCP server and the "always allow" grants it ends are stored in one transaction (own and shared resources, and the audience of a shared one). If the command for a program's env file fails, or its resources cannot be stored after it, the file is written again with the next change or start. When the definition of a tool changes, its grants are removed from all programs before the first `program.updated` is sent.
   (5) JSON nested too deeply is a 400 `Invalid JSON`, not a 500.
+- **Requests answered before their body was read** (a refused upload, for example; `app.py`, `_leave_no_body`): what has
+  arrived completely is thrown away; while the body is still arriving the reply says `Connection: close`. aiohttp does
+  neither when more than 128 KB are waiting, and the next request on that connection then hung until it was reset.
