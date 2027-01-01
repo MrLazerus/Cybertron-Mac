@@ -698,6 +698,26 @@ What it does **not** protect against - read this before giving a program real cr
   with or without the password. To bind differently: `sudo bash /opt/cybertron/vm/provision.sh
   --skip-packages --bind <address>`.
 
+### Program teams (in preparation)
+
+Cybertron can store units with members and a manager, and rules about which program may send what to
+which other one. That is all so far: there is no page for it, **programs cannot send each other
+messages, and this version cannot switch that on.** The routes are in [`SPEC.md`](SPEC.md), section
+4.3. What such rules will not do, whatever you set up:
+
+- **They cover what programs do through Cybertron, not every way between them.** Programs can still
+  reach each other through a port on loopback, shared folders such as `/var/tmp`, the internet, a
+  device on your network, or an MCP server or account that both use. A program with `allow sudo` can
+  bypass everything.
+- **Cutting a link stops messages, also when another program passes them on.** So do a rule that forbids
+  something and a difference in access that you have not confirmed. None of them stops what you pass on
+  yourself. Two programs that merely have no link can still hear of each other through a third.
+- **A program can be asked for what it knows,** and can quote its files and its conversation with you in
+  the answer. Models can be talked into things; rules limit what follows from that, no more.
+- **An older version of Cybertron ignores units and rules** and keeps them for the next upgrade. If you go
+  back by restoring a snapshot of the data from before the upgrade, units, rules and messages from after
+  that moment are lost, like all other data.
+
 ### On a Mac
 
 What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-model)):

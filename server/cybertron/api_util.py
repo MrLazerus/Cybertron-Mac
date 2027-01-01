@@ -13,13 +13,15 @@ log = logging.getLogger("cybertron.api")
 
 
 class ApiError(Exception):
-    """Raised by handlers/services; the error middleware turns it into {"error": message}."""
+    """Raised by handlers/services; the error middleware turns it into {"error": message}, and
+    {"error": message, "code": code} for the errors SPEC 4.3 gives a code."""
 
-    def __init__(self, status: int, message: str, headers: dict | None = None):
+    def __init__(self, status: int, message: str, headers: dict | None = None, code: str | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
         self.headers = headers or {}
+        self.code = code
 
 
 def json_response(data: Any, status: int = 200, headers: dict | None = None) -> web.Response:
@@ -27,8 +29,8 @@ def json_response(data: Any, status: int = 200, headers: dict | None = None) -> 
     return web.Response(text=body, status=status, content_type="application/json", headers=headers)
 
 
-def error_response(status: int, message: str, headers: dict | None = None) -> web.Response:
-    return json_response({"error": message}, status=status, headers=headers)
+def error_response(status: int, message: str, headers: dict | None = None, code: str | None = None) -> web.Response:
+    return json_response({"error": message, **({"code": code} if code else {})}, status=status, headers=headers)
 
 
 def get_ctx(request: web.Request):
@@ -120,7 +122,8 @@ def as_int(data: dict, key: str, default: int, lo: int, hi: int) -> int:
     value = data.get(key)
     if value is None:
         return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
+    # is_integer() is also False for the NaN and Infinity that json.loads accepts; int() fails on them.
+    if isinstance(value, bool) or not (isinstance(value, int) or (isinstance(value, float) and value.is_integer())):
         raise ApiError(400, f"{key} must be an integer")
     value = int(value)
     if value < lo or value > hi:
@@ -132,8 +135,9 @@ async def runtime_call(awaitable: Awaitable[Any], what: str = "runtime") -> Any:
     """Await a Runtime method and translate its failures into API errors.
 
     Runtime raises plain exceptions; an exception may carry an int ``status`` attribute to pick
-    the HTTP code. Otherwise: LookupError -> 404, PermissionError -> 403, ValueError -> 400,
-    RuntimeError (e.g. kill switch on) -> 409.
+    the HTTP code, and then also a text ``code`` for the answer (SPEC 4.3, errors with a code).
+    Otherwise: LookupError -> 404, PermissionError -> 403, ValueError -> 400, RuntimeError (e.g.
+    kill switch on) -> 409.
     """
     try:
         return await awaitable
@@ -147,7 +151,8 @@ async def runtime_call(awaitable: Awaitable[Any], what: str = "runtime") -> Any:
         if isinstance(exc, KeyError) and exc.args:
             message = str(exc.args[0])
         if isinstance(status, int) and 400 <= status <= 599:
-            raise ApiError(status, message)
+            code = getattr(exc, "code", None)       # a number elsewhere (MCP, HTTP errors): not meant for the answer
+            raise ApiError(status, message, code=code if isinstance(code, str) else None)
         if isinstance(exc, LookupError):
             raise ApiError(404, message)
         if isinstance(exc, PermissionError):

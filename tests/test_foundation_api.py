@@ -673,7 +673,8 @@ class StateTests(ApiCase):
         await self.h.make_program()
         state = await self.call("GET", "/api/state")
         self.assertEqual(set(state), {"version", "kill", "programs", "providers", "pending_approvals", "browser", "hostname",
-                                      "auth", "bind", "allow_from", "speech"})
+                                      "auth", "bind", "allow_from", "speech", "teams"})
+        self.assertEqual(state["teams"], {"enabled": False, "needs_you": 0})
         self.assertIn(state["browser"], ("chrome", "chromium"))
         self.assertEqual((state["kill"], len(state["programs"]), len(state["providers"])), (False, 1, 1))
         self.assertEqual(set(state["programs"][0]), {

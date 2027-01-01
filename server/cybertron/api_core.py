@@ -60,6 +60,7 @@ async def get_state(request: web.Request) -> web.Response:
         "browser": browser_kind(),
         "hostname": socket.gethostname(),
         **api_speech.grid_settings(ctx.db),     # {"speech": {...}} (GET/PUT /api/settings)
+        "teams": ctx.teams.summary(),           # {"enabled", "needs_you"} (GET /api/teams has the rest)
         # How the UI is protected (non-secret; shown in Settings): "none" = no login.
         **ctx.access.public(),
     })

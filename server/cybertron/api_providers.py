@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from . import api_speech, serialize
+from . import api_speech, serialize, teams
 from .api_util import (
     ApiError, as_bool, as_int, as_str, get_ctx, json_response, path_int, read_json, runtime_call,
 )
@@ -192,6 +192,7 @@ async def create_provider(request: web.Request) -> web.Response:
         _ensure_default(ctx.db, provider_id if make_default else None)
     ctx.audit.log("user", "provider.create", {"id": provider_id, "name": values["name"], "base_url": values["base_url"]})
     ctx.events.publish("providers.updated", {})
+    teams.refresh(ctx)
     return _reply(_row(ctx, provider_id), 201)
 
 
@@ -216,6 +217,7 @@ async def update_provider(request: web.Request) -> web.Response:
     ctx.audit.log("user", "provider.update", {"id": provider_id, "fields": fields})
     _forget(ctx, provider_id)
     ctx.events.publish("providers.updated", {})
+    teams.refresh(ctx)
     return _reply(_row(ctx, provider_id))
 
 
@@ -241,6 +243,7 @@ async def delete_provider(request: web.Request) -> web.Response:
         ctx.events.publish("settings.updated", api_speech.grid_settings(ctx.db))
     for program_id in affected:
         ctx.programs.publish(program_id)
+    teams.refresh(ctx)          # programs on the default provider may have another one now too
     return json_response({"ok": True})
 
 

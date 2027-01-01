@@ -320,6 +320,16 @@ def change(port: int) -> None:
     third = new_program(port, "Third", provider)
     call(port, "PUT", "/api/programs/%d/brain/NOTES.md" % third, {"content": "notes of Third\n"})
     run_program(port, third, "new-third")
+    # Program teams: a unit, one rule of each kind, a limit, and the confirmation that the restricted
+    # second program needs.
+    made = call(port, "POST", "/api/teams/changes", {"revision": call(port, "GET", "/api/teams")["revision"], "changes": [
+        {"op": "unit.add", "name": "Team", "purpose": "Checks", "manager_id": first, "member_ids": [second, third]},
+        {"op": "rule.add", "effect": "allow", "from": {"kind": "program", "id": third}, "to": {"kind": "program", "id": first},
+         "kinds": ["task"]},
+        {"op": "cut", "from": {"kind": "program", "id": second}, "to": {"kind": "program", "id": third}}]})
+    call(port, "POST", "/api/teams/reach", {"pairs": [
+        {"program_ids": pair["program_ids"], "fingerprint": pair["fingerprint"]} for pair in made["waiting"]]})
+    call(port, "PUT", "/api/teams/settings", {"revision": made["revision"], "limits": {"hops": 5}})
     call(port, "POST", "/api/kill", {"on": True})
 
 

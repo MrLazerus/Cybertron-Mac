@@ -79,7 +79,7 @@ print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
 | `program-sudo <slug> on|off` | add/remove `/etc/sudoers.d/cybertron-program-<slug>` (NOPASSWD ALL) |
 | `program-internet <slug> on|off` | record in conf (`INTERNET=on|off`), firewall-sync |
 | `program-localnet <slug>` | replace the program's local network allow-list with stdin (one entry per line, at most 16; see Deviations "Local network"), record in conf (`LOCALNET=a,b`), firewall-sync; exit 2 on an invalid entry, nothing changed |
-| `firewall-sync` | rebuild nft table `inet cybertron` from all `.conf` files: (a) each `CDP_PORT` on loopback reachable only by that program's uid; (b) programs with `INTERNET=off` may only reach loopback; (c) program uids may not connect to other programs' anything on loopback except port 7717 is NOT needed by programs either — block it for `cybertron-programs`; (d) the UI port restriction of §4.1 (chain `input`), from `cybertron.env`. |
+| `firewall-sync` | rebuild nft table `inet cybertron` from all `.conf` files: (a) each `CDP_PORT` on loopback reachable only by that program's uid; (b) programs with `INTERNET=off` may only reach loopback; (c) program uids may not connect to the server port 7717 (programs do not need it: blocked for `cybertron-programs`), nor to port 11434 or the VNC/X11 TCP range. Any other port that one program opens on loopback **can** be reached by the others, also with `INTERNET=off` (which closes only the ports of name services on top of these): nft cannot match the owner of a listening socket; (d) the UI port restriction of §4.1 (chain `input`), from `cybertron.env`. |
 | `access` | read-only: `{"auth","bind","port","restricted":bool,"allow_from":[..],"invalid":[..],"summary":str}` — who may reach the UI port (§4.1) |
 | `allow-from-check <list>` | read-only: validate a `CYBERTRON_ALLOW_FROM` value strictly → `{"allow_from":"a,b","entries":[..]}`, exit 2 on an invalid entry |
 | `update-policy` | read-only: `{"allowed":bool,"reason":str}`, may this grid be upgraded from the web (§12) |
@@ -323,9 +323,24 @@ sign-in, so the UI opens straight into the grid, on first run and ever after.
 
 ### 4.3 HTTP API (all JSON; errors are `{"error":"message"}` with a 4xx/5xx status)
 
+Errors about program teams that the UI has to react to differently also have a `code`:
+`{"error":"message","code":"stale_revision"}`. Every other error keeps the form above, also on the team routes. A
+client shows the text in every case, and treats a missing or unknown code as an ordinary error.
+
+| code | status | when |
+|---|---|---|
+| `stale_revision` | 409 | the organisation has changed since the revision the request is based on |
+| `unit_loop` | 409 | units would contain each other |
+| `manager_loop` | 409 | programs would manage each other, directly or through others |
+| `unit_not_empty` | 409 | a unit with units below it is to be deleted |
+| `limit_reached` | 409 | too many units, levels or rules |
+| `reach_changed` | 409 | the fingerprint that was shown is no longer true, or the pair no longer needs a confirmation |
+| `not_available` | 409 | messages are to be switched on before there is a page that shows them |
+
 ```
 GET  /api/auth | POST /api/setup | POST /api/login | POST /api/logout
-GET  /api/state                         → {"version","kill":bool,"programs":[Program],"providers":[Provider],"pending_approvals":[Approval],"browser":"chrome|chromium","hostname","speech":Speech}
+GET  /api/state                         → {"version","kill":bool,"programs":[Program],"providers":[Provider],"pending_approvals":[Approval],"browser":"chrome|chromium","hostname","speech":Speech,
+                                           "teams":{"enabled":bool,"needs_you":int}}
 GET  /api/settings                      → {"speech":Speech}   grid-wide preferences (server/cybertron/api_speech.py)
 PUT  /api/settings {"speech":{..}}      partial: only the fields sent change → {"speech":Speech}; publishes settings.updated.
                                         Speech = {"engine":"browser|provider","provider_id":int|null,"model":str,"language":str}.
@@ -428,6 +443,46 @@ POST /api/resources/shared/{rid}/mcp/accept             same for a shared one (a
                                         → {"ok":true,"accepted":[name],"resource":Resource}
 GET/POST /api/programs/{id}/routines    PUT/DELETE /api/routines/{id}     POST /api/routines/{id}/run
 GET  /api/programs/{id}/files?path=     GET /api/programs/{id}/file?path=  PUT /api/programs/{id}/file?path= (upload, raw body, ≤ 200 MB)
+
+GET  /api/teams                         the organisation of the programs (server/cybertron/api_teams.py, Deviations "Program teams")
+                                        → {"revision":int,"enabled":bool,"available":bool,"problem":str|null,"needs_you":int,
+                                           "units":[{"id","parent_id":int|null,"name","purpose","manager_id":int|null,
+                                             "template":"managers_peers|managers|none","position","member_ids":[id],"report_ids":[id]}],
+                                           "rules":[{"id","effect":"allow|deny","from":Side,"to":Side,"kinds":[kind],"all_kinds":bool,
+                                             "created_at","readable":bool}],
+                                           "confirmations":{"open":[Waiting],"given":[{"program_ids","names","confirmed_at","valid":bool}]},
+                                           "limits":{name:{"value","default","min","max"}},
+                                           "usage":{"units","max_units","max_levels","rules","max_rules"}}
+                                        Side = {"kind":"program|unit","id":int}; kind = note | question | task | reply
+                                        Waiting = {"type":"reach","program_ids":[low,high],"names","differs":[{"what","values":[of low, of high]}],
+                                          "fingerprint":str,"lapsed":bool}; what = internet | sudo (bool), local_network | mcp ([str]),
+                                          approval ("auto|ask"), provider ({"protocol","address"})
+                                        enabled = messages are on; available = they can be switched on in this version. A rule with
+                                        "readable":false shows what is stored, with "kinds":[].
+GET  /api/teams/links                   → {"enabled","problem","links":[{"from":id,"to":id,"kinds":[kind]}]}: every pair that may talk once
+                                          messages are on
+GET  /api/teams/links?from=<id>&to=<id> → {"from","to","enabled","answers":[{"kind","ok":bool,"reason","text","rule_id":int|null,
+                                          "unit_id":int|null}]}: one answer per kind; 404 = no such program
+                                        reason = allowed | denied | not_allowed | confirm | same_program | unreadable
+POST /api/teams/changes {"revision","changes":[Change],"dry_run"?:bool}   1-200 changes, all of them or none
+                                        → {"revision","dry_run","changed":bool,"enabled","problem","created":{"unit_ids","rule_ids"},
+                                           "links":{"gained":[Link],"lost":[Link]},"waiting":[Waiting]}; created is empty after a dry_run
+                                        Change = {"op":"unit.add","name","purpose"?,"parent_id"?,"manager_id"?,"template"?,"member_ids"?}
+                                          | {"op":"unit.update","id", any of name, purpose, parent_id, manager_id, template, position}
+                                          | {"op":"unit.delete","id"} | {"op":"unit.starter"}
+                                          | {"op":"member.add|member.remove","unit_id","program_id"}
+                                          | {"op":"rule.add","effect","from":Side,"to":Side,"kinds"} | {"op":"rule.delete","id"}
+                                          | {"op":"cut","from":Side,"to":Side} | {"op":"confirmation.revoke","program_ids":[id,id]}
+                                        name 1-60 and purpose up to 400 characters, one line each, without invisible characters; position
+                                        0-10000; at most 64 member_ids; kinds may be left out of a deny rule (= everything).
+                                        400 = a malformed change, 404 = an unknown program, unit or rule, or nothing to revoke.
+PUT  /api/teams/settings {"revision"?,"enabled"?,"limits"?:{name:int|null},"dry_run"?,"accept_open_routes"?}
+                                        → {"revision","dry_run","changed","enabled","available","limits"}; "enabled":true → 409 not_available
+                                        limits: null = back to the default; they need the revision, "enabled":false alone does not.
+POST /api/teams/reach {"pairs":[{"program_ids":[id,id],"fingerprint"}]}   confirm 1-2016 pairs that differ in reach, all of them or none
+                                        → {"revision","confirmed":[[low,high]],"links":{"gained":[Link]}}; a pair that is confirmed already
+                                          is not an error and not in "confirmed"
+
 GET  /api/audit?limit=200               → {"entries":[{"id","at","actor":"user|program:<slug>|system","action","detail"}]}
 GET  /api/events                        SSE, see 4.4
 ```
@@ -450,6 +505,7 @@ GET  /api/events                        SSE, see 4.4
 | `settings.updated` | `{"speech":Speech}` (after PUT /api/settings) |
 | `brain.updated` | `{"program_id":int|null}` |
 | `resources.updated` | `{"program_id":int|null}` (null: the shared list; also sent when an MCP server's cached tool list or error changes) |
+| `teams.updated` | `{"revision":int,"enabled":bool,"needs_you":int}` (something that GET /api/teams shows has changed, also through a program, provider or MCP server; not for a new name of a program, which `program.updated` tells) |
 
 ### 4.5 Database schema (owner: `server/cybertron/db.py`; everyone uses it as written)
 
@@ -457,7 +513,8 @@ GET  /api/events                        SSE, see 4.4
 `x(sql, params=()) -> int` (lastrowid/rowcount), `tx()` context manager, and creates this schema:
 
 ```sql
-settings(key TEXT PRIMARY KEY, value TEXT);                 -- admin_pw, kill, schema_version, speech_* (api_speech.py)
+settings(key TEXT PRIMARY KEY, value TEXT);                 -- admin_pw, kill, schema_version, speech_* (api_speech.py),
+                                                            -- team_enabled, team_revision, team_limits (teams.py)
 sessions(token_hash TEXT PRIMARY KEY, created_at TEXT, expires_at TEXT);
 providers(id INTEGER PRIMARY KEY, name TEXT, base_url TEXT, api_key TEXT, model TEXT, headers TEXT,
           verify_tls INTEGER, vision INTEGER, context_tokens INTEGER, max_output_tokens INTEGER,
@@ -488,6 +545,17 @@ audit(id INTEGER PRIMARY KEY, at TEXT, actor TEXT, action TEXT, detail TEXT);
 shared_audience(kind TEXT, ref TEXT, program_ids TEXT, PRIMARY KEY(kind, ref));
           -- who a shared item is shared with: kind 'brain' (ref = file name) | 'resource' (ref = resource id);
           -- no row = every program; program_ids = JSON list of program ids ([] = none). See Deviations "Audience of shared items".
+-- Program teams (teams.py; Deviations "Program teams"). No REFERENCES and no triggers: an older version, which does
+-- not know these tables, must be able to delete a program. Columns are only ever added.
+team_programs(program_id INTEGER PRIMARY KEY, slug TEXT, created_at TEXT, own_paused INTEGER, hold TEXT);
+          -- which program an id means, because SQLite gives the highest id out again; own_paused, hold: not used yet
+team_units(id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER, name TEXT, purpose TEXT, manager_id INTEGER,
+          template TEXT, paused INTEGER DEFAULT 0, position INTEGER, created_at TEXT);      -- paused: not used yet
+team_members(unit_id INTEGER, program_id INTEGER, PRIMARY KEY(unit_id, program_id));
+team_rules(id INTEGER PRIMARY KEY AUTOINCREMENT, effect TEXT, from_kind TEXT, from_id INTEGER, to_kind TEXT, to_id INTEGER,
+          kinds TEXT, created_at TEXT);   -- from_kind, to_kind: program | unit; kinds = JSON list, '*' = all (deny rules only)
+team_reach(low_id INTEGER, high_id INTEGER, fingerprint TEXT, confirmed_at TEXT, PRIMARY KEY(low_id, high_id));
+          -- a pair of programs that differ in reach, lower id first; confirmed_at NULL = asked for, not confirmed
 ```
 
 JSON columns: `headers`, `extra_body`, `allowed_tools`, `tool`, `msg`, `args`, `env`.
@@ -505,6 +573,7 @@ class Ctx:                      # app["ctx"]; built in app.py
     programd: ProgramdClient    # await call_tool(slug, call_id, name, args, timeout) -> dict ; await cancel(slug, call_id) ; await health(slug) ; await screenshot(slug, max_width)
     gridctl: Gridctl            # await run("program-create", slug, str(display)) -> dict
     programs: ProgramService    # get(program_id) -> Program dict (serialized, incl. live status); publish(program_id) emits program.updated
+    teams: TeamService          # units, rules and who may send what to whom (teams.py); refresh() after a change of reach
     runtime: "Runtime"          # set by app.py after constructing Runtime(ctx)
     audit: Audit                # audit.log(actor, action, detail)
     data_dir: pathlib.Path
@@ -1209,3 +1278,16 @@ that need a proxy are not supported.
   (4) **Inbox**: each pasted image is also written to `~/.cybertron/inbox/paste-<UTC yyyymmdd-hhmmss>-<6 hex>.<ext>`, because many apps take only `image/png` from the clipboard, or no image. Nothing deletes these files. If saving fails the paste still counts: `saved_path: null`.
   (5) **Shortcut**: a capture-phase `keydown` listener around the canvas keeps the V from noVNC without `preventDefault`, so the browser fires its `paste` event (this also works on plain http, where `navigator.clipboard` does not exist). After the reply the UI presses Ctrl+V with `rfb.sendKey`, only if the same connection still has control and the desktop still has the focus. Without a paste event within 300 ms it does what the button does: `navigator.clipboard.read()`, else the dialog. Keys typed while an upload is under way reach the desktop before the paste.
   (6) **Latest copy wins**: after Ctrl+C / Ctrl+X in the desktop, or content placed with the button or dialog, the shortcut goes straight through and pastes the desktop's clipboard, until the browser window loses focus or something is copied elsewhere on the page. While this lasts the control bar shows "Ctrl+V: desktop's clipboard"; handing control back or stopping the desktop ends it too, and a send that finishes after the user left the window does not start it. A copy made from a menu inside the desktop is not noticed. On a Mac none of this applies: only Cmd+V is held back and Ctrl+V always reaches the desktop. Cmd+C there is not treated as a copy, because noVNC sends Cmd as Alt or Super and no copy happens.
+- **Program teams** — additions to §4.3, §4.4, §4.5, §4.6; nothing removed. In §2 the sentence about ports on loopback is corrected: it promised more than nft can do, and `gridctl` is unchanged. Units with members and a manager, and rules about which program may send what to which other one. So far only the organisation, the check and the API: **no messages exist, no page shows any of it, and no program sees it or behaves differently because of it.** Code: `server/cybertron/team_policy.py` (the check, pure logic), `teams.py` (what is stored, `TeamService`), `api_teams.py`. Only the user changes it, through the routes in §4.3, which have the same Host, Origin, session and `X-Cybertron` checks as every other one.
+  (1) **The switch**: `teams.UI_AVAILABLE` is a constant, `False` until there is a page to see and stop messages. While it is, `"enabled": true` is refused with `not_available` (also as a dry run), and a stored `team_enabled` has no effect. Switching off needs no revision and always works; a request that also has `limits` needs one. There is no setting and no environment variable for it on purpose.
+  (2) **The check** (`Policy.decide(sender, receiver, kind, via)`), in this order: messages are off or something stored cannot be read → no; a deny rule covers the pair and the kind → no; no allow rule and no template covers it → no; the two differ in reach and the user has not confirmed it → no; the message may carry text of a third program (`via`) that may not reach the receiver → no; otherwise yes, with the rule or unit that allows it. A third program may not reach the receiver if a deny rule of any kind is between them (unless what is sent is something it may send there itself), or if the two differ in reach and the user has not confirmed it; a missing allow rule does not count here. Links, previews and "check a pair" use the same object and leave out the switch only.
+  (3) **Kinds**: `note`, `question`, `task`, `reply`. An allow rule lists one or more of the first three. A reply needs no right of its own: it is allowed by whatever allows the question or task in the other direction. A deny rule may list `reply` too; without `kinds` it covers everything, also kinds a later version adds. Rules go in one direction, between programs or units; a unit means its manager and its direct members. A rule is never changed in place. A rule that exists already is not stored twice.
+  (4) **Templates** of a unit, worked out each time and never copied into rules: `managers_peers` (default: manager to report note, question, task; report to manager and between members note, question), `managers` (the same without "between members"), `none`. Direct reports are the members of the unit and the managers of the units directly below; the people of a unit below without a manager are overseen by nobody.
+  (5) **Reach**: internet, sudo, local network list, addresses of the enabled HTTP MCP servers that apply to the program, approval mode, and protocol and address of the provider it really uses (own, else default, else first). `ask` counts as `auto` once a tool that would ask is on the always-allow list (`teams.acts` follows `runtime.needs_approval`). If two programs differ in any of it, their link waits for one confirmation by the user, for both directions. It is tied to a fingerprint over both programs (id, slug, creation time, reach) and counts exactly while that is the same: it stays stored when the reach changes, and counts again once both programs are back to what the user confirmed. The model is not compared, only the address it is used through, so an address that passes some models on to somebody else (a gateway, a local server with cloud models) looks the same for all of them.
+  (6) **Changes**: one route for all of them, because one step of the user often touches several rows. A preview does the same work in the same transaction and rolls it back. A request names the revision it is based on; only a request made of nothing but cuts works without a current one. Loops and levels are checked once all changes are made. Limits: 64 units, 5 levels, 500 rules (deny rules for everything do not count, so a cut is always possible), 200 changes per request. The revision also goes up when the switch or a limit changes, when a program is deleted or its creation fails, and when the start removes what belonged to a program that is gone; not when a pair is confirmed.
+  (7) **`needs_you`**: pairs whose link closed because a setting changed, plus one if something stored cannot be read. A pair that waits because of a change the user has just made does not count, because the answer to that change listed it (`"lapsed": false`).
+  (8) **Damaged or newer rows** are never guessed. One rule, unit, member or limit that this version cannot read stops everything, is named in `problem`, and can be deleted or changed through the same route (limits: by saving any limit through `/api/teams/settings`). A confirmation that cannot be read counts as none. Rows that mean nothing (members of a unit that does not exist, members and confirmations without an id) are removed at the next start.
+  (9) **Programs that come and go**: creating and deleting a program updates `team_programs`, and a delete takes it out of units, rules and confirmations, in the same transaction as the row itself; a create that fails does the same. At start `teams.reconcile` compares id, slug and creation time, for programs that an older version created or deleted meanwhile. `tests/test_team_compat.py` runs the version before this on a database with teams. When `PUT /api/programs/{id}` fails after one of its steps was stored (sudo changed, internet not), `program.updated` is now sent for that step too, because links depend on it.
+  (10) **Limits for messages** (`team_limits`, `teams.LIMITS`) are stored and shown; they take effect with the messages.
+  (11) **Errors with a code**: `ApiError` and `error_response` take an optional `code`. An exception of the runtime that has an int `status` may also have a str `code`, which `runtime_call` passes on.
+  (12) **Audit**: `team.change {"op",..}`, `team.cut`, `team.reach_confirmed {"program_ids","slugs","differs"}`, `team.settings`. The purpose of a unit is free text and is never in it. A preview leaves no entry.

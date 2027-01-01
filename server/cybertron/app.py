@@ -14,7 +14,8 @@ from typing import Any, Callable
 from aiohttp import web
 
 from . import (
-    access, api_programs, api_brain, api_core, api_providers, api_resources, api_speech, auth, hostcheck, hostinfo, vnc,
+    access, api_programs, api_brain, api_core, api_providers, api_resources, api_speech, api_teams, auth, hostcheck,
+    hostinfo, vnc,
 )
 from .api_util import ApiError, error_response
 from .audit import Audit
@@ -26,6 +27,7 @@ from .db import Database
 from .events import EventBus
 from .gridctl import Gridctl, fake_mode
 from .mcp import McpManager
+from .teams import TeamService
 
 log = logging.getLogger("cybertron.app")
 
@@ -97,6 +99,7 @@ class Ctx:
     programs: ProgramService
     review: BrainReviewer
     mcp: McpManager                 # MCP sessions and tool cache (mcp.py)
+    teams: TeamService              # units, rules and who may send what to whom (teams.py)
     runtime: Any
     audit: Audit
     data_dir: Path
@@ -124,7 +127,7 @@ async def error_middleware(request: web.Request, handler):
     try:
         return await handler(request)
     except ApiError as exc:
-        return error_response(exc.status, exc.message, exc.headers)
+        return error_response(exc.status, exc.message, exc.headers, exc.code)
     except web.HTTPException as exc:
         if is_api and exc.status >= 400:
             message = {404: "Not found", 405: "Method not allowed", 413: "Request body too large"}.get(
@@ -355,6 +358,7 @@ def create_app(
     ctx.programs = ProgramService(ctx)
     ctx.review = BrainReviewer(ctx)
     ctx.mcp = McpManager(ctx)
+    ctx.teams = TeamService(ctx)
     ctx.hostinfo = hostinfo.HostInfo(ctx.data_dir)
 
     def _peer_mismatch(info: dict) -> None:
@@ -390,6 +394,7 @@ def create_app(
     api_brain.setup_routes(app)
     api_resources.setup_routes(app)
     api_speech.setup_routes(app)
+    api_teams.setup_routes(app)
     vnc.setup_routes(app)
 
     app.router.add_get("/", index_handler)

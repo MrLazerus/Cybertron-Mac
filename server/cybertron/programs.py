@@ -23,7 +23,7 @@ import unicodedata
 from cybertron_common import images as imagelib
 from cybertron_common import localnet
 
-from . import audience, serialize
+from . import audience, serialize, teams
 from .api_util import ApiError, as_bool, as_int, as_str, runtime_call
 from .programd_client import ProgramdError, image_mime
 from .gridctl import GridctlError
@@ -223,6 +223,10 @@ class ProgramService:
         program = self.get(program_id)
         if program is not None:
             self.ctx.events.publish("program.updated", {"program": program})
+            team_service = getattr(self.ctx, "teams", None)
+            if team_service is not None:
+                # Everything that changes what a program may do ends up here, "always allow" included.
+                team_service.program_seen(program)
         return _DONE
 
     async def get_fresh(self, program_id: int) -> ProgramDict | None:
@@ -474,21 +478,28 @@ class ProgramService:
             slug = self._unique_slug(name)
             display = self._next_display()
             now = serialize.now_iso()
-            program_id = ctx.db.x(
-                "INSERT INTO programs(slug, name, role, color, provider_id, model, approval_mode, allowed_tools, "
-                "allow_sudo, allow_internet, max_steps, display, paused, created_at, last_activity_at, "
-                "brain_review, position) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(position), 0) + 1 FROM programs))",
-                (slug, name, role, color, provider_id, model, mode, "[]", 0, 1 if internet else 0, max_steps,
-                 display, 0, now, now, review),
-            )
+            with ctx.db.tx():
+                program_id = ctx.db.x(
+                    "INSERT INTO programs(slug, name, role, color, provider_id, model, approval_mode, allowed_tools, "
+                    "allow_sudo, allow_internet, max_steps, display, paused, created_at, last_activity_at, "
+                    "brain_review, position) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(position), 0) + 1 FROM programs))",
+                    (slug, name, role, color, provider_id, model, mode, "[]", 0, 1 if internet else 0, max_steps,
+                     display, 0, now, now, review),
+                )
+                teams.add_program(ctx.db, program_id, slug, now)
             self._desk[slug] = ("starting", time.monotonic())
             created: dict = {}
             try:
                 extra = () if internet else ("off",)
                 created = await ctx.gridctl.run("program-create", slug, str(display), *extra) or {}
             except BaseException as exc:
-                ctx.db.x("DELETE FROM programs WHERE id=?", (program_id,))
+                with ctx.db.tx():
+                    ctx.db.x("DELETE FROM programs WHERE id=?", (program_id,))
+                    # It was in the list while its desktop was being made, so the user may have put
+                    # it into a unit. The id goes to the next program.
+                    teams.remove_program(ctx.db, program_id)
+                teams.refresh(ctx)
                 self._desk.pop(slug, None)
                 if isinstance(exc, GridctlError):
                     ctx.audit.log("system", "program.create_failed", {"slug": slug, "error": str(exc)})
@@ -552,11 +563,9 @@ class ProgramService:
             log.exception("stopping MCP servers of %s failed", slug)
 
     async def update(self, program_id: int, data: dict) -> ProgramDict:
-        ctx = self.ctx
         row = self.row(program_id)
         if row is None:
             raise ApiError(404, "No such program")
-        slug = row["slug"]
         changes: dict[str, object] = {}
         if "name" in data:
             changes["name"] = as_str(data, "name", max_len=60, required=True)
@@ -587,7 +596,16 @@ class ProgramService:
             if network == serialize.local_network(row):
                 network = None
         changes = {k: v for k, v in changes.items() if row.get(k) != v}
+        try:
+            await self._store_changes(row, changes, network)
+            if "paused" in data:
+                await self.set_paused(program_id, as_bool(data, "paused"))
+        finally:
+            self.publish(program_id)        # also when a step failed: the ones before it are stored
+        return self.get(program_id)
 
+    async def _store_changes(self, row: dict, changes: dict[str, object], network: list[str] | None) -> None:
+        ctx, program_id, slug = self.ctx, row["id"], row["slug"]
         # Privilege changes go to gridctl first; the row only changes if they took effect.
         for key, cmd in (("allow_sudo", "program-sudo"), ("allow_internet", "program-internet")):
             if key in changes:
@@ -612,10 +630,6 @@ class ProgramService:
             sets = ", ".join(f"{k}=?" for k in rest)
             ctx.db.x(f"UPDATE programs SET {sets} WHERE id=?", (*rest.values(), program_id))
             ctx.audit.log("user", "program.update", {"slug": slug, "fields": sorted(rest)})
-        if "paused" in data:
-            await self.set_paused(program_id, as_bool(data, "paused"))
-        self.publish(program_id)
-        return self.get(program_id)
 
     def reorder(self, order) -> list[ProgramDict]:
         """Store a new order of the program list. ``order`` must name every program exactly once
@@ -734,6 +748,8 @@ class ProgramService:
             # Out of every "Shared with" list in the same transaction: the id may be given to
             # the next program created, which must not inherit this one's shared items.
             audience.remove_program(ctx.db, program_id)
+            # Out of every unit, rule and confirmation, for the same reason.
+            teams.remove_program(ctx.db, program_id)
         if review is not None:
             review.forget(program_id)       # anything registered during the awaits above
             review.unforget(program_id)     # the row is gone; the id may be reused by a new program
@@ -751,6 +767,7 @@ class ProgramService:
             await ctx.programd.forget(slug)
         ctx.audit.log("user", "program.delete", {"id": program_id, "slug": slug, "name": row["name"]})
         ctx.events.publish("program.deleted", {"id": program_id})
+        teams.refresh(ctx)
 
     # -- desktop -----------------------------------------------------------------------------------
     async def desktop_action(self, program_id: int, action: str) -> ProgramDict:

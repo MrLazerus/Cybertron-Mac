@@ -10,7 +10,7 @@ from aiohttp import web
 
 from . import audience
 from . import mcp as mcp_mod
-from . import serialize
+from . import serialize, teams
 from .api_util import (
     ApiError, as_bool, as_int, as_str, get_ctx, json_response, path_int, read_json, require_program, runtime_call,
 )
@@ -358,6 +358,7 @@ def _prune_mcp_grants(ctx, before: dict[int, dict[str, int]]) -> None:
     only while its slug still stands for the same resource (id): a server that was added,
     renamed or deleted must never inherit the approval given to another one."""
     after = _slug_owners(ctx, list(before))
+    changed = []
     for program_id, owners in before.items():
         program = ctx.db.one("SELECT id, slug, allowed_tools FROM programs WHERE id=?", (program_id,))
         if program is None:
@@ -379,12 +380,14 @@ def _prune_mcp_grants(ctx, before: dict[int, dict[str, int]]) -> None:
         ctx.db.x("UPDATE programs SET allowed_tools=? WHERE id=?", (serialize.dumps(kept), program_id))
         ctx.audit.log("system", "approval.grants_removed", {"slug": program["slug"], "tools": removed,
                                                              "reason": "MCP resources changed"})
-        programs = getattr(ctx, "programs", None)
-        if programs is not None:
-            try:
-                programs.publish(program_id)
-            except Exception:
-                log.exception("publishing program %s failed", program_id)
+        changed.append(program_id)
+    # Only now: what the first of these events makes the server work out then holds for all of them.
+    programs = getattr(ctx, "programs", None)
+    for program_id in changed if programs is not None else ():
+        try:
+            programs.publish(program_id)
+        except Exception:
+            log.exception("publishing program %s failed", program_id)
 
 
 def _store(ctx, program_id: int, old_rows: list[dict], new: list[dict]) -> None:
@@ -435,6 +438,7 @@ def _store(ctx, program_id: int, old_rows: list[dict], new: list[dict]) -> None:
             manager.revoke_unshared()
     _prune_mcp_grants(ctx, grants_before)
     ctx.events.publish("resources.updated", {"program_id": program_id or None})
+    teams.refresh(ctx)          # the HTTP MCP servers of a program are part of what it can reach
 
 
 def _audit_list(new: list[dict]) -> list[dict]:
@@ -579,6 +583,7 @@ async def put_shared_audience(request: web.Request) -> web.Response:
         manager.revoke_unshared(rid, was - now)
     _prune_mcp_grants(ctx, grants_before)
     ctx.events.publish("resources.updated", {"program_id": None})    # also reloads every program's tab
+    teams.refresh(ctx)
     ctx.audit.log("user", "resources.shared_audience", {"id": rid, "name": row.get("name"),
                                                         "from": previous, "to": ids})
     warnings = await _push_env(ctx, programs, before)

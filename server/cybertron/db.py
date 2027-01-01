@@ -56,6 +56,15 @@ CREATE TABLE IF NOT EXISTS pending_inputs(message_id INTEGER PRIMARY KEY, progra
      routine_id INTEGER, text TEXT, llm_text TEXT);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at TEXT, actor TEXT, action TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS shared_audience(kind TEXT, ref TEXT, program_ids TEXT, PRIMARY KEY(kind, ref));
+CREATE TABLE IF NOT EXISTS team_programs(program_id INTEGER PRIMARY KEY, slug TEXT, created_at TEXT, own_paused INTEGER,
+     hold TEXT);
+CREATE TABLE IF NOT EXISTS team_units(id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER, name TEXT, purpose TEXT,
+     manager_id INTEGER, template TEXT, paused INTEGER DEFAULT 0, position INTEGER, created_at TEXT);
+CREATE TABLE IF NOT EXISTS team_members(unit_id INTEGER, program_id INTEGER, PRIMARY KEY(unit_id, program_id));
+CREATE TABLE IF NOT EXISTS team_rules(id INTEGER PRIMARY KEY AUTOINCREMENT, effect TEXT, from_kind TEXT, from_id INTEGER,
+     to_kind TEXT, to_id INTEGER, kinds TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS team_reach(low_id INTEGER, high_id INTEGER, fingerprint TEXT, confirmed_at TEXT,
+     PRIMARY KEY(low_id, high_id));
 
 CREATE INDEX IF NOT EXISTS idx_messages_program ON messages(program_id, id);
 CREATE INDEX IF NOT EXISTS idx_message_images_msg ON message_images(message_id, id);
@@ -152,6 +161,9 @@ class Database:
         # with. No row = every program, so every item of an older database keeps applying to
         # every program; the table itself comes from SCHEMA. Only a repair here.
         self._reconcile_audience()
+        # team_* (teams.py): an older version, which does not know these tables, may have created or
+        # deleted programs on this database. They refer to nothing in the SQL sense, so that it can.
+        self._reconcile_teams()
 
     def _number_unplaced_programs(self) -> None:
         """Give every program without a position one after all placed programs, in id order. On the
@@ -191,6 +203,17 @@ class Database:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             audience.reconcile(_Raw(self._conn))
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
+
+    def _reconcile_teams(self) -> None:
+        from . import teams
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            teams.reconcile(_Raw(self._conn))
         except BaseException:
             self._conn.execute("ROLLBACK")
             raise
