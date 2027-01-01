@@ -171,9 +171,13 @@ Press **TEST** after saving: it checks a plain reply and a tool call.
 
 The form starts from a preset. **Cloud** presets only need an API key pasted: **DeepSeek**,
 **Claude**, **OpenAI**. **Your own** presets need the address of your server: **Corporate** and
-**Local**. A preset fills in the protocol, base URL and sensible limits; everything stays
-editable. **LIST MODELS** saves the form and asks the endpoint what it offers, so it also works
-before a model is chosen. A provider added that way has no model yet (it is stored as
+**Local**. A preset fills in the protocol, sensible limits and, except for Local, a base URL;
+everything stays editable. On a Mac or Windows (WSL) grid the Local preset first shows the one
+command that sets up Ollama on that computer (the guides below); fill in the form yourself only
+for a model server on another machine, or, on a grid with the password login, with the values the
+command prints.
+
+**LIST MODELS** saves the form and asks the endpoint what it offers, so it also works before a model is chosen. A provider added that way has no model yet (it is stored as
 `choose-a-model`, shown as "no model"): pick one and press **Save**, otherwise programs that use
 the provider's default model stop with "No model is chosen for this provider yet". On a provider
 that already has a model, LIST MODELS with an empty model field leaves the stored model alone.
@@ -182,9 +186,17 @@ that already has a model, LIST MODELS with an empty model field leaves the store
 |---|---|---|---|
 | DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` or `deepseek-reasoner` | API key from the DeepSeek console. Reasoning text is shown as a collapsible "thinking" block. |
 | Corporate: an OpenAI-compatible server or gateway in your network (vLLM, TGI, LiteLLM, ...) | `https://llm.example.internal/v1` | whatever the server lists | Use **LIST MODELS**. Extra headers and a "verify TLS" switch are available for internal gateways with private certificates. The model must support tool/function calling. |
-| Local: Ollama, LM Studio, vLLM on your own machine | `http://<host>:11434/v1` (Ollama's port) | e.g. `qwen2.5:14b` | No API key. Pick a model with tool support. |
+| Local: Ollama on the Mac or Windows PC the grid runs on | filled in by the guided setup | chosen by the guided setup | Run the one command the preset shows; see the guides below. |
+| Local: Ollama, LM Studio, vLLM on another machine | `http://<address>:11434/v1` (Ollama's port) | one that **LIST MODELS** shows | No API key. The server must listen on the network. Pick a model with tool support. |
 | OpenAI | `https://api.openai.com/v1` | whatever **LIST MODELS** shows | Protocol `openai`. Models that want `max_completion_tokens` instead of `max_tokens`, or accept only their default temperature, are detected from the first refusal and handled from then on. |
 | Claude (Anthropic) | `https://api.anthropic.com` | e.g. `claude-opus-5-5`, `claude-fable-5-2`, `claude-sonnet-5-5`, `claude-haiku-5-5` | Protocol `anthropic`. API key from the Claude Console. `/v1` at the end of the URL is accepted too. Tick **vision**; set the context size to the model's window (1 000 000 for the models named here). |
+
+A program uses its provider's model. **Model override** (in the new program wizard and in the
+program's settings) picks another one for that program only: a list of what the provider offers,
+or **Other…** for a name of your own. A name the provider does not list gets a warning and one
+question when you save it; it is not refused, because some gateways accept unlisted names.
+**Test this program's model** in the program's settings checks a reply and a tool call with the
+provider and model that program really uses, and writes nothing to its chat.
 
 Notes for the `anthropic` protocol:
 
@@ -263,14 +275,22 @@ the PC, and what is not automated for VM installations: [`windows/README.md`](wi
 ~/.cybertron/bin/cybertron local-llm              # do it, asking before each change
 ```
 
-(`bash mac/cybertron install --local-llm` starts the same guide after the installation.) Apple
+(The installation offers the same guide at its end when the Mac can run a useful model;
+`install --local-llm` starts it without asking, `--no-local-llm` does not offer it.) Apple
 silicon shares one memory between macOS, the grid VM and the model, so the guide works out what
 is left: the smaller of 70 % of the memory and the memory minus the grid VM's ceiling minus 6 GB
 for macOS (a 64 GB Mac with a 16 GB VM: about 42 GB). It recommends models for that budget from
 `mac/local-llm-models.json`, uses the [Ollama](https://ollama.com) you have (it never installs it:
-`brew install --cask ollama` or the download from ollama.com), downloads a model only after you
-say yes, makes the same `cybertron-<name>` alias with the context window as on Windows, and
-creates and tests the provider "Local (Ollama on this Mac)" through the grid (never twice).
+`brew install --cask ollama` or the download from ollama.com), prefers a suitable model you have
+already downloaded, downloads one only after you say yes, makes the same `cybertron-<name>` alias
+with the context window as on Windows, and creates and tests the provider "Local (Ollama on this Mac)" through the grid (never twice).
+
+When that test passes, the guide makes sure your programs can use the model. The new provider
+becomes the default if it is the only one or the current default does not work; a working default
+is replaced only after a yes. Programs whose provider does not work, or whose Model override
+their provider does not list, are shown with the reason and switched only after a yes. Then the
+model is tested with each program that uses it, and you can send one real message. With `--yes`
+a working default and your programs stay as they are; the guide prints what to change.
 
 Ollama keeps listening on the Mac's `127.0.0.1` only; nothing about it is changed and nothing is
 opened to your network. The VM reaches exactly that one port through a forward on Lima's own ssh
@@ -768,6 +788,17 @@ endpoint, the model name exists (LIST MODELS), and that the VM can reach the hos
 for `anthropic`, e.g. `https://api.anthropic.com/v1/models`; any HTTP answer, even 401 without a
 key, means the host is reachable). "tools_ok: false" means the model answered but did not produce a tool call: pick a model
 with function-calling support.
+
+**Provider TEST passes, but a program says the model was not found.**
+The program has a **Model override** that its provider does not have; the message in the chat names
+both. Open the program's settings, set Model override to "Provider's model", save, and press
+**Test this program's model**. On a Mac, running `~/.cybertron/bin/cybertron local-llm` again keeps
+the model that is set up (press Enter), finds such programs and offers to repair them.
+
+**"The host name ... cannot be found."**
+Either the provider's base URL names a machine that does not exist (correct it in **SETTINGS → LLM
+providers**), or the grid has no network connection at the moment. For Ollama on the Mac or PC the grid runs on, use the guided setup instead of typing
+an address.
 
 **A program cannot reach the internet / can reach it although switched off.**
 `grep INTERNET /etc/cybertron/programs/<slug>.conf` and `sudo nft list table inet cybertron`. If the

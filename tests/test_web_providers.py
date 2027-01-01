@@ -73,9 +73,36 @@ check('deepseek_unchanged', same(preset('deepseek').values, { name: 'DeepSeek', 
     context_tokens: 32000, max_output_tokens: 4096, vision: false, verify_tls: true }));
   check('corporate_note', ['vLLM', 'TGI', 'LiteLLM'].every((w) => c.note.includes(w)) && /gateway/.test(c.note));
   const l = preset('local');
-  check('local_values', same(l.values, { name: 'Local', protocol: 'openai', base_url: 'http://host:11434/v1', model: 'llama3.1',
+  check('local_values', same(l.values, { name: 'Local', protocol: 'openai', base_url: '', model: '',
     context_tokens: 8192, max_output_tokens: 2048, vision: false, verify_tls: true }));
-  check('local_note', ['Ollama', 'LM Studio', 'vLLM'].every((w) => l.note.includes(w)));
+  check('local_note', ['Ollama', 'LM Studio', 'vLLM', 'listen on the network'].every((w) => l.note.includes(w)));
+  check('local_examples_are_examples', /^e\.g\. http:/.test(l.examples.base_url) && /^e\.g\. /.test(l.examples.model));
+  check('no_made_up_host', !/:\/\/host\b|llama3/.test(JSON.stringify(m.PRESETS)));
+  check('local_needs_an_address', throws(() => m.checkProvider(body(l.values)), 'base URL'));
+}
+
+// --- the Local preset's guide, by platform -----------------------------------------------
+{
+  const mac = m.localGuide('lima', []);
+  const pc = m.localGuide('wsl', []);
+  check('guide_lima', mac.command === '~/.cybertron/bin/cybertron local-llm' && /Terminal on the Mac/.test(mac.where)
+    && /does not need to listen on the network/.test(mac.after) && /adds the provider by itself/.test(mac.after), JSON.stringify(mac));
+  check('guide_wsl', pc.command === 'powershell -ExecutionPolicy Bypass -File .\\windows\\Setup-LocalLLM.ps1'
+    && /PowerShell/.test(pc.where) && !/Mac/.test(JSON.stringify(pc)), JSON.stringify(pc));
+  check('guide_manual', [mac, pc].every((g) => /LM Studio, vLLM/.test(g.manual)));
+  check('guide_others', ['linux', '', undefined, 'toString'].every((p) => m.localGuide(p, []) === null));
+  const at = (base_url) => [{ id: 1, name: 'Mine', base_url }];
+  const done = (platform, url) => /already set up/.test(m.localGuide(platform, at(url)).title);
+  check('guide_existing', done('lima', 'http://127.0.0.1:11434/v1') && done('wsl', 'http://127.0.0.1:11434/v1/')
+    && done('lima', 'http://localhost:11434/v1') && done('wsl', 'http://windows-host.cybertron.internal:11434/v1'));
+  check('guide_not_existing', !done('lima', 'http://192.168.1.20:11434/v1') && !done('lima', 'http://127.0.0.1:1234/v1')
+    && !done('lima', 'http://127.0.0.1:11434.example/v1') && !done('lima', ''));
+  const again = m.localGuide('lima', at('http://127.0.0.1:11434/v1'));
+  const login = [m.localGuide('lima', [], true), m.localGuide('wsl', [], true), m.localGuide('lima', at('http://127.0.0.1:11434/v1'), true)];
+  check('guide_password_login', login.every((g) => !/by itself|do not need to fill in/.test(JSON.stringify(g))
+    && /prints the base URL, model and context size/.test(g.after) && /form below/.test(g.after))
+    && login[0].command === mac.command, JSON.stringify(login));
+  check('guide_existing_names_it', again.text.includes('"Mine"') && again.command === mac.command);
 }
 
 // --- protocol ----------------------------------------------------------------------------
@@ -130,7 +157,7 @@ check('numbers', throws(() => m.checkProvider(body({ context_tokens: 999 })), 'C
   && throws(() => m.checkProvider(body({ temperature: 3 })), 'Temperature'));
 check('header_values', throws(() => m.checkProvider(body({ headers: { 'X-A': 1 } })), 'X-A'));
 check('every_preset_saves_once_filled', m.PRESETS.every((p) => {
-  try { m.checkProvider(body({ ...p.values, model: p.values.model || 'picked' })); return true; } catch { return false; }
+  try { m.checkProvider(body({ ...p.values, model: p.values.model || 'picked', base_url: p.values.base_url || 'http://192.168.1.20:11434/v1' })); return true; } catch { return false; }
 }));
 
 console.log(JSON.stringify(results));
@@ -174,8 +201,15 @@ class ProviderPresetTests(unittest.TestCase):
                  "claude_url_is_constant", "openai_values", "openai_model_empty", "openai_note_list_models",
                  "openai_names_no_model")
 
-    def test_own_presets_keep_the_old_values_under_new_names(self):
-        self._ok("corporate_values", "corporate_note", "local_values", "local_note")
+    def test_own_presets(self):
+        self._ok("corporate_values", "corporate_note", "local_values", "local_note", "local_examples_are_examples",
+                 "no_made_up_host", "local_needs_an_address")
+
+    def test_local_preset_guides_by_platform(self):
+        self._ok("guide_lima", "guide_wsl", "guide_manual", "guide_others", "guide_existing", "guide_not_existing",
+                 "guide_existing_names_it", "guide_password_login")
+        self.assertIn("localGuide(platform, state.providers, authMode() === 'password')",
+                      (WEB / "js" / "views" / "settings.js").read_text(encoding="utf-8"))
 
     def test_protocol_changes_the_hints(self):
         self._ok("protocol_options", "protocol_of", "hint_v1_only_openai", "hint_anthropic_default", "key_placeholders",
@@ -230,6 +264,24 @@ class ProviderFormSourceTests(unittest.TestCase):
         self.assertIn("applyProtocol(v.protocol);", block)
         self.assertIn("(group.focus === 'api_key' ? apiKey : baseUrl).focus();", block)
         self.assertIn("setAttribute('aria-pressed', String(other === chip))", block)
+        # a grid with a guided setup: nothing to type, so no field takes the focus
+        self.assertLess(block.index("if (hasGuide) return;"), block.index("baseUrl).focus();"))
+
+    def test_guide_commands_are_the_documented_ones(self):
+        # Each platform's guided command is documented where that platform ships. The Mac edition
+        # carries mac/, the Windows edition windows/; the two repositories keep only their own.
+        if (REPO / "mac").is_dir():
+            mac = (REPO / "README.md").read_text(encoding="utf-8")
+            self.assertIn("~/.cybertron/bin/cybertron local-llm", mac)
+        if (REPO / "windows").is_dir():
+            windows = (REPO / "windows" / "README.md").read_text(encoding="utf-8")
+            self.assertIn("powershell -ExecutionPolicy Bypass -File .\\windows\\Setup-LocalLLM.ps1\n", windows)
+
+    def test_guide_follows_the_platform_and_the_provider_list(self):
+        self.assertIn("fetchHost().then((host) => {", self.src)
+        handler = self.src[self.src.index("subs.on('providers', () => {"):].split("});", 1)[0]
+        self.assertIn("renderGuide();", handler)
+        self.assertNotIn("show()", handler)    # an unsaved form stays
 
     def test_protocol_control_is_a_labelled_radio_group_that_is_saved(self):
         self.assertIn("segmented('Protocol', PROTOCOLS, protocolOf(p), applyProtocol)", self.src)
@@ -272,8 +324,9 @@ class ProviderFormSourceTests(unittest.TestCase):
         forms = (js / "forms.js").read_text(encoding="utf-8")
         self.assertIn("import { modelOf } from './provider-presets.js';", forms)
         self.assertIn("${modelOf(p) || 'no model'}", forms)
-        self.assertIn("${modelOf(provider) || 'none chosen yet'}", forms)
-        self.assertIsNone(re.search(r"\b(p|provider)\.model\b", forms))
+        choice = (js / "model-choice.js").read_text(encoding="utf-8")
+        self.assertIn("${modelOf(provider) || 'none chosen yet'}", choice)
+        self.assertIsNone(re.search(r"\b(p|provider)\.model\b", forms + choice))
         self.assertIn("modelOf(p) || 'no model'", self.src)
         self.assertNotIn("MODEL_UNSET", self.src)
         app = (js / "app.js").read_text(encoding="utf-8")

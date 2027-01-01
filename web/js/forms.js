@@ -1,9 +1,11 @@
 // Small form building blocks shared by the wizard, program settings and global settings.
 
 import { api, listOf } from './api.js';
-import { add, h, clear, PROGRAM_COLORS } from './dom.js';
+import { add, h, button, icon, clear, replace, busy, PROGRAM_COLORS } from './dom.js';
 import { state, getProvider } from './store.js';
+import { confirmDialog, toast } from './modal.js';
 import { modelOf } from './provider-presets.js';
+import { createModelChoice } from './model-choice.js';
 
 let uid = 0;
 export const nextId = (prefix = 'f') => `${prefix}-${(uid += 1)}`;
@@ -90,6 +92,9 @@ export function providerSelect(value = null) {
     get value() {
       return select.value ? Number(select.value) : null;
     },
+    set value(next) {
+      fill(next);
+    },
     refresh() {
       fill(select.value ? Number(select.value) : value);
     },
@@ -97,36 +102,125 @@ export function providerSelect(value = null) {
 }
 
 /**
- * Model text input with suggestions loaded from /api/providers/{id}/models.
- * setProvider(id) updates the placeholder (provider default) and the suggestion list.
+ * "Model override" as a labelled field: a list with the provider's model first, the models the
+ * provider offers and "Other…", which opens a text box. Without a list only the text box is there.
+ * A name the provider does not list gets a warning. onChange() runs on the user's edits only.
  */
-export function modelInput(value = '') {
-  const listId = nextId('models');
-  const datalist = h('datalist', { id: listId });
-  const input = h('input', { type: 'text', value: value || '', list: listId, spellcheck: false, autocomplete: 'off', class: 'mono' });
-  const node = h('span', { class: 'model-input' }, input, datalist);
-  let token = 0;
+export function modelField(value = '', { onChange = () => {} } = {}) {
+  const choice = createModelChoice({
+    value,
+    getProvider,
+    loadModels: async (id) => listOf(await api.get(`/api/providers/${id}/models`), 'models'),
+    onRender: render,
+  });
+  const select = h('select', { class: 'mono', id: nextId('model') });
+  const input = h('input', { type: 'text', value: value || '', spellcheck: false, autocomplete: 'off', class: 'mono', id: nextId('model-name') });
+  const label = h('label', { class: 'label', text: 'Model override' });
+  const hint = h('p', { class: 'hint', id: nextId('model-hint') });
+  const warning = h('div', { class: 'model-warning', id: nextId('model-warning'), role: 'status' });
+  const node = h('div', { class: 'field model-input' }, label, select, input, hint, warning);
+  for (const control of [select, input]) control.setAttribute('aria-describedby', `${hint.id} ${warning.id}`);
+  let drawn = '';
+  let warned = '';
+  let typing = 0; // timer: the warning waits until the user stops typing
+
+  function render() {
+    const view = choice.view();
+    const hadFocus = document.activeElement === select;
+    // The list and the box are patched, never rebuilt while they stay the same: an answer or a
+    // refresh must not disturb what the user is doing in them.
+    const options = JSON.stringify(view.options);
+    if (options !== drawn) {
+      drawn = options;
+      replace(select, view.options.map(([val, text]) => h('option', { value: val, text })));
+    }
+    select.value = view.selected;
+    select.hidden = !view.list;
+    input.hidden = !view.text;
+    input.placeholder = view.list ? 'Model name' : view.placeholder;
+    if (input.value.trim() !== (choice.value || '')) input.value = choice.value || '';
+    if (view.list) input.setAttribute('aria-label', 'Name of the other model');
+    else input.removeAttribute('aria-label');
+    label.htmlFor = view.list ? select.id : input.id;
+    hint.textContent = view.hint;
+    if (hadFocus && select.hidden) input.focus();
+    const text = typing ? '' : view.warning;
+    const key = text && `${text}\n${view.inherit}`;
+    if (key === warned) return;
+    warned = key;
+    replace(warning, text ? h('div', { class: 'callout callout-warn' }, icon('warn'),
+      h('div', null, h('p', { text }), button(view.inherit, { cls: 'small', onClick: useProviderModel }))) : null);
+  }
+  function edited(change) {
+    const before = choice.value;
+    change();
+    render();
+    if (choice.value !== before) onChange();
+  }
+  function useProviderModel() {
+    edited(() => choice.pick(''));
+    (select.hidden ? input : select).focus();
+  }
+  select.addEventListener('change', () => edited(() => choice.pick(select.value)));
+  input.addEventListener('input', () => {
+    window.clearTimeout(typing);
+    typing = window.setTimeout(() => {
+      typing = 0;
+      render();
+    }, 600);
+    edited(() => choice.type(input.value));
+  });
+  render();
+
   return {
     node,
-    input,
     get value() {
-      return input.value.trim() || null;
+      return choice.value;
     },
-    async setProvider(providerId) {
-      const provider = providerId == null ? null : getProvider(providerId);
-      input.placeholder = provider ? `Provider default (${modelOf(provider) || 'none chosen yet'})` : 'Provider default';
-      clear(datalist);
-      if (!provider) return;
-      const mine = (token += 1);
-      try {
-        const res = await api.get(`/api/providers/${provider.id}/models`);
-        if (mine !== token) return;
-        for (const model of listOf(res, 'models').slice(0, 300)) add(datalist, h('option', { value: String(model) }));
-      } catch {
-        /* suggestions are optional */
-      }
+    setProvider: (id) => choice.setProvider(id),
+    store(providerId, name) {
+      choice.store(providerId, name);
+      render();
+    },
+    focus() {
+      (input.hidden ? select : input).focus();
+    },
+    /**
+     * Before saving: Promise<boolean>. Asks once about a name the provider does not list; waits a
+     * moment for a list that is still on its way. btn shows the wait. No question when the form
+     * was left meanwhile (isOpen() is false): the answer is then false.
+     */
+    async confirm(btn, isOpen = () => true) {
+      if (choice.value) await busy(btn, () => choice.settled(5000));
+      if (!isOpen()) return false;
+      if (!choice.needsConfirm()) return true;
+      const yes = await confirmDialog({
+        title: 'Model not in the list',
+        message: choice.view().warning,
+        detail: 'Some gateways accept names they do not list. Use it anyway?',
+        confirmLabel: 'Use it anyway',
+        cancelLabel: 'Go back',
+      });
+      if (yes) choice.accept();
+      return yes;
     },
   };
+}
+
+/** A command to run elsewhere, with a copy button. */
+export function commandLine(command) {
+  const code = h('code', { class: 'command-text', text: command });
+  const copy = button('Copy', { icon: 'clipboard', cls: 'small', title: 'Copy the command', onClick: async () => {
+    try {
+      await navigator.clipboard.writeText(command);
+      toast('Command copied.', { kind: 'ok' });
+    } catch {
+      // No clipboard access (plain http from another machine, or not permitted): select it instead.
+      window.getSelection().selectAllChildren(code);
+      toast('Could not copy. The command is selected: press Ctrl+C (Cmd+C on a Mac).');
+    }
+  } });
+  return h('div', { class: 'command-line' }, code, copy);
 }
 
 /** Parse a JSON object from a textarea; '' → {}. Throws Error with a readable message. */

@@ -213,6 +213,15 @@ th.file-size, th.file-time { text-align: right; }
 .advanced > summary { cursor: pointer; color: var(--muted); font-size: 10.5px; padding: var(--s1) 0; }
 .advanced[open] { display: grid; gap: var(--s3); }
 .preset-note { margin-top: var(--s1); }
+.guide-title { font-weight: 600; }
+.local-guide .callout > div { min-width: 0; justify-items: stretch; }
+.command-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.command-text { flex: 1 1 220px; min-width: 0; padding: var(--s2); background: var(--inset); border-radius: 4px; font-size: 12px; overflow-wrap: anywhere; user-select: all; }
+.model-warning .callout { padding: var(--s2) var(--s3); font-size: 12px; }
+.model-warning .callout > div { min-width: 0; overflow-wrap: anywhere; }
+.model-test { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
+.model-test .hint { flex: 1 1 220px; }
+.test-checks { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); margin: 0; padding: 0; list-style: none; }
 .no-model-hint { margin-top: var(--s1); color: var(--orange); }
 .preset-groups { display: flex; flex-wrap: wrap; gap: var(--s3) var(--s5); }
 .preset-group { display: grid; gap: 6px; align-content: start; }

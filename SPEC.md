@@ -377,6 +377,9 @@ POST /api/programs/{id}/messages {"text"}  → {"message":Message}; starts a run
                                           1-8 parts "image" (PNG/JPEG/GIF/WebP by content, ≤ 10 MB each) →
                                           {"message","attachments":{"count","saved","vision","seen","note"}}; see
                                           Deviations "Pictures".
+POST /api/programs/{id}/model-test {}   → {"ok","tools_ok","detail","latency_ms","provider_id":int|null,"provider_name","model","override":bool}
+                                          the provider test with the provider and model a run would use; see
+                                          Deviations "Model choice and local setup"
 POST /api/programs/{id}/stop            stop current run (cancel LLM stream + running tool)
 POST /api/programs/{id}/pause | /resume  paused programs finish nothing new until resumed
 POST /api/programs/{id}/reset           new conversation (history cleared, brain kept)
@@ -513,6 +516,7 @@ class Runtime:
     async def set_kill(self, on: bool): ...
     async def program_deleted(self, program_id): ...
     async def test_provider(self, provider_row) -> dict      # for POST /api/providers/{id}/test
+    async def test_program_model(self, program_id) -> dict   # for POST /api/programs/{id}/model-test
     async def list_models(self, provider_row) -> list[str]
     async def run_routine(self, routine_id): ...
 ```
@@ -653,7 +657,8 @@ Single page, Tron look (see `web/css/tron.css` seed tokens below). Layout:
   editor reloads on `resources.updated`; with unsaved edits only the connection state is updated.
 - **Routines**: list + editor (name, schedule with examples, prompt, enabled, RUN NOW).
 - **Files**: browse the program's home, download, upload (drag-and-drop → `~/.cybertron/inbox`).
-- **Program settings**: name, role, colour, picture, provider/model, approval mode, max steps, delete.
+- **Program settings**: name, role, colour, picture, provider, Model override (a list) with
+  TEST THIS PROGRAM'S MODEL, approval mode, max steps, delete.
   Picture (Identity section): UPLOAD PICTURE / CHANGE PICTURE takes any picture the browser can
   open, crops the centred square and uploads it as a 128×128 PNG at once (not with SAVE);
   REMOVE brings the initials back. The picture replaces the initials in every program badge
@@ -661,8 +666,8 @@ Single page, Tron look (see `web/css/tron.css` seed tokens below). Layout:
 - **Global settings** (modal/page): LLM providers (add/edit/test/list models; presets as two
   groups of chips: Cloud = DeepSeek `https://api.deepseek.com/v1`, Claude
   `https://api.anthropic.com` (protocol `anthropic`), OpenAI `https://api.openai.com/v1`; Your
-  own = Corporate (OpenAI-compatible server or gateway), Local `http://host:11434/v1` (Ollama,
-  LM Studio, vLLM); a Protocol control "OpenAI-compatible" / "Claude (Anthropic)"; LIST MODELS
+  own = Corporate (OpenAI-compatible server or gateway), Local (Ollama, LM Studio, vLLM; fills in
+  no address and no model, and shows the guided setup command on Mac and WSL grids); a Protocol control "OpenAI-compatible" / "Claude (Anthropic)"; LIST MODELS
   saves the form first, like TEST; for a provider that is not added yet it stores the model `choose-a-model` when none is set, for a saved provider an empty model field is left out of the PUT so the stored model stays; `choose-a-model` is a placeholder everywhere: the UI shows "no model", the welcome screen does not count such a provider as connected, and `ProviderConfig` reads it as no model, so a request fails with "No model is chosen for this provider yet" instead of sending the name), shared brain, shared resources (the Resources editor against
   `/api/resources/shared`; a shared Command server is tested as a program chosen there), speech to
   text (Engine Browser | Model provider; for the provider engine an OpenAI-compatible provider —
@@ -724,7 +729,9 @@ Terminology in the UI: programs are "PROGRAMS", the user is "USER", the VM is "T
   or updated by `mac/register-provider.py` run with the guest's `python3`: register updates the
   remembered id while its URL matches, else a provider with that URL and the launcher's name, else
   creates one; delete removes only the remembered id, and only while its URL matches. Id and real
-  name are kept in `$CYBERTRON_HOME/local-llm`. Programs cannot connect to the port (nft rule
+  name are kept in `$CYBERTRON_HOME/local-llm`. After a passed test the guide checks the default
+  provider and the programs (Deviations "Model choice and local setup"). `install` ends by
+  offering the guide (`--local-llm` starts it, `--no-local-llm` skips it). Programs cannot connect to the port (nft rule
   `meta skuid <program> tcp dport 11434 reject`). That rule does not stop a program from binding the port
   while the link is down; the server's `portguard` then refuses to send model requests to it.
   `CYBERTRON_OLLAMA_URL` is a test hook for the Mac-side checks only (it never starts the Ollama
@@ -885,3 +892,8 @@ writes the record as the first thing on the machine, on every run.
 - **MCP tool pins (security review).** The first listing of an MCP server records a sha256 per tool over the canonical JSON of `{name, title, description, inputSchema}` in `mcp_state.pins` (at most 256; `title` counts because it is what the model is told when `description` is empty). A later listing in which a tool's digest differs from its pin, or a tool name has no pin yet (a tool the server did not list before: otherwise renaming a tool would get around the check), puts the tool in `mcp_state.changed`: it is left out of every run's tool list (a notice tells the program), a call to it returns a tool error ("…has changed since it was accepted…"), its ALWAYS ALLOW grants are removed from every program (`approval.grants_removed`, reason "MCP tool definition changed") and `mcp.tool_changed {resource, tools, new, grants_removed}` is audited once per new definition. Pins survive a change to the connection settings (URL, headers, command, env…): the cached tools are dropped, the pins are kept (a command server: each program's instance keeps its own; when the transport changes, the pins all instances agree on are the seed every instance starts from). Program resources list it with `"changed": true`, `"new"` (no earlier definition), `"digest"` and `"input_schema"`, and `changed_tools`; the Resources view shows a "Definition changed" or "New tool" badge, the description and the input schema, and an "Accept" button: `POST …/mcp/accept {"digests": {tool: digest}}` with the digests shown (audited `mcp.tool_accepted`). A tool is accepted only where its pending definition still has that digest, so a definition that changed again after the page was loaded is refused with 409; from Settings > Shared resources a shared command server's instances are accepted only where their pending definition is the one shown. Accepting pins the new digest; grants are not given back. A tool that returns to its pinned definition is no longer changed. Only a server that was never listed (pins absent, also the first listing after the upgrade that introduced pins) is adopted silently.
 - **New program wizard**: an "Internet access" switch (default on) sends `allow_internet` with `POST /api/programs`; the program is created with `gridctl program-create <slug> <display> off`, so its desktop never starts with internet access.
 - **provision.sh, Chromium**: Chromium comes from the third-party `ppa:xtradeb/apps`, pinned so that only `chromium` is taken from it; `--browser none` skips it. On a re-provision where Chromium is already installed from it, `apt-get update` runs for that source only (120 s timeout) and then `apt-get install --only-upgrade chromium` (600 s); failures are warnings.
+- **Model choice and local setup** — additions to §4.2, §4.6, §5, §6a; nothing removed.
+  (1) **`POST /api/programs/{id}/model-test`** (`Runtime.test_program_model`): resolves provider and model with the helpers a run uses, then runs the provider test. Writes nothing to chat, history or runs; works while the program is paused or its desktop is stopped. No provider → 200 with `ok:false`, `provider_id:null` and a detail; unknown program → 404. Loading a local model can take minutes, so callers need a long timeout. Audit `program.model_test {"slug","ok"}`.
+  (2) **Missing model** (`llm.is_model_missing`, `llm.explain_error`): a 400 or 404 whose own words (`llm.server_said`) say that the model does not exist is explained by the setting it came from, the program's Model override or the provider's model, followed by the endpoint's text (at most 240 characters). Applies to runs, condense calls and both tests. A condense call that fails this way ends the run and leaves the history untouched instead of falling back to the mechanical digest. Any other 404 keeps the base URL hint; a host name that does not resolve gets one too.
+  (3) **UI** (`web/js/model-choice.js`, `forms.modelField`, `provider-presets.localGuide`): names are compared as Ollama does (`x` = `x:latest`). A name missing from a non-empty list is warned about and confirmed once, never refused; an empty list means unknown. Program settings sends provider and override only when they were edited there, so an open tab cannot undo a change made by the setup guide. The Local preset picks its text by `platform` of `GET /api/host` (`lima`, `wsl`, other); with the password login it says that the command prints the values for the form.
+  (4) **`cybertron local-llm`**: a downloaded tag counts as table tag `T` when it is `T`, or `T-...` with a size within 15 % of the table's; the `cybertron-*` aliases never count. A build that Ollama says cannot call tools does not count either. The default choice is the model an earlier run set up (`MODEL` and `CONTEXT` in `$CYBERTRON_HOME/local-llm`) while Ollama still has it, listed after the tier's models when it is none of them; else the first downloaded model of the tier, else model 1. A provider is broken when its model list is empty and its test fails; it is tested only when the list is empty, because cloud tests cost money. A provider whose own model is missing from its non-empty list is named without a test; its programs are offered for the switch only when it uses the same Ollama, whose list is complete. A working default provider and all programs change only after a yes; `--yes` prints what to do instead. The steps are subcommands of `mac/register-provider.py`, which prints text from the grid on one line without control characters. A grid without the model-test route skips that step.

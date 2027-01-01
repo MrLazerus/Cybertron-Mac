@@ -248,6 +248,31 @@ async def post_stop(request: web.Request) -> web.Response:
     return _action_reply(ctx, row["id"])
 
 
+async def post_model_test(request: web.Request) -> web.Response:
+    """Would this program's model answer and call tools? Same provider and model as a real run."""
+    ctx = get_ctx(request)
+    row = require_program(request)
+    try:
+        result = await runtime_call(ctx.runtime.test_program_model(row["id"]), "model test")
+    except ApiError as exc:
+        if exc.status == 404:
+            raise
+        result = {"detail": exc.message}
+    provider_id = result.get("provider_id")
+    out = {
+        "ok": bool(result.get("ok")),
+        "tools_ok": bool(result.get("tools_ok")),
+        "detail": str(result.get("detail") or ""),
+        "latency_ms": int(result.get("latency_ms") or 0),
+        "provider_id": int(provider_id) if provider_id is not None else None,
+        "provider_name": str(result.get("provider_name") or ""),
+        "model": str(result.get("model") or ""),
+        "override": bool(result.get("override")),
+    }
+    ctx.audit.log("user", "program.model_test", {"slug": row["slug"], "ok": out["ok"]})
+    return json_response(out)
+
+
 async def post_pause(request: web.Request) -> web.Response:
     ctx = get_ctx(request)
     row = require_program(request)
@@ -460,6 +485,7 @@ def setup_routes(app: web.Application) -> None:
     r.add_get(r"/api/programs/{id:\d+}/messages", list_messages)
     r.add_post(r"/api/programs/{id:\d+}/messages", post_message)
     r.add_post(r"/api/programs/{id:\d+}/stop", post_stop)
+    r.add_post(r"/api/programs/{id:\d+}/model-test", post_model_test)
     r.add_post(r"/api/programs/{id:\d+}/pause", post_pause)
     r.add_post(r"/api/programs/{id:\d+}/resume", post_resume)
     r.add_post(r"/api/programs/{id:\d+}/reset", post_reset)

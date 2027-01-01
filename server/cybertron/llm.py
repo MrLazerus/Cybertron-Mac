@@ -29,11 +29,13 @@ import asyncio
 import json
 import logging
 import re
+import socket
 import ssl
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -96,8 +98,8 @@ def server_said(raw: str) -> tuple[str, str]:
         for key in ("error", "detail", "errors"):
             value = payload.get(key)
             items += value if isinstance(value, list) else [value] if value is not None else []
-    elif isinstance(payload, list):
-        items = list(payload)
+    elif isinstance(payload, list):         # Gemini wraps its error object in a list
+        items = list(payload) + [p["error"] for p in payload if isinstance(p, dict) and "error" in p]
     for item in items:
         if isinstance(item, str):
             parts.append(item)
@@ -123,11 +125,54 @@ def _refused(field: re.Pattern, said: str, param: str) -> bool:
         return False
     return any(field.search(part) and _UNSUPPORTED_RE.search(part) for part in _SENTENCE_RE.split(said))
 
+
+_MODEL_MISSING_CODE_RE = re.compile(r"(?<![a-z0-9_])model_not_(?:found|exist)(?![a-z0-9_])")
+
+
+def is_model_missing(status: int | None, said: str, model: str) -> bool:
+    """Does this error (``said``: see ``server_said``) mean that the endpoint has no such model?
+
+    Deliberately narrow: "model" has to be followed by the name that was asked for (or a quoted
+    one) and the complaint. "404 page not found" and "/v1/models/chat/completions was not found"
+    come from a wrong base URL, which needs different advice."""
+    if status not in (400, 404) or not said:
+        return False
+    if _MODEL_MISSING_CODE_RE.search(said):
+        return True
+    asked = re.escape(model.strip().lower())
+    name = r"(?:[`'\"][^`'\"\n]{1,200}[`'\"]" + ("|" + asked if asked else "") + ")"
+    start = r"(?<![\w./-])"
+    gone = r"(?:(?:was |is |could )?not (?:be )?found|does not exist|doesn't exist)"
+    patterns = [
+        start + r"model:? (?:name )?" + name + r",? " + gone,           # Ollama, vLLM, OpenAI
+        start + r"model (?:does )?not (?:exist|found)\b",               # DeepSeek
+        start + r"(?:invalid|unknown) model(?: name| id| identifier)?(?: passed in model=|:? )" + name,     # Mistral, LiteLLM
+    ]
+    if asked:
+        whole = asked + r"(?![\w:/-]|\.\w)"
+        patterns += [
+            start + r"(?:models/)?" + asked + r" is not found for api version\b",               # Gemini
+            start + r"not found the model " + whole,                                          # Moonshot
+            start + r"no endpoints found for " + whole,                                       # OpenRouter
+        ]
+        patterns.append(r"(?<![\w./:-])[`'\"]?" + asked + r"[`'\"]? is not a valid model\b")      # OpenRouter
+        if "not_found_error" in said:
+            patterns.append(start + r"model: " + asked + r"(?![\w:-])")                         # Anthropic
+    text = " ".join(said.split())
+    return any(re.search(pattern, text) for pattern in patterns)
+
+
+def _same_model(a: str, b: str) -> bool:
+    """Same model the way Ollama sees it: "x" is "x:latest"."""
+    return a.strip().removesuffix(":latest") == b.strip().removesuffix(":latest")
+
 DeltaCallback = Callable[[str, str], None]      # (field: "content"|"reasoning", appended text)
 
 
 class LLMError(Exception):
     """A request to the model endpoint failed for good."""
+
+    model_missing = False       # the endpoint answered that it does not have the model
 
     def __init__(self, message: str, status: int | None = None, body: str = "", retryable: bool = False):
         super().__init__(message)
@@ -799,7 +844,7 @@ class LLMClient:
                                     ssl=self._ssl(), timeout=self._timeout()) as resp:
                 if resp.status >= 400:
                     raw = (await resp.content.read(65536)).decode("utf-8", errors="replace")
-                    raise self._http_error(resp, raw)
+                    raise self._http_error(resp, raw, str(body.get("model") or ""))
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "text/event-stream" in ctype:
                     await self._read_sse(resp, acc)
@@ -815,22 +860,27 @@ class LLMClient:
         except aiohttp.ClientPayloadError as exc:
             raise LLMError("The model stream was cut off: %s" % exc, retryable=True) from exc
         except (aiohttp.ClientConnectionError, ConnectionError, OSError) as exc:
-            raise LLMError("Cannot reach the model endpoint %s: %s" % (url, exc), retryable=True) from exc
+            raise LLMError("Cannot reach the model endpoint %s: %s%s" % (url, exc, _host_hint(url, exc)),
+                           retryable=True) from exc
         except aiohttp.ClientError as exc:
             raise LLMError("Model request failed: %s" % exc) from exc
         if not acc.saw_chunk:
             raise LLMError("The model endpoint returned an empty response.", retryable=True)
         return acc.result()
 
-    def _http_error(self, resp: aiohttp.ClientResponse, raw: str) -> LLMError:
+    def _http_error(self, resp: aiohttp.ClientResponse, raw: str, model: str = "") -> LLMError:
         detail = raw.strip()
         try:
             detail = _error_text(json.loads(raw), detail)
         except ValueError:
             pass
         detail = " ".join(detail.split())[:600] or resp.reason or ""
+        said = server_said(raw)
+        missing = is_model_missing(resp.status, said[0], model)
         hint = ""
-        if resp.status in (401, 403):
+        if missing:
+            pass                                    # the base URL is fine: see explain_error
+        elif resp.status in (401, 403):
             hint = " Check the provider's API key."
         elif resp.status == 404 and self.anthropic:
             hint = " Check the model name and the base URL (https://api.anthropic.com, without /v1/messages)."
@@ -840,7 +890,8 @@ class LLMClient:
             hint = " The Messages API does not know that field: remove it from the provider's extra body."
         err = LLMError("Model endpoint returned HTTP %d: %s%s" % (resp.status, detail, hint),
                        status=resp.status, body=raw[:4000], retryable=resp.status in RETRY_STATUSES)
-        err.said = server_said(raw)                 # type: ignore[attr-defined]
+        err.said = said                             # type: ignore[attr-defined]
+        err.model_missing = missing
         retry_after = resp.headers.get("Retry-After")
         if retry_after:
             try:
@@ -970,6 +1021,36 @@ class LLMClient:
         return sorted(names)
 
 
+def _host_hint(url: str, exc: BaseException) -> str:
+    """Advice for a host name that does not resolve (aiohttp >= 3.10 has its own class for it)."""
+    dns_error = getattr(aiohttp, "ClientConnectorDNSError", ())
+    if not (isinstance(exc, dns_error) or isinstance(getattr(exc, "os_error", exc), socket.gaierror)):
+        return ""
+    # A wrong name and a grid without a network look the same here, so both are named.
+    return (' The host name "%s" cannot be found. Check the provider\'s base URL in Settings > LLM Providers, '
+            "and that the grid has a network connection."
+            % (urlsplit(url).hostname or ""))
+
+
+def explain_error(exc: LLMError, provider: ProviderConfig, override: str = "") -> str:
+    """The text a user reads for ``exc``. A model the endpoint does not have is put down to the
+    setting it came from: the program's Model override, or the provider's own model."""
+    if not exc.model_missing:
+        return str(exc)
+    name = " ".join(provider.name.split())
+    override = " ".join(override.split())
+    if override and not _same_model(override, provider.model):
+        text = 'This program\'s Model override is "%s", but the provider "%s" has no such model. ' % (override, name)
+        text += ("Clear Model override in the program's settings to use the provider's model (%s)." % provider.model
+                 if provider.model else "Choose one it offers in the program's settings.")
+    else:
+        text = ('The provider "%s" has no model called "%s". Choose one it offers in Settings > LLM Providers%s.'
+                % (name, override or provider.model,
+                   ", and clear Model override in the program's settings" if override else ""))
+    said = str(exc)
+    return "%s (%s)" % (text, said if len(said) <= 240 else said[:239] + "…")
+
+
 # ---------------------------------------------------------------------------------------------
 # provider self-test
 # ---------------------------------------------------------------------------------------------
@@ -989,8 +1070,9 @@ _PING_TOOL = {
 
 
 async def test_provider(provider_row: dict, session: aiohttp.ClientSession | None = None,
-                        backoff_base: float = 1.0) -> dict:
-    """Backs ``POST /api/providers/{id}/test``.
+                        backoff_base: float = 1.0, override: str = "") -> dict:
+    """Backs ``POST /api/providers/{id}/test`` and, with a program's Model ``override``,
+    ``POST /api/programs/{id}/model-test``.
 
     1. a plain completion → ``ok`` / ``detail`` (reply text or the error) / ``latency_ms``;
     2. a trivial forced-by-instruction tool call → ``tools_ok`` (programs cannot work without it).
@@ -1003,9 +1085,9 @@ async def test_provider(provider_row: dict, session: aiohttp.ClientSession | Non
     try:
         reply = await client.chat(
             [{"role": "user", "content": "Connection test. Reply with the single word: pong"}],
-            max_tokens=min(client.cfg.max_output_tokens or cap_text, cap_text))
+            model=override or None, max_tokens=min(client.cfg.max_output_tokens or cap_text, cap_text))
     except LLMError as exc:
-        out["detail"] = str(exc)
+        out["detail"] = explain_error(exc, client.cfg, override)
         out["latency_ms"] = int((time.monotonic() - started) * 1000)
         return out
     out["latency_ms"] = int((time.monotonic() - started) * 1000)
@@ -1015,12 +1097,13 @@ async def test_provider(provider_row: dict, session: aiohttp.ClientSession | Non
     try:
         probe = await client.chat(
             [{"role": "user", "content": "Call the `ping` tool now with value \"ok\". Do not answer in text."}],
-            tools=[_PING_TOOL], max_tokens=min(client.cfg.max_output_tokens or cap_tool, cap_tool))
+            tools=[_PING_TOOL], model=override or None,
+            max_tokens=min(client.cfg.max_output_tokens or cap_tool, cap_tool))
         out["tools_ok"] = any(call["name"] == "ping" for call in probe.tool_calls)
         if not out["tools_ok"]:
             out["detail"] += "  [warning: the model did not make a tool call — programs need tool calling]"
     except LLMError as exc:
-        out["detail"] += "  [tool calling failed: %s]" % str(exc)[:300]
+        out["detail"] += "  [tool calling failed: %s]" % explain_error(exc, client.cfg, override)[:300]
     return out
 
 

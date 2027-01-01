@@ -106,6 +106,11 @@ class FakeRuntime:
         return {"ok": True, "detail": "pong", "latency_ms": 12, "tools_ok": True,
                 "leak": provider_row.get("api_key")}
 
+    async def test_program_model(self, program_id):
+        self._note("test_program_model", program_id)
+        return {"ok": True, "tools_ok": True, "detail": "pong", "latency_ms": 12, "provider_id": 1,
+                "provider_name": "DeepSeek", "model": "deepseek-chat", "override": False, "leak": "sk-secret-123"}
+
     async def list_models(self, provider_row):
         self._note("list_models", provider_row["id"])
         return ["model-a", "model-b"]

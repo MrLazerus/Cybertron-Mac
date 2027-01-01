@@ -9,7 +9,7 @@ with [Lima](https://lima-vm.io) (Apple's Virtualization framework). The Mac only
 | `cybertron` | The launcher: install, start, stop, status, resources, local-llm, uninstall, ... |
 | `lima.yaml.in` | The VM definition (what the VM may see of the Mac; see [Security model](#security-model)) |
 | `local-llm-models.json` | Recommended Ollama models by spare memory, for `cybertron local-llm` |
-| `register-provider.py` | Runs inside the VM: adds, tests and removes the local-model provider |
+| `register-provider.py` | Runs inside the VM: adds, tests and removes the local-model provider, checks the programs that use it |
 | `cybertron.icns`, `make-icon.sh` | The app icon and the developer script that makes it |
 
 Tested on an Apple silicon Mac with macOS 26 and Lima 2.3.0 (by hand, and with the opt-in
@@ -49,8 +49,13 @@ Options: `--port N` (default 7717), `--cpus N`, `--memory GB`, `--disk GB` (only
 is created; afterwards see [Scaling](#scaling)), `--auth password` (a login; see below),
 `--with-node`, `--browser auto|chrome|chromium|none` (the programs' browser inside the VM),
 `--browser-profile own|shared` (see below), `--private-lima`, `--local-llm` (run the
-[local model guide](#a-local-model-ollama-on-the-mac) afterwards), `--no-open`, `--verbose`,
-`--yes`.
+[local model guide](#a-local-model-ollama-on-the-mac) afterwards without asking) or
+`--no-local-llm` (do not offer it), `--no-open`, `--verbose`, `--yes`.
+
+On an Apple silicon Mac with enough memory for a useful model, and none set up yet, the install
+ends with "Set up a local model on this Mac now?" and runs the same guide after a yes. With `--yes`
+or without a terminal it only prints the command. A no, or a guide that stops, never undoes the
+install.
 
 **Browser profile.** `--browser-profile own` opens the UI in a browser profile of its own
 (`~/.cybertron/browser-profile`; Chrome, Edge, Brave or Chromium), so your extensions never see
@@ -208,8 +213,12 @@ cybertron local-llm --remove           # undo
    (below what agent work needs); 24 GB with 6: 12 GB; 32 GB with 8: 18 GB; 64 GB with 16:
    42 GB. Intel Macs: not worthwhile, the guide says so and stops.
 2. **Recommendation** from `local-llm-models.json`: one to three models that fit together with
-   their context window, all of them able to call tools. The file says when it was checked
-   against the Ollama library. Below about 8 GB the guide says plainly that local models are too
+   their context window, all of them able to call tools. A model you already have is marked
+   "already downloaded" and becomes the default choice; a longer name of the same build counts too
+   (`qwen3:14b-q4_K_M` for `qwen3:14b`, when the size agrees), and is used as it is. A build that cannot call tools does not count. When a model is set up
+   already and Ollama still has it, that one is the default, with the context it was given, so
+   running the guide again repairs without changing the model; `--model` starts over. The file says
+   when it was checked against the Ollama library. Below about 8 GB the guide says plainly that local models are too
    slow or unreliable for agent work and recommends a cloud or company provider.
 3. **Ollama.** It uses the Ollama you have (and starts the app if its server is not running).
    It never installs it; if it is missing it prints `brew install --cask ollama` and the download
@@ -231,7 +240,17 @@ cybertron local-llm --remove           # undo
    updates the provider it made (by the id it remembered, while that still points at the link;
    without the id, only one with the same address and the name "Local (Ollama on this Mac)").
    A provider you made yourself for the same address under another name is never changed. Then `ollama ps` shows what was loaded. With the password
-   login on, it prints the values to enter in Settings > LLM Providers instead.
+   login on, it prints the values to enter in Settings > LLM Providers instead, and stops there.
+7. **Default provider and programs.** Only when the provider passed its test. If it is the only
+   provider, or the default one does not work (it lists no models and its test fails), it becomes
+   the default; a default that works is only replaced after a yes. Then the guide lists programs
+   that cannot work, because their provider does not or because it does not list their Model
+   override (or, for a provider on this Mac's Ollama, that provider's own model), and asks once
+   whether to switch them to the new provider and clear the override. Each
+   program that uses the new provider gets a PASS or FAIL for a reply and a tool call with its own
+   settings; nothing is written to its chat. At the end it offers to send one real message
+   to a program that is free. With `--yes` a working default and all programs stay as they are,
+   no message is sent, and the guide prints what to change.
 
 The memory the model needs is remembered and lowers the safe maximum for the VM in
 `cybertron resources`.
@@ -272,6 +291,7 @@ a folder above it, so a mistyped `CYBERTRON_HOME` is refused instead of deleted.
 | The VM is in state "Broken" | `cybertron logs --vm`; `cybertron stop --force` (it forces Lima to stop from any state but Stopped) then `cybertron start`. |
 | The Mac feels slow / memory is used | `cybertron resources` shows what the VM holds; `cybertron restart` gives memory back; a lower `--memory` caps it. |
 | A program using the local model fails with "Cannot reach the model endpoint … Server disconnected" (or "connection refused") | `cybertron status` shows whether the VM reaches Ollama. "linked, Ollama is not running": start the Ollama app (the link is already there; while Ollama is closed, the link takes the request and drops it, hence "Server disconnected"). "NOT linked": `cybertron start` ("connection refused" usually means this). If a program holds the port, `status` names it, and the model request is refused with "port 11434 on this machine is held by the program account …"; stop that program's desktop. |
+| A program says the model was not found, although the provider's TEST passes | Its Model override names a model the provider does not have. Clear it in the program's settings, or run `cybertron local-llm` again: it keeps the model that is set up (press Enter), finds such programs and offers to repair them. |
 | A local model is very slow | `ollama ps` should say `100% GPU`. If not, the model and its context do not fit: choose a smaller one or a smaller `--context`, or give the VM less memory. |
 | Start the grid at login | `cybertron autostart on` (off: `autostart off`). |
 | Ctrl+Space (talk to text) does nothing in the chat | macOS often uses Ctrl+Space for "Select the previous input source": turn it off in System Settings > Keyboard > Keyboard Shortcuts > Input Sources so the browser receives it. |
