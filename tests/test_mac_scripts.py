@@ -8,6 +8,7 @@ pinned-download checks are covered on any machine with bash; the plist lint and 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -339,6 +340,7 @@ STUB_LIMACTL = textwrap.dedent("""\
             case "$*" in
                 *" ss "*) printf '%s\n' "${STUB_SS:-}" ;;
                 *" curl "*) printf '%s' "${STUB_CURL:-}" ;;
+                *" cat /opt/cybertron/VERSION.json") [ -n "${STUB_RECORD:-}" ] || exit 1; printf '%s\n' "$STUB_RECORD" ;;
                 *) cat > /dev/null ;;
             esac ;;
     esac
@@ -415,6 +417,44 @@ class TestCliDry(unittest.TestCase):
         proc = self.run_cli("uninstall", "--yes")
         self.assertEqual(proc.returncode, 0)
         self.assertFalse(self.ct_home.exists())
+
+    RECORD = ('{"schema": 1, "edition": "mac", "version": "0.3.0", "commit": "0123456789abcdef",\n'
+              ' "source": "release", "installed_at": "2027-01-01T00:00:00Z", "released_at": null,\n'
+              ' "launcher": {"kind": "mac", "version": "0.2.0"}}')
+
+    def test_status_tells_the_grid_and_the_launcher_apart(self):
+        """An upgrade in the web UI changes the grid, and this Mac does not hear about it."""
+        self.fake_install()
+        running = {"STUB_STATE": "Running", "STUB_RECORD": self.RECORD}
+        text = self.run_cli("status", **running).stdout
+        self.assertRegex(text, r"(?m)^  Grid: +version 0\.3\.0$")
+        self.assertRegex(text, r"(?m)^  Launcher: +version 0\.0\.0 \(on this Mac\)$")
+        found = json.loads(self.run_cli("status", "--json", **running).stdout)
+        self.assertEqual((found["grid_version"], found["version"]), ("0.3.0", "0.0.0"))
+        # a grid from before the record, a damaged record, and a VM that is off
+        for extra, words in (({"STUB_STATE": "Running"}, "version not recorded"),
+                             ({"STUB_STATE": "Running", "STUB_RECORD": '{"edition": "mac", "version": "\x1b[2J"}'},
+                              "version not recorded"),
+                             ({"STUB_RECORD": self.RECORD}, "version shown while the VM runs")):
+            with self.subTest(words=words, extra=extra):
+                proc = self.run_cli("status", **extra)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertRegex(proc.stdout, r"(?m)^  Grid: +" + words + "$")
+                self.assertNotIn("\x1b", proc.stdout)
+                self.assertIsNone(json.loads(self.run_cli("status", "--json", **extra).stdout)["grid_version"])
+        self.log.unlink()
+        self.run_cli("status", STUB_RECORD=self.RECORD)
+        self.assertFalse([call for call in self.calls() if call.startswith("shell")])      # a VM that is off is not asked
+
+    def test_status_reads_the_record_that_provision_sh_writes(self):
+        """The launcher looks for the words of version_record_write in vm/provision.sh."""
+        body = function_body((REPO / "vm" / "provision.sh").read_text(), "version_record_write")
+        written = re.search(r"printf '(\{\"schema\": 1, .*?)\\n'", body).group(1)
+        self.assertEqual(written.count("%s"), 3)
+        self.fake_install()
+        record = written % ("mac", "1.22.333", "unknown")
+        found = self.run_cli("status", "--json", STUB_STATE="Running", STUB_RECORD=record).stdout
+        self.assertEqual(json.loads(found)["grid_version"], "1.22.333")
 
     def test_guard_rails_refuse_without_editing(self):
         self.fake_install()

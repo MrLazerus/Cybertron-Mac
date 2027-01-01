@@ -845,7 +845,9 @@ Terminology in the UI: programs are "PROGRAMS", the user is "USER", the VM is "T
   and `upgrade` also pass the version options of §9, and `--allow-downgrade` when it was given to them.
   `install` on an existing VM first compares with `VERSION` in its own config, the last installation it
   ran (exit 5), because `provision.sh` can only refuse after `--port` has restarted the VM. `VERSION` and
-  `REPO` are saved as soon as `provision.sh` has succeeded.
+  `REPO` are saved as soon as `provision.sh` has succeeded. An upgrade from the web (§12) changes the grid and not the
+  Mac, so `status` shows both versions: the grid's from `VERSION.json` in the VM while it runs, and the launcher's from
+  the config (`status --json`: `grid_version`, null when it is not known, and `version`).
 - `local-llm`: Ollama stays on the Mac's `127.0.0.1:11434`; the guest gets
   `127.0.0.1:11434` through `ssh -O forward -R 127.0.0.1:11434:127.0.0.1:11434` on Lima's control
   master, re-applied by `start` before (and regardless of) the Mac-side Ollama check, so sshd

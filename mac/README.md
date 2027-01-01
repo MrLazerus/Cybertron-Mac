@@ -79,7 +79,7 @@ with its full name). `cybertron help` lists everything.
 | `start [--no-open] [--quiet]` | Starts the VM if needed (after checking the port), restarts the server if it does not answer, makes the local-model link again, opens the UI |
 | `stop [--force]` | Stops the VM. All programs stop until the next start |
 | `restart` | Stop, then start. Also hands the VM's memory back to macOS |
-| `status [--json]` | VM state and size, UI health, the Mac memory the VM holds, autostart, local model |
+| `status [--json]` | The versions of the grid and of this launcher (an upgrade in the web UI changes only the grid), VM state and size, UI health, the Mac memory the VM holds, autostart, local model |
 | `open [--print]` | Opens the UI as an app window of Chrome, Edge, Brave or Chromium if one is installed (in its own profile with `--browser-profile own`), else in the default browser. `--print` only shows the command. Always `http://127.0.0.1:<port>/`, never `localhost`: Lima forwards only IPv4, and `localhost` tries `[::1]` first, where another app on the Mac could listen |
 | `resources [...]` | Shows or changes CPUs, memory and disk (see [Scaling](#scaling)) |
 | `local-llm [...]` | A model on this Mac with Ollama (see [below](#a-local-model-ollama-on-the-mac)) |

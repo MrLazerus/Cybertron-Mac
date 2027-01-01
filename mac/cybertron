@@ -1658,6 +1658,14 @@ vm_host_memory_mb() {
 json_str() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
 json_num() { is_uint "${1:-}" && printf '%s' "$1" || printf 'null'; }
 
+# The version the VM runs, from the record provision.sh writes there. VERSION in the config is what
+# was last installed from this Mac: an upgrade in the web UI changes only the grid. Empty when the
+# record is missing (installed before there was one).
+guest_version() {
+    guest cat /opt/cybertron/VERSION.json 2>/dev/null </dev/null |
+        sed -n 's/.*"edition": *"[a-z]*", *"version": *"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' | head -n 1
+}
+
 cmd_status() {
     local as_json=0
     while [ $# -gt 0 ]; do
@@ -1667,7 +1675,8 @@ cmd_status() {
         esac
     done
     local installed=false state="Absent" cpus="" mem="" disk="" ui=false hostmem="" autostart=off lv="" p
-    local llm_alias="" llm_link=null llm_ollama=null llm_ver="" llm_who=""
+    local llm_alias="" llm_link=null llm_ollama=null llm_ver="" llm_who="" grid_ver="" mac_ver
+    mac_ver="$(cfg_get VERSION)"
     p="$(port)"
     if is_installed; then
         installed=true
@@ -1679,6 +1688,7 @@ cmd_status() {
         if [ "$state" = "Running" ]; then
             ui_up "$p" && ui=true
             hostmem="$(vm_host_memory_mb)"
+            grid_ver="$(guest_version)"
         fi
         if [ -f "$LLM_STATE" ]; then
             llm_alias="$(llm_get ALIAS)"
@@ -1700,11 +1710,12 @@ cmd_status() {
     fi
     if [ -f "$AGENT_PLIST" ]; then autostart=on; fi
     if [ "$as_json" -eq 1 ]; then
-        printf '{"installed": %s, "state": %s, "cpus": %s, "memory_gb": %s, "disk_gb": %s, "port": %s, "url": %s, "ui": %s, "host_memory_mb": %s, "autostart": %s, "local_llm": %s, "local_llm_link": %s, "local_llm_ollama": %s, "version": %s, "lima_version": %s, "home": %s}\n' \
+        printf '{"installed": %s, "state": %s, "cpus": %s, "memory_gb": %s, "disk_gb": %s, "port": %s, "url": %s, "ui": %s, "host_memory_mb": %s, "autostart": %s, "local_llm": %s, "local_llm_link": %s, "local_llm_ollama": %s, "version": %s, "grid_version": %s, "lima_version": %s, "home": %s}\n' \
             "$installed" "$(json_str "$state")" "$(json_num "$cpus")" "$(json_num "$mem")" "$(json_num "$disk")" \
             "$(json_num "$p")" "$(json_str "$(ui_url)")" "$ui" "$(json_num "$hostmem")" "$(json_str "$autostart")" \
             "$( [ -n "$llm_alias" ] && json_str "$llm_alias" || printf null)" "$llm_link" "$llm_ollama" \
-            "$(json_str "$(cfg_get VERSION)")" "$(json_str "$lv")" "$(json_str "$CT_HOME")"
+            "$(json_str "$mac_ver")" "$( [ -n "$grid_ver" ] && json_str "$grid_ver" || printf null)" \
+            "$(json_str "$lv")" "$(json_str "$CT_HOME")"
         [ "$installed" = true ] || return 6
         return 0
     fi
@@ -1713,7 +1724,15 @@ cmd_status() {
         say "Install it from the Cybertron folder with: bash mac/cybertron install"
         return 6
     fi
-    say "${C_BOLD}Cybertron $(cfg_get VERSION)${C_OFF}"
+    say "${C_BOLD}Cybertron${C_OFF}"
+    if [ -n "$grid_ver" ]; then
+        say "  Grid:       version $grid_ver"
+    elif [ "$state" = "Running" ]; then
+        say "  Grid:       version not recorded"
+    else
+        say "  Grid:       version shown while the VM runs"
+    fi
+    say "  Launcher:   version ${mac_ver:-unknown} (on this Mac)"
     say "  Grid VM:    $state ($cpus CPUs, $mem GB memory ceiling, $disk GB disk)"
     if [ "$state" = "Running" ]; then
         if [ "$ui" = true ]; then say "  UI:         answering at $(ui_url)"; else say "  UI:         NOT answering at $(ui_url) (try: $(cli_hint) start)"; fi
