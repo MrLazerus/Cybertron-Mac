@@ -88,7 +88,7 @@ export function initComputerPane(pane, app) {
   // Shown while the paste shortcut pastes the desktop's own clipboard, not the user's.
   const pasteHint = h('span', {
     class: 'paste-hint', hidden: true, text: 'Ctrl+V: desktop\'s clipboard',
-    title: 'You copied in the desktop, or sent something to its clipboard. To paste from your computer again, click outside the browser window and come back, or use the Paste button.',
+    title: 'You copied in the desktop, or sent something to its clipboard. To paste from your computer again, click outside the browser window and come back, or use the Paste button, then Ctrl+V in the desktop.',
   });
   add(banner, pasteHint);
   // The latest copy wins: after a copy made inside the desktop, or content placed there with the
