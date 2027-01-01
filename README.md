@@ -714,9 +714,9 @@ messages, and this version cannot switch that on.** The routes are in [`SPEC.md`
   yourself. Two programs that merely have no link can still hear of each other through a third.
 - **A program can be asked for what it knows,** and can quote its files and its conversation with you in
   the answer. Models can be talked into things; rules limit what follows from that, no more.
-- **An older version of Cybertron ignores units and rules** and keeps them for the next upgrade. If you go
-  back by restoring a snapshot of the data from before the upgrade, units, rules and messages from after
-  that moment are lost, like all other data.
+- **An older version of Cybertron ignores units and rules** and keeps them for the next upgrade. When
+  an upgrade from the web fails, the data from before it comes back, and with it the units and rules of
+  that moment: what you changed after it is lost, like all other data ([Updating](#updating)).
 
 ### On a Mac
 

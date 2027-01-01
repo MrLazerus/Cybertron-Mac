@@ -21,7 +21,7 @@ from check_compat import call, grid, new_program, run_program
 
 REPO = Path(__file__).resolve().parent.parent
 # The last commit without program teams. Both builds share this file, and each has one of the two.
-PREVIOUS = ("d97f455f9716aa8b8075cf722ca07ab9d7f81367", "fc5bfa291eba7907c4a2b7108f5a995bcb629709")
+PREVIOUS = ("1b43068aacbc1fd2135737c1b745c5366830c493", "c92a5fe9f53ff431e3cffa17da91f55a20a54a68")
 TABLES = ("team_programs", "team_units", "team_members", "team_rules", "team_reach")
 
 
