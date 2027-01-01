@@ -1434,6 +1434,53 @@ class FreezeTests(Case):
         self.ctx.gridctl.frozen = self.updates.frozen
         await self.call("POST", "/api/programs", {"name": "Late"}, expect=201)
 
+    async def test_a_program_that_was_just_being_changed(self):
+        """Like above: gridctl refuses, so the answer is 409 and nothing is stored."""
+        program = (await self.call("POST", "/api/programs", {"name": "Scout"}, expect=201))["program"]["id"]
+        url = "/api/programs/%d" % program
+        tables = ("programs", "resources")
+        rows = lambda: [dict(row) for table in tables for row in self.ctx.db.q("SELECT * FROM " + table)]  # noqa: E731
+        before = rows()
+        variables = {"resources": [{"name": "NAS", "kind": "smb", "env": {"NAS_USER": "bob"}}]}
+        changes = (("PUT", url, {"allow_sudo": True}, "Could not change sudo access: "),
+                   ("PUT", url, {"allow_internet": False}, "Could not change internet access: "),
+                   ("PUT", url, {"local_network": ["192.168.1.20"]}, "Could not change local network access: "),
+                   ("PUT", url + "/resources", variables, "Could not update the program's environment: "),
+                   ("DELETE", url, None, "Could not remove the desktop: "))
+        self.ctx.gridctl.frozen = lambda: True
+        for method, path, data, what in changes:
+            with self.subTest(what=what):
+                self.assertEqual((await self.call(method, path, data, expect=409))["error"], what + RUNNING)
+                self.assertEqual(rows(), before)
+        self.ctx.gridctl.frozen = self.updates.frozen
+        for method, path, data, _ in changes:
+            await self.call(method, path, data)
+
+    async def test_a_change_that_waited_for_another_one(self):
+        """Changes of access wait for each other. The second one needs nothing from gridctl, so only the server can refuse it."""
+        program = (await self.call("POST", "/api/programs", {"name": "Scout"}, expect=201))["program"]["id"]
+        url = "/api/programs/%d" % program
+        programs, run, update, begun = self.ctx.programs, self.ctx.gridctl.run, self.ctx.programs.update, []
+        go_on = asyncio.Event()
+
+        async def slow(command, *arguments, **options):
+            result = await run(command, *arguments, **options)
+            if command == "program-sudo":
+                await go_on.wait()
+            return result
+
+        with mock.patch.object(self.ctx.gridctl, "run", slow), \
+                mock.patch.object(programs, "update", lambda *arguments: begun.append(arguments) or update(*arguments)):
+            first = asyncio.create_task(self.call("PUT", url, {"allow_sudo": True}))
+            await S.wait_until(lambda: len(begun) == 1)
+            second = asyncio.create_task(self.call("PUT", url, {"allow_internet": True, "name": "Late"}, expect=409))
+            await S.wait_until(lambda: len(begun) == 2)
+            self.world.at("backing_up")
+            go_on.set()
+            self.assertTrue((await first)["program"]["allow_sudo"])
+            self.assertEqual((await second)["error"], RUNNING)
+        self.assertEqual(self.ctx.db.one("SELECT name FROM programs")["name"], "Scout")
+
 
 class ResultTests(Case):
     async def test_one_entry_for_each_upgrade(self):

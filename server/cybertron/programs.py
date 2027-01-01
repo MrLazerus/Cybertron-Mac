@@ -24,7 +24,7 @@ from cybertron_common import images as imagelib
 from cybertron_common import localnet
 
 from . import audience, serialize, teams
-from .api_util import ApiError, as_bool, as_int, as_str, runtime_call
+from .api_util import ApiError, as_bool, as_int, as_str, refuse_while_frozen, runtime_call
 from .programd_client import ProgramdError, image_mime
 from .gridctl import GridctlBusy, GridctlError
 
@@ -592,6 +592,7 @@ class ProgramService:
             return await self._update(row, data)        # a pause does not wait for the VM
         # "off" sent while "on" is still under way must see what "on" did, or it is no change.
         async with self._one_at_a_time("access", row):
+            refuse_while_frozen(self.ctx)       # an upgrade may have got that far during the wait
             return await self._update(self.row(program_id), data)
 
     async def _update(self, row: dict, data: dict) -> ProgramDict:

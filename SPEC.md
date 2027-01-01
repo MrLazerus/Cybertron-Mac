@@ -1267,9 +1267,12 @@ upgrade was started on the command line, which does not wait for them. A program
 here too. Once upgrades are switched on, whoever can use the UI can
 start one, but only to the newest signed release; a server that was taken over can do that without the page. A program that
 takes the server's port while the server restarts makes the health check fail. The env file of a program that `gridctl`
-refuses to write during an upgrade is written with the next change of resources or the next start of the server. Networks
-that need a proxy are not supported. `gridctl update-cancel` on the command line in the same moment in which the last program
-finishes can come too late without saying so: the upgrade then starts. Cancel on the page does not have this gap.
+refuses to write during an upgrade is written with the next change of resources or the next start of the server. A program
+whose creation fails in the moment in which the copy begins keeps its Linux user and its display, because `gridctl` refuses
+to remove it then. The next creation fails and names it ("display 12 is already used by program 'scout'"), until
+`sudo /opt/cybertron/vm/gridctl program-delete scout` removes it. Networks that need a proxy are not supported.
+`gridctl update-cancel` on the command line in the same moment in which the last program finishes can come too late without
+saying so: the upgrade then starts. Cancel on the page does not have this gap.
 
 ## Deviations
 
