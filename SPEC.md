@@ -374,6 +374,35 @@ GET  /api/host                          → {"platform":"lima|wsl|linux","cpus":
                                         disk < 10 % or < 3 GB free; cpu 5-min load > 1.5 x cpus. Same auth and
                                         Origin/Host checks as every /api route. Not part of /api/state.
 
+GET  /api/update                        → {"installed":{"version","platform":"lima|wsl|linux","launcher":{"kind","version"}|null,
+                                           "commit","source","installed_at","released_at"},
+                                           "policy":{"allowed":bool,"reason":str,"command":str},"last_check":Check|null,
+                                           "launcher":{"kind","version":str|null,"wanted":str|null,"command"}|null,
+                                           "running":[{"id","name","status","queued":int}],"status":UpdateStatus}
+                                        Settings > Updates (server/cybertron/api_update.py, §12). Sends nothing to the
+                                        internet. policy.command = what root runs to allow upgrades ("" = something else is
+                                        in the way). launcher = the one on the Mac or PC when it is older than the newest
+                                        release wants, or unknown. running = the programs with a run.
+POST /api/update/check {}               asks GitHub for the newest release and checks its signature → {"last_check":Check}
+                                        Check = {"at","outcome","message","tag"?,"version"?,"notes"?,"released_at"?,"expires_at"?}
+                                        outcome: "available"; "current", "older", "none" (no release), "expired", "replay",
+                                          "future" (the newest release cannot be confirmed), "manual" (by hand only),
+                                          "no_key". In last_check also "error", the message of a check that answered with:
+                                        409 = not genuine, or not made for this grid; 502 = GitHub was not reached.
+                                        Also 409 during an upgrade or another check, 429 within 10 s of the last one.
+POST /api/update/apply {"tag","confirm":true,"running":"refuse|wait|stop"}  → 202 {"status":UpdateStatus}
+                                        tag = the one the last check offered. Default "refuse": 409 while programs work;
+                                          "wait" = start when they have finished, "stop" = stop them now.
+                                        400 no confirmation or a malformed tag, 403 upgrades are switched off, 409 another tag,
+                                          or an upgrade waits or runs already, 502 gridctl could not start it.
+POST /api/update/cancel {}              ends a wait → {"status":UpdateStatus}; 409 when none waits or the upgrade has started
+GET  /api/update/status                 → UpdateStatus = {"state","active":bool,"frozen":bool,"interrupted":bool,
+                                           "installed":version,"warnings":[str],"lines":[str]} and, when known, "tag","version",
+                                           "from_version","started_at","finished_at","message","requested_at","deadline",
+                                           "heartbeat"; while waiting "resumed":bool,"starts_in":seconds,"running"; when
+                                           interrupted "command". state: "none", "waiting", "cancelled", "starting", or one of §12.
+                                        Polled: there is no SSE event, because the server restarts in the middle.
+
 GET/POST /api/providers                 PUT/DELETE /api/providers/{id}
 POST /api/providers/{id}/test           → {"ok":bool,"detail":"reply text or error","latency_ms":int,"tools_ok":bool}
 GET  /api/providers/{id}/models         → {"models":["..."]}   (GET {base_url}/models; [] on failure)
@@ -514,7 +543,8 @@ GET  /api/events                        SSE, see 4.4
 
 ```sql
 settings(key TEXT PRIMARY KEY, value TEXT);                 -- admin_pw, kill, schema_version, speech_* (api_speech.py),
-                                                            -- team_enabled, team_revision, team_limits (teams.py)
+                                                            -- team_enabled, team_revision, team_limits (teams.py),
+                                                            -- update_seen, update_wait_end, update_result (api_update.py)
 sessions(token_hash TEXT PRIMARY KEY, created_at TEXT, expires_at TEXT);
 providers(id INTEGER PRIMARY KEY, name TEXT, base_url TEXT, api_key TEXT, model TEXT, headers TEXT,
           verify_tls INTEGER, vision INTEGER, context_tokens INTEGER, max_output_tokens INTEGER,
@@ -576,6 +606,7 @@ class Ctx:                      # app["ctx"]; built in app.py
     teams: TeamService          # units, rules and who may send what to whom (teams.py); refresh() after a change of reach
     runtime: "Runtime"          # set by app.py after constructing Runtime(ctx)
     audit: Audit                # audit.log(actor, action, detail)
+    updates: Updates            # upgrades from the web (§12): hold() -> why no new work may start, "" = it may; frozen() -> bool
     data_dir: pathlib.Path
 serialize.message(row) -> Message dict ; serialize.approval(row) ; serialize.provider(row)
 ```
@@ -603,6 +634,9 @@ class Runtime:
     async def test_program_model(self, program_id) -> dict   # for POST /api/programs/{id}/model-test
     async def list_models(self, provider_row) -> list[str]
     async def run_routine(self, routine_id): ...
+    def held(self) -> str                      # ctx.updates.hold(): new work is refused (HoldError → 409)
+    def busy_programs(self) -> list[dict]      # those with a run, also a waiting or paused one: {"id","name","status","queued"}
+    def start_queued(self): ...                # after a hold: start what was queued meanwhile
 ```
 
 Runtime writes `messages`, `history`, `runs`, `approvals` rows itself and publishes the SSE events
@@ -760,7 +794,8 @@ Single page, Tron look (see `web/css/tron.css` seed tokens below). Layout:
   Claude-protocol ones are not offered — and a model, default `whisper-1`; Language, empty =
   automatic; one privacy line per engine: "Chrome sends audio to Google, Edge to Microsoft, Safari to
   Apple, for transcription" / "audio goes from the grid to that provider; the API key never reaches the
-  browser"; saved with `PUT /api/settings`, the same for every browser of the grid), audit log, change password, logout (the last two only
+  browser"; saved with `PUT /api/settings`, the same for every browser of the grid), audit log, updates (§12: what is
+  installed, CHECK FOR UPDATES, release notes as plain text, the upgrade with its question, steps and result), change password, logout (the last two only
   with `CYBERTRON_AUTH=password`; without a login the last tab shows one read-only line instead:
   "Access: no login — reachable from <bind / allow-from summary>").
 - **New program wizard**: name, role, colour, provider, optional starting IDENTITY (templates),
@@ -870,6 +905,9 @@ Terminology in the UI: programs are "PROGRAMS", the user is "USER", the VM is "T
   env `CYBERTRON_FAKE=1`, runtime against `mock_llm`, programd shell/file tools, cron parser, markdown
   brain budget). `CYBERTRON_FAKE=1` makes `Gridctl` and `ProgramdClient` use in-process fakes so the
   whole server runs on a dev machine.
+- `tests/play_upgrade.py`: not a test but a grid to click through Settings > Updates with: the real server, updater and
+  update commands of `gridctl` in a temporary folder, and a release signed with a key made on the spot. It never contacts
+  GitHub. What a check finds and how the upgrade ends is chosen while it runs; the top of the file says how.
 
 ## 8. Layout record (`vm/provision.sh`, block `layout_guard`)
 
@@ -956,7 +994,7 @@ the same in PowerShell: it copies these files to a temporary folder and packs th
 ## 11. Signed releases (`common/cybertron_common/release.py`)
 
 How a release on GitHub looks, and what has to be true before its code may be installed from the web. The updater
-(§12) uses it; its page in Settings comes later. The module uses the standard library only
+and the server (§12) use it. The module uses the standard library only
 and imports nothing else of Cybertron, because the updater keeps a copy of this one file. It never runs
 anything from a download. How a release is made: `docs/RELEASING.md`.
 
@@ -1043,8 +1081,8 @@ they can add commits and tags, so the owner tags the commit that was reviewed, n
 
 A root process installs a signed release (§11) with that release's own `provision.sh`, checks that the grid works,
 and otherwise puts the old version back, **together with the database from before the upgrade** (the one exception, a
-copy that cannot be used, is below). The page in Settings, and holding back programs and changes during an upgrade, come
-later; then the server will only pass on a tag. Until then root running `gridctl update-apply` is the way to start one.
+copy that cannot be used, is below). It is started in Settings > Updates, where the server only passes on a tag, or by root
+with `gridctl update-apply`.
 
 **Off by default.** `gridctl update-policy` allows upgrades only when `cybertron.env` has `CYBERTRON_WEB_UPDATES=on`,
 whatever the address and the login are. Only root can write that line: `provision.sh --web-updates on|off`. The updater
@@ -1157,12 +1195,53 @@ cannot be removed, the installation fails and the server is stopped. `provision.
 this, or a copy of the one in its own folder when the installed one is damaged. From `backing_up` on, `gridctl` refuses
 `program-create`, `-delete`, `-env`, `-sudo`, `-internet` and `-localnet`. `--uninstall` removes all of this.
 
+**The server's part** (`server/cybertron/api_update.py`, routes in §4.3). It asks GitHub only when somebody presses the
+button, and only for the manifest and its signatures, never for the tarball. What it found decides what is shown and which
+tag may be asked for; root checks all of it again. The newest version seen, its date and its `launcher_min` are kept in the
+setting `update_seen`, so that an older release shown later is noticed. Everything about a running upgrade is read from
+`status.json` and the marker for each request, so a restarted server, and the new one during `checking`, do the same.
+
+*Hold*: from the moment an upgrade is asked for until a final state, or Cancel, no new work starts. Apart from the kill
+switch, and in four places:
+
+| Place | Effect |
+|---|---|
+| `Runtime.submit` | 409. An answer to a program that waits for one still goes through, so that its run can finish |
+| `Runtime._worker` | no next run from the queue, also when a program is un-paused |
+| `Runtime.routine_blocked` | routines are skipped, with the reason |
+| `Gridctl.run`, from `backing_up` on | the changes of programs that `gridctl` refuses too get a clearer 409; the retry of env files after a start waits |
+
+When a hold ends without a restart, queued messages start. After a restart they are in the conversation and do not start by
+themselves, as after every restart.
+
+*Freeze*: from `backing_up` to a final state every request that is not `GET`, `HEAD` or `OPTIONS` gets 409, because a
+rollback would lose what it saves. Allowed are login, logout, `POST /api/ticket` and switching the kill switch **on**;
+`post_kill` refuses "off" and `post_setup` the first setup. Neither hold nor freeze ends after some time. When the last
+heartbeat is 10 minutes old and none of the three units is at work, the upgrade counts as interrupted: both stay, and the
+page shows the command that starts the recovery.
+
+*Wait* (`"running":"wait"`, or `"stop"` while a run is still ending): `gridctl update-wait` records it. The server starts
+the upgrade when no program has a run. A program that waits for an answer or an approval, or is paused in the middle of a
+run, has one; the page names it. After a restart of the server the wait goes on with the same deadline, when it is the same
+boot and the same installed version, but starts nothing for 60 seconds, because a restart ends all runs and the grid is
+idle at once. Otherwise it is cancelled, and the page says why.
+
+*Audit*: `update.check`, `update.apply`, `update.cancel`, `update.wait_resumed`, `update.wait_cancelled`, and once for
+each upgrade `update.result`, also when it ended while the server was off.
+
+**The page** (`web/js/views/updates.js`, its texts in `web/js/update-texts.js`). Before an upgrade starts it asks once more,
+with the running programs and the choice to wait for them or to stop them, and says that nothing can be changed meanwhile
+and that a failed upgrade goes back by itself, with the data from just before. There is no button to go back: after a failed
+upgrade that is automatic, and after a good one nothing goes back from the web. While the server restarts the page says so,
+and goes on by itself. Afterwards it offers to reload itself, because its own files are still the old ones. When upgrades
+are switched off it shows the command for this host, and no button.
+
 **Tests** run the real updater on a grid in a temporary folder (`CYBERTRON_UPDATE_ROOT`, only together with `DRY_RUN=1`) and
 play systemd, `provision.sh`, GitHub and the clock. `tests/test_update_recovery.py` ends it before each kind of change it
 makes (of a row of equal ones, like the files of one copy, before some) and lets it recover.
 
 **Limits.** Changes made in the UI after the copy of the database was taken are lost by a rollback. A program with sudo is
-root and can do anything, here too. Once upgrades are switched on and Settings has the page, whoever can use the UI can
+root and can do anything, here too. Once upgrades are switched on, whoever can use the UI can
 start one, but only to the newest signed release; a server that was taken over can do that without the page. A program that
 takes the server's port while the server restarts makes the health check fail. The env file of a program that `gridctl`
 refuses to write during an upgrade is written with the next change of resources or the next start of the server. Networks
@@ -1300,3 +1379,7 @@ that need a proxy are not supported.
 - **Requests answered before their body was read** (a refused upload, for example; `app.py`, `_leave_no_body`): what has
   arrived completely is thrown away; while the body is still arriving the reply says `Connection: close`. aiohttp does
   neither when more than 128 KB are waiting, and the next request on that connection then hung until it was reset.
+- **Settings > Updates** — additions to §4.3 (`/api/update`, `/api/update/check|apply|cancel|status`), §4.6 and §5; the rules
+  are in §12. A change of a program that `gridctl` would refuse because of an upgrade answers 409 instead of 502
+  (`GridctlBusy`), and a program whose creation was refused that way is not rolled back: nothing was made. `make run-fake`
+  shows the page as on a grid where upgrades are switched off; a simulated grid never contacts GitHub.

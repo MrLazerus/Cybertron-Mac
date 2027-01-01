@@ -1,5 +1,5 @@
 // Global settings modal (SPEC §5 "Global settings"): LLM providers, shared brain, shared
-// resources (the same editor as a program's Resources tab), speech to text, audit log,
+// resources (the same editor as a program's Resources tab), speech to text, audit log, updates (updates.js),
 // account (change password, logout; with CYBERTRON_AUTH=none neither exists and the tab only says
 // how the grid is reached).
 
@@ -12,6 +12,7 @@ import { field, parseJsonObject, segmented, nextId, commandLine } from '../forms
 import { PROTOCOLS, PRESET_GROUPS, NO_MODEL_HINT, localGuide, modelOf, protocolOf, protocolTexts, checkProvider } from '../provider-presets.js';
 import { mountBrain } from './brain.js';
 import { mountSharedResources } from './resources.js';
+import { mountUpdates } from './updates.js';
 import { hostRows, pressureHint } from '../host-usage.js';
 import { INSECURE_MESSAGE, NO_BROWSER_ENGINE, DEFAULT_SPEECH, recognitionClass } from '../speech-model.js';
 
@@ -683,6 +684,7 @@ const TABS = [
   { id: 'shared-resources', label: 'Shared resources', mount: mountSharedResources },
   { id: 'speech', label: 'Speech to text', mount: speechTab },
   { id: 'audit', label: 'Audit log', mount: auditTab },
+  { id: 'updates', label: 'Updates', mount: mountUpdates },
   { id: 'account', label: () => (state.auth === 'none' ? 'About' : 'Account'), mount: accountTab },
 ];
 

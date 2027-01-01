@@ -14,6 +14,7 @@ const listeners = new Map();
 export const state = {
   ready: false,
   version: '',
+  pageVersion: '', // of the server when this page was loaded; an upgrade makes it another one
   hostname: '',
   browser: '',
   auth: '', // 'none' (no login) | 'password'
@@ -125,6 +126,7 @@ export const getProvider = (id) => state.providers.find((p) => p.id === Number(i
 
 export function applySnapshot(snap) {
   state.version = snap.version || '';
+  state.pageVersion = state.pageVersion || state.version;
   state.hostname = snap.hostname || '';
   state.browser = snap.browser || '';
   state.auth = snap.auth === 'none' || snap.auth === 'password' ? snap.auth : '';

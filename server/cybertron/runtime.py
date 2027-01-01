@@ -151,6 +151,10 @@ class KillSwitchError(RuntimeError):
     """The grid's kill switch is on; nothing may run. (RuntimeError → HTTP 409.)"""
 
 
+class HoldError(RuntimeError):
+    """No new work starts now, because of an upgrade (api_update.py)."""
+
+
 class _Stop(Exception):
     """The user stopped the run."""
 
@@ -886,6 +890,28 @@ class Runtime:
                             "reasoning": streamer.text("reasoning")[:streamer.sent["reasoning"]]}
         return out
 
+    def held(self) -> str:
+        """Why no new work may start because of an upgrade; "" when it may. Apart from the kill switch: a
+        run that is going on goes on, and can be given the answer it waits for."""
+        updates = getattr(self.ctx, "updates", None)
+        return updates.hold() if updates is not None else ""
+
+    def busy_programs(self) -> list[dict]:
+        """The programs with a run, also one that waits for an answer or is paused. An upgrade waits for them."""
+        out = []
+        for state in self._states.values():
+            if state.run_id is not None and not state.deleted:
+                program = self._program(state.program_id) or {}
+                out.append({"id": state.program_id, "name": program.get("name") or str(state.program_id),
+                            "status": self.status(state.program_id)["status"], "queued": len(state.queue)})
+        return sorted(out, key=lambda item: item["id"])
+
+    def start_queued(self) -> None:
+        """After a hold. Otherwise what was queued would wait until somebody sends the next message."""
+        for state in self._states.values():
+            if state.queue and not state.paused and not self.kill:
+                self._ensure_worker(state)
+
     async def submit(self, program_id: int, text: str, source: str = "user", *, routine_id: int | None = None,
                      llm_text: str | None = None, images: list[dict] | None = None,
                      delivery_error: str = "") -> dict:
@@ -900,6 +926,10 @@ class Runtime:
         self._require_program(program_id)
         text = text.strip()
         state = self._state(program_id)
+        answers = state.waiter is not None and not state.waiter.done() and source == "user"
+        held = "" if answers else self.held()
+        if held:
+            raise HoldError(held)
         if images:
             # What the model reads: the user's words plus how many pictures there are and where
             # the files are. Whether it also gets to see them is decided per request
@@ -916,8 +946,8 @@ class Runtime:
             self._add_message(program_id, run_id, "system", "notice", source="system", content=IMAGES_NOT_SAVED % (
                 "image" if len(images) == 1 else "images", delivery_error or "unknown reason"))
         self._touch(program_id)
-        if state.waiter is not None and not state.waiter.done() and source == "user":
-            # answers ask_user / request_human
+        if answers:
+            # ask_user / request_human
             state.waiter.set_result(("message", llm_text or text, message["id"]))
             return message
         self._enqueue(state, _Pending(text=text, source=source, message_id=message["id"],
@@ -1179,6 +1209,8 @@ class Runtime:
             return "program no longer exists"
         if bool(program.get("paused")) or (program_id in self._states and self._states[program_id].paused):
             return "program is paused"
+        if self.held():
+            return "an upgrade is waiting or running"
         return None
 
     def routine_busy(self, program_id: int, routine_id: int | None) -> str | None:
@@ -1229,7 +1261,7 @@ class Runtime:
                 self._worker(state), name="cybertron-program-%d" % state.program_id)
 
     async def _worker(self, state: _ProgramState) -> None:
-        while state.queue and not state.paused and not self.kill and not state.deleted:
+        while state.queue and not state.paused and not self.kill and not state.deleted and not self.held():
             try:
                 await self._run(state)
             except asyncio.CancelledError:

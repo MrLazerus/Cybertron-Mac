@@ -160,7 +160,8 @@ class ModuleTests(unittest.TestCase):
         for wanted in ("app.js", "api.js", "events.js", "store.js", "dom.js", "markdown.js", "modal.js",
                        "wizard.js", "login.js", "desktop.js", "views/sidebar.js", "views/chat.js",
                        "views/brain.js", "views/resources.js", "views/routines.js", "views/files.js",
-                       "views/settings.js", "views/grid.js", "resource-model.js", "speech.js", "speech-model.js"):
+                       "views/settings.js", "views/grid.js", "resource-model.js", "speech.js", "speech-model.js",
+                       "update-texts.js", "views/updates.js"):
             self.assertIn(wanted, names)
 
     def test_static_imports_resolve(self):
@@ -285,6 +286,7 @@ API_ROUTES = [
     r"/api/programs/{}/routines", r"/api/routines/{}", r"/api/routines/{}/run",
     r"/api/programs/{}/files", r"/api/programs/{}/file", r"/api/host", r"/api/settings", r"/api/transcribe",
     r"/api/teams", r"/api/teams/links(\?from={}&to={})?", r"/api/teams/(changes|settings|reach)",
+    r"/api/update", r"/api/update/(check|apply|cancel|status)",
 ]
 API_ROUTE_RES = [re.compile("^" + r.replace("{}", r"\{\}") + "$") for r in API_ROUTES]
 
@@ -329,7 +331,9 @@ class ApiContractTests(unittest.TestCase):
                        "/api/logout", "/api/auth", "/api/ticket", "/api/resources/shared",
                        "/api/programs/{}/resources/{}/mcp/test", "/api/resources/shared/{}/mcp/test",
                        "/api/resources/shared/{}/mcp/test?program={}", "/api/resources/shared/{}/audience",
-                       "/api/brain/shared/{}/audience", "/api/host", "/api/settings", "/api/transcribe"):
+                       "/api/brain/shared/{}/audience", "/api/host", "/api/settings", "/api/transcribe",
+                       "/api/update", "/api/update/check", "/api/update/apply", "/api/update/cancel",
+                       "/api/update/status"):
             self.assertIn(needed, used, f"the UI never calls {needed}")
 
     def test_request_bodies_use_contract_field_names(self):

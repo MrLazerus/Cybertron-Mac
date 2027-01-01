@@ -42,6 +42,7 @@ class FakeRuntime:
         self.closed = False
         self.kill = False
         self.live: dict[int, dict] = {}
+        self.busy: list[dict] = []      # what busy_programs answers
         self.fail: dict[str, Exception] = {}
         self.llm_texts: list = []
 
@@ -58,6 +59,12 @@ class FakeRuntime:
 
     def status(self, program_id):
         return dict(self.live.get(program_id, {"status": "idle", "status_detail": "", "control": "program"}))
+
+    def busy_programs(self):
+        return [dict(item) for item in self.busy]
+
+    def start_queued(self):
+        self._note("start_queued")
 
     async def submit(self, program_id, text, source="user", *, llm_text=None):
         self._note("submit", program_id, text, source)

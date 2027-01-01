@@ -11,6 +11,7 @@ from aiohttp import web
 
 from . import __version__, api_speech, serialize
 from .api_util import ApiError, as_bool, get_ctx, json_response, path_int, query_int, read_json, runtime_call
+from .auth import refuse_while_frozen
 
 log = logging.getLogger("cybertron.api")
 
@@ -83,6 +84,8 @@ async def post_kill(request: web.Request) -> web.Response:
     if "on" not in data:
         raise ApiError(400, "on is required")
     on = as_bool(data, "on")
+    if not on:
+        refuse_while_frozen(ctx)        # on and off differ only in the body, so auth.py lets both through
     # Recorded before anything is awaited: set_kill can take seconds when a run is slow to
     # unwind, and the log must show the switch even if this request dies meanwhile.
     ctx.audit.log("user", "grid.kill_on" if on else "grid.kill_off", "")

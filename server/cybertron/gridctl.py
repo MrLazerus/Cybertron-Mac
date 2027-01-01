@@ -3,6 +3,7 @@
     await gridctl.run("program-create", slug, str(display)) -> dict
     await gridctl.run("program-env", slug, stdin="KEY=value\\n") -> dict
     await gridctl.run("program-localnet", slug, stdin="192.168.1.20:8080\\n") -> dict
+    await gridctl.run("update-apply", "v1.2.3") -> dict
 
 The real backend runs ``sudo -n /opt/cybertron/vm/gridctl <cmd> ...``. With ``CYBERTRON_FAKE=1``
 an in-memory fake stands in so the server runs on a development machine.
@@ -15,6 +16,7 @@ import json
 import logging
 import os
 import re
+from typing import Callable
 
 log = logging.getLogger("cybertron.gridctl")
 
@@ -29,19 +31,37 @@ except Exception:  # pragma: no cover - common package is always installed in pr
 
 _ENV_LINE_RE = re.compile(r"^[A-Z_][A-Z0-9_]*=.*$")
 
+# Arguments are slugs, integers and on/off; for an upgrade it is the tag of a release.
+_ARG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+_TAG_RE = re.compile(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")
+_TAG_COMMANDS = frozenset({"update-wait", "update-apply"})
+
 # Read-only commands may run concurrently; everything else is serialized.
-_READ_COMMANDS = frozenset({"program-status", "list"})
-_TIMEOUTS = {"program-create": 300.0, "program-delete": 180.0, "program-status": 20.0, "list": 30.0}
+_READ_COMMANDS = frozenset({"program-status", "list", "update-policy"})
+_TIMEOUTS = {"program-create": 300.0, "program-delete": 180.0, "program-status": 20.0, "list": 30.0, "update-policy": 20.0}
 _DEFAULT_TIMEOUT = 120.0
 
 COMMANDS = frozenset({
     "program-create", "program-delete", "desktop-start", "desktop-stop", "desktop-restart", "program-status",
     "program-env", "program-sudo", "program-internet", "program-localnet", "firewall-sync", "list",
+    "update-policy", "update-wait", "update-cancel", "update-apply",
 })
+# gridctl refuses these itself while an upgrade runs; here they get a clearer answer (SPEC section 12).
+NOT_DURING_UPDATE = frozenset({
+    "program-create", "program-delete", "program-env", "program-sudo", "program-internet", "program-localnet"})
+UPGRADE_RUNNING = "An upgrade is running. Try again when it has finished."
 
 
 class GridctlError(RuntimeError):
-    """gridctl exited non-zero, timed out or could not be started."""
+    """gridctl exited non-zero, timed out or could not be started. ``status`` is for the HTTP answer."""
+
+    status = 502
+
+
+class GridctlBusy(GridctlError):
+    """Refused for now, because an upgrade is running. Nothing was changed."""
+
+    status = 409
 
 
 def fake_mode() -> bool:
@@ -150,6 +170,12 @@ class FakeBackend:
         if cmd == "firewall-sync":
             self.firewall_syncs += 1
             return {"ok": True}
+        if cmd == "update-policy":      # as on a grid where nobody has switched it on
+            return {"allowed": False, "reason": (
+                "upgrades from the web are not switched on; to allow them, run: "
+                "sudo bash /opt/cybertron/vm/provision.sh --skip-packages --web-updates on")}
+        if cmd.startswith("update-"):
+            raise GridctlError(f"gridctl {cmd} failed: this grid is a simulation and is not upgraded")
         if not args or not _SLUG_RE.match(args[0]):
             raise GridctlError(f"gridctl {cmd} failed: invalid slug")
         slug = args[0]
@@ -202,6 +228,7 @@ class Gridctl:
     def __init__(self, fake: bool | None = None, path: str | None = None):
         self.fake = fake_mode() if fake is None else bool(fake)
         self.backend = FakeBackend() if self.fake else _RealBackend(path)
+        self.frozen: Callable[[], bool] = lambda: False     # replaced by api_update.Updates.frozen in create_app
         self._lock = asyncio.Lock()
 
     async def run(self, cmd: str, *args, stdin: str | None = None) -> dict:
@@ -209,12 +236,14 @@ class Gridctl:
         if cmd not in COMMANDS:
             raise GridctlError(f"unknown gridctl command: {cmd}")
         str_args = tuple(str(a) for a in args)
+        pattern = _TAG_RE if cmd in _TAG_COMMANDS else _ARG_RE
         for arg in str_args:
-            # Arguments are slugs, integers and on/off; refuse anything else before sudo sees it.
-            if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", arg):
+            if not pattern.fullmatch(arg):      # before sudo sees it
                 raise GridctlError(f"invalid gridctl argument: {arg!r}")
         if cmd in _READ_COMMANDS:
             return await self.backend.run(cmd, str_args, stdin)
         async with self._lock:
+            if cmd in NOT_DURING_UPDATE and self.frozen():
+                raise GridctlBusy(UPGRADE_RUNNING)
             log.info("gridctl %s %s", cmd, " ".join(str_args))
             return await self.backend.run(cmd, str_args, stdin)

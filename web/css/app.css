@@ -305,3 +305,27 @@ button.audience-chip:hover:not(:disabled) { border-color: var(--cyan); color: va
 .audience-chip.is-all { color: var(--cyan); border-color: var(--line); }
 dialog.audience-modal .modal-body { display: grid; gap: var(--s2); }
 .audience-summary { margin: 0; }
+
+/* Settings > Updates: installed version, releases, progress and result of an upgrade. */
+.update-part > .card { max-width: 680px; width: 100%; }
+.update-part .callout > div { min-width: 0; justify-items: stretch; overflow-wrap: anywhere; }
+.update-check { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
+.update-check > .hint { flex: 1 1 260px; margin: 0; }
+.update-notes {
+  margin: 0; max-height: 320px; overflow: auto; padding: var(--s3) var(--s4); font: inherit; font-size: 12px;
+  white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--inset);
+}
+.update-steps { display: grid; gap: var(--s2); }
+.update-step { display: flex; align-items: center; gap: var(--s3); color: var(--muted); }
+.update-sign { flex: none; display: grid; place-items: center; width: 18px; height: 18px; }
+.update-sign .icon { width: 16px; height: 16px; }
+.update-step.is-done .update-sign { color: var(--ok); }
+.update-step.is-now { color: var(--text); font-weight: 600; }
+.update-step.is-next .update-sign { border: 1px solid var(--line-soft); border-radius: 50%; width: 12px; height: 12px; margin: 3px; }
+.update-step.is-failed { color: var(--text); }
+.update-step.is-failed .update-sign { color: var(--yellow); }
+.update-line, .update-message { overflow-wrap: anywhere; }
+.update-restart { display: flex; align-items: center; gap: var(--s3); }
+.update-programs, .update-points { display: grid; gap: var(--s1); padding-left: var(--s4); list-style: square; }
+.update-programs { max-height: 180px; overflow: auto; overflow-wrap: anywhere; }
+dialog.upgrade-modal { width: min(520px, 94vw); }

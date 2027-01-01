@@ -26,7 +26,7 @@ from cybertron_common import localnet
 from . import audience, serialize, teams
 from .api_util import ApiError, as_bool, as_int, as_str, runtime_call
 from .programd_client import ProgramdError, image_mime
-from .gridctl import GridctlError
+from .gridctl import GridctlBusy, GridctlError
 
 log = logging.getLogger("cybertron.programs")
 
@@ -512,13 +512,14 @@ class ProgramService:
                     # A half-created program (Linux user + conf) would keep its display number
                     # reserved in gridctl while the server hands the same number to the next
                     # program. Roll it back, unless gridctl refused because the name/display
-                    # already belongs to something we did not just create.
-                    if not any(w in str(exc) for w in ("already", "not a Cybertron program", "invalid")):
+                    # already belongs to something we did not just create, or was not asked at all.
+                    if not isinstance(exc, GridctlBusy) and not any(
+                            w in str(exc) for w in ("already", "not a Cybertron program", "invalid")):
                         try:
                             await ctx.gridctl.run("program-delete", slug)
                         except GridctlError as cleanup_exc:
                             log.warning("rollback of %s failed: %s", slug, cleanup_exc)
-                    raise ApiError(502, f"Could not create the desktop: {exc}")
+                    raise ApiError(exc.status, f"Could not create the desktop: {exc}")
                 raise
         try:
             ctx.brain.seed_program(program_id, name, role, identity)
@@ -649,7 +650,7 @@ class ProgramService:
                 await ctx.gridctl.run(cmd, slug, *args, **options)
             except GridctlError as exc:
                 self.require_same(row)          # gridctl does not know a program that was deleted
-                raise ApiError(502, f"Could not change {what} access: {exc}")
+                raise ApiError(exc.status, f"Could not change {what} access: {exc}")
             self._unsure.discard((slug, key))
 
         def store(values: dict[str, object]) -> None:
@@ -876,7 +877,7 @@ class ProgramService:
                 review.unforget(program_id)
                 if review.state(program_id) == "pending":
                     self._watch(slug)
-            raise ApiError(502, f"Could not remove the desktop: {exc}")
+            raise ApiError(exc.status, f"Could not remove the desktop: {exc}")
         require_same()
         watcher = self._watchers.pop(slug, None)       # a desktop action during the delete
         if watcher is not None:

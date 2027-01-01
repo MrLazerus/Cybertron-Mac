@@ -42,6 +42,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from .api_util import ApiError, as_str, get_ctx, json_response, read_json
+from .gridctl import UPGRADE_RUNNING
 
 log = logging.getLogger("cybertron.auth")
 
@@ -74,6 +75,16 @@ SCRYPT_MAX_WAITING = 8
 
 # Reachable without the CSRF header (the login page posts these before any app JS state exists).
 NO_CSRF_HEADER = frozenset({"/api/setup", "/api/login"})
+# While an upgrade copies the database or works on it, every other request that changes something is refused
+# (api_update.py). Login and logout do not get that far, a ticket is only in memory, and the kill switch must
+# always work: api_core.post_kill refuses to switch it off. First setup is refused in post_setup.
+WHILE_FROZEN = frozenset({"/api/ticket", "/api/kill"})
+
+
+def refuse_while_frozen(ctx) -> None:
+    updates = getattr(ctx, "updates", None)
+    if updates is not None and updates.frozen():
+        raise ApiError(409, UPGRADE_RUNNING)
 
 
 # -- password hashing ------------------------------------------------------------------------
@@ -448,6 +459,8 @@ async def auth_middleware(request: web.Request, handler):
         return await handler(request)
     if not auth.is_authenticated(request):
         raise ApiError(401, "Not authenticated")
+    if request.method not in SAFE_METHODS and path not in WHILE_FROZEN:
+        refuse_while_frozen(get_ctx(request))
     return await handler(request)
 
 
@@ -509,6 +522,7 @@ async def post_setup(request: web.Request) -> web.Response:
     _login_enabled(auth)
     if not auth.setup_required:
         raise ApiError(409, "Setup has already been completed")
+    refuse_while_frozen(ctx)
     ip = client_ip(request)
     _reserve(auth.setup_limiter, ip)
     data = await read_json(request)

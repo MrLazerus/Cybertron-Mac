@@ -85,7 +85,7 @@ trap cleanup EXIT; \
 export PYTHONPATH="$$PWD/common:$$PWD/server:$$PWD/programd"; \
 $(PY) scripts/mock_llm.py --port $(MOCK_PORT) & mock=$$!; \
 CYBERTRON_FAKE=1 CYBERTRON_FAKE_MCP=1 CYBERTRON_ROOT="$$PWD" CYBERTRON_ETC="$$tmp/etc" CYBERTRON_RUN="$$tmp/run" \
-CYBERTRON_DATA="$$tmp/data" CYBERTRON_BIND=127.0.0.1 CYBERTRON_PORT=$(PORT) CYBERTRON_AUTH=$(AUTH) \
+CYBERTRON_DATA="$$tmp/data" CYBERTRON_UPDATE="$$tmp/update" CYBERTRON_BIND=127.0.0.1 CYBERTRON_PORT=$(PORT) CYBERTRON_AUTH=$(AUTH) \
 	$(PY) -m cybertron & server=$$!; \
 up=0; \
 for _ in $$(seq 1 150); do \

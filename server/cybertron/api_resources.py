@@ -485,7 +485,7 @@ async def put_resources(request: web.Request) -> web.Response:
         except GridctlError as exc:
             ctx.programs.require_same(program)
             _env_dirty(ctx).add(program["id"])      # after a timeout it can have been written all the same
-            raise ApiError(502, f"Could not update the program's environment: {exc}")
+            raise ApiError(exc.status, f"Could not update the program's environment: {exc}")
         # Deleted meanwhile, or it could not be created? The next program may have its id.
         ctx.programs.require_same(program)
         _env_dirty(ctx).discard(program["id"])

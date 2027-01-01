@@ -790,17 +790,28 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   compare the fingerprint. GitHub's own "Source code" downloads are not signed.
 - **Upgrades from the web are off** until you switch them on, in the VM:
   `sudo bash /opt/cybertron/vm/provision.sh --skip-packages --web-updates on` (`off` switches them off again).
-  The button in Settings comes with a later version. Without a login, everybody who can open the UI will then be
-  able to start one, but only to the newest signed release. Until then start an upgrade with
-  `sudo /opt/cybertron/vm/gridctl update-apply vX.Y.Z` and watch it with `journalctl -u cybertron-update -f`.
-  It works on Ubuntu 24.04 only and needs about 2.5 GB of free disk space. Stop your programs' work first: it is
-  interrupted when the server restarts.
+  Without a login, everybody who can open the UI can then start one, but only to the newest signed release.
+  They work on Ubuntu 24.04 only and need about 2.5 GB of free disk space.
+- **Settings > Updates** shows what is installed and looks for a new version when you press the button; Cybertron
+  never looks by itself. You see the release notes, and once upgrades from the web are on, a button to install it.
+  - Before it starts you are asked once more. If programs are working, choose whether to wait for them (at most two
+    hours; you can cancel) or to stop them. From then on no new work starts, and routines are skipped.
+  - While the upgrade works, nothing can be changed in the UI; only the kill switch can be switched on. The page
+    loses its connection when the server restarts, and then goes on by itself. Afterwards, reload it.
+  - In the VM the same is `sudo /opt/cybertron/vm/gridctl update-apply vX.Y.Z`, and `journalctl -u cybertron-update -f`
+    to watch it. That does not wait for programs: their work is interrupted when the server restarts.
+  - If the page says that a version has to be installed by hand, get the new Cybertron folder and update in place as
+    described above.
 - **When such an upgrade fails, the old version comes back by itself**, also after a power cut in the middle.
   **Your data then is as it was just before the upgrade, and everything after that is lost**: chats, settings and
   other changes made while the upgrade was running. Two things are kept: a kill switch that was switched on stays
   on, and a session that was ended stays ended. Brain files, uploads and the programs' own files are not put back.
   The newer database is kept in `/var/lib/cybertron/update/replaced` until the next upgrade. How it went is in
-  `/var/lib/cybertron-update/status.json`, and the details are in `update.log` next to it (readable by root).
+  Settings > Updates and in `/var/lib/cybertron-update/status.json`, and the details are in `update.log` next to it
+  (readable by root). After an upgrade that worked there is no way back from the UI; see "Older versions are refused".
+- **When the page says that the upgrade was interrupted**, nobody is working on it any more, and nothing can be changed
+  until it is finished or undone. Restart the machine with the grid, or run the command on the page
+  (`sudo systemctl start cybertron-update-recover.service` in the VM). Cybertron then does one or the other by itself.
 - **The release keys a grid trusts** are set when the updater is installed, and after that only an upgrade from the
   web changes them. Installing by hand never does: it tells you when the folder has other keys. To take those over,
   compare the fingerprint it shows with the one published here, and then run this in the VM:

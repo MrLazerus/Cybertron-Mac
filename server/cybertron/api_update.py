@@ -1,0 +1,698 @@
+"""Upgrades from the web, the server's part: Settings > Updates (SPEC 4.3 and section 12).
+
+The server looks for a release, checks its signature and shows it. It installs nothing: that is done by
+vm/cybertron-update as root, started through gridctl, which is told a release tag and nothing else, and
+checks all of it again. What the updater does is read from two files in /var/lib/cybertron-update:
+``status.json``, and ``in-progress.json``, of which only the existence counts here.
+
+Two things follow from these files, and both end only with a final state, never after some time:
+
+* **hold**: no new work starts, from the moment somebody asks for the upgrade (``Runtime.held``);
+* **freeze**: nothing is changed, from the moment the database is copied (``auth.auth_middleware``,
+  ``Gridctl.run``). A rollback puts that copy back, so a change made later could be lost.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, NamedTuple
+
+from aiohttp import web
+
+from cybertron_common import paths, release
+
+from . import __version__, hostinfo
+from .api_util import ApiError, get_ctx, json_response, read_json
+from .gridctl import UPGRADE_RUNNING, GridctlError
+
+log = logging.getLogger("cybertron.update")
+
+EARLY = ("preflight", "downloading", "verifying")       # nothing has been copied yet
+LATE = ("backing_up", "installing", "checking", "committing", "rolling_back", "recovering")
+FINAL = ("done", "failed", "rolled_back", "rollback_failed")
+NOT_STARTED = ("waiting", "cancelled")                  # written by gridctl, not by the updater
+
+CHECK_PAUSE = 10.0              # seconds between two checks for a release
+RESUME_DELAY = 60.0             # a wait that outlived a restart of the server starts nothing earlier than this
+START_SECONDS = 60.0            # the updater shows a sign of life within this time
+SILENT_SECONDS = 600.0          # without a heartbeat for this long, and without a unit at work: interrupted
+LOOK_SECONDS, IDLE_SECONDS = 2.0, 10.0      # between two looks at the files
+CANCEL_PAUSE = 60.0             # before a cancellation that failed is tried again
+
+UNITS = ("cybertron-update.service", "cybertron-update-boot.service", "cybertron-update-recover.service")
+RECOVER_COMMAND = "sudo systemctl start cybertron-update-recover.service"
+SWITCH_ON_COMMAND = "sudo bash /opt/cybertron/vm/provision.sh --skip-packages --web-updates on"
+
+UPGRADE_WAITING = ("An upgrade is waiting for the running programs, so no new work starts. It can be cancelled in "
+                   "Settings > Updates.")
+NOT_OFFERED = "This is not the release that was checked last. Check for updates again."
+
+_TAG_RE = re.compile(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")
+_UPDATER_RE = re.compile(r"([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})(?:\+[0-9]{1,6})?")
+
+# What a look for a release can end with, besides "available". These are answers, not errors: the release was
+# checked, or there is none to check. A code that is in neither list means that GitHub could not be asked.
+ANSWERS = {"current": "current", "older": "older", "expired": "expired", "replay": "replay", "future": "future",
+           "none": "none", "no_key": "no_key", "manual": "manual", "layout": "manual", "min_from": "manual",
+           "min_updater": "manual"}
+NOT_GENUINE = ("signature", "unknown_key", "manifest", "schema", "version", "repo", "edition", "tag", "signers")
+
+# The launcher on the computer that hosts the grid: an upgrade from the web does not touch it.
+LAUNCHERS = {
+    "lima": ("mac", "bash mac/cybertron upgrade --fast"),
+    "wsl": ("windows", r"powershell -ExecutionPolicy Bypass -File .\windows\Install-Cybertron.ps1"),
+}
+
+
+class Found(NamedTuple):
+    """What the files say."""
+    status: dict            # status.json
+    state: str              # "" = there never was an upgrade
+    active: bool            # the updater is at work, or was interrupted
+    frozen: bool
+
+
+class Wait(NamedTuple):
+    """An upgrade that waits until no program works."""
+    tag: str
+    requested_at: str
+    not_before: float       # monotonic
+    resumed: bool
+
+
+def _read_object(path: Path) -> dict | None:
+    """A JSON object; None when there is no file, {} when it cannot be used."""
+    try:
+        data = json.loads(Path(path).read_bytes().decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _time(text: object) -> datetime | None:
+    try:
+        return release.parse_time(text)         # type: ignore[arg-type]
+    except release.ReleaseError:
+        return None
+
+
+def _older(version: object, than: object) -> bool | None:
+    """None when one of them is not a version."""
+    try:
+        return release.parse_version(version) < release.parse_version(than)     # type: ignore[arg-type]
+    except release.ReleaseError:
+        return None
+
+
+def _sentence(text: str) -> str:
+    text = text.strip()
+    text = text[:1].upper() + text[1:]
+    return text if not text or text[-1] in ".!?" else text + "."
+
+
+def _reason(exc: GridctlError) -> str:
+    """The text of a gridctl error for somebody who never heard of gridctl."""
+    return _sentence(re.sub(r"^gridctl [a-z-]+ failed: ", "", str(exc)))
+
+
+async def _units_active() -> bool:
+    """Whether one of the updater's units is at work. Reading that needs no rights."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "systemctl", "show", "-p", "ActiveState", "--value", *UNITS, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return False
+    try:
+        out, _ = await asyncio.wait_for(process.communicate(), 20)
+    except asyncio.TimeoutError:
+        process.kill()
+        return False
+    return any(word not in ("inactive", "failed") for word in out.decode("ascii", "replace").split())
+
+
+def _no_download(identity: release.Identity, signers: tuple) -> release.Release:
+    raise release.ReleaseError("network", "This grid is a simulation and does not contact GitHub.")
+
+
+class Updates:
+    """``ctx.updates``. The attributes that say where things are and how they are asked are replaced in tests."""
+
+    def __init__(self, ctx: Any):
+        self.ctx = ctx
+        self.folder = Path(paths.UPDATE_DIR)
+        self.version_file = Path(paths.VERSION_FILE)
+        self.identity_file = Path(paths.INSTALL_DIR) / release.IDENTITY_FILE
+        self.signers_file = Path(paths.RELEASE_SIGNERS_FILE)
+        self.layout_file = Path(paths.ETC_DIR) / "layout"
+        self.proc = Path("/proc")
+        self.fetch = _no_download if ctx.fake else release.fetch_latest
+        self.units_active = _units_active
+        self.platform = hostinfo.detect_platform
+        self.monotonic = time.monotonic
+
+        self._lock = asyncio.Lock()             # one change at a time: apply, cancel, and what tick() decides
+        self._wait: Wait | None = None
+        self._asking = False                    # apply() is between its first look at the programs and its end
+        self._started: tuple[float, str, tuple] | None = None   # (until, tag, result before) after update-apply
+        self._dropped: dict[tuple, float] = {}  # waits that go no further -> when to try to cancel them again
+        self._not_started: dict | None = None   # shown instead of the file after an upgrade that never began
+        self._interrupted = False
+        self._held = False
+        self.last_check: dict | None = None     # both only in memory: after a restart one checks again
+        self._offer: release.Manifest | None = None
+        self._checking = False
+        self._next_check = 0.0
+        self._task: asyncio.Task | None = None
+        self._wake = asyncio.Event()
+
+    def now(self) -> datetime:
+        return datetime.now(timezone.utc)
+
+    # -- what the files say ----------------------------------------------------------------------
+    def look(self) -> Found:
+        """The updater writes its marker before the status shows that something is going on, and removes it after
+        the status shows the end. An active state without a marker is a leftover, and nothing waits for it."""
+        marker = self.folder / "in-progress.json"
+        active = os.path.lexists(marker)
+        status = _read_object(self.folder / "status.json")
+        state = (status or {}).get("state")
+        if not isinstance(state, str):
+            state = "" if status is None else "unknown"
+        if not active and state not in FINAL + NOT_STARTED + ("",):
+            active = os.path.lexists(marker)        # it began between the two looks
+            if not active:
+                again = _read_object(self.folder / "status.json") or {}
+                if again.get("state") in FINAL:     # or it ended
+                    return Found(again, again["state"], False, False)
+                return Found(status or {}, "left", False, False)
+        if not active or state in FINAL:
+            return Found(status or {}, state, False, False)
+        if state in NOT_STARTED:                    # the marker is there, and the status comes next
+            return Found(status or {}, "preflight", True, False)
+        if state in EARLY:
+            return Found(status or {}, state, True, False)
+        return Found(status or {}, state or "unknown", True, True)
+
+    def frozen(self) -> bool:
+        return self.look().frozen
+
+    def hold(self) -> str:
+        """Why no new work may start; "" when it may."""
+        if self._started is not None or self.look().active:
+            return UPGRADE_RUNNING
+        return UPGRADE_WAITING if self._wait is not None or self._asking else ""
+
+    # -- what is installed -----------------------------------------------------------------------
+    def recorded_version(self) -> str | None:
+        version = (_read_object(self.version_file) or {}).get("version")
+        return version if isinstance(version, str) else None
+
+    def version(self) -> str:
+        return self.recorded_version() or __version__
+
+    def installed(self) -> dict:
+        record = _read_object(self.version_file) or {}
+        launcher = record.get("launcher")
+        if not isinstance(launcher, dict) or not all(isinstance(launcher.get(k), str) for k in ("kind", "version")):
+            launcher = None
+        return {"version": self.version(), "platform": self.platform(), "launcher": launcher, **{
+            name: record[name] if isinstance(record.get(name), str) else None
+            for name in ("commit", "source", "installed_at", "released_at")}}
+
+    def launcher_note(self, installed: dict) -> dict | None:
+        """Shown when the launcher on the Mac or PC is older than the newest release wants, or not known."""
+        kind, command = LAUNCHERS.get(installed["platform"], ("", ""))
+        if not kind:
+            return None
+        launcher = installed["launcher"]
+        version = launcher["version"] if launcher and launcher["kind"] == kind else None
+        seen = self._seen_record() or {}
+        wanted = (seen.get("launcher_min") or {}).get(kind)
+        if version is not None and not _older(version, wanted):
+            return None
+        return {"kind": kind, "version": version, "wanted": wanted, "command": command}
+
+    async def policy(self) -> dict:
+        try:
+            reply = await self.ctx.gridctl.run("update-policy")
+        except GridctlError as exc:
+            return {"allowed": False, "reason": "The settings of this grid could not be read. " + _reason(exc),
+                    "command": ""}
+        if reply.get("allowed") is True:
+            return {"allowed": True, "reason": "", "command": ""}
+        reason = str(reply.get("reason") or "upgrades from the web are not allowed on this grid")
+        reason, _, command = reason.partition("; to allow them, run: ")
+        if not command and "switched off" in reason:
+            command = SWITCH_ON_COMMAND
+        return {"allowed": False, "reason": _sentence(reason), "command": command}
+
+    # -- looking for a release -------------------------------------------------------------------
+    def _seen_record(self) -> dict | None:
+        try:
+            data = json.loads(self.ctx.db.get_setting("update_seen") or "null")
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _seen(self) -> release.Seen | None:
+        record = self._seen_record() or {}
+        released_at = _time(record.get("released_at"))
+        if released_at is None or _older(record.get("version"), "0.0.0") is None:
+            return None
+        return release.Seen(record["version"], released_at)
+
+    def _remember(self, manifest: release.Manifest) -> None:
+        seen = self._seen()
+        if seen is not None and _older(manifest.version, seen.version):
+            return
+        latest = max(manifest.released_at, seen.released_at) if seen else manifest.released_at
+        self.ctx.db.set_setting("update_seen", json.dumps({
+            "version": manifest.version, "released_at": release.format_time(latest),
+            "launcher_min": manifest.launcher_min}))
+
+    def _ask(self) -> release.Release:
+        """In a worker thread: the manifest and its signatures, nothing else. Without a key nobody is asked."""
+        try:
+            identity = release.parse_identity(self.identity_file.read_bytes())
+        except OSError:
+            raise release.ReleaseError("signers", "This installation does not say where its releases come from. "
+                                                  "Upgrade by hand.") from None
+        try:
+            signers = release.parse_signers(self.signers_file.read_bytes())
+        except FileNotFoundError:
+            signers = ()
+        except OSError as exc:
+            raise release.ReleaseError("signers", "The file with the release keys cannot be read (%s)."
+                                       % (exc.strerror or type(exc).__name__)) from None
+        if not signers:
+            raise release.ReleaseError("no_key", "No release key is installed on this grid, so releases cannot be "
+                                                 "checked. Upgrade by hand once from an up-to-date folder.")
+        return self.fetch(identity, signers)
+
+    def _updater(self) -> tuple[str, int]:
+        """(version of the installed updater, layout of this installation), as root will see them."""
+        try:
+            match = _UPDATER_RE.fullmatch(os.readlink(self.signers_file.parent))
+        except OSError:
+            match = None
+        try:
+            layout = int(self.layout_file.read_text("ascii").split("\n")[0].strip())
+        except (OSError, ValueError):
+            layout = 0
+        return (match.group(1) if match else "0.0.0"), layout
+
+    def _judge(self, manifest: release.Manifest, installed: dict) -> None:
+        """Raises a ReleaseError with one of the codes in ANSWERS when this release is not offered."""
+        release.check_fresh(manifest, clock=self.now(), installed_released_at=_time(installed["released_at"]),
+                            seen=self._seen())
+        self._remember(manifest)
+        updater, layout = self._updater()
+        release.check_upgrade(manifest, installed=installed["version"], updater=updater, layout=layout)
+
+    async def check(self) -> dict:
+        if self._checking:
+            raise ApiError(409, "A check is already running.")
+        if self.hold():
+            raise ApiError(409, "An upgrade is already under way.")
+        wait = self._next_check - self.monotonic()
+        if wait > 0:
+            seconds = math.ceil(wait)
+            raise ApiError(429, "Updates were checked a moment ago. Try again in %d second%s."
+                           % (seconds, "" if seconds == 1 else "s"), {"Retry-After": str(seconds)})
+        self._checking = True
+        self._offer = None                      # whatever comes out, the release from before does not count any more
+        manifest, outcome, message, status = None, "available", "", 200
+        try:
+            installed = self.installed()
+            manifest = (await asyncio.to_thread(self._ask)).manifest
+            self._judge(manifest, installed)
+            message = "Cybertron %s is available." % manifest.version
+            self._offer = manifest
+        except release.ReleaseError as exc:
+            message, outcome = str(exc), ANSWERS.get(exc.code, "error")
+            if outcome == "error":
+                message = _sentence(message)
+                if exc.code in ("manifest", "version"):     # these say what is wrong with it, in the words of its author
+                    message = "The description of the newest release cannot be used (%s)." % str(exc).rstrip(".")
+                manifest = None
+                status = 409 if exc.code in NOT_GENUINE else 502
+        except BaseException:
+            self.last_check = None
+            raise
+        finally:
+            self._checking = False
+            self._next_check = self.monotonic() + CHECK_PAUSE
+        self.last_check = {"at": release.format_time(self.now()), "outcome": outcome, "message": message}
+        if manifest is not None:
+            self.last_check.update(
+                tag=manifest.tag, version=manifest.version, notes=manifest.notes,
+                released_at=release.format_time(manifest.released_at), expires_at=release.format_time(manifest.expires_at))
+        self.ctx.audit.log("user", "update.check", {"outcome": outcome, **({"tag": manifest.tag} if manifest else {
+            "error": message} if outcome == "error" else {})})
+        if status != 200:
+            raise ApiError(status, message)
+        return self.last_check
+
+    # -- asking for the upgrade ------------------------------------------------------------------
+    def _refuse_while_busy(self) -> None:
+        if self._wait is not None:
+            raise ApiError(409, "An upgrade is already waiting.")
+        if self._started is not None or self.look().active:
+            raise ApiError(409, "An upgrade is already running.")
+
+    async def apply(self, tag: str, running: str) -> None:
+        async with self._lock:
+            self._refuse_while_busy()
+            policy = await self.policy()
+            if not policy["allowed"]:
+                raise ApiError(403, policy["reason"])
+            if self._offer is None or self._offer.tag != tag:
+                raise ApiError(409, NOT_OFFERED)
+            # From here on no work starts, so what is counted now cannot grow.
+            self._asking = self._held = True
+            try:
+                programs = self.ctx.runtime.busy_programs()
+                if programs and running == "refuse":
+                    raise ApiError(409, "Programs are working: %s. Choose whether to wait for them or to stop them."
+                                   % ", ".join(program["name"] for program in programs))
+                # Written first: a rollback puts back the database as it was before the upgrade.
+                self.ctx.audit.log("user", "update.apply", {
+                    "tag": tag, "from_version": self.version(),
+                    **({"running": running, "programs": [program["name"] for program in programs]} if programs else {})})
+                await self._clear_old_wait()
+                if programs and running == "stop":
+                    await asyncio.gather(*(self.ctx.runtime.stop(program["id"]) for program in programs),
+                                         return_exceptions=True)
+                    programs = self.ctx.runtime.busy_programs()     # those that take longer are waited for
+                self._not_started = None
+                if programs:
+                    await self.ctx.gridctl.run("update-wait", tag)
+                    if not self._adopt(self.look()):
+                        raise GridctlError("There is no record of the waiting upgrade")
+                else:
+                    await self._start(tag)
+            except GridctlError as exc:
+                self.ctx.audit.log("system", "update.result", {"tag": tag, "state": "failed", "message": _reason(exc)})
+                raise ApiError(502, "The upgrade could not be started. " + _reason(exc))
+            finally:
+                self._asking = False
+                self._let_go()
+        self._wake.set()
+
+    async def _clear_old_wait(self) -> None:
+        """A wait that goes no further, but could not be cancelled until now, would be in the way."""
+        if self.look().state == "waiting":
+            await self.ctx.gridctl.run("update-cancel")
+
+    async def _start(self, tag: str) -> None:
+        self._started = (self.monotonic() + START_SECONDS, tag, self._result_key(self.look()))
+        try:
+            await self.ctx.gridctl.run("update-apply", tag)
+        except BaseException:
+            self._started = None
+            raise
+
+    async def cancel(self) -> None:
+        async with self._lock:
+            if self._started is not None or self.look().active:
+                raise ApiError(409, "The upgrade has already started and cannot be cancelled.")
+            if self._wait is None:
+                raise ApiError(409, "No upgrade is waiting.")
+            self.ctx.audit.log("user", "update.cancel", {"tag": self._wait.tag})
+            try:
+                await self.ctx.gridctl.run("update-cancel")
+            except GridctlError as exc:
+                raise ApiError(409 if self.look().active else 502, "The upgrade could not be cancelled. " + _reason(exc))
+            self._wait = None
+            self._let_go()
+
+    def _let_go(self) -> None:
+        """When the hold is over: start what was queued in the meantime. Only a new message and un-pausing a
+        program do that otherwise."""
+        if self._held and not self.hold():
+            self._held = False
+            self.ctx.runtime.start_queued()
+
+    # -- the wait, and its end -------------------------------------------------------------------
+    def boot_mark(self) -> str:
+        """As in gridctl: a WSL distribution that is started again can keep the kernel, and with it the boot id,
+        so the start time of process 1 counts too."""
+        try:
+            boot = (self.proc / "sys/kernel/random/boot_id").read_text("ascii").strip()
+            started = (self.proc / "1/stat").read_text("utf-8", "replace").rpartition(")")[2].split()[19]
+        except (OSError, ValueError, IndexError):
+            return "unknown"
+        return "%s:%s" % (boot, started)
+
+    @staticmethod
+    def _wait_key(status: dict) -> tuple[str, str]:
+        return str(status.get("tag")), str(status.get("requested_at"))
+
+    def _why_not(self, status: dict, own: bool) -> str:
+        """Why a wait in the file goes no further; "" when it does. ``own``: this server has asked for it or
+        taken it over, so the machine cannot have been restarted since."""
+        deadline = _time(status.get("deadline"))
+        if deadline is None or _time(status.get("requested_at")) is None or not _TAG_RE.fullmatch(str(status.get("tag"))):
+            return "Its record is damaged."
+        if deadline <= self.now():
+            return "The programs did not finish in time."
+        mark = "" if own else self.boot_mark()
+        if not own and (status.get("boot") != mark or mark == "unknown"):
+            return "The machine was restarted in the meantime."
+        if status.get("from_version") != self.recorded_version():
+            return "Another version of Cybertron was installed in the meantime."
+        return ""
+
+    def _adopt(self, found: Found, resumed: bool = False) -> bool:
+        """Take over the wait in the file. False when there is none that can go on."""
+        if found.state != "waiting" or self._why_not(found.status, own=not resumed):
+            return False
+        tag, requested_at = self._wait_key(found.status)
+        self._wait = Wait(tag, requested_at, self.monotonic() + (RESUME_DELAY if resumed else 0), resumed)
+        self._held = True
+        return True
+
+    def start(self) -> None:
+        """Before the runtime starts: after a restart in the middle of an upgrade no work may begin."""
+        found = self.look()
+        if found.state == "waiting":
+            self._resume_or_drop(found)
+        self._held = bool(self.hold())
+        self._task = asyncio.get_running_loop().create_task(self._watch(), name="cybertron-updates")
+
+    def _resume_or_drop(self, found: Found) -> None:
+        if self._adopt(found, resumed=True):
+            self.ctx.audit.log("system", "update.wait_resumed", {name: found.status[name] for name in ("tag", "deadline")})
+        else:
+            self._drop(found.status, self._why_not(found.status, own=False))
+
+    def _drop(self, status: dict, reason: str) -> None:
+        """This wait goes no further. tick() tells gridctl; the grid does not wait for that."""
+        key = self._wait_key(status)
+        if key not in self._dropped:
+            self._dropped[key] = 0.0
+            self.ctx.db.set_setting("update_wait_end", json.dumps({"wait": key, "reason": reason}))
+            self.ctx.audit.log("system", "update.wait_cancelled", {"tag": key[0], "reason": reason})
+        self._wait = None
+
+    def _drop_reason(self, status: dict) -> str:
+        try:
+            record = json.loads(self.ctx.db.get_setting("update_wait_end") or "{}")
+            return str(record["reason"]) if record.get("wait") == list(self._wait_key(status)) else ""
+        except (ValueError, KeyError, AttributeError):
+            return ""
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+
+    async def _watch(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except Exception:
+                log.exception("looking after the upgrade failed")
+            self._wake.clear()
+            try:
+                await asyncio.wait_for(self._wake.wait(), LOOK_SECONDS if self._held or self._dropped else IDLE_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+
+    async def tick(self) -> None:
+        """Look at the files and do what is due."""
+        async with self._lock:
+            found = self.look()
+            if found.state == "waiting":
+                await self._look_at_wait(found)
+            elif self._wait is not None:            # somebody ended it, or it started, without this server
+                self._wait = None
+            if self._started is not None:
+                await self._look_at_start(found)
+            found = self.look()
+            self._note_result(found)
+            self._interrupted = found.active and self._silent(found.status) and not await self.units_active()
+            if self.hold():
+                self._held = True
+            self._let_go()
+
+    async def _look_at_wait(self, found: Found) -> None:
+        key = self._wait_key(found.status)
+        if self._started is not None:
+            return
+        if key not in self._dropped and (self._wait is None or self._wait[:2] != key):
+            self._resume_or_drop(found)             # asked for on the command line
+        if key in self._dropped:
+            if self.monotonic() >= self._dropped[key]:
+                self._dropped[key] = self.monotonic() + CANCEL_PAUSE
+                try:
+                    await self.ctx.gridctl.run("update-cancel")
+                    del self._dropped[key]
+                except GridctlError as exc:
+                    log.warning("the upgrade that was waiting could not be cancelled: %s", exc)
+            return
+        assert self._wait is not None
+        reason = self._why_not(found.status, own=True)
+        if reason:
+            self._drop(found.status, reason)
+        elif self.monotonic() >= self._wait.not_before and not self.ctx.runtime.busy_programs():
+            try:
+                await self._start(self._wait.tag)
+            except GridctlError as exc:
+                self._drop(found.status, _reason(exc))
+            self._wait = None
+
+    async def _look_at_start(self, found: Found) -> None:
+        """Between update-apply and the first sign of the updater."""
+        assert self._started is not None
+        until, tag, before = self._started
+        if found.active or (found.state in FINAL and self._result_key(found) != before):
+            self._started = None
+        elif self.monotonic() >= until and not await self.units_active():
+            self._started = None
+            message = "The upgrade did not start. For the reason see: journalctl -u cybertron-update"
+            self._not_started = {"state": "failed", "tag": tag, "from_version": self.version(),
+                                 "finished_at": release.format_time(self.now()), "message": message}
+            self.ctx.audit.log("system", "update.result", {"tag": tag, "state": "failed", "message": message})
+            if found.state == "waiting":
+                self._drop(found.status, message)
+
+    def _silent(self, status: dict) -> bool:
+        beat = _time(status.get("heartbeat"))
+        # a clock that was set back must not hide that nobody is there any more
+        return beat is None or abs(self.now() - beat) >= timedelta(seconds=SILENT_SECONDS)
+
+    @staticmethod
+    def _result_key(found: Found) -> tuple:
+        return tuple(str(found.status.get(name)) for name in ("state", "tag", "started_at", "finished_at"))
+
+    def _note_result(self, found: Found) -> None:
+        """One audit entry for each upgrade that ended, also when this server was not there at the time."""
+        if found.active or found.state not in FINAL:
+            return
+        key = json.dumps(self._result_key(found))
+        if self.ctx.db.get_setting("update_result") == key:
+            return
+        self.ctx.db.set_setting("update_result", key)
+        self.ctx.audit.log("system", "update.result", {
+            name: found.status[name] for name in ("state", "tag", "from_version", "message", "warnings")
+            if found.status.get(name)})
+
+    # -- for the browser -------------------------------------------------------------------------
+    def status(self) -> dict:
+        """The status file, and what this server knows about it."""
+        found = self.look()
+        state, source = found.state, found.status
+        if self._started is not None and not found.active:
+            state, source = "starting", {"tag": self._started[1], "from_version": self.version()}
+        elif self._not_started is not None and not found.active:
+            state, source = self._not_started["state"], self._not_started
+        out: dict[str, Any] = {name: source[name] for name in (
+            "tag", "version", "from_version", "started_at", "finished_at", "message", "requested_at", "deadline",
+            "heartbeat") if isinstance(source.get(name), str)}
+        for name in ("warnings", "lines"):
+            value = source.get(name)
+            out[name] = [line for line in value if isinstance(line, str)] if isinstance(value, list) else []
+        if state == "waiting":
+            if self._wait is not None:
+                out["resumed"] = self._wait.resumed
+                out["starts_in"] = max(0, round(self._wait.not_before - self.monotonic()))
+                out["running"] = self.ctx.runtime.busy_programs()
+            else:
+                state = "cancelled"
+        if state == "cancelled":
+            out["message"] = self._drop_reason(source)
+        if state == "left":
+            state = "failed"
+            out["message"] = "This upgrade did not finish, and nothing is working on it any more."
+        out["state"] = state or "none"
+        out["active"] = state in ("waiting", "starting") or found.active
+        out["frozen"] = found.frozen
+        out["interrupted"] = found.active and self._interrupted
+        if out["interrupted"]:
+            out["command"] = RECOVER_COMMAND
+        out["installed"] = self.version()
+        return out
+
+
+# -- routes ------------------------------------------------------------------------------------
+async def get_update(request: web.Request) -> web.Response:
+    ctx = get_ctx(request)
+    updates: Updates = ctx.updates
+    installed = updates.installed()
+    return json_response({
+        "installed": installed,
+        "policy": await updates.policy(),
+        "last_check": updates.last_check,
+        "launcher": updates.launcher_note(installed),
+        "running": ctx.runtime.busy_programs(),
+        "status": updates.status(),
+    })
+
+
+async def post_check(request: web.Request) -> web.Response:
+    return json_response({"last_check": await get_ctx(request).updates.check()})
+
+
+async def post_apply(request: web.Request) -> web.Response:
+    updates: Updates = get_ctx(request).updates
+    data = await read_json(request)
+    if data.get("confirm") is not True:
+        raise ApiError(400, "An upgrade has to be confirmed.")
+    tag, running = data.get("tag"), data.get("running", "refuse")
+    if not isinstance(tag, str) or not _TAG_RE.fullmatch(tag):
+        raise ApiError(400, "tag must be a release like v1.2.3")
+    if running not in ("refuse", "wait", "stop"):
+        raise ApiError(400, "running must be 'refuse', 'wait' or 'stop'")
+    await updates.apply(tag, running)
+    return json_response({"status": updates.status()}, status=202)
+
+
+async def post_cancel(request: web.Request) -> web.Response:
+    updates: Updates = get_ctx(request).updates
+    await updates.cancel()
+    return json_response({"status": updates.status()})
+
+
+async def get_status(request: web.Request) -> web.Response:
+    return json_response(get_ctx(request).updates.status())
+
+
+def setup_routes(app: web.Application) -> None:
+    app.router.add_get("/api/update", get_update)
+    app.router.add_post("/api/update/check", post_check)
+    app.router.add_post("/api/update/apply", post_apply)
+    app.router.add_post("/api/update/cancel", post_cancel)
+    app.router.add_get("/api/update/status", get_status)
