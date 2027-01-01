@@ -141,11 +141,12 @@ class DatabaseLost(Stop):
 UNEXPECTED = "There was an unexpected error on the grid machine."
 
 
-def in_words(exc: BaseException) -> tuple[str, str]:
-    """(what the user reads about this error, what it says itself, or "" when that is the same)"""
+def in_words(exc: BaseException, otherwise: str = UNEXPECTED) -> tuple[str, str]:
+    """(what the user reads about this error, what it says itself, or "" when that is the same). ``otherwise``: for an
+    error that has no words of its own, when the caller knows what did not work."""
     if isinstance(exc, (Stop, release.ReleaseError)):
         return str(exc), exc.detail
-    text, full = UNEXPECTED, (errno.ENOSPC, errno.EDQUOT)
+    text, full = otherwise, (errno.ENOSPC, errno.EDQUOT)
     if isinstance(exc, sqlite3.Error):
         text = "The database could not be read or written."
         no_space = getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
@@ -334,6 +335,7 @@ PROVISION_OPTIONS = {
     "--allow-no-sandbox": "not passed: the file it makes stays",
     "--wsl-keep-windows-drives": "passed when /etc/cybertron/allow-wsl-host-access exists",
     "--uninstall": "never",
+    "--remove-old-programs": "never",
     "--allow-downgrade": "never",
     "--source-commit": "passed, from the signed manifest",
     "--release-date": "passed, from the signed manifest",
@@ -521,22 +523,44 @@ def install_units(machine: Machine, folder: Path) -> None:
         if not target.is_file() or target.read_bytes() != data:
             write_file(target, data, 0o644)
             changed = True
+    problem = "The system did not accept the new ones."
     if changed:
-        machine.must(["systemctl", "daemon-reload"])
-    machine.must(["systemctl", "enable", *ENABLED_UNITS])
+        machine.must(["systemctl", "daemon-reload"], problem=problem)
+    machine.must(["systemctl", "enable", *ENABLED_UNITS], problem=problem)
 
 
 def self_check(folder: Path | None) -> None:
     """This copy works, and its keys accept the release in ``folder`` (manifest.json and its signatures)."""
     signers = release.parse_signers((HERE / "release-signers").read_bytes())
     if not signers:
-        raise Stop("The new updater has no release key.")
+        raise Stop("The new version has no release key, so its updater could not check any release.")
     for name in UNITS:
         if b"/current/cybertron-update " not in (HERE / "units" / name).read_bytes():
-            raise Stop("The unit %s of the new updater is damaged." % name)
-    if folder is not None:
-        signatures = [(folder / name).read_bytes() for name in release.SIGNATURES if (folder / name).is_file()]
+            raise Stop("A part of the new updater is damaged.", "The unit %s is damaged." % name)
+    if folder is None:
+        return
+    signatures = [(folder / name).read_bytes() for name in release.SIGNATURES if (folder / name).is_file()]
+    try:
         release.verify_signature((folder / release.MANIFEST).read_bytes(), signatures, signers)
+    except release.ReleaseError as exc:
+        if exc.code != "unknown_key":
+            raise
+        # The keys installed here have accepted this release. So it is no forgery, and the list in it is the wrong one.
+        raise Stop("The new version does not know the key that this release is signed with, so its updater could not check "
+                   "the next one.", "This release is signed with %s. The new version knows only %s."
+                   % (", ".join(map(release.signature_fingerprint, signatures)), fingerprints(signers))) from None
+
+
+def ask_new_updater(machine: Machine, updater: Path, *folder: Path) -> None:
+    """Before a new updater is trusted, it has to say itself that it works. When it does not, its reason is ours."""
+    code, output = machine.run([PYTHON, "-I", str(updater / "cybertron-update"), "--self-check", *map(str, folder)])
+    if not code:
+        return
+    lines = [plain(line) for line in output.strip().split("\n")]
+    if code == 1 and len(lines) <= 2 and lines[-1] not in ("", UNEXPECTED):     # a detail and the message, as main() writes them
+        raise Stop(lines[-1], *lines[:-1])
+    raise Stop("The new updater does not work on this machine.",
+               "Its self-check ended with exit code %d: %s" % (code, plain(output[-300:])))
 
 
 # --- the files of the system ------------------------------------------------------------------
@@ -556,6 +580,15 @@ SYSTEM_FOLDERS = (SYSTEMD, "/etc/sudoers.d", "/etc/tmpfiles.d", "/etc/apparmor.d
 LEFT_ALONE_RE = re.compile(r"cybertron-program-.+|cybertron-(?:desktop|programd)@[^.]+\.service"
                            r"|cybertron-update(?:-boot|-recover)?\.service")
 PROGRAM_FILES = ETC + "/programs"
+# These two take something away from the programs: no login over ssh, nothing through polkit. Every version makes them, and
+# without them everything works, so nobody would notice that one is missing. See Updater.secure.
+SSH_RULE = "/etc/ssh/sshd_config.d/50-cybertron.conf"
+RESTRICTIONS = (SSH_RULE, "/etc/polkit-1/rules.d/49-cybertron.rules")
+SSHD, SSHD_RUN = "/usr/sbin/sshd", "/run/sshd"
+
+
+def has_content(path: str) -> bool:
+    return P(path).is_file() and P(path).stat().st_size > 0
 
 
 def our_system_files() -> list[str]:
@@ -817,14 +850,16 @@ class Machine:
                                   timeout=seconds, cwd="/", env=ENVIRONMENT, encoding="utf-8", errors="replace")
         except FileNotFoundError:
             return 127, "%s is missing" % command[0]
+        except OSError:                     # not allowed, or not a program
+            return 126, "%s cannot be run" % command[0]
         except subprocess.TimeoutExpired:
             return 124, "it did not finish within %d seconds" % seconds
         return done.returncode, done.stdout
 
-    def must(self, command: list[str], seconds: float = 120) -> str:
+    def must(self, command: list[str], seconds: float = 120, problem: str = UNEXPECTED) -> str:
         code, output = self.run(command, seconds)
         if code:
-            raise Stop(UNEXPECTED, "%s failed (exit %d): %s" % (" ".join(command[:3]), code, plain(output[-300:])))
+            raise Stop(problem, "%s failed (exit %d): %s" % (" ".join(command[:3]), code, plain(output[-300:])))
         return output
 
     def unit(self, name: str) -> dict[str, str]:
@@ -1119,9 +1154,9 @@ class Updater:
         if text not in details and len(details) < 30:
             details.append(text)
 
-    def explain(self, exc: BaseException) -> str:
+    def explain(self, exc: BaseException, otherwise: str = UNEXPECTED) -> str:
         """An error for the message. What it says itself is a detail."""
-        text, detail = in_words(exc)
+        text, detail = in_words(exc, otherwise)
         if detail:
             self.detail(detail)
         return text
@@ -1469,15 +1504,17 @@ class Updater:
         self.enter("committing")
         if not self.marker.get("trust_done"):
             try:
-                replace_trust(trust_content(self.tree()), self.marker["version"], lambda folder: self.machine.must(
-                    [PYTHON, "-I", str(folder / "cybertron-update"), "--self-check", str(P(STATE + "/staging"))]))
+                replace_trust(trust_content(self.tree()), self.marker["version"],
+                              lambda folder: ask_new_updater(self.machine, folder, P(STATE + "/staging")))
             except (Stop, release.ReleaseError, OSError) as exc:
-                self.warn("The updater itself could not be renewed, so the old one stays: %s" % self.explain(exc))
+                self.warn("The updater itself could not be renewed, so the old one stays. %s"
+                          % self.explain(exc, "The files of the new one could not be put in place."))
             else:
                 try:
                     install_units(self.machine, trust_folder())
                 except (Stop, OSError) as exc:
-                    self.warn("The units of the updater could not be renewed: %s" % self.explain(exc))
+                    self.warn("The units of the updater could not be renewed. %s"
+                              % self.explain(exc, "Their files could not be put in place."))
             self.save(trust_done=True)
         if describe_browser() != self.marker["browser"]:
             self.warn("The browser of the programs has changed. Before: %s. Now: %s."
@@ -1660,7 +1697,8 @@ class Updater:
             self.warn("The copies of the system files are missing, so these files were not restored.")
             return
         known = {entry["path"] for entry in entries}
-        for path in [path for path in our_system_files() if path not in known]:
+        # RESTRICTIONS: one that was missing before the upgrade is better than none
+        for path in [path for path in our_system_files() if path not in known and path not in RESTRICTIONS]:
             name = os.path.basename(path)
             if running and os.path.dirname(path) == SYSTEMD:
                 self.machine.run(["systemctl", "stop", name.replace("@.", "@*.")])
@@ -1689,6 +1727,8 @@ class Updater:
         if code:
             self.detail("dpkg --configure -a: %s" % output[-200:])
             self.warn("Some packages are not completely installed (run: sudo dpkg --configure -a).")
+        self.prepare_sshd()
+        rules = self.rules_now()
         # When the code was never replaced, the old server is still running, and programs may be working.
         if swapped or self.health(version):
             problem = self.old_layout_problem() or self.provision(
@@ -1704,6 +1744,7 @@ class Updater:
                 self.machine.run(["systemctl", "start", "--no-block", unit])
         else:
             self.load_apparmor()
+        self.secure(rules)
         for table in self.tables():
             # the main one always stays: it can have been missing for a moment when the backup was made
             if table not in self.marker.get("tables", []) and table != MAIN_TABLE:
@@ -1741,6 +1782,62 @@ class Updater:
             return self.explain(exc)
         return "" if found == expected else "The layout record says %d, and version %s needs %d." % (
             found, self.marker["from_version"], expected)
+
+    def prepare_sshd(self) -> None:
+        """``sshd -t`` fails without this folder, whatever the configuration says. ssh.service makes it, and on Ubuntu
+        24.04 only the first connection starts that service, so after a restart of the machine it is not there yet. An old
+        provision.sh then takes its own rule for the error, and deletes it: that one must find the folder."""
+        if os.access(P(SSHD), os.X_OK):
+            with contextlib.suppress(OSError):          # then sshd says what is missing
+                P(SSHD_RUN).mkdir(mode=0o755, parents=True, exist_ok=True)
+
+    def rules_now(self) -> list[dict]:
+        """For secure(), before the old provision.sh runs. The backup has them too, but it is gone when a rollback was
+        interrupted at its very end and is repeated."""
+        found = []
+        for path in filter(has_content, RESTRICTIONS):
+            with contextlib.suppress(Stop, OSError):
+                found.append(describe_file(path))
+        return found
+
+    def secure(self, rules: list[dict]) -> None:
+        """What keeps the programs in must still be there, whatever the old provision.sh has done. It also stays when
+        sshd refuses its configuration: then nobody can log in, which is the safe side, and whoever looks after the
+        machine has to know."""
+        folder, back = P(STATE + "/backup"), []
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            rules = rules + [entry for entry in (read_json(folder / "list.json") or {})["files"] if entry["path"] in RESTRICTIONS]
+        rules = [entry for entry in rules if entry["kind"] != "absent"]
+        for entry in rules:
+            if not has_content(entry["path"]):
+                try:
+                    restore_system_file(folder, entry)
+                    back.append(entry["path"])
+                    self.detail("%s was missing or empty after the installation of the old version." % entry["path"])
+                except OSError as exc:
+                    self.detail("%s could not be restored: %s" % (entry["path"], release.technical(exc)))
+        ssh = os.access(P(SSHD), os.X_OK) and P(SSH_RULE).parent.is_dir()
+        if not all(map(has_content, [entry["path"] for entry in rules] + [SSH_RULE] * ssh)):
+            self.warn("A security rule is missing on the grid machine. Until that is repaired, programs may be able to do more "
+                      "than they should, such as log in over ssh. To repair it, install this version again on that machine.")
+        elif back:
+            self.warn("The installation of the old version had removed a security rule. It was put back.")
+        if not ssh:
+            return
+        self.prepare_sshd()                 # once more: an ssh.service that has ended takes the folder with it
+        code, output = self.machine.run([str(P(SSHD)), "-t"])
+        if code:
+            self.detail("sshd -t failed (exit %d): %s" % (code, output[-300:]))
+            self.warn("The ssh server of the grid machine cannot start as it is.%s Repair this before the machine is "
+                      "restarted, because nobody could log in over ssh after that (to see what is wrong, run: sudo sshd -t)."
+                      % (" The rule that keeps programs from logging in over ssh stays in place." if has_content(SSH_RULE)
+                         else ""))
+        elif SSH_RULE in back and self.machine.unit("ssh.service").get("ActiveState") == "active":
+            code, output = self.machine.run(["systemctl", "reload", "ssh.service"])
+            if code:
+                self.detail("systemctl reload ssh.service failed (exit %d): %s" % (code, output[-200:]))
+                self.warn("The ssh server did not take over the rule that keeps programs from logging in (run: sudo systemctl "
+                          "restart ssh).")
 
     def load_apparmor(self) -> None:
         profile = P("/etc/apparmor.d/cybertron-chromium")
@@ -1922,8 +2019,7 @@ def trust_install(machine: Machine, replace: str = "") -> int:
         return 0
     P(STATE).mkdir(mode=0o755, parents=True, exist_ok=True)
     version = release.describe_tree(release.folder_reader(tree)).version
-    replace_trust(trust_content(tree), version, lambda folder: machine.must(
-        [PYTHON, "-I", str(folder / "cybertron-update"), "--self-check"]))
+    replace_trust(trust_content(tree), version, lambda folder: ask_new_updater(machine, folder))
     install_units(machine, trust_folder())
     tell("updater installed. It accepts releases signed with: %s" % fingerprints(new))
     return 0

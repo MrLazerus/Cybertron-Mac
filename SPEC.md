@@ -936,6 +936,16 @@ writes the record as the first thing on the machine, on every run.
   launcher and the Windows installer show it as they show any provisioning error.
 - `--uninstall` does not consult the record.
 
+**Accounts of an older installation** (block `old_programs`). Before the first published version the programs' accounts
+were named `bot-<name>`, in the group `ngbots`, with homes `/home/bot-<name>`. `--uninstall` stops their units
+(`cybertron-botd@`), lets the accounts expire, so that they can neither log in nor use cron, ends their processes while the
+firewall is still there, and removes what Cybertron had given them (the unit file, `/etc/sudoers.d/cybertron-bot-*`). The
+accounts and their homes stay, and are listed as the last thing. With `--uninstall --remove-old-programs` they are deleted.
+An account counts only when its name, its group and its home all fit. The message names `userdel` and not this option: by
+the time somebody reads it there can be a new grid, and `--uninstall` would delete that. The `provision.sh` that such an
+installation has in `/opt/cybertron` is its own, older one, and deletes the accounts with their homes: README and
+`windows/README.md` warn of it.
+
 ## 9. Version record and downgrades (`vm/provision.sh`, block `version_record`)
 
 `provision.sh` writes `/opt/cybertron/VERSION.json` into the staged code before it replaces
@@ -1010,7 +1020,8 @@ and the server (§12) use it. The module uses the standard library only
 and imports nothing else of Cybertron, because the updater keeps a copy of this one file. It never runs
 anything from a download. How a release is made: `docs/RELEASING.md`.
 
-**Files of a release** `vX.Y.Z` (three numbers without leading zeros, at most four digits each; nothing after them):
+**Files of a release** `vX.Y.Z` (three numbers without leading zeros, at most four digits each; nothing after them, so
+`v0.2.0-test` and `v0.2.0-rc1` are not tags of a release: `make_release.py` and every installation refuse them):
 
 | File | Content |
 |---|---|
@@ -1113,7 +1124,8 @@ the policy.
   (compared before anything is changed, and again when they are installed). An installed list without a key counts as none.
 - An upgrade replaces it in `committing`, after the health check: the new one is written next to the old, must accept
   the release just installed with its own keys (`--self-check`), and is put in force by renaming one link. If that fails
-  the old one stays, with a warning. A rollback never touches it.
+  the old one stays, with a warning that has the reason in the new one's own words (for example: the new version does not
+  know the key that this release is signed with). A rollback never touches it.
 - The updater has the version of its folder, which is what `min_updater` is compared with.
 
 **Units.** They belong to the trust root. `cybertron-update.service` (`upgrade`) is started by `gridctl` only and has
@@ -1162,17 +1174,23 @@ same, when `CYBERTRON_AUTH` is neither `none` nor `password`, and with data outs
 **Rollback**, each step repeatable:
 1. Free the space set aside, stop the server and the firewall timer.
 2. `/opt/cybertron.prev` becomes `/opt/cybertron` again. The inodes in the marker tell what is what. If the code was
-   never replaced, the stopping in step 1, step 2 and step 3 are skipped, and step 6 as well while the old server works;
-   the result is then `failed`.
+   never replaced, the stopping in step 1, step 2 and step 3 are skipped, and while the old server works the old
+   `provision.sh` in step 6 as well; the result is then `failed`.
 3. The database, see below.
 4. The system files, the layout record first: `SYSTEM_FILES` in the updater, and everything with `cybertron` in its name in
    `/etc/systemd/system` (also links and drop-ins), `sudoers.d`, `tmpfiles.d`, `apparmor.d`, `polkit-1/rules.d` and
-   `sshd_config.d`. Files that only the new version has are removed. Not touched: what belongs to single programs, apt
-   packages and sources, the units of the updater. A release that writes a file anywhere else needs an updater that knows
-   it first, and then `min_updater`; `tests/test_vm_update.py` fails on a path that is not decided.
+   `sshd_config.d`. Files that only the new version has are removed, but not the two rules in `RESTRICTIONS` (programs may
+   not log in over ssh, nor use polkit): one that was missing before the upgrade is better than none. Not touched: what
+   belongs to single programs, apt packages and sources, the units of the updater. A release that writes a file anywhere
+   else needs an updater that knows it first, and then `min_updater`; `tests/test_vm_update.py` fails on a path that is not
+   decided.
 5. `dpkg --configure -a`.
 6. The old `provision.sh --skip-packages`, if its layout matches. Otherwise, or when it fails, the services are started
-   directly, with a warning. Desktops that ran before the upgrade and are off now are started.
+   directly, with a warning. Desktops that ran before the upgrade and are off now are started. Before it, `/run/sshd` is
+   made when it is missing, and after it each of these two rules that is missing or empty is put back, with a warning: the
+   `provision.sh` of an older version could delete its ssh rule (see Deviations, "Ssh logins of programs"). There are
+   warnings as well when one of them could not be put back, when there is no ssh rule, and when `sshd -t` fails; the rule
+   stays then.
 7. Firewall tables only the new version has are deleted (never `inet cybertron`), and the health check runs for the old
    version.
 
@@ -1419,3 +1437,16 @@ saying so: the upgrade then starts. Cancel on the page does not have this gap.
   §4.6 and §5; the rules are in §12. A change of a program that `gridctl` would refuse because of an upgrade answers 409 instead of 502
   (`GridctlBusy`), and a program whose creation was refused that way is not rolled back: nothing was made. `make run-fake`
   shows the page as on a grid where upgrades are switched off; a simulated grid never contacts GitHub.
+- **Ssh logins of programs** (`vm/provision.sh`, block `ssh_rule`): `/etc/ssh/sshd_config.d/50-cybertron.conf` has
+  `DenyGroups cybertron-programs`, on machines with that folder. Nothing but `--uninstall` removes it.
+  (1) `sshd -t` also fails when `/run/sshd` is missing, and only `ssh.service` makes that. On Ubuntu 24.04 the first
+  connection starts the service (`ssh.socket`), so after a restart of the machine the test fails until somebody has
+  connected. An earlier version then took its own rule for the cause and deleted it, during the recovery of an upgrade
+  for example. The folder is now made first.
+  (2) `sshd` is asked twice: before anything is changed, and after the rule was written and before the server and the
+  programs start. If it refuses its configuration, `provision.sh` ends with an error and the rule stays: an `sshd` that
+  cannot start lets nobody in, one without the rule lets programs in. The same when a running `sshd` does not reload. What
+  `sshd -t` said is printed, and is in `update.log` after an upgrade from the web.
+  (3) If `sshd -t` fails and `sshd -G` does not (from OpenSSH 9.3 on it looks at the configuration only), something else
+  is missing, such as the host keys. That is a warning: the rule applies as soon as `sshd` can start. With an `sshd` that
+  is running it is an error, because that one cannot read the rule and may still let programs in.

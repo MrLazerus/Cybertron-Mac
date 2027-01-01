@@ -24,8 +24,14 @@ Nothing here happens by itself: the scripts make and check files, and you sign, 
 
 ## Steps
 
+A release is called `vX.Y.Z`: a `v` and three plain numbers, such as `v0.2.0`, each with at most four digits and no
+leading zero. Nothing may follow. `v0.2.0-test`, `v0.2.0-rc1`, `v0.2` and `0.2.0` are refused by `make_release.py`, and no
+installation would accept such a release. For a trial, also use a plain number. Do not publish a trial on GitHub: every
+installation would be offered it. And make it only on a machine that you can reset, because an installation remembers the
+highest version it has accepted and refuses a lower one later.
+
 1. **Prepare the code** on a branch, have it reviewed and merge it:
-   - the same new version in `common/cybertron_common/__init__.py`, `server/cybertron/__init__.py` and
+   - the same new version, without the `v`, in `common/cybertron_common/__init__.py`, `server/cybertron/__init__.py` and
      `programd/cybertron_programd/__init__.py`;
    - the release notes in `docs/releases/vX.Y.Z.md`: plain text, at most 20,000 characters. Users will see
      them before they upgrade;

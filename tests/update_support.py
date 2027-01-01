@@ -100,6 +100,7 @@ REWRITTEN = {       # what every provision.sh writes again, each version in its 
     "etc/systemd/system/systemd-resolved.service.d/cybertron.conf": 0o644,
     **{"etc/systemd/system/" + name: 0o644 for name in UNIT_FILES},
 }
+SSH_RULE = "etc/ssh/sshd_config.d/50-cybertron.conf"
 POLICIES = ("etc/opt/chrome/policies/managed/cybertron.json", "etc/chromium/policies/managed/cybertron.json")
 ENV = ("# settings\nCYBERTRON_BIND=127.0.0.1\nCYBERTRON_PORT=7717\nCYBERTRON_DATA=/var/lib/cybertron\n"
        "CYBERTRON_AUTH=none\nCYBERTRON_WEB_UPDATES=on\n")
@@ -122,6 +123,8 @@ def build_grid(root: Path, key: Key) -> None:
     put(root / "etc/cybertron/setup-token", TOKEN + "\n", 0o640)
     put(root / "etc/cybertron/browser", "/usr/bin/chromium\n")
     put(root / "usr/bin/chromium", "#!/bin/sh\n", 0o755)
+    put(root / "usr/sbin/sshd", "#!/bin/sh\n", 0o755)
+    (root / "run/sshd").mkdir(parents=True)     # somebody has logged in over ssh since the machine was started
     put(root / "etc/wsl.conf", "[boot]\nsystemd=true\n")
     put(root / "etc/os-release", 'ID=ubuntu\nVERSION_ID="24.04"\n')
     # of a single program, and of the trust root: never touched
@@ -199,7 +202,7 @@ class Machine:
         self.starts = 0
         self.units = {"cybertron.service": "active", "cybertron-firewall.service": "active",
                       "cybertron-firewall-check.timer": "active", "cybertron-programd@scout.service": "active",
-                      "cybertron-desktop@scout.service": "active"}
+                      "cybertron-desktop@scout.service": "active", "ssh.service": "active"}
         self.invocation = {name: "%s-0" % name for name in self.units}
         self.tables = ["inet cybertron", "ip filter"]
         self.architecture = "amd64"
@@ -217,6 +220,8 @@ class Machine:
         self.server_starts: list[tuple[str, bool, bool]] = []       # (version, data of the new version, no data at all)
         self.helper_errors: dict[str, str | tuple[str, str]] = {}       # command -> text, or text and detail
         self.by_hand = False
+        self.sshd_says = ""                         # why sshd refuses its configuration
+        self.drops_ssh_rule = {OLD}                 # versions whose provision.sh then deletes its own rule
         self.real_self_check = True
         self.step = lambda: None                    # before everything that changes something; raises Crash in some tests
         self.gridctl = load_script(REPO / "vm/gridctl", "gridctl_of_the_machine", GRIDCTL_ROOT=str(root))
@@ -246,8 +251,9 @@ class Machine:
         """Power off and on again. systemd keeps to the order in the units. What is started is decided first: an
         empty unit file, which a power loss can leave, counts as masked then."""
         for name in self.units:
-            self.units[name] = "inactive"
+            self.units[name] = "inactive"           # ssh.service too: only the first connection starts it
         self.tables = ["ip filter"]
+        shutil.rmtree(self.root / "run", True)      # in memory. ssh.service will make /run/sshd again
         desktops = (self.root / "etc/systemd/system/cybertron-desktop@.service").stat().st_size > 0
         marker = self.root / "var/lib/cybertron-update/in-progress.json"
         if marker.exists():
@@ -294,6 +300,8 @@ class Machine:
             return 0, "".join("table %s\n" % table for table in self.tables)
         if text.startswith("nft delete table"):
             self.tables.remove(" ".join(command[3:]))
+        if text == "/usr/sbin/sshd -t":
+            return self.sshd_test()
         if text == "dpkg --print-architecture":
             return 0, self.architecture + "\n"
         if text.endswith("/vm/gridctl update-policy"):
@@ -304,8 +312,25 @@ class Machine:
             return done.returncode, done.stdout
         return 0, ""
 
-    def must(self, command: list[str], seconds: float = 120) -> str:
-        return self.module.Machine.must(self, command, seconds)
+    def must(self, *given, **options) -> str:
+        return self.module.Machine.must(self, *given, **options)
+
+    def sshd_test(self) -> tuple[int, str]:
+        """``sshd -t``: it looks for its folder too, not only at the configuration."""
+        if not (self.root / "run/sshd").is_dir():
+            return 255, "Missing privilege separation directory: /run/sshd\n"
+        return (255, self.sshd_says + "\n") if self.sshd_says else (0, "")
+
+    def sshd_refuses(self, line) -> bool:
+        """Block ssh_rule of provision.sh: it makes that folder, and ends when sshd still refuses."""
+        if not os.access(self.root / "usr/sbin/sshd", os.X_OK):
+            return False
+        (self.root / "run/sshd").mkdir(parents=True, exist_ok=True)
+        code, said = self.sshd_test()
+        if code:
+            line("sshd -t: " + said.strip())
+            line("\x1b[1;31m[cybertron] ERROR:\x1b[0m the ssh server of this machine does not accept its configuration.")
+        return bool(code)
 
     def command(self, verb: str, *names: str) -> tuple[int, str]:
         if verb == "list-units":
@@ -396,6 +421,8 @@ class Machine:
         new = version != OLD
         for text in self.provision_output.get(version, []):
             line(text)
+        if version not in self.drops_ssh_rule and self.sshd_refuses(line):      # before anything is changed, and again below
+            return 1
         line("\x1b[1;36m[cybertron]\x1b[0m installing %s" % version)
         line("some output of apt")
         problem = self.provision_error.get(version)
@@ -432,6 +459,12 @@ class Machine:
             return 1
         for path, mode in REWRITTEN.items():
             put(self.root / path, "%s by %s\n" % (path, version), mode)
+        if version not in self.drops_ssh_rule:
+            if self.sshd_refuses(line):
+                return 1
+        elif os.access(self.root / "usr/sbin/sshd", os.X_OK) and self.sshd_test()[0]:
+            line("\x1b[1;33m[cybertron] WARNING:\x1b[0m sshd rejects its configuration with /%s; removing it" % SSH_RULE)
+            os.unlink(self.root / SSH_RULE)
         if new:
             put(etc / "systemd/system/cybertron-extra.service", "new\n")
             link(etc / "systemd/system/multi-user.target.wants/cybertron-extra.service", "/etc/systemd/system/cybertron-extra.service")

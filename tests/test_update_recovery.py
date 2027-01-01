@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 from release_support import needs_ssh_keygen
-from update_support import NEW, OLD, TAG, Crash, Grid, picture, put, rows
+from update_support import NEW, OLD, SSH_RULE, TAG, Crash, Grid, picture, put, rows
 
 GRID: Grid | None = None
 FOLDER = None
@@ -311,6 +311,35 @@ class TableTests(RecoveryCase):
             self.stop_in_rollback(machine)
             self.recover(machine, reboot)
             self.assertIn("did not answer within 90 seconds", machine.status()["message"])
+
+    def test_the_rule_against_ssh_logins_of_programs(self):
+        """The VM test of January 2027: killed in ``checking``, and the machine restarted while the recovery was at work.
+        Nobody had logged in since then, so /run/sshd was not there, "sshd -t" failed, and the old provision.sh deleted
+        its own rule. Every other test with a restart compares that file as well."""
+        def incident():
+            machine = self.machine(broken={NEW})
+            self.stop_at(machine, "checking")
+            with mock.patch.object(machine.module.Updater, "start_old", side_effect=Crash("restart")), \
+                    contextlib.suppress(Crash):
+                machine.updater().recover()
+            self.assertEqual((machine.marker()["state"], machine.version()), ("rolling_back", OLD))
+            return machine
+
+        machine = incident()
+        before = picture(GRID.template, *SYSTEM)
+        rule = before[SSH_RULE]
+        self.assert_recovers(machine, before, True, "rolled_back")
+        self.assertEqual(picture(machine.root, SSH_RULE)[SSH_RULE], rule)
+        self.assertEqual([text for text in machine.status()["warnings"] if "ssh" in text], [])
+        self.assertEqual(machine.units["ssh.service"], "inactive")      # and nothing had to start it for that
+
+        # without what the updater does about it, this machine loses the rule as the real one did
+        machine = incident()
+        with mock.patch.object(machine.module.Updater, "prepare_sshd"), mock.patch.object(machine.module.Updater, "secure"):
+            self.recover(machine, True)
+        self.assertEqual(machine.status()["state"], "rolled_back")
+        self.assertTrue([text for text in machine.status()["warnings"] if "sshd rejects its configuration" in text])
+        self.assertFalse((machine.root / SSH_RULE).exists())
 
     def test_committing(self):
         """The new version had passed its check. It is never rolled back."""

@@ -1710,6 +1710,34 @@ class WithTheUpdaterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Changes made after that were lost", status["message"])
         self.assertIn(("rolling_back", True, True), seen)
 
+    async def test_a_new_version_that_fails_its_health_check(self):
+        """It installs without an error, and the firewall does not load. What the browser shows afterwards, and that the
+        same release can be installed from there once the reason is gone."""
+        await self.start()
+        machine = self.machine
+        start = machine.start
+        broken = [True]
+
+        def starting(unit):
+            start(unit)
+            if unit == "cybertron-firewall.service" and broken and machine.version() == U.NEW:
+                machine.units[unit] = "failed"
+
+        machine.start = starting
+        seen, status = await self.upgrade()
+        self.assertEqual((status["state"], status["installed"], status["tag"]), ("rolled_back", U.OLD, U.TAG))
+        self.assertRegex(status["message"], r"\AThe new version did not work\. The firewall rules could not be loaded\. The previous "
+                                            r"version 0\.2\.0 and its data were restored\. .* Changes made after that were lost\.\Z")
+        self.assertEqual(status["details"], ["The newer database is kept in /var/lib/cybertron/update/replaced until the next upgrade."])
+        self.assertEqual([entry for entry in seen if entry[0] in api_update.LATE or entry[0] == "rolling_back"], [
+            ("backing_up", True, True), ("installing", True, True), ("checking", True, True), ("rolling_back", True, True)])
+        self.assertEqual(machine.units["cybertron-firewall.service"], "active")
+        broken.clear()
+        machine.step = lambda: None
+        self.updates.monotonic = lambda: 3600.0         # long enough after the first check
+        _, status = await self.upgrade()
+        self.assertEqual((status["state"], status["installed"]), ("done", U.NEW))
+
     async def test_it_fails_before_anything_was_changed(self):
         await self.start(free=1 << 20)
         seen, status = await self.upgrade()

@@ -403,6 +403,12 @@ delete a distribution (`wsl --unregister`), and with it its disk.
 In a VM you can also run `sudo bash /opt/cybertron/vm/provision.sh --uninstall` yourself, or
 delete the VM.
 
+Accounts named `bot-<name>` in the distribution or VM are the programs of an installation from before the
+first published version. **`-Uninstall` runs the uninstaller of the version that is installed, and that old one
+deletes these accounts with all their files.** Copy what you need from `/home/bot-<name>` first, or run the
+current `vm/provision.sh --uninstall` in the distribution or VM: it keeps the accounts, locked, and lists them
+(with `--remove-old-programs` it deletes them too). `sudo userdel --remove bot-<name>` deletes one later.
+
 ## Problems
 
 | Symptom | What to do |
@@ -416,7 +422,7 @@ delete the VM.
 | "...can only create it through 'Ubuntu-24.04', which already exists" | Your WSL is older than 2.4.4. Run `wsl --update` and start the installer again. |
 | Warning "Windows drives or interop are still active" | Run `wsl --shutdown` once and start Cybertron again; `/etc/wsl.conf` is only read when the distribution starts. |
 | Installer says the folder is on a network path | Copy the folder to a local drive. |
-| "...a Cybertron installation this build does not recognise" | Nothing was changed. Remove it (`-Uninstall`, or `-Uninstall -RemoveDistro` for Cybertron's own distribution) and run the installer again. |
+| "...a Cybertron installation this build does not recognise" | Nothing was changed. Copy the files of its programs that you want to keep: removing it deletes them. Then remove it (`-Uninstall`, or `-Uninstall -RemoveDistro` for Cybertron's own distribution) and run the installer again. |
 | "...but the newer version ... is installed" | The folder is older than the installed grid, which was not changed. Get the current version, or see "An older version" under [Daily use](#daily-use). |
 | Launcher: "did not answer ... within 150 seconds" | The message shows the service state. Look at the log: `wsl -d Cybertron -u root journalctl -u cybertron -n 50`. Running the installer again repairs most things. |
 | VM mode: launcher cannot connect | Is the VM running? Did its address change (`hostname -I` in the VM)? Re-run the installer with the new `-SshHost`. Is port 7717 allowed if you enabled a firewall in the VM (`sudo ufw allow 7717/tcp`)? |

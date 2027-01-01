@@ -60,6 +60,17 @@ class VersionTests(ReleaseTestCase):
             with self.subTest(bad):
                 self.refused("version", release.parse_tag, bad)
 
+    def test_what_the_guide_says_about_tags(self):
+        """A trial of January 2027 first had the tag v0.2.0-test, and nothing said that this cannot work."""
+        guide = (Path(__file__).resolve().parent.parent / "docs" / "RELEASING.md").read_text(encoding="utf-8")
+        start = guide.index("A release is called `vX.Y.Z`")
+        good, bad = guide[start:guide.index("\n\n", start)].split("Nothing may follow.")
+        self.assertEqual([release.parse_tag(tag) for tag in re.findall(r"`(v[\d.]+)`", good)], ["0.2.0"])
+        refused = re.findall(r"`(v?\d[^`]*)`", bad)
+        self.assertEqual(refused, ["v0.2.0-test", "v0.2.0-rc1", "v0.2", "0.2.0"])
+        for tag in refused:
+            self.refused("version", release.parse_tag, tag)
+
     def test_times(self):
         moment = release.parse_time("2027-01-31T23:59:59Z")
         self.assertEqual(moment, datetime(2027, 1, 31, 23, 59, 59, tzinfo=timezone.utc))

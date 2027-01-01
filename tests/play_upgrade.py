@@ -11,7 +11,7 @@ are simulated as in ``make run-fake``, and answer through scripts/mock_llm.py ("
 What happens is chosen with two files in the folder:
 
     scenario    policy=off|on  release=newer|same|none|expired|manual|unreachable|tampered
-                upgrade=works|fails|goes-back|goes-back-badly|breaks-off
+                upgrade=works|old-updater-stays|fails|goes-back|goes-back-badly|breaks-off
                 (words in any order; what is missing is the first one of its list)
     do          restart (the server), boot (the machine), recover (what the UI offers), reset (a new grid 0.2.0), quit
 
@@ -40,12 +40,12 @@ for part in ("common", "server", "programd", "scripts", "tests"):
     sys.path.insert(0, str(REPO / part))
 
 import update_support as U  # noqa: E402
-from release_support import encode, manifest_for  # noqa: E402
+from release_support import Key, encode, manifest_for  # noqa: E402
 
 CHOICES = {
     "policy": ("off", "on"),
     "release": ("newer", "same", "none", "expired", "manual", "unreachable", "tampered"),
-    "upgrade": ("works", "fails", "goes-back", "goes-back-badly", "breaks-off"),
+    "upgrade": ("works", "old-updater-stays", "fails", "goes-back", "goes-back-badly", "breaks-off"),
 }
 NOTES = """What is new
 
@@ -230,7 +230,7 @@ class Live(U.Machine):
 class Playground:
     def __init__(self, folder: Path, options: argparse.Namespace):
         self.folder, self.options = folder, options
-        self.grid = U.Grid(folder)
+        self.grid, self.other_key = U.Grid(folder), Key(folder, "other")
         now = datetime.now(timezone.utc).replace(microsecond=0)
 
         def dated(released: int, expires: int, **changes):
@@ -290,6 +290,9 @@ class Playground:
         def during_provision():
             if chosen["upgrade"] == "breaks-off":
                 raise U.Crash
+            if chosen["upgrade"] == "old-updater-stays":        # the new version knows only another key
+                staging = machine.root / "var/lib/cybertron-update/staging/tree"
+                U.put(next(staging.glob("*/vm")) / "release-signers", self.other_key.line)
 
         machine.during_provision = during_provision
 

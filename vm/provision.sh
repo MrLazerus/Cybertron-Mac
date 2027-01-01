@@ -68,7 +68,13 @@
 #                       with the published ones.
 #   --uninstall         remove Cybertron from this machine: all programs (accounts
 #                       and homes), the server and its data, units and rules.
-#                       apt packages and /etc/wsl.conf are left alone.
+#                       apt packages and /etc/wsl.conf are left alone. An installation
+#                       from before the first published version named the accounts of
+#                       its programs bot-<name>: these are locked and listed at the
+#                       end, and they keep their homes.
+#   --remove-old-programs
+#                       with --uninstall: delete the accounts bot-<name> as well, with
+#                       every file in their homes.
 #   --allow-downgrade   install this folder although its version is older than the
 #                       installed one. The older version may not understand the
 #                       database and settings of the newer one.
@@ -118,6 +124,7 @@ OPT_ALLOW_UNSUPPORTED=0
 OPT_ALLOW_NO_SANDBOX=0
 OPT_WSL_KEEP=0
 OPT_UNINSTALL=0
+OPT_REMOVE_OLD=0
 OPT_AUTH=""
 OPT_ALLOW_FROM=""
 OPT_ALLOW_FROM_SET=0
@@ -166,6 +173,7 @@ while [ $# -gt 0 ]; do
         --allow-no-sandbox) OPT_ALLOW_NO_SANDBOX=1; shift ;;
         --wsl-keep-windows-drives) OPT_WSL_KEEP=1; shift ;;
         --uninstall) OPT_UNINSTALL=1; shift ;;
+        --remove-old-programs) OPT_REMOVE_OLD=1; shift ;;
         --allow-downgrade) OPT_ALLOW_DOWNGRADE=1; shift ;;
         --source-commit) need_value "$1" "${2:-}"; OPT_SOURCE_COMMIT="$2"; shift 2 ;;
         --source-commit=*) need_value "${1%%=*}" "${1#*=}"; OPT_SOURCE_COMMIT="${1#*=}"; shift ;;
@@ -212,6 +220,7 @@ if [ -n "$OPT_RELEASE_DATE" ]; then
         || die "--release-date must be a UTC time like 2027-01-01T00:00:00Z"
 fi
 case "$OPT_WEB_UPDATES" in ""|on|off) ;; *) die "--web-updates must be on or off" ;; esac
+[ "$OPT_REMOVE_OLD" -eq 0 ] || [ "$OPT_UNINSTALL" -eq 1 ] || die "--remove-old-programs only works together with --uninstall"
 if [ -n "$OPT_REPLACE_KEY" ]; then
     [[ "$OPT_REPLACE_KEY" =~ ^SHA256:[A-Za-z0-9+/]{43}(,SHA256:[A-Za-z0-9+/]{43})*$ ]] \
         || die "--replace-release-key must be the fingerprint of the key (SHA256:...), or several with commas"
@@ -472,6 +481,124 @@ update_end() {
 }
 # <<< updater
 
+# >>> ssh_rule
+# No ssh logins for program accounts. A program could put a key into its own
+# ~/.ssh/authorized_keys and log in over loopback: that session would run
+# outside its units (their cgroup, ProtectProc=, private /tmp). Only when
+# this machine has the drop-in directory of an OpenSSH server (Lima does).
+#
+# The rule stays whatever sshd says about its configuration. Without the rule it lets
+# programs in; with a configuration that it refuses, it lets nobody in once it has to
+# start. This script ends then, before the server and the programs start.
+SSH_RULE_DIR=/etc/ssh/sshd_config.d
+SSH_RULE="$SSH_RULE_DIR/50-cybertron.conf"
+SSHD_RUN_DIR=/run/sshd
+
+# ssh_check WHAT-IS-DONE: ends this script, with that sentence, when sshd refuses its configuration.
+# 1 when the configuration is good, and sshd cannot start for another reason.
+ssh_check() {
+    local said=""
+    [ -d "$SSH_RULE_DIR" ] || return 0
+    command -v sshd >/dev/null 2>&1 || return 0
+    # "sshd -t" also fails without this directory, whatever the configuration says. ssh.service
+    # makes it, and on Ubuntu 24.04 only the first connection starts that service: after a start
+    # of the machine the directory is missing until somebody has logged in. It can stay.
+    [ -d "$SSHD_RUN_DIR" ] || mkdir -p -m 0755 "$SSHD_RUN_DIR" || true
+    if said="$(trap - ERR; sshd -t 2>&1)"; then return 0; fi
+    printf 'sshd -t: %s\n' "${said:-(it gave no reason)}" >&2
+    # Only the configuration, without what else sshd needs to run, such as host keys (from OpenSSH 9.3
+    # on). An sshd that does not know this option counts as one that refuses.
+    if sshd -G >/dev/null 2>&1; then return 1; fi
+    die "the ssh server of this machine does not accept its configuration. $1 To see what is wrong, run: sudo sshd -t. Repair it before you restart this machine, because nobody could log in over ssh after that."
+}
+
+ssh_rule() {
+    local unit
+    [ -d "$SSH_RULE_DIR" ] || return 0
+    # In one step: a power loss must not leave half of it. sshd only reads names that end in .conf.
+    cat > "$SSH_RULE.new" <<'SSHD'
+# Cybertron: program accounts (group cybertron-programs) never log in over ssh.
+DenyGroups cybertron-programs
+SSHD
+    chmod 0644 "$SSH_RULE.new"
+    mv -f "$SSH_RULE.new" "$SSH_RULE"
+    ssh_check "The rule that keeps programs from logging in over ssh stays in place." \
+        || warn "the ssh server of this machine cannot start at the moment. To see why, run: sudo sshd -t. The rule that keeps programs from logging in over ssh is in place for when it can."
+    [ "$OPT_NO_START" -eq 0 ] || return 0
+    # An ssh server that is not running reads the rule when it starts.
+    for unit in ssh.service sshd.service; do
+        systemctl is-active --quiet "$unit" 2>/dev/null || continue
+        # (a restart while "sshd -t" finds something would end an ssh server that still works)
+        systemctl reload "$unit" >/dev/null 2>&1 \
+            || die "the ssh server of this machine did not take over the rule that keeps programs from logging in over ssh. First repair what this command reports, if anything: sudo sshd -t. Then run: sudo systemctl restart $unit. Then try again."
+        break
+    done
+}
+# <<< ssh_rule
+
+# >>> old_programs
+# An installation from before the first published version named the accounts of its
+# programs bot-<name>, in the group ngbots. This build cannot use them, and --uninstall
+# is how such an installation is removed. There can be work in their homes that somebody
+# wants to keep, so the accounts stay, locked, unless --remove-old-programs is given.
+OLD_GROUP=ngbots
+PASSWD_FILE=/etc/passwd
+
+# old_programs: the names of these accounts. Everything has to fit, because they may be deleted.
+old_programs() {
+    local name home
+    while IFS=: read -r name _ _ _ _ home _; do
+        [[ "$name" =~ ^bot-[a-z][a-z0-9-]{0,23}$ ]] && [ "$home" = "/home/$name" ] || continue
+        id -nG "$name" 2>/dev/null | tr ' ' '\n' | grep -qx "$OLD_GROUP" || continue
+        printf '%s\n' "$name"
+    done < "$PASSWD_FILE"
+}
+
+# Called while the firewall is still there: nothing of them may be running without it.
+old_programs_lock() {
+    local name
+    for name in $(old_programs); do
+        # First, so that nothing new starts. An account that has expired cannot log in, not even
+        # with a key, and cron runs nothing for it.
+        if usermod --expiredate 1 "$name" >/dev/null 2>&1; then
+            log "locked the account $name, a program of an older version"
+        else
+            warn "could not lock the account $name"
+        fi
+        # until nothing is left: userdel refuses an account that still has a process
+        for _ in {1..25}; do
+            pkill -KILL -U "$name" >/dev/null 2>&1 || break
+            sleep 0.2
+        done
+    done
+}
+
+old_programs_end() {
+    local name kept=""
+    for name in $(old_programs); do
+        if [ "$OPT_REMOVE_OLD" -eq 1 ]; then
+            log "deleting $name, a program of an older version (account and home)"
+            if userdel --remove "$name" >/dev/null 2>&1; then continue; fi
+            if ! id -u "$name" >/dev/null 2>&1; then
+                warn "the account $name is deleted, but not all of its files: see /home/$name"
+                continue
+            fi
+            warn "could not remove the account $name"
+        fi
+        kept="$kept $name"
+    done
+    if [ -z "$kept" ]; then
+        if [ -z "$(getent group "$OLD_GROUP" 2>/dev/null | cut -d: -f4)" ]; then
+            groupdel "$OLD_GROUP" >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+    # Not "run this again with --remove-old-programs": by then there can be a new grid here.
+    log "Kept: the accounts of programs from an older version, with their files in /home:$kept."
+    log "Cybertron does not use them any more. To delete one of them with all its files: sudo userdel --remove <account>"
+}
+# <<< old_programs
+
 # --- uninstall ---------------------------------------------------------------
 do_uninstall() {
     local conf slug unit link masked_uids uid
@@ -494,7 +621,12 @@ do_uninstall() {
         done
     fi
     # anything gridctl could not handle (broken conf files, a missing gridctl)
-    for unit in $(systemctl list-units --all --plain --no-legend 'cybertron-desktop@*' 'cybertron-programd@*' 2>/dev/null | awk '{print $1}'); do
+    for unit in $(systemctl list-units --all --plain --no-legend 'cybertron-desktop@*' 'cybertron-programd@*' 'cybertron-botd@*' 2>/dev/null | awk '{print $1}'); do
+        # The tool daemon of an older version, see old_programs. When it stops, it leaves running what
+        # its program had started, as root too if that had sudo.
+        case "$unit" in
+            cybertron-botd@*) systemctl kill --kill-whom=all --signal=KILL "$unit" >/dev/null 2>&1 || true ;;
+        esac
         systemctl disable --now "$unit" >/dev/null 2>&1 || true
     done
     while IFS=: read -r slug _; do
@@ -503,9 +635,10 @@ do_uninstall() {
         pkill -KILL -U "$slug" >/dev/null 2>&1 || true
         userdel --remove "$slug" >/dev/null 2>&1 || warn "could not remove the account $slug"
     done < /etc/passwd
+    old_programs_lock
     systemctl disable --now cybertron.service cybertron-firewall.service >/dev/null 2>&1 || true
     for unit in cybertron.service cybertron-firewall.service cybertron-firewall-check.service \
-        cybertron-firewall-check.timer 'cybertron-desktop@.service' 'cybertron-programd@.service' $UPDATE_UNITS; do
+        cybertron-firewall-check.timer 'cybertron-desktop@.service' 'cybertron-botd@.service' 'cybertron-programd@.service' $UPDATE_UNITS; do
         rm -f "/etc/systemd/system/$unit"
     done
     rm -f /etc/systemd/system/systemd-resolved.service.d/cybertron.conf
@@ -530,7 +663,7 @@ except OSError: pass' "$link" >/dev/null 2>&1 || true
         apparmor_parser -R /etc/apparmor.d/cybertron-chromium >/dev/null 2>&1 || true
         rm -f /etc/apparmor.d/cybertron-chromium
     fi
-    rm -f /etc/sudoers.d/cybertron /etc/sudoers.d/cybertron-program-* /etc/tmpfiles.d/cybertron.conf \
+    rm -f /etc/sudoers.d/cybertron /etc/sudoers.d/cybertron-program-* /etc/sudoers.d/cybertron-bot-* /etc/tmpfiles.d/cybertron.conf \
         /etc/polkit-1/rules.d/49-cybertron.rules /etc/dbus-1/system.d/cybertron-offline.conf \
         /etc/ssh/sshd_config.d/50-cybertron.conf \
         /etc/opt/chrome/policies/managed/cybertron.json /etc/chromium/policies/managed/cybertron.json
@@ -555,6 +688,7 @@ except OSError: pass' "$link" >/dev/null 2>&1 || true
     getent group cybertron >/dev/null && { groupdel cybertron >/dev/null 2>&1 || true; }
     getent group cybertron-programs >/dev/null && { groupdel cybertron-programs >/dev/null 2>&1 || true; }
     log "Cybertron is removed. Left in place: apt packages (desktop, VNC, browser and its apt source), /etc/wsl.conf."
+    old_programs_end
 }
 if [ "$OPT_UNINSTALL" -eq 1 ]; then
     trap - ERR
@@ -568,10 +702,13 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 # An installation this build does not recognise: stop here, before anything
 # (even /etc/wsl.conf) is touched. The same for a folder older than the
-# installed version, and while an upgrade from the web is running.
+# installed version, and while an upgrade from the web is running. And when the ssh
+# server could not be told to keep programs out: see ssh_rule.
 layout_guard
 downgrade_guard
 update_guard
+ssh_check "Cybertron needs it to keep programs from logging in over ssh.$(by_updater || printf ' Nothing was changed.')" \
+    || true     # ssh_rule warns about that
 
 OS_ID=""; OS_VERSION=""
 if [ -r /etc/os-release ]; then
@@ -1348,23 +1485,8 @@ POLKIT
     chmod 0644 /etc/polkit-1/rules.d/49-cybertron.rules
 fi
 
-# No ssh logins for program accounts. A program could put a key into its own
-# ~/.ssh/authorized_keys and log in over loopback: that session would run
-# outside its units (their cgroup, ProtectProc=, private /tmp). Only when
-# this machine runs an OpenSSH server with a drop-in directory (Lima does).
-if [ -d /etc/ssh/sshd_config.d ]; then
-    cat > /etc/ssh/sshd_config.d/50-cybertron.conf <<'SSHD'
-# Cybertron: program accounts (group cybertron-programs) never log in over ssh.
-DenyGroups cybertron-programs
-SSHD
-    chmod 0644 /etc/ssh/sshd_config.d/50-cybertron.conf
-    if command -v sshd >/dev/null 2>&1 && ! sshd -t >/dev/null 2>&1; then
-        warn "sshd rejects its configuration with /etc/ssh/sshd_config.d/50-cybertron.conf; removing it"
-        rm -f /etc/ssh/sshd_config.d/50-cybertron.conf
-    elif [ "$OPT_NO_START" -eq 0 ]; then
-        systemctl reload ssh.service >/dev/null 2>&1 || systemctl reload sshd.service >/dev/null 2>&1 || true
-    fi
-fi
+# Before the server and the programs start.
+ssh_rule
 
 # A restarted systemd-resolved has a fresh API socket: close it again for
 # INTERNET=off programs right away ("+" = as root, "-" = never fail the resolver).

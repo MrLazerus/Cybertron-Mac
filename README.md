@@ -608,7 +608,10 @@ What Cybertron enforces:
   listening there and refuses to send anything if it is a program account. (systemd's
   `SocketBindDeny=` would do nothing here: Ubuntu 24.04's systemd is built without BPF support.)
   Program accounts cannot log in over
-  ssh (`DenyGroups cybertron-programs`). For those programs DNS is closed too, including the system resolver's
+  ssh (`DenyGroups cybertron-programs`). That rule is never removed to get an installation through: when the
+  machine's ssh server does not accept its configuration, `provision.sh` stops and says so, before it has changed
+  anything. `sudo sshd -t` shows what is wrong. If you install an ssh server on the machine later, run `provision.sh`
+  once more, so that it gets the rule. For those programs DNS is closed too, including the system resolver's
   own API (systemd-resolved over D-Bus and its varlink socket), which would otherwise look names
   up on the program's behalf.
 - **Fail closed.** A desktop does not start unless that program's rules are present in the live
@@ -834,7 +837,7 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
 | Show the firewall | `sudo nft list table inet cybertron` |
 | Reload the firewall and all program isolation rules | `sudo /opt/cybertron/vm/gridctl firewall-sync` |
 | Update after changing the code | `sudo bash vm/provision.sh --skip-packages` - restarts the server and the tool daemons of running programs; desktops and browsers keep running. Add `--restart-programs` when provision.sh says the desktop units changed (it closes the programs' browsers). |
-| Remove Cybertron from the VM | `sudo bash /opt/cybertron/vm/provision.sh --uninstall` (programs, their homes and the server data are deleted) |
+| Remove Cybertron from the VM | `sudo bash /opt/cybertron/vm/provision.sh --uninstall` (programs, their homes and the server data are deleted). Are there accounts named `bot-<name>`? Then read [this](#troubleshooting) first. |
 | Who can reach the UI | `sudo /opt/cybertron/vm/gridctl access` (and `grep -E 'AUTH|BIND|ALLOW_FROM' /etc/cybertron/cybertron.env`) |
 | Let another address in / change the list | `sudo bash /opt/cybertron/vm/provision.sh --skip-packages --allow-from <ip[,ip/cidr...]>` - or edit `CYBERTRON_ALLOW_FROM` in `/etc/cybertron/cybertron.env`, then `sudo /opt/cybertron/vm/gridctl firewall-sync && sudo systemctl restart cybertron` |
 | Turn the password login on / off | `sudo bash /opt/cybertron/vm/provision.sh --skip-packages --auth password` / `--auth none` |
@@ -951,6 +954,18 @@ Cybertron entirely under WSL: `powershell -ExecutionPolicy Bypass -File .\window
 installer did not create is never unregistered). In a VM: `sudo bash /opt/cybertron/vm/provision.sh
 --uninstall`. On a Mac: `~/.cybertron/bin/cybertron uninstall` (`--keep-vm` keeps the programs
 for a later install).
+
+**There are accounts named `bot-<name>` on the machine.**
+They are the programs of an installation from before the first published version. The current version cannot use them,
+but there can be work in their homes that you want.
+- **The old installation is still there:** do not remove it with `/opt/cybertron/vm/provision.sh`, nor with `-Uninstall` on
+  Windows, before you have copied what you need from `/home/bot-<name>` (as root). Both run the old version's own
+  uninstaller, and that one deletes these accounts with all their files. Run `sudo bash vm/provision.sh --uninstall` in the
+  current Cybertron folder instead: it ends what they run, locks them, lists them at the end, and **keeps them with all
+  their files**. Add `--remove-old-programs` to have them deleted as well.
+- **They are left over after an uninstall:** copy what you need, and then delete each of them:
+  `sudo userdel --remove bot-<name>`. Do not run `--uninstall` again for that when there is a new grid on the machine
+  already: it always removes the whole grid.
 
 ## License
 

@@ -7,18 +7,22 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import http.server
 import json
 import os
 import re
 import shutil
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from release_support import Key, needs_ssh_keygen
-from update_support import NEW, OLD, POLICIES, REPO, REWRITTEN, TAG, TOKEN, Grid, Release, code_tree, picture, put, rows
+from update_support import (NEW, OLD, POLICIES, REPO, REWRITTEN, SSH_RULE, TAG, TOKEN, Crash, Grid, Release, code_tree, picture, put,
+                            rows)
 
 GRID: Grid | None = None
 FOLDER = None
@@ -85,6 +89,23 @@ class UpdateCase(unittest.TestCase):
         if work.exists():
             self.assertEqual(set(os.listdir(work)) - {"previous.db", "replaced"}, set())
 
+    def rolled_back(self, machine, expected=".", state="rolled_back"):
+        """Every file is as it was, except the ones a rollback leaves alone on purpose."""
+        before = picture(machine.root, *SYSTEM)
+        status = machine.upgrade()
+        self.assertEqual(status["state"], state, status)
+        self.assertRegex(status["message"], expected)
+        self.assert_plain(status)
+        self.assert_restored(machine, before)
+        self.assert_clean(machine)
+        return status
+
+    def assert_restored(self, machine, before):
+        """Folders that the new version made for its files may stay, empty."""
+        after = picture(machine.root, *SYSTEM)
+        new = {name for name in after if name not in before and after[name][1] is None}
+        self.assertEqual({name: value for name, value in after.items() if name not in new}, before)
+
 
 class SuccessTests(UpdateCase):
     def test_an_upgrade(self):
@@ -140,6 +161,8 @@ class SuccessTests(UpdateCase):
         status = machine.upgrade()
         self.assertEqual(status["state"], "done")
         self.assertTrue([text for text in status["warnings"] if text.startswith("The units of the updater could not be renewed")])
+        self.assertIn("The units of the updater could not be renewed. The system did not accept the new ones.", status["warnings"])
+        self.assert_detail(machine, r"systemctl enable cybertron-update-boot\.service failed \(exit 1\)")
         self.assertFalse([text for text in status["warnings"] if "old one stays" in text])
         self.assertEqual(os.readlink(machine.root / "usr/local/lib/cybertron-update/current"), NEW)
 
@@ -169,19 +192,65 @@ class SuccessTests(UpdateCase):
         signers = machine.root / "usr/local/lib/cybertron-update/current/release-signers"
         self.assertEqual(signers.read_text(), GRID.key.line + other.line)
 
+    def not_renewed(self, machine, reason):
+        """The upgrade succeeds, the old updater stays, and the one sentence about it has the reason."""
+        trust = picture(machine.root, "usr/local/lib/cybertron-update")
+        status = machine.upgrade()
+        self.assertEqual((status["state"], machine.version()), ("done", NEW))
+        told, = [text for text in status["warnings"] if "updater" in text]
+        self.assertEqual(told, "The updater itself could not be renewed, so the old one stays. " + reason)
+        self.assertNotIn("unexpected", told)
+        self.assertNotRegex(told, r"SHA256|/usr/|/var/|--self-check")
+        self.assert_plain(status)
+        after = picture(machine.root, "usr/local/lib/cybertron-update")
+        self.assertEqual({name: value for name, value in after.items() if "/.new" not in name}, trust)
+        return status
+
     def test_a_list_of_keys_that_would_lock_the_grid_out_is_not_taken_over(self):
         """The release installed just now must verify with the new list."""
-        for name, line in (("empty", ""), ("other", None)):
+        for name, line, reason in (
+                ("empty", "", "The new version has no release key, so its updater could not check any release."),
+                ("other", None, "The new version does not know the key that this release is signed with, so its updater could "
+                                "not check the next one.")):
             with self.subTest(name):
                 machine = self.machine()
-                line = Key(machine.root, "other").line if line is None else line
-                self.offer(machine, tree=code_tree(machine.root / "tree", NEW, line))
-                trust = picture(machine.root, "usr/local/lib/cybertron-update")
-                status = machine.upgrade()
-                self.assertEqual((status["state"], machine.version()), ("done", NEW))
-                self.assertTrue([text for text in status["warnings"] if "old one stays" in text], status["warnings"])
-                after = picture(machine.root, "usr/local/lib/cybertron-update")
-                self.assertEqual({name: value for name, value in after.items() if "/.new" not in name}, trust)
+                other = Key(machine.root, "other")
+                self.offer(machine, tree=code_tree(machine.root / "tree", NEW, other.line if line is None else line))
+                status = self.not_renewed(machine, reason)
+                if name == "other":         # which keys, for whoever makes the releases
+                    self.assertEqual(status["details"], ["This release is signed with %s. The new version knows only %s."
+                                                         % (GRID.key.fingerprint, other.fingerprint)])
+                    self.assert_detail(machine, re.escape(GRID.key.fingerprint))
+                else:
+                    self.assertEqual(status["details"], [])
+
+    def test_a_new_updater_that_does_not_work(self):
+        """What Python says about it is a detail."""
+        for name, text, reason, detail in (
+                ("vm/cybertron-update", "x = (\n", "The new updater does not work on this machine.",
+                 r"self-check ended with exit code 1: .*SyntaxError"),
+                ("common/cybertron_common/release.py", "raise SystemExit(7)\n", "The new updater does not work on this machine.",
+                 r"self-check ended with exit code 7"),
+                ("vm/systemd/cybertron-update.service", "[Service]\n", "A part of the new updater is damaged.",
+                 r"The unit cybertron-update\.service is damaged\.")):
+            with self.subTest(name):
+                machine = self.machine()
+                tree = code_tree(machine.root / "tree", NEW, GRID.key.line)
+                put(tree / name, text)
+                self.offer(machine, tree=tree)
+                self.not_renewed(machine, reason)
+                self.assert_detail(machine, detail)
+
+    def test_files_of_the_new_updater_that_cannot_be_written(self):
+        for error, reason, detail in (
+                (PermissionError(errno.EPERM, "Operation not permitted"), "The files of the new one could not be put in place.",
+                 "PermissionError: .*not permitted"),
+                (OSError(errno.ENOSPC, "No space left on device"), "The disk of the grid machine is full.", "No space left")):
+            with self.subTest(reason):
+                machine = self.machine()
+                with mock.patch.object(machine.module, "replace_trust", side_effect=error):
+                    self.not_renewed(machine, reason)
+                self.assert_detail(machine, detail)
 
     def test_the_next_upgrade_deletes_what_the_one_before_kept(self):
         machine = self.machine()
@@ -530,23 +599,6 @@ class RefusedTests(UpdateCase):
 
 
 class RollbackTests(UpdateCase):
-    def rolled_back(self, machine, expected=".", state="rolled_back"):
-        """Every file is as it was, except the ones a rollback leaves alone on purpose."""
-        before = picture(machine.root, *SYSTEM)
-        status = machine.upgrade()
-        self.assertEqual(status["state"], state, status)
-        self.assertRegex(status["message"], expected)
-        self.assert_plain(status)
-        self.assert_restored(machine, before)
-        self.assert_clean(machine)
-        return status
-
-    def assert_restored(self, machine, before):
-        """Folders that the new version made for its files may stay, empty."""
-        after = picture(machine.root, *SYSTEM)
-        new = {name for name in after if name not in before and after[name][1] is None}
-        self.assertEqual({name: value for name, value in after.items() if name not in new}, before)
-
     def test_a_server_that_does_not_answer(self):
         machine = self.machine(broken={NEW})
         status = self.rolled_back(machine, r"did not answer within 90 seconds")
@@ -865,6 +917,330 @@ class RollbackTests(UpdateCase):
             self.rolled_back(machine, r"\AThe installation could not be started\. There was an unexpected error on the grid "
                                       r"machine\. Cybertron 0\.2\.0 is still installed", "failed")
         self.assert_detail(machine, "FileNotFoundError: .*/bin/bash")
+
+
+class Web:
+    """The server of the grid as the health check sees it: on a real port, and each version answers in its own way."""
+
+    def __init__(self, test, machine, answers):
+        self.machine, self.answers, self.asked = machine, answers, []
+        machine.module.ANSWER_SECONDS = 2
+        real, web = machine.module.Machine(), self
+        real.ANSWER_LIMIT = 0.3
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                version = machine.version()
+                web.asked.append((version, self.path))
+                answer = answers.get(version, 200)
+                if answer == "nothing":
+                    time.sleep(0.5)             # longer than the updater waits for one answer
+                elif answer != "closed":
+                    self.send_response(answer)
+                    self.end_headers()
+
+            def log_message(self, *given):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        for clean_up in (thread.join, server.server_close, server.shutdown):        # the last one is called first
+            test.addCleanup(clean_up)
+        machine.answer = lambda host, port: (test.assertEqual((host, port), ("127.0.0.1", 7717)),
+                                             real.answer(host, server.server_address[1]))[1]
+
+
+class FailedHealthCheckTests(UpdateCase):
+    """A release that is signed, downloads, and installs without an error, and then does not work."""
+
+    def assert_old_version_works(self, machine):
+        self.assertEqual(machine.version(), OLD)
+        for unit in ("cybertron.service", "cybertron-firewall.service", "cybertron-firewall-check.timer",
+                     "cybertron-programd@scout.service", "cybertron-desktop@scout.service"):
+            self.assertEqual(machine.units[unit], "active", unit)
+        self.assertEqual(machine.tables, ["inet cybertron", "ip filter"])
+        self.assertEqual(self.messages(machine), ["from before the upgrade"])
+        self.assertEqual(self.sessions(machine), {"one", "two"})
+        self.assertEqual(os.readlink(machine.root / "usr/local/lib/cybertron-update/current"), OLD)
+
+    def test_a_server_that_runs_and_does_not_answer_as_it_should(self):
+        """systemd calls it active all the time. Only the question to it shows that something is wrong."""
+        for answer in (500, 503, 404, 302, 403, "closed", "nothing"):
+            with self.subTest(answer):
+                machine = self.machine()
+                web = Web(self, machine, {NEW: answer})
+                status = self.rolled_back(machine, r"\AThe new version did not work\. The server did not answer within 2 seconds\. The "
+                                                   r"previous version 0\.2\.0 and its data were restored\. Your data is as it was at ")
+                self.assertEqual(status["warnings"], ["a warning of 0.3.0", "a warning of 0.2.0"])
+                self.assert_old_version_works(machine)
+                self.assertEqual({asked for asked in web.asked}, {(NEW, "/api/auth"), (OLD, "/api/auth")})
+                self.assertGreaterEqual(web.asked.count((NEW, "/api/auth")), 3)     # it got its time
+                self.assertEqual([script for script, _ in machine.provision_runs],
+                                 ["/%sstaging/tree/cybertron-mac-%s/vm/provision.sh" % (STATE, TAG), "/opt/cybertron/vm/provision.sh"])
+                self.assertEqual(machine.server_starts, [(NEW, False, False), (OLD, False, False)])
+                self.assertNotIn("committing", (machine.root / STATE / "update.log").read_text())
+
+    def test_every_other_reason(self):
+        """The server answers, and something else is wrong. test_everything_that_counts_as_not_healthy has the same for
+        the files; here it is whether the grid works again, and whether the log says which step found it."""
+        def ends_later(machine):
+            sleep = machine.sleep
+
+            def sleeping(seconds):
+                sleep(seconds)
+                if seconds == machine.module.STAY_SECONDS and machine.version() == NEW:
+                    machine.units["cybertron.service"] = "failed"
+            machine.sleep = sleeping
+
+        def no_rules(machine):
+            start = machine.start
+
+            def starting(unit):
+                start(unit)
+                if unit == "cybertron-firewall.service":
+                    machine.units[unit] = "failed" if machine.version() == NEW else "active"
+            machine.start = starting
+
+        for change, reason in ((ends_later, "The server stopped again after it had started."),
+                               (no_rules, "The firewall rules could not be loaded.")):
+            with self.subTest(change.__name__):
+                machine = self.machine()
+                web = Web(self, machine, {})
+                change(machine)
+                status = self.rolled_back(machine, re.escape("The new version did not work. " + reason))
+                self.assertIn((NEW, "/api/auth"), web.asked)
+                self.assert_old_version_works(machine)
+                log = (machine.root / STATE / "update.log").read_text()
+                states = re.findall(r"state: (\w+)", log)
+                self.assertEqual(states, ["preflight", "downloading", "verifying", "backing_up", "installing", "checking"])
+                self.assertIn(reason, log)
+                self.assertEqual(status["tag"], TAG)
+
+    def test_again_and_then_a_better_release(self):
+        """What a failed check leaves behind is in the way of neither the same release nor the next one."""
+        machine = self.machine()
+        web = Web(self, machine, {NEW: 500})
+        for _ in range(2):
+            self.rolled_back(machine, "did not answer")
+            self.assert_old_version_works(machine)
+        self.offer(machine, "0.3.1", tree=code_tree(machine.root / "tree", "0.3.1", GRID.key.line))
+        status = machine.upgrade("v0.3.1")
+        self.assertEqual((status["state"], machine.version(), status["from_version"]), ("done", "0.3.1", OLD), status)
+        self.assertEqual(self.messages(machine), ["from before the upgrade", "written by the new version"])
+        self.assertEqual(web.asked[-1], ("0.3.1", "/api/auth"))
+        self.assertEqual(os.readlink(machine.root / "usr/local/lib/cybertron-update/current"), "0.3.1")
+        self.assert_clean(machine)
+
+    def test_the_old_version_does_not_answer_either(self):
+        """That is said, with the way out. It is not called restored."""
+        machine = self.machine()
+        Web(self, machine, {NEW: 500, OLD: 500})
+        status = machine.upgrade()
+        self.assertEqual((status["state"], machine.version()), ("rollback_failed", OLD))
+        self.assertRegex(status["message"], r"\AThe new version did not work\. .* The old version 0\.2\.0 was put back, but does not "
+                                            r"work: The server did not answer within 2 seconds\. .* Run: sudo bash /opt/cybertron/vm/")
+        self.assertEqual(self.messages(machine), ["from before the upgrade"])
+
+
+class SecurityRuleTests(UpdateCase):
+    """What keeps programs from logging in over ssh. Without it everything works, so only a message would show that it is
+    gone. The provision.sh of the old version in these tests deletes it when ``sshd -t`` fails, for whatever reason."""
+
+    REFUSES = "/etc/ssh/sshd_config: line 7: Bad configuration option: Bogus"
+    PUT_BACK = "The installation of the old version had removed a security rule. It was put back."
+    MISSING = "A security rule is missing on the grid machine. "
+
+    def about_ssh(self, status):
+        """What the updater says. The old provision.sh has a line of its own about it ("removing it")."""
+        return [text for text in status["warnings"] if ("ssh" in text or "security rule" in text) and "removing it" not in text]
+
+    def after_the_new_version(self, machine, change):
+        """Something happens to the machine between the two installations."""
+        original = machine.provision
+
+        def provision(tree, options, seconds, line):
+            if machine.provision_runs[1:]:
+                change()
+            return original(tree, options, seconds, line)
+        machine.provision = provision
+
+    def test_nobody_has_logged_in_since_the_machine_was_started(self):
+        """Then /run/sshd is not there, and ``sshd -t`` fails."""
+        machine = self.machine(broken={NEW})
+        machine.before_restart = lambda: shutil.rmtree(machine.root / "run", True)
+        status = self.rolled_back(machine)              # compares the rule too
+        self.assertTrue((machine.root / SSH_RULE).exists())
+        self.assertEqual(self.about_ssh(status), [])
+        self.assertEqual(oct((machine.root / "run/sshd").stat().st_mode & 0o777), "0o755")
+        # the same without that folder: this machine really deletes the rule
+        machine = self.machine(broken={NEW})
+        machine.before_restart = lambda: shutil.rmtree(machine.root / "run", True)
+        with mock.patch.object(machine.module.Updater, "prepare_sshd"), mock.patch.object(machine.module.Updater, "secure"):
+            self.assertEqual(machine.upgrade()["state"], "rolled_back")
+        self.assertFalse((machine.root / SSH_RULE).exists())
+
+    def test_a_rule_that_the_old_installation_deleted_comes_back(self):
+        """sshd had refused for a moment, and accepts everything again."""
+        machine = self.machine(broken={NEW})
+        self.after_the_new_version(machine, lambda: setattr(machine, "sshd_says", self.REFUSES))
+        secure = machine.module.Updater.secure
+        with mock.patch.object(machine.module.Updater, "secure",
+                               lambda updater, rules: (setattr(machine, "sshd_says", ""), secure(updater, rules))):
+            status = self.rolled_back(machine)
+        self.assertEqual(self.about_ssh(status), [self.PUT_BACK])
+        self.assert_detail(machine, r"/etc/ssh/sshd_config\.d/50-cybertron\.conf was missing or empty")
+        self.assertEqual(machine.log.count("systemctl reload ssh.service"), 1)
+
+    def test_an_ssh_server_that_does_not_take_it_over(self):
+        machine = self.machine(broken={NEW}, failing={"systemctl reload ssh.service": 1})
+        machine.before_restart = lambda: machine.version() == OLD and os.unlink(machine.root / SSH_RULE)
+        status = self.rolled_back(machine)
+        self.assertEqual(len(self.about_ssh(status)), 2)
+        self.assertIn("sudo systemctl restart ssh", self.about_ssh(status)[1])
+        self.assert_detail(machine, r"systemctl reload ssh\.service failed \(exit 1\)")
+
+    def test_an_ssh_server_that_refuses_its_configuration(self):
+        """Nobody can log in then, which is the safe side. The rule stays, and the page says what to do. ``drops`` is empty
+        when the old version is one that ends instead of deleting the rule: then its services are started directly."""
+        for drops in ({OLD}, set()):
+            with self.subTest(drops):
+                machine = self.machine(broken={NEW}, drops_ssh_rule=drops)
+                self.after_the_new_version(machine, lambda: setattr(machine, "sshd_says", self.REFUSES))
+                status = self.rolled_back(machine)
+                *before, refused = self.about_ssh(status)
+                self.assertRegex(refused, r"cannot start as it is\. .* stays in place\. Repair this before the machine "
+                                          r"is restarted, .*sudo sshd -t")
+                if drops:
+                    self.assertEqual(before, [self.PUT_BACK])
+                else:
+                    self.assertRegex("".join(before), r"\AThe old version was started directly, .* does not accept its configuration\.\Z")
+                self.assertNotIn("Bogus", "".join(status["warnings"]))
+                self.assert_detail(machine, r"sshd -t failed \(exit 255\): .*line 7: Bad configuration option: Bogus")
+                self.assertNotIn("systemctl reload ssh.service", machine.log)
+                self.assertEqual(machine.units["cybertron.service"], "active")
+
+    def test_the_new_version_finds_such_a_configuration(self):
+        """Its installation ends before it changes anything, and the old version goes on, with the rule."""
+        machine = self.machine(sshd_says=self.REFUSES)
+        status = self.rolled_back(machine, r"\AThe installation failed: the ssh server of this machine does not accept its configuration\. "
+                                           r"Cybertron 0\.2\.0 is still installed, and your data was not changed\.\Z", "failed")
+        self.assertEqual((len(machine.provision_runs), machine.server_starts), (1, []))
+        self.assertEqual(len(self.about_ssh(status)), 1)
+        self.assertIn("stays in place", self.about_ssh(status)[0])
+        # and when it happens while the new version is being installed
+        machine = self.machine()
+        machine.during_provision = lambda: setattr(machine, "sshd_says", self.REFUSES)
+        status = self.rolled_back(machine, r"\AThe installation failed: the ssh server of this machine .*\. The previous version 0\.2\.0")
+        self.assertEqual(len(machine.provision_runs), 2)
+        self.assertEqual(self.about_ssh(status)[0], self.PUT_BACK)
+
+    def test_other_rules_and_other_changes(self):
+        """The one for polkit as well, and a file that is there but empty."""
+        machine = self.machine(broken={NEW})
+        rules = ("etc/polkit-1/rules.d/49-cybertron.rules", SSH_RULE)
+
+        def change():
+            if machine.version() == OLD:
+                os.unlink(machine.root / rules[0])
+                put(machine.root / rules[1], "")
+        machine.before_restart = change
+        status = self.rolled_back(machine)
+        self.assertEqual(self.about_ssh(status), [self.PUT_BACK])
+        for name in rules:
+            self.assert_detail(machine, re.escape("/%s was missing or empty" % name))
+
+    def test_a_rule_that_cannot_be_put_back(self):
+        machine = self.machine(broken={NEW})
+        machine.before_restart = lambda: machine.version() == OLD and os.unlink(machine.root / SSH_RULE)
+        restore = machine.module.restore_system_file
+
+        def fails(folder, entry):
+            if entry["path"] == "/" + SSH_RULE and len(machine.provision_runs) == 2:
+                raise OSError(errno.EIO, "Input/output error")
+            return restore(folder, entry)
+        with mock.patch.object(machine.module, "restore_system_file", fails):
+            status = machine.upgrade()
+        self.assertEqual(status["state"], "rolled_back")
+        self.assert_plain(status)
+        told, = self.about_ssh(status)
+        self.assertTrue(told.startswith(self.MISSING), told)
+        self.assert_detail(machine, r"50-cybertron\.conf could not be restored: OSError: .*Input/output error")
+
+    def test_a_rule_that_was_missing_before_the_upgrade(self):
+        """Deleted by an earlier version, for example. The one that the new version made is not taken away again, and when
+        there is none, nobody says that it is in place."""
+        machine = self.machine(provision_error={OLD: "after"}, broken={NEW})        # the old one does not get as far as its rule
+        os.unlink(machine.root / SSH_RULE)
+        status = machine.upgrade()
+        self.assertEqual((status["state"], machine.version()), ("rolled_back", OLD))
+        self.assertIn(NEW, (machine.root / SSH_RULE).read_text())
+        self.assertEqual(self.about_ssh(status), [])
+
+        machine = self.machine(sshd_says=self.REFUSES)
+        os.unlink(machine.root / SSH_RULE)
+        missing, refused = self.about_ssh(self.rolled_back(machine, state="failed"))
+        self.assertTrue(missing.startswith(self.MISSING), missing)
+        self.assertRegex(refused, r"cannot start as it is\. Repair this before")
+
+    def test_what_the_old_installation_wrote_is_not_replaced(self):
+        """The backup can have the worse one: emptied by a power loss, or switched off by somebody."""
+        for content in ("", "# DenyGroups cybertron-programs\n"):
+            with self.subTest(content):
+                machine = self.machine(broken={NEW})
+                put(machine.root / SSH_RULE, content)
+                status = machine.upgrade()
+                self.assertEqual(status["state"], "rolled_back")
+                self.assertEqual((machine.root / SSH_RULE).read_text(), "%s by %s\n" % (SSH_RULE, OLD))
+                self.assertEqual(self.about_ssh(status), [])
+
+    def test_a_rollback_that_is_interrupted_at_its_very_end(self):
+        """The backup is deleted, the marker is not, and the old provision.sh runs once more."""
+        machine = self.machine(broken={NEW})
+        before = picture(machine.root, *SYSTEM)
+        self.after_the_new_version(machine, lambda: setattr(machine, "sshd_says", self.REFUSES))
+        with mock.patch.object(machine.module.Updater, "finish", side_effect=Crash("power")), contextlib.suppress(Crash):
+            machine.upgrade()
+        self.assertFalse((machine.root / STATE / "backup").exists())
+        self.assertEqual(machine.marker()["state"], "rolling_back")
+        machine.updater().recover()
+        self.assertEqual((machine.status()["state"], len(machine.provision_runs)), ("rolled_back", 3))
+        self.assert_restored(machine, before)
+        self.assertEqual(self.about_ssh(machine.status())[0], self.PUT_BACK)
+
+    def test_an_ssh_server_that_is_switched_off(self):
+        """``chmod -x``: it is not asked, and above all the rollback comes to its end."""
+        machine = self.machine(broken={NEW})
+        sshd = machine.root / "usr/sbin/sshd"
+        sshd.chmod(0o644)
+        self.assertEqual(self.about_ssh(self.rolled_back(machine)), [])
+        self.assertNotIn("/usr/sbin/sshd -t", machine.log)
+        # the real function with such a file, and with one that is empty: an error would end every try of the rollback
+        empty = put(machine.root / "usr/sbin/empty", "", 0o755)
+        with mock.patch.object(machine.module, "DRY", False):
+            for path in (sshd, empty):
+                self.assertEqual(machine.module.Machine().run([str(path), "-t"]), (126, "%s cannot be run" % path))
+
+    def test_packages_that_take_the_folder_away(self):
+        """A half-installed openssh-server is finished by ``dpkg --configure -a``, and that can stop ssh.service."""
+        machine = self.machine(broken={NEW})
+        run = machine.run
+
+        def running(command, seconds=120):
+            if command[0] == "dpkg" and "--configure" in command:
+                shutil.rmtree(machine.root / "run", True)
+            return run(command, seconds)
+        machine.run = running
+        self.assertEqual(self.about_ssh(self.rolled_back(machine)), [])
+        self.assertTrue((machine.root / "run/sshd").is_dir())
+
+    def test_a_machine_without_an_ssh_server(self):
+        machine = self.machine(broken={NEW}, drops_ssh_rule=set())
+        os.unlink(machine.root / "usr/sbin/sshd")
+        shutil.rmtree(machine.root / "run")
+        self.assertEqual(self.about_ssh(self.rolled_back(machine)), [])
+        self.assertFalse((machine.root / "run").exists())
+        self.assertNotIn("/usr/sbin/sshd -t", machine.log)
 
 
 class DatabaseTests(UpdateCase):
