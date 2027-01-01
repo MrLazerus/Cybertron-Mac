@@ -469,6 +469,7 @@ async def put_resources(request: web.Request) -> web.Response:
     ctx = get_ctx(request)
     program = require_program(request)
     data = await read_json(request)
+    ctx.programs.require_same(program)      # a request can arrive slowly
     old_rows = _resource_rows(ctx, program["id"])
     new = _parse_items(data.get("resources"), old_rows)
     shared_rows = shared_rows_for(ctx, program["id"])
@@ -482,11 +483,12 @@ async def put_resources(request: web.Request) -> web.Response:
         try:
             await ctx.gridctl.run("program-env", program["slug"], stdin=env_text)
         except GridctlError as exc:
+            ctx.programs.require_same(program)
+            _env_dirty(ctx).add(program["id"])      # after a timeout it can have been written all the same
             raise ApiError(502, f"Could not update the program's environment: {exc}")
+        # Deleted meanwhile, or it could not be created? The next program may have its id.
+        ctx.programs.require_same(program)
         _env_dirty(ctx).discard(program["id"])
-    if not ctx.programs.same_program(program):
-        # Deleted, or it could not be created, while gridctl worked. The next program may have its id.
-        raise ApiError(404, "No such program")
     try:
         _store(ctx, program["id"], old_rows, new)
     except Exception:

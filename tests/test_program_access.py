@@ -14,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_foundation_support import H, Harness  # noqa: E402
 
-from cybertron import api_resources, teams  # noqa: E402
+from cybertron import api_resources, api_util, teams  # noqa: E402
 from cybertron.gridctl import GridctlError  # noqa: E402
 from cybertron_common import localnet  # noqa: E402
 
@@ -378,6 +378,115 @@ class ChangeTests(Case):
         self.assertEqual(await put[0], {"error": "No such program"})
         self.assertEqual(self.db.q("SELECT * FROM resources"), [])
         self.assertEqual(self.audit("resources.update"), [])
+
+    async def delete_of_one_that_cannot_be_created(self, error, wait_in_vnc):
+        """DELETE while the program is still being made. Then its create fails, which frees its id, and
+        another program is made. Returns the answer to the DELETE and the other program."""
+        backend, creating, fail, deleting, go_on = self.h.ctx.gridctl.backend, *(asyncio.Event() for _ in range(4))
+
+        async def run(real, cmd, args, stdin):
+            if cmd == "program-create" and not creating.is_set():
+                creating.set()
+                await fail.wait()
+                raise GridctlError(error)
+            if cmd == "program-delete" and not wait_in_vnc:
+                deleting.set()
+                await go_on.wait()
+            return await real(cmd, args, stdin)
+
+        async def close(program_id):
+            if wait_in_vnc:
+                deleting.set()
+                await go_on.wait()
+        self.patch_grid(run)
+        with mock.patch.object(self.h.ctx.vnc, "close_program", close):
+            create = asyncio.create_task(self.call("POST", "/api/programs", {"name": "Doomed"}, expect=502))
+            await creating.wait()
+            delete = asyncio.create_task(self.call("DELETE", f"/api/programs/{self.scout + 1}", expect=404))
+            while not (deleting.is_set() if wait_in_vnc else self.h.ctx.gridctl._lock._waiters):
+                await asyncio.sleep(0.005)
+            fail.set()
+            await asyncio.gather(create, deleting.wait())
+            another = asyncio.create_task(self.h.make_program("Doomed" if wait_in_vnc else "Precious"))
+            while self.db.one("SELECT 1 AS n FROM programs WHERE id=?", (self.scout + 1,)) is None:
+                await asyncio.sleep(0.005)
+            if wait_in_vnc:
+                await another
+            go_on.set()
+            self.assertEqual(await delete, {"error": "No such program"})
+            program = await another
+        self.assertEqual(program["id"], self.scout + 1)
+        self.assertEqual([p["id"] for p in (await self.call("GET", "/api/programs"))["programs"]], [self.scout, self.scout + 1])
+        self.assertEqual(sorted(backend.programs), sorted(["scout", program["slug"]]))
+        self.assertNotIn(program["id"], self.h.ctx.review._gone)
+
+    async def test_a_delete_before_gridctl_while_the_create_fails(self):
+        await self.delete_of_one_that_cannot_be_created("useradd exploded", True)
+
+    async def test_a_delete_in_gridctl_while_the_create_fails(self):
+        await self.delete_of_one_that_cannot_be_created("display 11 is already used by program 'old'", False)
+
+    async def test_a_program_deleted_while_it_is_made(self):
+        """The create succeeds, and the delete was next in the queue."""
+        await self.call("PUT", "/api/resources/shared", {"resources": [{**SERVER, "env": {"TOKEN": "x"}}]})    # one more step for the create
+        started, end = self.hold("program-create")
+        create = asyncio.create_task(self.call("POST", "/api/programs", {"name": "Nova"}, expect=404))
+        await started.wait()
+        delete = asyncio.create_task(self.call("DELETE", f"/api/programs/{self.scout + 1}"))
+        while not self.h.ctx.gridctl._lock._waiters:
+            await asyncio.sleep(0.005)
+        end.set()
+        await delete
+        self.assertEqual(await create, {"error": "The program was deleted while it was being made"})
+        self.assertEqual([p["id"] for p in (await self.call("GET", "/api/programs"))["programs"]], [self.scout])
+
+    async def test_a_change_that_comes_after_the_delete(self):
+        """gridctl does not know the program any more then. That is a 404 and not a fault of the VM."""
+        for path, body in ((self.path, {"allow_sudo": True}), (self.path + "/resources", {"resources": [{**SERVER, "env": {"TOKEN": "x"}}]})):
+            async def run(real, cmd, args, stdin):
+                if cmd in ("program-sudo", "program-env"):
+                    self.db.x("DELETE FROM programs WHERE id=?", (self.scout,))
+                    raise GridctlError("unknown program 'scout'")
+                return await real(cmd, args, stdin)
+            with self.subTest(path=path):
+                row = self.row()
+                self.patch_grid(run)
+                self.assertEqual(await self.call("PUT", path, body, expect=404), {"error": "No such program"})
+                self.db.x("INSERT INTO programs(%s) VALUES(%s)" % (", ".join(row), ", ".join("?" * len(row))), tuple(row.values()))
+        self.assertNotIn(self.scout, self.h.ctx.env_dirty)
+
+    async def test_a_request_that_arrives_slowly(self):
+        """It was for the first Scout. By the time it is complete there is another one with the id."""
+        for path, body in ((self.path, {"allow_sudo": True}), (self.path + "/resources", {"resources": [{**SERVER, "env": {"TOKEN": "hush"}}]})):
+            raw, begun, go_on = json.dumps(body).encode("utf-8"), asyncio.Event(), asyncio.Event()
+
+            async def slowly():
+                yield raw[:5]
+                begun.set()
+                await go_on.wait()
+                yield raw[5:]
+            with self.subTest(path=path), mock.patch.object(api_util, "get_ctx", wraps=api_util.get_ctx) as looked_up:
+                put = asyncio.create_task(self.h.client.put(path, data=slowly(), headers={**H, "Content-Type": "application/json"}))
+                await begun.wait()
+                while not looked_up.called:
+                    await asyncio.sleep(0.005)
+                self.db.x("UPDATE programs SET created_at='later' || id || ? WHERE id=?", (path, self.scout))
+                go_on.set()
+                self.assertEqual((await put).status, 404)
+        scout = self.h.ctx.gridctl.backend.programs["scout"]
+        self.assertEqual((self.access(), scout["sudo"], scout["env"], self.db.q("SELECT * FROM resources")), ((0, 1, None), False, "", []))
+
+    async def test_variables_that_were_written_after_the_timeout(self):
+        """The same as with access: the server gave up, root went on. "No such variable" must reach the file."""
+        async def run(real, cmd, args, stdin):
+            out = await real(cmd, args, stdin)
+            if cmd == "program-env" and "hush" in stdin:
+                raise GridctlError("timed out after 120 s")
+            return out
+        self.patch_grid(run)
+        await self.call("PUT", self.path + "/resources", {"resources": [{**SERVER, "env": {"TOKEN": "hush"}}]}, expect=502)
+        await self.call("PUT", self.path + "/resources", {"resources": []})
+        self.assertEqual((self.h.ctx.gridctl.backend.programs["scout"]["env"], self.scout in self.h.ctx.env_dirty), ("", False))
 
     async def test_variables_of_resources_that_were_not_stored(self):
         """The file on the VM has them already; it is written again with the next change or start."""

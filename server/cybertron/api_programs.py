@@ -64,7 +64,9 @@ async def get_program(request: web.Request) -> web.Response:
 async def update_program(request: web.Request) -> web.Response:
     ctx = get_ctx(request)
     row = require_program(request)
-    return _program_reply(await ctx.programs.update(row["id"], await read_json(request)))
+    data = await read_json(request)
+    ctx.programs.require_same(row)          # a request can arrive slowly
+    return _program_reply(await ctx.programs.update(row["id"], data))
 
 
 async def delete_program(request: web.Request) -> web.Response:

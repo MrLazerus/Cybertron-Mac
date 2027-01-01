@@ -533,6 +533,8 @@ class ProgramService:
             log.warning("program-create %s: %s", slug, warning)
             ctx.audit.log("system", "program.create_warning", {"slug": slug, "warning": warning})
         await self._deliver_shared_env(program_id, slug)
+        if self.row(program_id) is None:
+            raise ApiError(404, "The program was deleted while it was being made")
         self._watch(slug)
         self.publish(program_id)
         program = self.get(program_id)
@@ -568,17 +570,17 @@ class ProgramService:
         except Exception:
             log.exception("stopping MCP servers of %s failed", slug)
 
-    def same_program(self, row: dict) -> bool:
-        """Is the program of ``row`` still there? Its id may belong to another one by now."""
+    def require_same(self, row: dict) -> None:
+        """For after a wait: 404 if the program of ``row`` is gone. Its id may belong to another one by now."""
         now = self.row(row["id"])
-        return now is not None and (now["slug"], now["created_at"]) == (row["slug"], row["created_at"])
+        if now is None or (now["slug"], now["created_at"]) != (row["slug"], row["created_at"]):
+            raise ApiError(404, "No such program")
 
     @contextlib.asynccontextmanager
     async def _one_at_a_time(self, what: str, row: dict):
         """Two of the same kind wait for each other. 404 if the program went away during the wait."""
         async with self._locks.setdefault((what, row["id"]), asyncio.Lock()):
-            if not self.same_program(row):
-                raise ApiError(404, "No such program")
+            self.require_same(row)
             yield
 
     async def update(self, program_id: int, data: dict) -> ProgramDict:
@@ -646,12 +648,12 @@ class ProgramService:
             try:
                 await ctx.gridctl.run(cmd, slug, *args, **options)
             except GridctlError as exc:
+                self.require_same(row)          # gridctl does not know a program that was deleted
                 raise ApiError(502, f"Could not change {what} access: {exc}")
             self._unsure.discard((slug, key))
 
         def store(values: dict[str, object]) -> None:
-            if not self.same_program(row):      # gone during the wait for gridctl
-                raise ApiError(404, "No such program")
+            self.require_same(row)              # it can be gone after the wait for gridctl
             ctx.db.x("UPDATE programs SET %s WHERE id=?" % ", ".join(f"{k}=?" for k in values), (*values.values(), row["id"]))
 
         # Privilege changes go to gridctl first; the row only changes if they took effect.
@@ -852,10 +854,21 @@ class ProgramService:
         vnc = getattr(ctx, "vnc", None)
         if vnc is not None:
             await vnc.close_program(program_id)
+
+        def require_same() -> None:
+            # It was still being made, and that failed: another one can have its id, and its name.
+            try:
+                self.require_same(row)
+            except ApiError:
+                if review is not None:
+                    review.unforget(program_id)
+                raise
+        require_same()
         try:
             with self._access_changes(slug):        # it takes sudo away first; no news, the program goes
                 await ctx.gridctl.run("program-delete", slug)
         except GridctlError as exc:
+            require_same()
             ctx.audit.log("system", "program.delete_failed", {"slug": slug, "error": str(exc)})
             self._desk.pop(slug, None)
             if review is not None:
@@ -864,6 +877,7 @@ class ProgramService:
                 if review.state(program_id) == "pending":
                     self._watch(slug)
             raise ApiError(502, f"Could not remove the desktop: {exc}")
+        require_same()
         watcher = self._watchers.pop(slug, None)       # a desktop action during the delete
         if watcher is not None:
             watcher.cancel()
