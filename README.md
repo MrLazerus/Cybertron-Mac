@@ -729,6 +729,22 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   installer, or `sudo bash vm/provision.sh` in the VM). It keeps your programs, their desktops and
   data. Every grid carries a small record, `/etc/cybertron/layout`, that updates check before they
   change anything.
+- **Do not change the grid by hand while an upgrade is running.** Nothing stops you, and the upgrade
+  does not notice: your change can be overwritten, or the grid can end up with a mix of old and new
+  settings. This means everything outside the UI: a second run of an installer or of
+  `provision.sh` (also for one setting, like `--auth password`), edits to
+  `/etc/cybertron/cybertron.env`, `gridctl` commands, and your own scripts or cron jobs that write
+  below `/var/lib/cybertron` (the database and the brain files). Wait until the upgrade has
+  finished, then make the change.
+- **What is installed**: `cat /opt/cybertron/VERSION.json` in the VM shows the version, the commit
+  it was made from (`unknown` when that could not be told, `-dirty` when files of a git checkout had
+  been changed; in a downloaded ZIP changes are not noticed) and the time of the installation.
+- **Older versions are refused.** An update from a folder that is older than the installed version
+  stops before the grid is changed, because the older version may not understand the database and
+  settings of the newer one. The same version can always be installed again. To go back anyway:
+  `bash mac/cybertron upgrade --allow-downgrade`, `Install-Cybertron.ps1 -AllowDowngrade`, or
+  `sudo bash vm/provision.sh --allow-downgrade`. The check is part of the folder you install from:
+  a folder from before it existed (without `vm/COMMIT`) is installed without a question.
 
 ## Operating it
 

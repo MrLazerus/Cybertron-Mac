@@ -46,6 +46,7 @@ tests/                        pytest (stdlib unittest style is fine; run with py
 | Config | `/etc/cybertron/cybertron.env` (`CYBERTRON_BIND=` `127.0.0.1` under WSL, `0.0.0.0` on any other VM; `CYBERTRON_PORT=7717`, `CYBERTRON_DATA=...`, `CYBERTRON_AUTH=none`, `CYBERTRON_ALLOW_FROM=<ips/cidrs>`; see §4.1) |
 | Setup token | `/etc/cybertron/setup-token` (0640 root:cybertron) — only with `CYBERTRON_AUTH=password`: needed once to set the admin password. Not created otherwise. |
 | Layout record | `/etc/cybertron/layout` (0644 root): `2`. Written by `provision.sh` before anything else; see §8 |
+| Version record | `/opt/cybertron/VERSION.json` (0644 root): what is installed. Written by `provision.sh` together with the code; see §9 |
 | Per-program config | `/etc/cybertron/programs/<slug>.conf` (0644): `DISPLAY_NUM=`, `CDP_PORT=`, `GEOMETRY=1440x900` |
 | Per-program secrets env | `/etc/cybertron/programs/<slug>.env` (0640 root:program-<slug>): `KEY=value` lines for resources |
 | Per-program run dir | `/run/cybertron/<slug>/` (2770 program-<slug>:cybertron) |
@@ -717,6 +718,8 @@ Terminology in the UI: programs are "PROGRAMS", the user is "USER", the VM is "T
 - ssh mode passes `--allow-from-default=${SSH_CLIENT%% *}` (expanded by the VM's shell before
   `sudo`) so a first installation lets exactly this PC reach the UI; `-AllowFrom auto|<list>`
   passes `--allow-from` and replaces the stored list.
+- Both modes pass the version options of §9. `-AllowDowngrade` passes `--allow-downgrade`; it is not
+  saved in `config.json`.
 - PowerShell 5.1 compatible, no admin needed except for the WSL feature install.
 
 ## 6a. macOS host (`mac/`)
@@ -728,7 +731,11 @@ Terminology in the UI: programs are "PROGRAMS", the user is "USER", the VM is "T
   mounts, `hostLoopback: false`, one port forward (guest port = host port = the UI port, host IP
   `127.0.0.1`), everything else ignored.
 - The code is tar-copied (root-owned, no macOS metadata) to `/opt/cybertron-src` and provisioned
-  with `vm/provision.sh --bind 127.0.0.1 --port <P>`, so the access model is the WSL one.
+  with `vm/provision.sh --bind 127.0.0.1 --port <P>`, so the access model is the WSL one. `install`
+  and `upgrade` also pass the version options of §9, and `--allow-downgrade` when it was given to them.
+  `install` on an existing VM first compares with `VERSION` in its own config, the last installation it
+  ran (exit 5), because `provision.sh` can only refuse after `--port` has restarted the VM. `VERSION` and
+  `REPO` are saved as soon as `provision.sh` has succeeded.
 - `local-llm`: Ollama stays on the Mac's `127.0.0.1:11434`; the guest gets
   `127.0.0.1:11434` through `ssh -O forward -R 127.0.0.1:11434:127.0.0.1:11434` on Lima's control
   master, re-applied by `start` before (and regardless of) the Mac-side Ollama check, so sshd
@@ -803,6 +810,50 @@ writes the record as the first thing on the machine, on every run.
   this build does not recognise. Exit 1 before anything is changed, with the message "This machine has a Cybertron installation this build does not recognise; remove it (uninstall) and install fresh. Nothing was changed." The Mac
   launcher and the Windows installer show it as they show any provisioning error.
 - `--uninstall` does not consult the record.
+
+## 9. Version record and downgrades (`vm/provision.sh`, block `version_record`)
+
+`provision.sh` writes `/opt/cybertron/VERSION.json` into the staged code before it replaces
+`/opt/cybertron`, so code and record always change together. Path constant: `paths.VERSION_FILE`.
+
+```json
+{"schema": 1, "edition": "mac", "version": "0.1.0", "commit": "<40 hex>",
+ "source": "source", "installed_at": "2027-01-01T00:00:00Z", "released_at": null,
+ "launcher": {"kind": "mac", "version": "0.1.0"}}
+```
+
+- `edition`: the repository the code came from, `mac` when the folder has `mac/cybertron`, else `windows`.
+- `version`: `__version__` of `server/cybertron`. The three packages (common, server, programd) always
+  have the same one (`tests/test_version_record.py`).
+- `commit`: `--source-commit <sha>[-dirty]`; else `HEAD` of the folder's own `.git`; else `vm/COMMIT`,
+  which git fills in when it makes an archive (`export-subst`, also GitHub's ZIP). `-dirty`: files were
+  changed or added since; only a git checkout shows that, an unpacked archive with changed files keeps the
+  plain commit. `"unknown"` when it cannot be told, also when git refuses the folder or cannot say whether it
+  was changed.
+- `source`: `release` with `--release-date <UTC time>`, which also fills `released_at`; else `source` and
+  `null`. No launcher passes it.
+- `launcher`: `--launcher mac|windows:<version>`, the kind of launcher that ran this installation and the
+  version of the one in the installed folder; without the option the recorded value is kept; `null` when there
+  is none. The launcher puts that version on the host at the end of its run, so after a run that failed there
+  the host can still have the older one.
+- A run of the installed copy (`/opt/cybertron/vm/provision.sh`) changes no code and keeps the record.
+
+**Downgrades.** `downgrade_guard` runs right after `layout_guard`, before anything is written. It compares the
+folder's version with the installed one (`VERSION.json`, or the installed `server/cybertron/__init__.py` when
+there is no usable record). Older: exit 1, nothing changed, unless `--allow-downgrade` is given. Same or newer:
+provisioning goes on. Only the numbers count (`0.2.0-rc1` = `0.2.0`). A folder without a readable version is
+refused; an installed version that cannot be read (also when the code is gone but `grid.db` is there) gives a
+warning, so that a damaged grid can be repaired. Just before the swap the copied code must still have the
+version that was checked; otherwise the run stops and the installed code stays. `--uninstall` does not use the
+guard. Limit: the check is in the `provision.sh` being run, so a folder from before it existed (without
+`vm/COMMIT`) still downgrades without a question.
+
+**Launchers** pass `--source-commit` (they copy the folder without `.git`), `--launcher` and, only when the user
+asked for it, `--allow-downgrade`; each one only when the folder's `vm/provision.sh` has the option.
+
+**During an upgrade** the grid must not be changed by hand (README, "Updating"). There is no lock: a second
+`provision.sh`, an edit of `cybertron.env`, `gridctl` commands and processes that write below
+`/var/lib/cybertron` are neither prevented nor noticed.
 
 ## Deviations
 

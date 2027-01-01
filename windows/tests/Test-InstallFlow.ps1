@@ -205,6 +205,7 @@ function Invoke-Installer($Bound) {
     $script:Uninstall = [bool]($Bound.ContainsKey('Uninstall') -and $Bound['Uninstall'])
     $script:RemoveDistro = [bool]($Bound.ContainsKey('RemoveDistro') -and $Bound['RemoveDistro'])
     $script:NoShortcuts = [bool]($Bound.ContainsKey('NoShortcuts') -and $Bound['NoShortcuts'])
+    $script:AllowDowngrade = [bool]($Bound.ContainsKey('AllowDowngrade') -and $Bound['AllowDowngrade'])
     $script:NoLaunch = $true
     $W.log.Clear()
     $W.provisionRuns.Clear()
@@ -375,6 +376,25 @@ try {
     $err = Invoke-Installer @{}
     Check '11b unrecognised installation in the VM: stops with provision.sh output above' ($err -like '*Provisioning failed (exit code 1)*error is in the output above*') $true
     Check '11b settings kept' (Read-Config).sshHost 'grid@10.0.0.5'
+
+    # 12. version options: none for a provision.sh that does not know them (all
+    # runs above), the launcher for one that does, the downgrade only on request
+    Set-Content -LiteralPath (Join-Path $RepoRoot 'vm\provision.sh') -Encoding ASCII -Value "#!/bin/bash`n --port) ;;`n --source-commit) ;;`n --launcher) ;;`n --allow-downgrade) ;;`n"
+    [void](New-Item -ItemType Directory -Path (Join-Path $RepoRoot 'server\cybertron') -Force)
+    Set-Content -LiteralPath (Join-Path $RepoRoot 'server\cybertron\__init__.py') -Encoding ASCII -Value '__version__ = "0.4.2"'
+    Reset-World '2.5.9'
+    $err = Invoke-Installer @{}
+    Check '12 wsl: launcher passed, also after the systemd restart' @($err, @($W.provisionRuns)) @('', @('--launcher windows:0.4.2', '--launcher windows:0.4.2'))
+    $err = Invoke-Installer @{ AllowDowngrade = $true }
+    Check '12b wsl: downgrade on request' @($err, @($W.provisionRuns)) @('', @('--launcher windows:0.4.2 --allow-downgrade'))
+    $err = Invoke-Installer @{}
+    Check '12c the request is not remembered' @($err, @($W.provisionRuns)) @('', @('--launcher windows:0.4.2'))
+    $W.provisionFailCode = 1                       # provision.sh refuses the older folder
+    $err = Invoke-Installer @{}
+    Check '12d refused: stops with provision.sh output above, asked once' @(($err -like '*Provisioning failed (exit code 1)*error is in the output above*'), @($W.provisionRuns).Count) @($true, 1)
+    Reset-World '2.5.9'
+    $err = Invoke-Installer @{ Mode = 'ssh'; SshHost = 'grid@10.0.0.5'; AllowDowngrade = $true }
+    Check '12e ssh: same options on the remote command line' @($err, (@($W.sshRuns | Where-Object { $_ -like '* --launcher windows:0.4.2 --allow-downgrade ; rc=*' }).Count)) @('', 1)
 }
 finally {
     $env:LOCALAPPDATA = $realLocalAppData

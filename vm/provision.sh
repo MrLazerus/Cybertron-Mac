@@ -10,6 +10,10 @@
 # record /etc/cybertron/layout) is refused before anything is changed;
 # --uninstall still works there.
 #
+# What is installed is recorded in /opt/cybertron/VERSION.json. A folder with an
+# older version is refused before anything is changed (see --allow-downgrade).
+# Do not change the grid by hand while this script runs.
+#
 # Options
 #   --port N            control server port (default 7717, kept on re-runs)
 #   --bind ADDR         bind address (kept on re-runs). Default: 127.0.0.1 under
@@ -55,11 +59,24 @@
 #   --uninstall         remove Cybertron from this machine: all programs (accounts
 #                       and homes), the server and its data, units and rules.
 #                       apt packages and /etc/wsl.conf are left alone.
+#   --allow-downgrade   install this folder although its version is older than the
+#                       installed one. The older version may not understand the
+#                       database and settings of the newer one.
 #   --allow-unsupported continue on something other than Ubuntu 24.04
 #   -h, --help
+# Options for VERSION.json. The launchers pass the first two. All three are
+# ignored when the installed copy (/opt/cybertron/vm/provision.sh) is run.
+#   --source-commit SHA the commit this folder was made from (40 hex digits, with
+#                       -dirty when files were changed since). Default: what git
+#                       says about the folder, or vm/COMMIT in a downloaded archive.
+#   --launcher KIND:VERSION
+#                       the launcher on the host: mac:<version> or
+#                       windows:<version>. Default: the recorded one is kept.
+#   --release-date TIME release date of a published release, in UTC
+#                       (2027-01-01T00:00:00Z). Not for installations from a folder.
 #
 # Exit codes: 0 ok, 1 error (also: an installation this build does not
-# recognise - nothing was changed), 3 systemd is not
+# recognise, or a newer one - nothing was changed), 3 systemd is not
 # running yet (WSL: restart the distro with `wsl --terminate <distro>` and run
 # again).
 # WSL: a changed /etc/wsl.conf applies when the distribution restarts
@@ -95,6 +112,10 @@ OPT_AUTH=""
 OPT_ALLOW_FROM=""
 OPT_ALLOW_FROM_SET=0
 OPT_ALLOW_HINT=""
+OPT_ALLOW_DOWNGRADE=0
+OPT_SOURCE_COMMIT=""
+OPT_LAUNCHER=""
+OPT_RELEASE_DATE=""
 
 log()  { printf '\033[1;36m[cybertron]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[cybertron] WARNING:\033[0m %s\n' "$*" >&2; }
@@ -108,6 +129,7 @@ on_err() {
 trap 'on_err "$LINENO" "$BASH_COMMAND"' ERR
 
 usage() { sed -n '2,/^set -Eeuo pipefail$/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
+need_value() { [ -n "$2" ] || die "$1 needs a value"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -132,6 +154,13 @@ while [ $# -gt 0 ]; do
         --allow-no-sandbox) OPT_ALLOW_NO_SANDBOX=1; shift ;;
         --wsl-keep-windows-drives) OPT_WSL_KEEP=1; shift ;;
         --uninstall) OPT_UNINSTALL=1; shift ;;
+        --allow-downgrade) OPT_ALLOW_DOWNGRADE=1; shift ;;
+        --source-commit) need_value "$1" "${2:-}"; OPT_SOURCE_COMMIT="$2"; shift 2 ;;
+        --source-commit=*) need_value "${1%%=*}" "${1#*=}"; OPT_SOURCE_COMMIT="${1#*=}"; shift ;;
+        --launcher) need_value "$1" "${2:-}"; OPT_LAUNCHER="$2"; shift 2 ;;
+        --launcher=*) need_value "${1%%=*}" "${1#*=}"; OPT_LAUNCHER="${1#*=}"; shift ;;
+        --release-date) need_value "$1" "${2:-}"; OPT_RELEASE_DATE="$2"; shift 2 ;;
+        --release-date=*) need_value "${1%%=*}" "${1#*=}"; OPT_RELEASE_DATE="${1#*=}"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
@@ -153,6 +182,19 @@ case "$OPT_ALLOW_HINT" in 127.*|::1) OPT_ALLOW_HINT="" ;; esac
 [[ "$OPT_ALLOW_FROM" =~ ^[0-9A-Fa-f:./,]*$ ]] \
     || die "--allow-from must be a comma separated list of IP addresses or CIDRs (e.g. 192.168.1.20,10.0.0.0/24)"
 case "$OPT_BROWSER" in auto|chrome|chromium|none) ;; *) die "--browser must be auto, chrome, chromium or none" ;; esac
+# These three end up in VERSION.json as they are: nothing that JSON would need to escape gets through.
+if [ -n "$OPT_SOURCE_COMMIT" ]; then
+    [[ "$OPT_SOURCE_COMMIT" =~ ^[0-9a-f]{40}(-dirty)?$ ]] \
+        || die "--source-commit must be a full commit (40 lower-case hex digits), with -dirty for changed files"
+fi
+if [ -n "$OPT_LAUNCHER" ]; then
+    [[ "$OPT_LAUNCHER" =~ ^(mac|windows):[0-9][0-9A-Za-z.+-]{0,31}$ ]] \
+        || die "--launcher must be mac:<version> or windows:<version>"
+fi
+if [ -n "$OPT_RELEASE_DATE" ]; then
+    [[ "$OPT_RELEASE_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+        || die "--release-date must be a UTC time like 2027-01-01T00:00:00Z"
+fi
 
 # ---------------------------------------------------------------------------
 # 0. preflight
@@ -190,6 +232,140 @@ layout_mark() {
     fi
 }
 # <<< layout_guard
+
+# >>> version_record
+# What is installed: $INSTALL_DIR/VERSION.json. It is written into the new code
+# before that replaces the old code, so the two always change together.
+# downgrade_guard refuses code that is older than what is installed, before
+# anything is changed. --uninstall does not use it.
+VERSION_FILE="$INSTALL_DIR/VERSION.json"
+
+# version_of DIR: the version of the code in DIR; empty when it cannot be read.
+version_of() {
+    local file="$1/server/cybertron/__init__.py" found
+    [ -f "$file" ] || return 0
+    found="$(sed -n '/^__version__ = "/{s/^__version__ = "\([^"]*\)".*/\1/p;q;}' "$file")"
+    if [[ "$found" =~ ^[0-9][0-9A-Za-z.+-]{0,31}$ ]]; then printf '%s' "$found"; fi
+}
+
+# recorded version|launcher: that value of the installed VERSION.json (launcher
+# as KIND:VERSION); empty when there is none or it is not well-formed.
+recorded() {
+    [ -f "$VERSION_FILE" ] || return 0
+    python3 -I -c '
+import json, re, sys
+version = re.compile("[0-9][0-9A-Za-z.+-]{0,31}")
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        record = json.load(handle)
+    if sys.argv[2] == "launcher":
+        kind, value = record["launcher"]["kind"], record["launcher"]["version"]
+        if kind in ("mac", "windows") and version.fullmatch(value):
+            print(kind + ":" + value)
+    elif version.fullmatch(record["version"]):
+        print(record["version"])
+except (OSError, ValueError, KeyError, TypeError):
+    pass
+' "$VERSION_FILE" "$1" 2>/dev/null || true
+}
+
+# version_older A B: true when A is older than B. Only the numbers count, so
+# 0.2.0-rc1 and 0.2.0 are the same version here.
+version_older() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        sub(/[^0-9.].*$/, "", a); sub(/[^0-9.].*$/, "", b)
+        na = split(a, x, "."); nb = split(b, y, "."); n = na > nb ? na : nb
+        for (i = 1; i <= n; i++) {
+            if (x[i] + 0 < y[i] + 0) exit 0
+            if (x[i] + 0 > y[i] + 0) exit 1
+        }
+        exit 1
+    }'
+}
+
+CHECKED_VERSION=""      # what downgrade_guard looked at; version_record_write compares
+downgrade_guard() {
+    local new old
+    [ "$SRC_DIR" != "$INSTALL_DIR" ] || return 0    # a run of the installed copy
+    new="$(version_of "$SRC_DIR")"
+    [ -n "$new" ] || die "cannot read the version of this Cybertron folder ($SRC_DIR/server/cybertron/__init__.py); the folder is incomplete. Nothing on this machine was changed."
+    CHECKED_VERSION="$new"
+    old="$(recorded version)"
+    [ -n "$old" ] || old="$(version_of "$INSTALL_DIR")"
+    if [ -z "$old" ]; then
+        # nothing installed yet, or a grid whose code is damaged or gone, which this run repairs
+        if [ -e "$INSTALL_DIR" ] || [ -e "$DATA_DIR/grid.db" ]; then
+            warn "the version of the installed grid cannot be read; not checked whether this folder ($new) is older"
+        fi
+        return 0
+    fi
+    version_older "$new" "$old" || return 0
+    if [ "$OPT_ALLOW_DOWNGRADE" -eq 1 ]; then
+        warn "replacing version $old with the older version $new, as requested"
+        return 0
+    fi
+    die "This Cybertron folder has version $new, but the newer version $old is installed. The older version may not understand the database and settings of the newer one. The installed grid was not changed. Use an up-to-date folder, or repeat the command with --allow-downgrade (Windows installer: -AllowDowngrade)."
+}
+
+# source_commit: the commit $SRC_DIR was made from, with -dirty when files were
+# changed since; "unknown" when that cannot be told. Git writes nothing in the
+# user's folder (not even a refreshed index), and when it refuses, for example
+# because the folder belongs to somebody else, the answer is "unknown". It does
+# follow that checkout's own configuration, filters included: like this script,
+# which comes from the same folder, that runs as root.
+# Only for $(source_commit): there a git that fails is an answer, not an error.
+source_commit() {
+    local found="" changes=""
+    trap - ERR
+    if [ -n "$OPT_SOURCE_COMMIT" ]; then
+        found="$OPT_SOURCE_COMMIT"
+    elif [ -e "$SRC_DIR/.git" ]; then
+        if found="$(git --no-optional-locks -C "$SRC_DIR" rev-parse --verify HEAD 2>/dev/null)" &&
+            changes="$(git --no-optional-locks -c core.fsmonitor=false -C "$SRC_DIR" status --porcelain --untracked-files=normal 2>/dev/null)"; then
+            [ -z "$changes" ] || found="$found-dirty"
+        else
+            found=""
+        fi
+    elif [ -f "$SRC_DIR/vm/COMMIT" ]; then
+        # filled in by git when it makes an archive (export-subst in .gitattributes)
+        found="$(tr -d '[:space:]' < "$SRC_DIR/vm/COMMIT")"
+    fi
+    [[ "$found" =~ ^[0-9a-f]{40}(-dirty)?$ ]] || found=unknown
+    printf '%s' "$found"
+}
+
+# version_record_write DIR: writes DIR/VERSION.json for the code in DIR, the copy
+# of $SRC_DIR that is about to be installed. Every value was checked against a
+# pattern without quotes or backslashes.
+version_record_write() {
+    local version commit launcher edition=windows origin=source released=null
+    chmod go-w "$1"             # tar gave it the mode of the source folder
+    version="$(version_of "$1")"
+    if [ "$version" != "$CHECKED_VERSION" ]; then
+        # minutes have passed since downgrade_guard
+        rm -rf "$1"
+        die "the Cybertron folder $SRC_DIR changed while this script was running (version $CHECKED_VERSION before, ${version:-unreadable} now). The installed code was not replaced. Run this again."
+    fi
+    commit="$(source_commit)"
+    # the repository the code came from, not the machine it runs on
+    [ ! -f "$1/mac/cybertron" ] || edition=mac
+    if [ -n "$OPT_RELEASE_DATE" ]; then origin=release; released="\"$OPT_RELEASE_DATE\""; fi
+    launcher="$OPT_LAUNCHER"
+    [ -n "$launcher" ] || launcher="$(recorded launcher)"
+    if [ -n "$launcher" ]; then
+        launcher="{\"kind\": \"${launcher%%:*}\", \"version\": \"${launcher#*:}\"}"
+    else
+        launcher=null
+    fi
+    rm -rf "$1/VERSION.json"    # a folder copied from an installation has one
+    {
+        printf '{"schema": 1, "edition": "%s", "version": "%s", "commit": "%s",\n' "$edition" "$version" "$commit"
+        printf ' "source": "%s", "installed_at": "%s", "released_at": %s,\n' "$origin" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$released"
+        printf ' "launcher": %s}\n' "$launcher"
+    } > "$1/VERSION.json"
+    chmod 0644 "$1/VERSION.json"
+}
+# <<< version_record
 
 # --- uninstall ---------------------------------------------------------------
 do_uninstall() {
@@ -278,8 +454,10 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 [ -f "$SRC_DIR/vm/gridctl" ] || die "cannot find vm/gridctl next to this script (SRC_DIR=$SRC_DIR)"
 
 # An installation this build does not recognise: stop here, before anything
-# (even /etc/wsl.conf) is touched.
+# (even /etc/wsl.conf) is touched. The same for a folder older than the
+# installed version.
 layout_guard
+downgrade_guard
 
 OS_ID=""; OS_VERSION=""
 if [ -r /etc/os-release ]; then
@@ -960,6 +1138,7 @@ if [ "$SRC_DIR" != "$INSTALL_DIR" ]; then
         --exclude='*.log' \
         -cf - . | tar -C "$staging" --no-same-owner -xf -
     [ -f "$staging/vm/gridctl" ] || die "copy to $staging is incomplete"
+    version_record_write "$staging"
     old="${INSTALL_DIR}.old.$$"
     if [ -e "$INSTALL_DIR" ]; then mv "$INSTALL_DIR" "$old"; fi
     mv "$staging" "$INSTALL_DIR"

@@ -50,7 +50,8 @@ is created; afterwards see [Scaling](#scaling)), `--auth password` (a login; see
 `--with-node`, `--browser auto|chrome|chromium|none` (the programs' browser inside the VM),
 `--browser-profile own|shared` (see below), `--private-lima`, `--local-llm` (run the
 [local model guide](#a-local-model-ollama-on-the-mac) afterwards without asking) or
-`--no-local-llm` (do not offer it), `--no-open`, `--verbose`, `--yes`.
+`--no-local-llm` (do not offer it), `--no-open`, `--allow-downgrade` (see
+[Upgrading](#upgrading)), `--verbose`, `--yes`.
 
 On an Apple silicon Mac with enough memory for a useful model, and none set up yet, the install
 ends with "Set up a local model on this Mac now?" and runs the same guide after a yes. With `--yes`
@@ -82,7 +83,7 @@ with its full name). `cybertron help` lists everything.
 | `open [--print]` | Opens the UI as an app window of Chrome, Edge, Brave or Chromium if one is installed (in its own profile with `--browser-profile own`), else in the default browser. `--print` only shows the command. Always `http://127.0.0.1:<port>/`, never `localhost`: Lima forwards only IPv4, and `localhost` tries `[::1]` first, where another app on the Mac could listen |
 | `resources [...]` | Shows or changes CPUs, memory and disk (see [Scaling](#scaling)) |
 | `local-llm [...]` | A model on this Mac with Ollama (see [below](#a-local-model-ollama-on-the-mac)) |
-| `upgrade [--fast] [--restart-programs] [--yes]` | Run from the updated Cybertron folder: copies it into the VM and provisions again. `--fast` skips the package updates. Programs, their data and settings are kept |
+| `upgrade [--fast] [--restart-programs] [--allow-downgrade] [--yes]` | Run from the updated Cybertron folder: copies it into the VM and provisions again. `--fast` skips the package updates. Programs, their data and settings are kept (see [Upgrading](#upgrading)) |
 | `autostart on\|off\|status` | Start the grid when you log in (a LaunchAgent; off by default) |
 | `logs [--server\|--vm\|--install\|--launcher] [-f]` | The server's journal, Lima's VM logs, the last install, the app's own log |
 | `shell [command...]` | A shell (or one command) inside the VM, as the VM's admin user |
@@ -100,6 +101,23 @@ does not stop the programs: they keep working in the VM until `cybertron stop`.
 
 **After sleep** the VM pauses with the Mac and its clock is corrected by Lima. `start` (or the app)
 after waking finds it running and only checks it.
+
+### Upgrading
+
+Update the Cybertron folder, then run `bash mac/cybertron upgrade` in it.
+
+- **Do not change the grid by hand while an upgrade is running**: no second `install`, `upgrade` or
+  `provision.sh`, no edits with `cybertron shell`. See [Updating](../README.md#updating).
+- **Older versions are refused.** If the folder is older than the installed version, the command
+  stops (exit 5) before the grid is changed. `--allow-downgrade`, for `upgrade` and `install`,
+  installs it anyway; the older version may not understand the newer version's database and
+  settings. A folder from before this check existed (without `vm/COMMIT`) is not checked. If the
+  launcher does not know the installed version (after `uninstall --keep-vm`, a run that failed
+  half-way, or a change made inside the VM), only the VM can refuse: `install --port` has moved
+  the port by then, and the next install from an up-to-date folder puts that right.
+- **What is installed** is in `/opt/cybertron/VERSION.json` inside the VM:
+  `cybertron shell cat /opt/cybertron/VERSION.json`. The commit is known when the folder is a git
+  checkout and git is installed on the Mac, or when it is a ZIP downloaded from GitHub.
 
 ## What it changes on the Mac
 

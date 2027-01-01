@@ -764,6 +764,236 @@ class TestCliDry(unittest.TestCase):
         self.assertEqual(self.run_cli("status", CYBERTRON_HOME="relative/dir").returncode, 2)
 
 
+@unittest.skipUnless(BASH, "bash not available")
+class TestVersionOptions(unittest.TestCase):
+    """What install and upgrade tell provision.sh about versions: the commit, this launcher, and
+    --allow-downgrade only when the user gave it. An older provision.sh gets none of it."""
+
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+    NEW = "        --source-commit) a ;;\n        --launcher) b ;;\n        --allow-downgrade) c ;;\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name).resolve()
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        (self.bin / "limactl").write_text(STUB_LIMACTL)
+        (self.bin / "limactl").chmod(0o755)
+        self.log = root / "calls.log"
+        self.ct_home = root / "home" / ".cybertron-test"
+        inst = self.ct_home / "lima" / "cybertron"
+        inst.mkdir(parents=True)
+        (inst / "lima.yaml").write_text("# stub\n")
+        (self.ct_home / "config").write_text("PORT=7717\nLIMACTL=%s\nVERSION=0.0.0\nINSTALLED_AT=x\n" % (self.bin / "limactl"))
+        self.repo = root / "Cybertron folder"
+        (self.repo / "vm").mkdir(parents=True)
+        (self.repo / "server" / "cybertron").mkdir(parents=True)
+        (self.repo / "server" / "cybertron" / "__init__.py").write_text('__version__ = "0.4.2"\n')
+        (self.repo / "vm" / "provision.sh").write_text(self.NEW)
+
+    def stub(self, name, text):
+        (self.bin / name).write_text("#!/bin/bash\n" + text + "\n")
+        (self.bin / name).chmod(0o755)
+
+    def stub_git(self, head=SHA, changes="", status=0):
+        (self.repo / ".git").mkdir(exist_ok=True)
+        self.stub("git", 'case "$*" in *rev-parse*) echo "%s" ;; *status*) printf "%%s" "%s"; exit %d ;; esac'
+                  % (head, changes, status))
+
+    def run_script(self, script, path=None):
+        env = {"HOME": str(self.ct_home.parent), "PATH": path or "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin,
+               "CYBERTRON_HOME": str(self.ct_home), "STUB_LOG": str(self.log), "STUB_STATE": "Running", "CLI": str(CLI),
+               "CYBERTRON_NO_OPEN": "1", "CYBERTRON_LIMA_FALLBACKS": "", "REPO_DIR": str(self.repo)}
+        return subprocess.run([SYSTEM_BASH, "-c", 'source "$CLI"; ' + script], env=env, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=60)
+
+    def version_args(self, allow=0):
+        proc = self.run_script('REPO="$REPO_DIR"; version_args %d; '
+                               'printf "%%s\\n" ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}' % allow)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.split(), proc.stderr
+
+    def provision_calls(self):
+        calls = self.log.read_text().splitlines() if self.log.exists() else []
+        return [c.split("provision.sh ", 1)[1] for c in calls if "vm/provision.sh " in c]
+
+    def test_commit_and_launcher_are_passed(self):
+        self.stub_git()
+        self.assertEqual(self.version_args(), (["--source-commit", self.SHA, "--launcher", "mac:0.4.2"], ""))
+        self.stub_git(changes=" M vm/gridctl")
+        self.assertEqual(self.version_args()[0][1], self.SHA + "-dirty")
+
+    def test_no_commit_when_it_cannot_be_told(self):
+        launcher = ["--launcher", "mac:0.4.2"]
+        self.stub_git(status=128)                  # a commit, but not whether the files still are it
+        self.assertEqual(self.version_args(), (launcher, ""))
+        self.stub_git(head="HEAD")
+        self.assertEqual(self.version_args(), (launcher, ""))
+        self.stub("git", "echo 'fatal: not a git repository' >&2; exit 128")
+        self.assertEqual(self.version_args(), (launcher, ""))
+        shutil.rmtree(self.repo / ".git")          # a downloaded ZIP: git is not even asked
+        self.stub("git", 'echo called >> "$STUB_LOG.git"; echo %s' % self.SHA)
+        self.assertEqual(self.version_args(), (launcher, ""))
+        self.assertFalse(Path(str(self.log) + ".git").exists())
+
+    @unittest.skipUnless(IS_MAC and os.path.exists("/usr/bin/git"), "the /usr/bin/git stub is macOS only")
+    def test_apples_git_stub_never_opens_a_dialog(self):
+        """Without the command line tools, running /usr/bin/git opens an installation dialog."""
+        path = "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin
+        for code, expected in ((2, "no"), (0, "yes")):
+            self.stub("xcode-select", "exit %d" % code)
+            proc = self.run_script("command -v git; have_git && echo yes || echo no", path=path)
+            self.assertEqual(proc.stdout.split(), ["/usr/bin/git", expected])
+
+    def test_allow_downgrade_only_on_request(self):
+        self.assertEqual(self.version_args(1)[0], ["--launcher", "mac:0.4.2", "--allow-downgrade"])
+        for name in ("cmd_install", "cmd_upgrade"):
+            body = function_body(cli_text(), name)
+            self.assertEqual(len(re.findall(r"(?m)^ *--allow-downgrade\) \w+=1; shift ;;$", body)), 1, name)
+            self.assertNotRegex(body, r"\+=\([^)]*--allow-downgrade")        # never added by itself
+            self.assertIn('${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}', body)
+            self.assertLess(body.index("copy_code"), body.index("version_args"))
+            self.assertLess(body.index("version_args"), body.index("    provision "))
+
+    def test_an_older_provision_sh_gets_no_new_option(self):
+        self.stub_git()
+        # the words in a comment do not count, only the option itself
+        (self.repo / "vm" / "provision.sh").write_text("# --launcher --source-commit --allow-downgrade\n--port) ;;\n")
+        self.assertEqual(self.version_args(), ([], ""))
+        args, warning = self.version_args(1)
+        self.assertEqual(args, [])
+        self.assertIn("before the downgrade check", warning)
+
+    def test_the_real_provision_sh_has_the_options(self):
+        text = (REPO / "vm" / "provision.sh").read_text()
+        for option in ("--source-commit", "--launcher", "--allow-downgrade"):
+            self.assertIn("        %s)" % option, text)
+
+    def upgrade(self, *args):
+        # the Mac side after provisioning is not under test here
+        return self.run_script('find_repo() { REPO="$REPO_DIR"; }; wait_ui() { return 0; }; install_cli() { :; }; '
+                               'install_app() { :; }; cmd_upgrade %s' % " ".join(args))
+
+    def test_upgrade_passes_them_to_the_vm(self):
+        self.stub_git()
+        proc = self.upgrade("--fast")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.upgrade("--allow-downgrade")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        common = "--bind 127.0.0.1 --port 7717"
+        version = "--source-commit %s --launcher mac:0.4.2" % self.SHA
+        self.assertEqual(self.provision_calls(), ["%s --skip-packages %s" % (common, version),
+                                                  "%s %s --allow-downgrade" % (common, version)])
+
+    def test_upgrade_with_an_older_folder_works_as_before(self):
+        self.stub_git()
+        (self.repo / "vm" / "provision.sh").write_text("--port) ;;\n")
+        proc = self.upgrade()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.provision_calls(), ["--bind 127.0.0.1 --port 7717"])
+
+    def test_a_refused_downgrade_shows_the_reason_and_changes_nothing_on_the_mac(self):
+        (self.bin / "limactl").write_text(STUB_LIMACTL.replace(
+            '*) cat > /dev/null ;;',
+            '*vm/provision.sh*) echo "[cybertron] ERROR: This Cybertron folder has version 0.4.2, but the newer '
+            'version 0.5.0 is installed."; exit 1 ;;\n            *) cat > /dev/null ;;'))
+        before = (self.ct_home / "config").read_text()
+        proc = self.run_script('find_repo() { REPO="$REPO_DIR"; }; install_cli() { echo INSTALLED; }; '
+                               'install_app() { echo INSTALLED; }; cmd_upgrade')
+        self.assertEqual(proc.returncode, 5, proc.stderr)
+        self.assertIn("the newer version 0.5.0 is installed", proc.stderr)
+        self.assertNotIn("INSTALLED", proc.stdout)
+        self.assertEqual((self.ct_home / "config").read_text(), before)
+
+    def install(self, *args, first=""):
+        # this Mac and the Mac side after provisioning are not under test here
+        return self.run_script('find_repo() { REPO="$REPO_DIR"; }; preflight() { :; }; check_port() { :; }; safe_home() { :; }; '
+                               'wait_ui() { return 0; }; install_cli() { echo INSTALLED; }; install_app() { echo INSTALLED; }; '
+                               'guest_auth_mode() { echo none; }; print_summary() { :; }; llm_offer() { :; }; '
+                               '%s cmd_install %s' % (first, " ".join(args)))
+
+    def config(self, key):
+        found = [line.split("=", 1)[1] for line in (self.ct_home / "config").read_text().splitlines()
+                 if line.startswith(key + "=")]
+        return found[-1] if found else None
+
+    def test_install_refuses_a_known_downgrade_before_it_touches_the_vm(self):
+        """A move to another port restarts the VM before provision.sh can refuse anything."""
+        config = (self.ct_home / "config").read_text().replace("VERSION=0.0.0", "VERSION=0.5.0")
+        (self.ct_home / "config").write_text(config)
+        proc = self.install("--port", "7727")
+        self.assertEqual(proc.returncode, 5, proc.stderr)
+        for needle in ("0.4.2", "0.5.0", "--allow-downgrade", "was not changed"):
+            self.assertIn(needle, proc.stderr)
+        self.assertEqual((self.ct_home / "config").read_text(), config)
+        for call in self.log.read_text().splitlines():
+            self.assertIn(call.split()[0], ("--version", "list"), call)
+        # asked for: the port moves, and provision.sh gets the option
+        proc = self.install("--port", "7727", "--allow-downgrade")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.provision_calls(), ["--bind 127.0.0.1 --port 7727 --launcher mac:0.4.2 --allow-downgrade"])
+        self.assertEqual((self.config("PORT"), self.config("VERSION"), self.config("REPO")), ("7727", "0.4.2", str(self.repo)))
+
+    def test_install_leaves_every_other_case_to_provision_sh(self):
+        for version in ("0.4.2", "0.4.1", "unknown", ""):
+            config = (self.ct_home / "config").read_text()
+            (self.ct_home / "config").write_text("PORT=7717\nLIMACTL=%s\nVERSION=%s\n" % (self.bin / "limactl", version))
+            self.assertEqual(self.install().returncode, 0, version)
+            (self.ct_home / "config").write_text(config)
+        # an older folder whose provision.sh does not check either
+        (self.ct_home / "config").write_text("PORT=7717\nLIMACTL=%s\nVERSION=0.5.0\n" % (self.bin / "limactl"))
+        (self.repo / "vm" / "provision.sh").write_text("--port) ;;\n")
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(len(self.provision_calls()), 5)
+
+    def test_the_version_is_known_as_soon_as_it_is_installed(self):
+        """A run that fails after provisioning must not leave the old version in the config: the next
+        install would compare with a version that is not there any more."""
+        no_ui = "wait_ui() { return 1; };"
+        config = (self.ct_home / "config").read_text()
+        (self.ct_home / "config").write_text(config.replace("VERSION=0.0.0", "VERSION=0.5.0"))
+        self.assertEqual(self.install("--allow-downgrade", first=no_ui).returncode, 7)
+        self.assertEqual((self.config("VERSION"), self.config("REPO")), ("0.4.2", str(self.repo)))
+        self.assertEqual(self.install().returncode, 0)             # the same folder again: no downgrade
+        # upgrade: the same
+        (self.ct_home / "config").write_text(config)
+        proc = self.run_script('find_repo() { REPO="$REPO_DIR"; }; %s install_cli() { echo INSTALLED; }; cmd_upgrade' % no_ui)
+        self.assertEqual(proc.returncode, 7, proc.stderr)
+        self.assertNotIn("INSTALLED", proc.stdout)
+        self.assertEqual((self.config("VERSION"), self.config("REPO")), ("0.4.2", str(self.repo)))
+
+    def test_the_version_of_a_deleted_vm_does_not_count(self):
+        config = (self.ct_home / "config").read_text().replace("VERSION=0.0.0", "VERSION=0.5.0")
+        (self.ct_home / "config").write_text(config)
+        gone = "vm_state() { echo Absent; }; render_yaml() { :; }; create_vm() { :; }; provision() { exit 5; };"
+        self.assertEqual(self.install(first=gone).returncode, 5)   # a new VM, but provisioning fails
+        self.assertIsNone(self.config("VERSION") or None)
+        proc = self.install()                                      # the second try finds that VM
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.config("VERSION"), "0.4.2")
+
+    def test_a_folder_that_provision_sh_refuses_is_not_remembered(self):
+        (self.bin / "limactl").write_text(STUB_LIMACTL.replace(
+            '*) cat > /dev/null ;;', '*vm/provision.sh*) echo "[cybertron] ERROR: older"; exit 1 ;;\n'
+            '            *) cat > /dev/null ;;'))
+        with (self.ct_home / "config").open("a") as handle:
+            handle.write("REPO=/the/newer/folder\n")
+        proc = self.install()
+        self.assertEqual(proc.returncode, 5, proc.stderr)
+        self.assertNotIn("INSTALLED", proc.stdout)
+        self.assertEqual((self.config("REPO"), self.config("VERSION")), ("/the/newer/folder", "0.0.0"))
+
+    def test_versions_are_compared_as_in_provision_sh(self):
+        provision = (REPO / "vm" / "provision.sh").read_text()
+        self.assertEqual(function_body(cli_text(), "version_older"), function_body(provision, "version_older"))
+
+    def test_help_names_the_option(self):
+        text = self.run_script("cmd_help").stdout
+        self.assertEqual(text.count("[--allow-downgrade]"), 2)     # install and upgrade
+        self.assertIn("Do not change", text)
+
+
 @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck not installed")
 class TestShellcheck(unittest.TestCase):
     def test_shellcheck(self):

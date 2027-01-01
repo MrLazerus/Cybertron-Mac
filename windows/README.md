@@ -372,7 +372,13 @@ virtioproxy) and to VPNs that put the distribution's default route somewhere els
   something on a server that was switched to the password login (`provision.sh --auth password`).
 - **Update Cybertron:** replace the folder with the new version and run the installer again,
   without options: it reuses the saved settings (distribution or VM, port, autostart, ...). It is
-  idempotent: programs, brain files and settings are kept.
+  idempotent: programs, brain files and settings are kept. Do not change the grid by hand while an
+  update is running (see [Updating](../README.md#updating)).
+- **An older version:** the installer refuses a folder that is older than the installed version,
+  before the grid is changed. To install it anyway, run the installer once with `-AllowDowngrade`;
+  the older version may not understand the newer version's database and settings. The option is
+  never saved. A folder from before this check existed (without `vm\COMMIT`) is not checked. If you
+  had also typed `-Port`, type it again the next time: the shortcut already uses the new number.
 
 ## Removing Cybertron
 
@@ -408,6 +414,7 @@ delete the VM.
 | Warning "Windows drives or interop are still active" | Run `wsl --shutdown` once and start Cybertron again; `/etc/wsl.conf` is only read when the distribution starts. |
 | Installer says the folder is on a network path | Copy the folder to a local drive. |
 | "...a Cybertron installation this build does not recognise" | Nothing was changed. Remove it (`-Uninstall`, or `-Uninstall -RemoveDistro` for Cybertron's own distribution) and run the installer again. |
+| "...but the newer version ... is installed" | The folder is older than the installed grid, which was not changed. Get the current version, or see "An older version" under [Daily use](#daily-use). |
 | Launcher: "did not answer ... within 150 seconds" | The message shows the service state. Look at the log: `wsl -d Cybertron -u root journalctl -u cybertron -n 50`. Running the installer again repairs most things. |
 | VM mode: launcher cannot connect | Is the VM running? Did its address change (`hostname -I` in the VM)? Re-run the installer with the new `-SshHost`. Is port 7717 allowed if you enabled a firewall in the VM (`sudo ufw allow 7717/tcp`)? |
 | Provisioning fails while downloading packages | Network or proxy problem inside the VM. Fix it (`curl -I https://archive.ubuntu.com` must work there) and re-run; the script continues where it makes sense. |
@@ -425,7 +432,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\Test-Install
 `Test-CybertronScripts.ps1` checks the settings logic, the binary-safe file transfer and the pure
 logic of `Setup-LocalLLM.ps1` (model tiers, GPU classification, the firewall address ranges);
 `Test-InstallFlow.ps1` runs install / update / uninstall (WSL and ssh mode, custom distribution
-name, failed provisioning, an unrecognised installation, re-run) against a simulated `wsl.exe`.
+name, failed provisioning, an unrecognised installation, a refused and a requested downgrade,
+re-run) against a simulated `wsl.exe`.
 
 More (LLM providers, programs, security model, Linux-side troubleshooting): the main
 [`README.md`](../README.md).

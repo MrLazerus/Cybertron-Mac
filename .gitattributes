@@ -11,3 +11,6 @@ Makefile    text eol=lf
 *.ps1       text eol=crlf
 *.ico       binary
 *.png       binary
+# git archive (and so GitHub's "Download ZIP") writes the commit into this file;
+# vm/provision.sh records it in VERSION.json.
+vm/COMMIT   text eol=lf export-subst

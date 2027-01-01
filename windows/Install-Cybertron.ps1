@@ -27,7 +27,9 @@
     %LOCALAPPDATA%\Cybertron\config.json. Options given on the command line win.
 
     An installation this build does not recognise is not updated:
-    vm/provision.sh stops before it changes anything and says so.
+    vm/provision.sh stops before it changes anything and says so. The same when
+    this folder is older than the installed version (see -AllowDowngrade).
+    Do not change the grid by hand while an update runs.
 
     Works with Windows PowerShell 5.1. Administrator rights are only needed if
     the WSL Windows feature itself still has to be installed.
@@ -52,6 +54,10 @@
     "auto" for the address this PC connects from. Replaces the list stored in
     the VM. Without it the stored list is kept; on the first installation it is
     this PC's address. Use "-AllowFrom auto" after this PC's address changed.
+.PARAMETER AllowDowngrade
+    Install this folder although its version is older than the installed one.
+    The older version may not understand the database and settings of the newer
+    one. Only for this run: it is never saved.
 .PARAMETER Autostart
     Start the VM side when you sign in (a Startup shortcut). Kept on re-runs.
 .PARAMETER NoAutostart
@@ -89,6 +95,7 @@ param(
     [int]$SshPort = 22,
     [switch]$WithNode,
     [string]$AllowFrom = '',
+    [switch]$AllowDowngrade,
     [switch]$Autostart,
     [switch]$NoAutostart,
     [switch]$NoShortcuts,
@@ -421,6 +428,63 @@ function Get-ProvisionArgs($Settings, [string]$ProvisionText) {
     if ($Settings.mode -eq 'wsl' -and $Settings.keepWindowsDrives) {
         if ($ProvisionText.Contains($KeepDrivesOption)) { $list += $KeepDrivesOption }
     }
+    return $list
+}
+
+# The version of the Cybertron folder $Root; '' when it cannot be read.
+function Get-RepoVersion([string]$Root) {
+    $file = Join-Path $Root 'server\cybertron\__init__.py'
+    if (-not (Test-Path -LiteralPath $file)) { return '' }
+    $match = [regex]::Match([string](Get-Content -LiteralPath $file -Raw), '(?m)^__version__ = "([^"\r\n]*)"')
+    if (-not $match.Success) { return '' }
+    return $match.Groups[1].Value
+}
+
+# The commit of the checkout $Root, with -dirty when its files were changed
+# since. '' when that cannot be told: no checkout, no git on this PC, or git
+# refuses (for example because the folder belongs to another account).
+function Get-RepoCommit([string]$Root) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Root '.git'))) { return '' }
+    if (-not (Get-Command 'git.exe' -ErrorAction SilentlyContinue)) { return '' }
+    $head = Invoke-Captured 'git.exe' @('--no-optional-locks', '-C', $Root, 'rev-parse', '--verify', 'HEAD')
+    $commit = @($head.Lines | Where-Object { $_ -cmatch '^[0-9a-f]{40}$' })
+    if ($head.Code -ne 0 -or $commit.Count -ne 1) { return '' }
+    $status = Invoke-Captured 'git.exe' @('--no-optional-locks', '-C', $Root, 'status', '--porcelain', '--untracked-files=normal')
+    if ($status.Code -ne 0) { return '' }
+    # Invoke-Captured also returns warnings of git; a changed file is "XY name".
+    $changed = @($status.Lines | Where-Object { $_ -cmatch '^[ MTADRCU?]{2} \S' })
+    if ($changed.Count -gt 0) { return ($commit[0] + '-dirty') }
+    return $commit[0]
+}
+
+# True when $ProvisionText (a vm/provision.sh, maybe an older one) has $Option.
+function Test-ProvisionOption([string]$ProvisionText, [string]$Option) {
+    return $ProvisionText.Contains($Option + ')')
+}
+
+# Options for vm/provision.sh about versions: the commit (the copy in the VM has
+# no .git), this launcher, and --allow-downgrade when the user asked for it. In
+# ssh mode they become part of a remote command line: only plain values pass.
+function Get-VersionArgs([string]$ProvisionText, [string]$Version, [string]$Commit, [bool]$Downgrade) {
+    $list = @()
+    if ($Commit -cmatch '^[0-9a-f]{40}(-dirty)?\z' -and (Test-ProvisionOption $ProvisionText '--source-commit')) {
+        $list += @('--source-commit', $Commit)
+    }
+    if ($Version -cmatch '^[0-9][0-9A-Za-z.+-]{0,31}\z' -and (Test-ProvisionOption $ProvisionText '--launcher')) {
+        $list += @('--launcher', ('windows:' + $Version))
+    }
+    if ($Downgrade) {
+        if (Test-ProvisionOption $ProvisionText '--allow-downgrade') { $list += '--allow-downgrade' }
+        else { Write-Warning 'The vm/provision.sh of this folder is from before the downgrade check: it installs any version, so -AllowDowngrade is not needed.' }
+    }
+    return $list
+}
+
+# All options for the vm/provision.sh of this folder.
+function Get-AllProvisionArgs($Settings) {
+    $text = [string](Get-Content -LiteralPath (Join-Path $RepoRoot 'vm\provision.sh') -Raw)
+    $list = @(Get-ProvisionArgs $Settings $text)
+    $list += @(Get-VersionArgs $text (Get-RepoVersion $RepoRoot) (Get-RepoCommit $RepoRoot) ([bool]$AllowDowngrade))
     return $list
 }
 
@@ -837,7 +901,7 @@ function Install-ViaWsl($Settings) {
 
     Write-Step 'Copying Cybertron into the distribution and provisioning it'
     Write-Note 'First run downloads a desktop, VNC and a browser: 5-15 minutes.'
-    $provisionArgs = @(Get-ProvisionArgs $Settings (Get-Content -LiteralPath (Join-Path $RepoRoot 'vm\provision.sh') -Raw))
+    $provisionArgs = @(Get-AllProvisionArgs $Settings)
     if ($Settings.keepWindowsDrives -and -not ($provisionArgs -contains $KeepDrivesOption)) {
         Write-Warning "This version of vm/provision.sh has no $KeepDrivesOption option; -KeepWindowsDrives is ignored."
     }
@@ -880,7 +944,7 @@ function Install-ViaSsh($Settings) {
         Stop-Install "The Cybertron folder is on a network path ($RepoRoot). Copy it to a local drive (for example C:\Cybertron) and run the installer from there."
     }
     $address = $sshHost.Split('@')[1]
-    $provisionArgs = @(Get-ProvisionArgs $Settings (Get-Content -LiteralPath (Join-Path $RepoRoot 'vm\provision.sh') -Raw))
+    $provisionArgs = @(Get-AllProvisionArgs $Settings)
     $allowOption = Get-AllowFromOption $AllowFrom
 
     Write-Step 'Packing the repository'

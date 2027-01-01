@@ -128,6 +128,54 @@ Check 'keep drives: unknown option not passed' @(Get-ProvisionArgs $s 'old scrip
 $s = Resolve-InstallSettings @{ Mode = 'ssh'; SshHost = 'a@b'; KeepWindowsDrives = $true } $null
 Check 'keep drives: wsl only' $s.keepWindowsDrives $false
 
+# version options: only plain values, and only to a provision.sh that knows them
+$sha = '0123456789abcdef0123456789abcdef01234567'
+$knows = "        --source-commit) a ;;`n        --launcher) b ;;`n        --allow-downgrade) c ;;`n"
+Check 'version args: commit and launcher' @(Get-VersionArgs $knows '0.2.0' $sha $false) @('--source-commit', $sha, '--launcher', 'windows:0.2.0')
+Check 'version args: changed files' (@(Get-VersionArgs $knows '0.2.0' ($sha + '-dirty') $false)[1]) ($sha + '-dirty')
+Check 'version args: no commit known' @(Get-VersionArgs $knows '0.2.0' '' $false) @('--launcher', 'windows:0.2.0')
+Check 'version args: downgrade on request' @(Get-VersionArgs $knows '0.2.0' '' $true) @('--launcher', 'windows:0.2.0', '--allow-downgrade')
+Check 'version args: odd values are not passed' @(Get-VersionArgs $knows '0.2;reboot' ($sha + ';reboot') $false).Count 0
+Check 'version args: a line break is not passed' @(Get-VersionArgs $knows "0.2.0`n" ($sha + "`n") $false).Count 0
+Check 'version args: older provision.sh' @(Get-VersionArgs '# --launcher --source-commit --allow-downgrade' '0.2.0' $sha $true 3>$null).Count 0
+Check 'version args: older provision.sh, downgrade asked for' ((@(Get-VersionArgs '' '0.2.0' $sha $true 3>&1) -join ' ') -like '*before the downgrade check*') $true
+Check 'version args: this provision.sh knows them' @(Get-VersionArgs ([string](Get-Content -LiteralPath (Join-Path $RepoRoot 'vm\provision.sh') -Raw)) '0.2.0' $sha $true).Count 5
+Check 'repo version' ((Get-RepoVersion $RepoRoot) -match '^\d+\.\d+\.\d+$') $true
+$checkout = Join-Path $env:TEMP ('cybertron test ' + [Guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $checkout)
+try {
+    # stands in for Git for Windows
+    $script:GitCalls = 0
+    $script:GitHead = @($sha)
+    $script:GitStatus = @()
+    $script:GitStatusCode = 0
+    function git.exe {
+        $script:GitCalls++
+        if ($args -contains 'rev-parse') { $global:LASTEXITCODE = 0; return $script:GitHead }
+        $global:LASTEXITCODE = $script:GitStatusCode
+        return $script:GitStatus
+    }
+    Check 'repo version: no such file' (Get-RepoVersion $checkout) ''
+    Check 'repo commit: no checkout, git not asked' @((Get-RepoCommit $checkout), $script:GitCalls) @('', 0)
+    [void](New-Item -ItemType Directory -Path (Join-Path $checkout '.git'))
+    Check 'repo commit: clean' (Get-RepoCommit $checkout) $sha
+    $script:GitStatus = @('warning: unable to access a file')
+    Check 'repo commit: a warning is no change' (Get-RepoCommit $checkout) $sha
+    $script:GitStatus = @(' M vm/gridctl')
+    Check 'repo commit: changed file' (Get-RepoCommit $checkout) ($sha + '-dirty')
+    $script:GitStatus = @('?? new.py')
+    Check 'repo commit: new file' (Get-RepoCommit $checkout) ($sha + '-dirty')
+    $script:GitStatusCode = 128
+    Check 'repo commit: state unknown' (Get-RepoCommit $checkout) ''
+    $script:GitStatusCode = 0
+    $script:GitHead = @('fatal: detected dubious ownership in repository')
+    Check 'repo commit: git refuses' (Get-RepoCommit $checkout) ''
+}
+finally {
+    Remove-Item Function:\git.exe -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $checkout -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # who may reach the UI (it has no login): ssh mode tells provision.sh
 Check 'allow-from: default is a hint only' (Get-AllowFromOption '') '--allow-from-default=${SSH_CLIENT%% *}'
 Check 'allow-from: auto replaces with this PC' (Get-AllowFromOption 'auto') '--allow-from=${SSH_CLIENT%% *}'

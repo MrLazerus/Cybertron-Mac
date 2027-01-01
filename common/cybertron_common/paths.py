@@ -33,6 +33,7 @@ DATA_DIR = Path(os.environ.get("CYBERTRON_DATA", "/var/lib/cybertron"))
 WEB_DIR = INSTALL_DIR / "web"
 NOVNC_DIR = Path("/usr/share/novnc")
 GRIDCTL = INSTALL_DIR / "vm" / "gridctl"
+VERSION_FILE = INSTALL_DIR / "VERSION.json"   # what is installed; written by provision.sh (SPEC section 9)
 
 ENV_FILE = ETC_DIR / "cybertron.env"
 SETUP_TOKEN_FILE = ETC_DIR / "setup-token"

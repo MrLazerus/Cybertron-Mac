@@ -8,7 +8,8 @@
 #   install    [--port N] [--cpus N] [--memory GB] [--disk GB] [--with-node]
 #              [--auth none|password] [--browser auto|chrome|chromium|none]
 #              [--browser-profile own|shared] [--private-lima]
-#              [--local-llm|--no-local-llm] [--no-open] [--verbose] [--yes]
+#              [--local-llm|--no-local-llm] [--no-open] [--allow-downgrade]
+#              [--verbose] [--yes]
 #              Create (or repair) the grid VM, copy this checkout into it,
 #              provision it and add Cybertron.app. Safe to re-run.
 #              --browser-profile own: the UI gets a browser profile of its own
@@ -22,9 +23,11 @@
 #   restart                            Stop, then start (hands memory back to macOS).
 #   status     [--json]                VM state, sizes, UI health, memory use.
 #   open       [--print]               Open the UI in a browser window.
-#   upgrade    [--fast] [--restart-programs] [--verbose] [--yes]
+#   upgrade    [--fast] [--restart-programs] [--allow-downgrade] [--verbose] [--yes]
 #              Copy this checkout into the VM again and re-provision.
-#              --fast skips apt. Programs, data and settings are kept.
+#              --fast skips apt. Programs, data and settings are kept. Do not change
+#              the grid by hand while it runs. A checkout older than the installed
+#              version is refused; --allow-downgrade (also for install) installs it.
 #   resources  [--cpus N] [--memory GB] [--disk GB] [--suggest [--programs N]]
 #              [--force] [--yes]
 #              Show or change the VM's size (restarts the grid; the disk only grows).
@@ -594,6 +597,63 @@ find_repo() {
 
 repo_version() {
     sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' "$1/server/cybertron/__init__.py" 2>/dev/null | head -n 1
+}
+
+# have_git: true when git can be run. Without Apple's command line tools /usr/bin/git is only a
+# stub that opens an installation dialog, so it is not started then.
+have_git() {
+    case "$(command -v git)" in
+        "") return 1 ;;
+        /usr/bin/git) xcode-select -p >/dev/null 2>&1 ;;
+    esac
+}
+
+# repo_commit DIR: the commit of the checkout DIR, with -dirty when its files were changed since.
+# Prints nothing when that cannot be told: no checkout, or no git on this Mac.
+repo_commit() {
+    local sha changes
+    [ -e "$1/.git" ] && have_git || return 0
+    sha="$(git --no-optional-locks -C "$1" rev-parse --verify HEAD 2>/dev/null)" || return 0
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 0
+    changes="$(git --no-optional-locks -C "$1" status --porcelain --untracked-files=normal 2>/dev/null)" || return 0
+    printf '%s%s' "$sha" "${changes:+-dirty}"
+}
+
+# version_older A B: true when A is older than B; the same function as in vm/provision.sh.
+version_older() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        sub(/[^0-9.].*$/, "", a); sub(/[^0-9.].*$/, "", b)
+        na = split(a, x, "."); nb = split(b, y, "."); n = na > nb ? na : nb
+        for (i = 1; i <= n; i++) {
+            if (x[i] + 0 < y[i] + 0) exit 0
+            if (x[i] + 0 > y[i] + 0) exit 1
+        }
+        exit 1
+    }'
+}
+
+# provision_knows OPTION: whether the vm/provision.sh of $REPO has OPTION (it may be an older one).
+provision_knows() { grep -qF -e "$1)" "$REPO/vm/provision.sh"; }
+
+# version_args ALLOW_DOWNGRADE: sets VERSION_ARGS, the options for provision.sh about versions:
+# the commit (the copy in the VM has no .git), this launcher, and --allow-downgrade when the user
+# asked for it. An older provision.sh gets none of them.
+VERSION_ARGS=()
+version_args() {
+    local version commit
+    VERSION_ARGS=()
+    version="$(repo_version "$REPO")"
+    commit="$(repo_commit "$REPO")"
+    [ -n "$commit" ] && provision_knows --source-commit && VERSION_ARGS+=(--source-commit "$commit")
+    [ -n "$version" ] && provision_knows --launcher && VERSION_ARGS+=(--launcher "mac:$version")
+    if [ "$1" -eq 1 ]; then
+        if provision_knows --allow-downgrade; then
+            VERSION_ARGS+=(--allow-downgrade)
+        else
+            warn "the vm/provision.sh in $(tildify "$REPO") is from before the downgrade check: it installs any version, so --allow-downgrade is not needed."
+        fi
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1313,7 +1373,7 @@ llm_offer() {
 # Commands
 # ---------------------------------------------------------------------------
 cmd_install() {
-    local opt_port="" opt_cpus="" opt_mem="" opt_disk="" opt_node=0 opt_auth="" opt_browser="" opt_profile="" opt_private=0 opt_open=1 opt_llm=""
+    local opt_port="" opt_cpus="" opt_mem="" opt_disk="" opt_node=0 opt_auth="" opt_browser="" opt_profile="" opt_private=0 opt_open=1 opt_llm="" opt_older=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --port) need_uint "$1" "${2:-}"; opt_port="$2"; shift 2 ;;
@@ -1329,6 +1389,7 @@ cmd_install() {
                 [ -z "$opt_llm" ] || [ "$opt_llm" = "$1" ] || die 2 "--local-llm and --no-local-llm exclude each other"
                 opt_llm="$1"; shift ;;
             --no-open) opt_open=0; shift ;;
+            --allow-downgrade) opt_older=1; shift ;;
             --verbose) OPT_VERBOSE=1; shift ;;
             --yes|-y) OPT_YES=1; shift ;;
             *) die 2 "unknown option for install: $1 (see: cybertron help)" ;;
@@ -1380,6 +1441,7 @@ cmd_install() {
         [ $rc -eq 0 ] || exit $rc
         [ "$HW_RAM_GB" -le 8 ] && warn "with $HW_RAM_GB GB of memory only one or two programs fit at a time."
         cfg_set PORT "$new_port"
+        [ -z "$(cfg_get VERSION)" ] || cfg_set VERSION ""      # of a VM that is gone
         check_port "$new_port"
         render_yaml "$CT_HOME/lima.yaml" "$cpus" "$mem" "$disk" "$new_port" || die 1 "could not write the VM definition"
         lima_ validate "$CT_HOME/lima.yaml" >> "$LOG_DIR/lima.log" 2>&1 || die 1 "Lima rejected the VM definition (see $(tildify "$LOG_DIR/lima.log"))."
@@ -1392,6 +1454,13 @@ cmd_install() {
             Running|Stopped) ;;
             *) die 1 "the grid VM is in state '$state'. See $(cli_hint) logs --vm. Clear it with $(cli_hint) stop --force, then run the install again." ;;
         esac
+        # provision.sh decides about older versions, by what is installed in the VM. It can only do
+        # so after a move to another port has restarted the VM, so stop here when the last
+        # installation from this Mac was newer.
+        if [ "$opt_older" -eq 0 ] && [ -n "$version" ] && provision_knows --allow-downgrade &&
+            version_older "$version" "$(cfg_get VERSION)"; then
+            die 5 "this Cybertron folder has version $version, but the last installation was the newer version $(cfg_get VERSION). The older version may not understand the database and settings of the newer one. The installed grid was not changed. Use an up-to-date folder, or repeat the command with --allow-downgrade."
+        fi
         sizes="$(vm_sizes)"; cur_cpus="${sizes%% *}"; cur_mem="$(echo "$sizes" | awk '{print $2}')"; cur_disk="${sizes##* }"
         step "Using the existing grid VM ($cur_cpus CPUs, $cur_mem GB memory, $cur_disk GB disk)"
         if [ -n "$opt_cpus$opt_mem$opt_disk" ]; then
@@ -1416,14 +1485,17 @@ cmd_install() {
     fi
     cfg_set LIMACTL "$LIMACTL"
     cfg_set LIMA_VERSION "$(limactl_version_of "$LIMACTL")"
-    cfg_set REPO "$REPO"
 
     copy_code
     local pargs=()
     [ "$opt_node" -eq 1 ] && { pargs+=(--with-node); cfg_set WITH_NODE 1; }
     [ -n "$opt_auth" ] && pargs+=(--auth "$opt_auth")
     [ -n "$opt_browser" ] && pargs+=(--browser "$opt_browser")
-    provision ${pargs[@]+"${pargs[@]}"}
+    version_args "$opt_older"
+    provision ${pargs[@]+"${pargs[@]}"} ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}
+    # not before: a refused folder is not the one to upgrade from
+    cfg_set REPO "$REPO"
+    cfg_set VERSION "${version:-unknown}"
 
     step "Waiting for the UI"
     wait_ui "$new_port" "$UI_WAIT_INSTALL" || die 7 "the grid is installed but its UI did not answer on $(ui_url) within $UI_WAIT_INSTALL s. See: $(cli_hint) logs --server"
@@ -1432,7 +1504,6 @@ cmd_install() {
     install_cli
     install_app "${version:-0}"
     [ -n "$(cfg_get INSTALLED_AT)" ] || cfg_set INSTALLED_AT "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    cfg_set VERSION "${version:-unknown}"
     cfg_set AUTH "$(guest_auth_mode)"
     print_summary
     # a local model linked earlier (re-install, port change) comes back with the VM
@@ -1686,11 +1757,12 @@ cmd_open() {
 }
 
 cmd_upgrade() {
-    local fast=0 restart_programs=0
+    local fast=0 restart_programs=0 older=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --fast) fast=1; shift ;;
             --restart-programs) restart_programs=1; shift ;;
+            --allow-downgrade) older=1; shift ;;
             --verbose) OPT_VERBOSE=1; shift ;;
             --yes|-y) OPT_YES=1; shift ;;
             *) die 2 "unknown option for upgrade: $1" ;;
@@ -1716,13 +1788,14 @@ cmd_upgrade() {
     [ "$fast" -eq 1 ] && pargs+=(--skip-packages)
     [ "$restart_programs" -eq 1 ] && pargs+=(--restart-programs)
     [ "$(cfg_get WITH_NODE)" = "1" ] && pargs+=(--with-node)
-    provision ${pargs[@]+"${pargs[@]}"}
+    version_args "$older"
+    provision ${pargs[@]+"${pargs[@]}"} ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}
+    cfg_set REPO "$REPO"
+    cfg_set VERSION "${version:-unknown}"
     step "Waiting for the UI"
     wait_ui "$(port)" "$UI_WAIT_INSTALL" || die 7 "the UI did not answer on $(ui_url) after the upgrade. See: $(cli_hint) logs --server"
     install_cli
     install_app "${version:-0}"
-    cfg_set REPO "$REPO"
-    cfg_set VERSION "${version:-unknown}"
     cfg_set UPGRADED_AT "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     ok "Upgraded. Programs, their data and settings were kept. $(ui_url)"
 }

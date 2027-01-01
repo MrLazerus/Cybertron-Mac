@@ -220,6 +220,58 @@ class TestUnrecognisedInstallation(unittest.TestCase):
             self.assertIn(needle, flow)
 
 
+class TestVersionOptions(unittest.TestCase):
+    """The installer tells provision.sh the commit, its own version and, only when the user asked for
+    it, --allow-downgrade. The behaviour is covered by windows/tests/*.ps1 (run on Windows)."""
+
+    OPTIONS = ("--source-commit", "--launcher", "--allow-downgrade")
+
+    def setUp(self):
+        self.text = read("Install-Cybertron.ps1")
+
+    def test_each_option_is_passed_only_to_a_provision_sh_that_has_it(self):
+        body = function_body(self.text, "Get-VersionArgs")
+        provision = (REPO / "vm" / "provision.sh").read_text()
+        for option in self.OPTIONS:
+            self.assertIn("Test-ProvisionOption $ProvisionText '%s'" % option, body)
+            self.assertIn("        %s)" % option, provision)
+        self.assertIn("$ProvisionText.Contains($Option + ')')", function_body(self.text, "Test-ProvisionOption"))
+        self.assertIn("'windows:' + $Version", body)
+
+    def test_both_modes_use_them(self):
+        self.assertIn("Get-VersionArgs $text", function_body(self.text, "Get-AllProvisionArgs"))
+        for name in ("Install-ViaWsl", "Install-ViaSsh"):
+            self.assertIn("$provisionArgs = @(Get-AllProvisionArgs $Settings)", function_body(self.text, name))
+
+    def test_values_are_plain_words_on_the_remote_command_line(self):
+        """\\z, not $: in .NET, $ also matches before a line break at the end."""
+        body = function_body(self.text, "Get-VersionArgs")
+        patterns = re.findall(r"-cmatch '([^']*)'", body)
+        self.assertEqual(len(patterns), 2)
+        for pattern in patterns:
+            self.assertTrue(pattern.startswith("^") and pattern.endswith(r"\z"), pattern)
+            regex = re.compile(pattern.replace(r"\z", r"\Z"))
+            for bad in ("", "a b", "1;x", "$(x)", "1\n", '1"', "1'", "1|x", "1&x"):
+                self.assertIsNone(regex.search(bad), (pattern, bad))
+
+    def test_downgrade_is_asked_for_and_never_remembered(self):
+        self.assertIn("[switch]$AllowDowngrade", self.text)
+        self.assertIn(".PARAMETER AllowDowngrade", self.text)
+        for name in ("ConvertTo-ConfigObject", "ConvertTo-SavedSettings", "Resolve-InstallSettings", "Invoke-Main"):
+            self.assertNotIn("Downgrade", function_body(self.text, name))
+        readme = " ".join((WINDOWS / "README.md").read_text(encoding="utf-8").split())
+        for needle in ("-AllowDowngrade", "Do not change the grid by hand while an update is running"):
+            self.assertIn(needle, readme)
+
+    def test_powershell_tests_cover_them(self):
+        unit = (WINDOWS / "tests" / "Test-CybertronScripts.ps1").read_text(encoding="ascii")
+        flow = (WINDOWS / "tests" / "Test-InstallFlow.ps1").read_text(encoding="ascii")
+        for needle in ("version args: older provision.sh", "repo commit: changed file"):
+            self.assertIn(needle, unit)
+        for needle in ("12b wsl: downgrade on request", "12c the request is not remembered", "12e ssh: same options"):
+            self.assertIn(needle, flow)
+
+
 class TestPowerShellTestScripts(unittest.TestCase):
     def test_present_ascii_and_referenced(self):
         readme = (WINDOWS / "README.md").read_text()
