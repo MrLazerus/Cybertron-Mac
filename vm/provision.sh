@@ -56,6 +56,16 @@
 #                       write your Windows files and run Windows programs as you.
 #                       Without it /etc/wsl.conf gets [interop] enabled=false,
 #                       appendWindowsPath=false and [automount] enabled=false.
+#   --web-updates on|off
+#                       may a newer release be installed from the web, by whoever can
+#                       use the UI? Off until it is switched on here. Kept on re-runs
+#                       (CYBERTRON_WEB_UPDATES). Only signed releases are accepted.
+#   --replace-release-key SHA256:...[,SHA256:...]
+#                       take over the updater and the release keys of this folder.
+#                       Without it, a run of this script never replaces installed keys,
+#                       and the updater only when it is damaged. The fingerprints must be
+#                       exactly those of the keys in vm/release-signers; compare them
+#                       with the published ones.
 #   --uninstall         remove Cybertron from this machine: all programs (accounts
 #                       and homes), the server and its data, units and rules.
 #                       apt packages and /etc/wsl.conf are left alone.
@@ -116,6 +126,8 @@ OPT_ALLOW_DOWNGRADE=0
 OPT_SOURCE_COMMIT=""
 OPT_LAUNCHER=""
 OPT_RELEASE_DATE=""
+OPT_WEB_UPDATES=""
+OPT_REPLACE_KEY=""
 
 log()  { printf '\033[1;36m[cybertron]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[cybertron] WARNING:\033[0m %s\n' "$*" >&2; }
@@ -161,6 +173,10 @@ while [ $# -gt 0 ]; do
         --launcher=*) need_value "${1%%=*}" "${1#*=}"; OPT_LAUNCHER="${1#*=}"; shift ;;
         --release-date) need_value "$1" "${2:-}"; OPT_RELEASE_DATE="$2"; shift 2 ;;
         --release-date=*) need_value "${1%%=*}" "${1#*=}"; OPT_RELEASE_DATE="${1#*=}"; shift ;;
+        --web-updates) need_value "$1" "${2:-}"; OPT_WEB_UPDATES="$2"; shift 2 ;;
+        --web-updates=*) need_value "${1%%=*}" "${1#*=}"; OPT_WEB_UPDATES="${1#*=}"; shift ;;
+        --replace-release-key) need_value "$1" "${2:-}"; OPT_REPLACE_KEY="$2"; shift 2 ;;
+        --replace-release-key=*) need_value "${1%%=*}" "${1#*=}"; OPT_REPLACE_KEY="${1#*=}"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
@@ -194,6 +210,11 @@ fi
 if [ -n "$OPT_RELEASE_DATE" ]; then
     [[ "$OPT_RELEASE_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
         || die "--release-date must be a UTC time like 2027-01-01T00:00:00Z"
+fi
+case "$OPT_WEB_UPDATES" in ""|on|off) ;; *) die "--web-updates must be on or off" ;; esac
+if [ -n "$OPT_REPLACE_KEY" ]; then
+    [[ "$OPT_REPLACE_KEY" =~ ^SHA256:[A-Za-z0-9+/]{43}(,SHA256:[A-Za-z0-9+/]{43})*$ ]] \
+        || die "--replace-release-key must be the fingerprint of the key (SHA256:...), or several with commas"
 fi
 
 # ---------------------------------------------------------------------------
@@ -367,10 +388,98 @@ version_record_write() {
 }
 # <<< version_record
 
+# >>> updater
+# Upgrades from the web (SPEC section 12) are done by vm/cybertron-update. It runs
+# from a folder of its own, the trust root, which also holds the release keys this
+# machine accepts. Running this script by hand puts one there when there is none,
+# and leaves one that works alone; only --replace-release-key changes the keys.
+# The updater runs this script too, with CYBERTRON_UPDATE_RUN=1 in the environment.
+# Then none of this applies: the updater looks after itself.
+TRUST_DIR=/usr/local/lib/cybertron-update
+UPDATE_DIR=/var/lib/cybertron-update
+UPDATE_UNITS="cybertron-update.service cybertron-update-boot.service cybertron-update-recover.service"
+
+by_updater() { [ "${CYBERTRON_UPDATE_RUN:-}" = 1 ]; }
+
+# updater COMMAND: with the installed updater, or this folder's when there is none that
+# works. A damaged one must not keep anybody from repairing the grid by hand.
+updater() {
+    local script="$TRUST_DIR/current/cybertron-update" copy="" code=0
+    if ! python3 -I "$script" --self-check >/dev/null 2>&1; then
+        # A copy, because a part of it runs as the user cybertron, who often cannot read
+        # this folder: the installers unpack it where only root can. Not in $TMPDIR, which
+        # can be like that too.
+        copy="$(mktemp -d /tmp/cybertron-update.XXXXXXXX)" || return 1
+        script="$copy/cybertron-update"
+        install -m 0644 "$SRC_DIR/vm/cybertron-update" "$SRC_DIR/common/cybertron_common/release.py" "$copy/" \
+            && chmod 0755 "$copy" || code=$?
+    fi
+    if [ "$code" -eq 0 ]; then python3 -I "$script" "$@" || code=$?; fi
+    if [ -n "$copy" ]; then rm -rf "$copy"; fi
+    return "$code"
+}
+
+# Before anything is changed: not while an upgrade is at work or, early in a start of
+# the machine, about to be put in order, and the keys to take over must be the ones
+# that were named.
+update_guard() {
+    local unit state
+    if by_updater; then return 0; fi
+    for unit in $UPDATE_UNITS; do
+        state="$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)"
+        case "$state" in
+            ""|inactive|failed) ;;
+            *) die "an upgrade of Cybertron is running right now ($unit). Nothing was changed. Run this again when it has finished; journalctl -u $unit -f shows what it does." ;;
+        esac
+        # a unit that waits for its turn is still "inactive"
+        if [ -e "$UPDATE_DIR/in-progress.json" ]; then
+            state="$(systemctl show -p Job --value "$unit" 2>/dev/null || true)"
+            case "$state" in
+                ""|0) ;;
+                *) die "an interrupted upgrade of Cybertron is about to be put in order ($unit). Nothing was changed. Run this again when that has finished; journalctl -u $unit -f shows what it does." ;;
+            esac
+        fi
+    done
+    if [ -n "$OPT_REPLACE_KEY" ]; then
+        python3 -I "$SRC_DIR/vm/cybertron-update" trust-check "$OPT_REPLACE_KEY" \
+            || die "the release keys were not replaced. Nothing was changed."
+    fi
+}
+
+# An upgrade was interrupted while it was going back to the old version: its work on
+# the database is finished first. Otherwise the code installed here could end up with
+# a database it does not know, or with none.
+update_begin() {
+    if by_updater || [ ! -e "$UPDATE_DIR/status.json" ]; then return 0; fi
+    updater manual-begin || die "an upgrade was interrupted, and the database of this grid could not be put back in place (the reason is above). Cybertron was not installed, and the server stays off. If the files in /var/lib/cybertron/update are gone, first put another copy in place: delete grid.db-wal and grid.db-shm in /var/lib/cybertron and in its folder update/replaced, and put one of yours, or update/previous.db from an earlier upgrade, there as grid.db, which the user cybertron must own. Then run this again."
+}
+
+# This installation takes the place of an interrupted upgrade: without this, the next
+# start of the machine would put the version from before the upgrade back.
+update_end() {
+    if by_updater; then return 0; fi
+    if [ -e "$UPDATE_DIR/status.json" ] && ! updater manual-end; then
+        if [ -e "$UPDATE_DIR/in-progress.json" ]; then
+            # The next start of the machine would put the database from before the upgrade back.
+            # So nobody may work with this one until then.
+            systemctl stop cybertron.service >/dev/null 2>&1 || true
+            die "the record of an interrupted upgrade could not be removed (the reason is above). The server is off, because the next restart of this machine will undo this installation, and everything done until then would be lost. Run this again."
+        fi
+        warn "the record of an interrupted upgrade could not be closed (the reason is above), and the server may stay off. Run this again"
+    fi
+    python3 -I "$INSTALL_DIR/vm/cybertron-update" trust-install ${OPT_REPLACE_KEY:+--replace "$OPT_REPLACE_KEY"} \
+        || warn "the updater was not installed (the reason is above); upgrades from the web are not possible, everything else works"
+}
+# <<< updater
+
 # --- uninstall ---------------------------------------------------------------
 do_uninstall() {
     local conf slug unit link masked_uids uid
     log "removing Cybertron from this machine"
+    # first: a running upgrade would put things back, and gridctl deletes no programs
+    # while there is one
+    for unit in $UPDATE_UNITS; do systemctl disable --now "$unit" >/dev/null 2>&1 || true; done
+    rm -rf "$UPDATE_DIR"
     # the uids whose systemd user manager gridctl masked (read before
     # $ETC_DIR, which holds that record, is removed)
     masked_uids="$(grep -sxE '[0-9]+' "$ETC_DIR/masked-user-managers" | sort -u || true)"
@@ -396,7 +505,7 @@ do_uninstall() {
     done < /etc/passwd
     systemctl disable --now cybertron.service cybertron-firewall.service >/dev/null 2>&1 || true
     for unit in cybertron.service cybertron-firewall.service cybertron-firewall-check.service \
-        cybertron-firewall-check.timer 'cybertron-desktop@.service' 'cybertron-programd@.service'; do
+        cybertron-firewall-check.timer 'cybertron-desktop@.service' 'cybertron-programd@.service' $UPDATE_UNITS; do
         rm -f "/etc/systemd/system/$unit"
     done
     rm -f /etc/systemd/system/systemd-resolved.service.d/cybertron.conf
@@ -435,6 +544,10 @@ except OSError: pass' "$link" >/dev/null 2>&1 || true
         rm -f /etc/binfmt.d/WSLInterop.conf
     fi
     rm -rf "$ETC_DIR" "$DATA_DIR" /var/lib/cybertron-tmp /run/cybertron "$INSTALL_DIR"
+    # what an upgrade leaves: the version before, and the trust root
+    rm -rf "$INSTALL_DIR.prev" "$INSTALL_DIR.prev.tmp" "$INSTALL_DIR.failed" "$INSTALL_DIR.reserve" "$TRUST_DIR"
+    # and what a run of this script that was stopped leaves
+    rm -rf "$INSTALL_DIR".new.[0-9]* "$INSTALL_DIR".old.[0-9]*
     if id -u cybertron >/dev/null 2>&1; then
         pkill -KILL -U cybertron >/dev/null 2>&1 || true
         userdel cybertron >/dev/null 2>&1 || warn "could not remove the account cybertron"
@@ -455,9 +568,10 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 # An installation this build does not recognise: stop here, before anything
 # (even /etc/wsl.conf) is touched. The same for a folder older than the
-# installed version.
+# installed version, and while an upgrade from the web is running.
 layout_guard
 downgrade_guard
+update_guard
 
 OS_ID=""; OS_VERSION=""
 if [ -r /etc/os-release ]; then
@@ -587,6 +701,7 @@ case "$SRC_DIR" in
             warn "this copy lives on a Windows drive ($SRC_DIR), which will no longer be mounted after the distribution restarts. For later updates copy the folder into the Linux file system first (the Windows installer does this by itself)."
         fi ;;
 esac
+update_begin
 
 # ---------------------------------------------------------------------------
 # 1. packages
@@ -617,7 +732,7 @@ apt_install() {
 # Core runtime + tools the control server and programd need.
 PKGS_BASE=(
     python3 python3-aiohttp python3-venv python3-pip
-    sudo curl wget ca-certificates gnupg git jq unzip zip xz-utils less nano file
+    sudo curl wget ca-certificates openssh-client gnupg git jq unzip zip xz-utils less nano file
     nftables iproute2 procps psmisc util-linux locales tzdata
     dbus dbus-x11 dbus-user-session libpam-systemd
 )
@@ -815,7 +930,13 @@ if ! id -u cybertron >/dev/null 2>&1; then
 fi
 
 install -d -m 0755 -o root -g root "$ETC_DIR" "$ETC_DIR/programs"
-install -d -m 0750 -o cybertron -g cybertron "$DATA_DIR" "$DATA_DIR/brain" "$DATA_DIR/brain/shared" "$DATA_DIR/programs"
+# >>> data_folders
+install -d -m 0750 -o cybertron -g cybertron "$DATA_DIR"
+# The server can put a link in the place of everything below this folder, and root would
+# give it whatever that points to. So these are made with the server's own rights.
+runuser -u cybertron -- install -d -m 0750 "$DATA_DIR/brain" "$DATA_DIR/brain/shared" "$DATA_DIR/programs" \
+    || warn "the folders in $DATA_DIR could not be prepared (the reason is above). They must belong to the user cybertron."
+# <<< data_folders
 
 # --- who may reach the UI ------------------------------------------------------
 # CYBERTRON_AUTH=none (default): no login. The port is the access control:
@@ -999,6 +1120,15 @@ elif ! grep -q '^CYBERTRON_ALLOW_FROM=' "$ENV_FILE"; then
             '#CYBERTRON_ALLOW_FROM=' >> "$ENV_FILE"
     fi
 fi
+
+# CYBERTRON_WEB_UPDATES: only ever set by --web-updates. Without the line they are off
+# (gridctl update-policy).
+if [ -n "${OPT_WEB_UPDATES:-}" ]; then
+    grep -q '^CYBERTRON_WEB_UPDATES=' "$ENV_FILE" || printf '%s\n' \
+        '# Upgrades from the web. on = whoever can use the UI may install a newer signed release' \
+        '# of Cybertron; off, or no such line = nobody may (provision.sh --web-updates on|off).' >> "$ENV_FILE"
+    set_env CYBERTRON_WEB_UPDATES "$OPT_WEB_UPDATES"
+fi
 # <<< ui_access_env
 chown root:root "$ENV_FILE"; chmod 0644 "$ENV_FILE"
 PORT="$(sed -n 's/^CYBERTRON_PORT=\([0-9][0-9]*\)$/\1/p' "$ENV_FILE" | head -n 1)"
@@ -1093,24 +1223,29 @@ if [ -e "$ETC_DIR/allow-no-sandbox" ]; then
     warn "browser sandbox opt-out is ACTIVE ($ETC_DIR/allow-no-sandbox): programs may run their browser with --no-sandbox. Undo: rm $ETC_DIR/allow-no-sandbox"
 fi
 
+# >>> browser_sandbox_selftest
 # Does the browser sandbox really start for an unprivileged account?
 browser_sandbox_selftest() {
-    local browser="$1" dir rc=0
+    local browser="$1" dir errors rc=0
     command -v runuser >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || return 0
-    dir="$(mktemp -d /tmp/cybertron-sandbox-test.XXXXXX)" || return 0
+    # a file of root, outside the folder: in there the account could make it a link, and
+    # root would write to and read from whatever that points to
+    errors="$(mktemp /tmp/cybertron-sandbox-errors.XXXXXX)" || return 0
+    dir="$(mktemp -d /tmp/cybertron-sandbox-test.XXXXXX)" || { rm -f "$errors"; return 0; }
     chown cybertron:cybertron "$dir"
     runuser -u cybertron -- env -i HOME="$dir" PATH=/usr/bin:/bin timeout 60 "$browser" \
         --headless --disable-gpu --no-first-run --user-data-dir="$dir/profile" \
-        --dump-dom about:blank >/dev/null 2>"$dir/stderr" || rc=$?
+        --dump-dom about:blank >/dev/null 2>"$errors" || rc=$?
     if [ "$rc" -eq 0 ]; then
         log "browser sandbox: ok"
-    elif grep -qiE 'sandbox|namespace' "$dir/stderr" 2>/dev/null; then
+    elif grep -qiE 'sandbox|namespace' "$errors" 2>/dev/null; then
         warn "the browser sandbox does NOT start on this machine. Programs cannot use the browser until this is fixed (dmesg | grep -i apparmor); as a last resort re-run with --allow-no-sandbox."
     else
-        warn "the browser self-test failed (exit $rc): $(tail -n 2 "$dir/stderr" 2>/dev/null | tr '\n' ' ')"
+        warn "the browser self-test failed (exit $rc): $(tail -n 2 "$errors" 2>/dev/null | tr '\n' ' ')"
     fi
-    rm -rf "$dir"
+    rm -rf "$dir" "$errors"
 }
+# <<< browser_sandbox_selftest
 if [ -s "$ETC_DIR/browser" ] && [ -x "$(head -n 1 "$ETC_DIR/browser")" ]; then
     browser_sandbox_selftest "$(head -n 1 "$ETC_DIR/browser")"
 fi
@@ -1137,7 +1272,8 @@ if [ "$SRC_DIR" != "$INSTALL_DIR" ]; then
         --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
         --exclude='.env' --exclude='.env.*' --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' \
         --exclude='*.log' \
-        --null -T - -cf - | tar -C "$staging" --no-same-owner -xf -
+        --null -T - -cf - | tar -C "$staging" --no-same-owner --no-same-permissions -xf -
+    # (the modes of a shared folder can let everybody write, and the chmod below comes too late for that)
     [ -f "$staging/vm/gridctl" ] || die "copy to $staging is incomplete"
     version_record_write "$staging"
     old="${INSTALL_DIR}.old.$$"
@@ -1148,13 +1284,13 @@ fi
 
 # Checkouts that passed through Windows may carry CRLF line endings.
 find "$INSTALL_DIR" -type f \
-    \( -name '*.sh' -o -name '*.py' -o -name 'gridctl' -o -name '*.service' \
+    \( -name '*.sh' -o -name '*.py' -o -name 'gridctl' -o -name 'cybertron-update' -o -name '*.service' \
        -o -name '*.timer' -o -name '*.nft' -o -name '*.svg' \) \
     -exec sed -i 's/\r$//' {} +
 
 chown -R root:root "$INSTALL_DIR"
 chmod -R u+rwX,go+rX,go-w "$INSTALL_DIR"
-chmod 0755 "$INSTALL_DIR/vm/gridctl" "$INSTALL_DIR/vm/provision.sh" "$INSTALL_DIR"/vm/session/*.sh
+chmod 0755 "$INSTALL_DIR/vm/gridctl" "$INSTALL_DIR/vm/cybertron-update" "$INSTALL_DIR/vm/provision.sh" "$INSTALL_DIR"/vm/session/*.sh
 find "$INSTALL_DIR/scripts" -maxdepth 1 -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0755 {} + 2>/dev/null || true
 
 # Services cannot write __pycache__ into a root-owned tree: precompile once.
@@ -1267,6 +1403,13 @@ fi
 systemctl enable cybertron-firewall.service cybertron.service >/dev/null 2>&1 \
     || die "could not enable the Cybertron services"
 
+# Before v0.2.0 the lock of gridctl had this name. A command of such a version that is
+# still at work ends first, so that the rules loaded below are the last word.
+if [ -e "$ETC_DIR/.gridctl.lock" ]; then
+    flock -w 30 "$ETC_DIR/.gridctl.lock" true || true
+    rm -f "$ETC_DIR/.gridctl.lock"
+fi
+
 # Loads the nft table and every other per-program isolation rule. Desktops only
 # Wants= this unit, so restarting it does not touch running programs; but they fail
 # closed: `gridctl session-prep` refuses to start a desktop without its rules.
@@ -1283,6 +1426,9 @@ if [ "$IS_WSL" -eq 1 ] && [ "$OPT_WSL_KEEP" -eq 0 ]; then
     "$INSTALL_DIR/vm/gridctl" wsl-lockdown >/dev/null 2>&1 || true
     WSL_EXPOSURE="$(wsl_host_exposure)"
 fi
+
+# Everything is in place. Before the server starts: see manual_end in cybertron-update.
+update_end
 
 # Desktop defaults of existing programs are refreshed lazily (program-defaults.sh runs
 # at every desktop start). Code is not: a running programd keeps the old modules in
@@ -1377,6 +1523,10 @@ else
 fi
 if [ -s "$ETC_DIR/browser" ]; then
     echo "  Program browser:  $(cat "$ETC_DIR/browser")"
+fi
+if [ "$(env_get CYBERTRON_WEB_UPDATES)" = on ]; then
+    echo "  Web upgrades: on - whoever can use the UI may install a newer signed release"
+    echo "                Turn them off: sudo bash $INSTALL_DIR/vm/provision.sh --skip-packages --web-updates off"
 fi
 if [ -n "$WSL_EXPOSURE" ]; then
     echo

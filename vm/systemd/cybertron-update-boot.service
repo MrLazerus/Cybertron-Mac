@@ -1,0 +1,19 @@
+# After an upgrade that was cut off (power loss, a stopped WSL distribution): puts the old files and the database
+# back before anything of Cybertron starts (SPEC section 12). It starts and restarts nothing itself: the server waits
+# for this unit, so waiting for the server here would never end. The rest is done by cybertron-update-recover.service.
+# The desktops start after cybertron-firewall.service, and so after this one too.
+[Unit]
+Description=Cybertron: put an interrupted upgrade back
+Documentation=file:///opt/cybertron/README.md
+ConditionPathExists=/var/lib/cybertron-update/in-progress.json
+RequiresMountsFor=/var/lib/cybertron-update /var/lib/cybertron /opt /usr/local/lib
+Before=cybertron-firewall.service cybertron.service cybertron-firewall-check.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/cybertron-update/current/cybertron-update recover-boot
+WorkingDirectory=/
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

@@ -114,7 +114,7 @@ to raise one; never lower them.
 | Value | Meaning | Raise it when |
 |---|---|---|
 | `min_from` | the oldest version that may upgrade to this one directly | an older version does not work with the data of the new one: `make_release.py` checks every version from here on. Also after a manual release, to that release, when its manual steps must not be skipped |
-| `min_updater` | the oldest installed updater that can install this release | the release needs something only a newer updater can do, for example a system file in a new place. That updater has to be in an earlier release |
+| `min_updater` | the oldest installed updater that can install this release | the release needs something only a newer updater can do, for example a system file in a new place. That updater has to be in an earlier release, and installations that were only upgraded by hand since then do not have it yet (`--replace-release-key`) |
 | `launcher_min` | the oldest Mac and Windows launchers that work with this version | the launcher and the grid have to change together |
 
 A change that stores something new belongs in `change` in `scripts/check_compat.py`, otherwise the check says
@@ -186,10 +186,11 @@ ssh-keygen -Y sign -f <second key> -n cybertron-release < dist/manifest.json > d
 | **Planned change** | 1. The next release lists the old and the new key and is signed with the old (`.sig`) and the new one (`.sig2`). 2. Sign every release with both for at least 12 months, so that an installation that skipped one can still check it. 3. The first release after that lists and uses only the new key. |
 | **Key stolen or lost, with a second key in the list** | 1. The next release lists the second key and a new one, without the old one, and is signed with both. 2. Say in the release notes and in `README.md` that installations upgraded by hand keep trusting the old key. 3. Sign with both for 12 months. Until an installation has changed its keys, a thief who also controls the release page could reach it: announce the change. |
 | **Key stolen, no second key** | As above, but the release lists only the new key and is signed with the old (`.sig`) and the new one (`.sig2`). The thief can do the same with a key of their own, so be quick. |
-| **Every listed key lost**, or an installation that skipped the whole 12 months | The installation cannot check a release any more. It has to be upgraded by hand from a current folder, after comparing the new fingerprint with one published outside the repository. When all keys are lost, make a release that lists only a new key and is signed with it, and say this in its notes. |
+| **Every listed key lost**, or an installation that skipped the whole 12 months | The installation cannot check a release any more. It has to be upgraded by hand from a current folder with `provision.sh --replace-release-key <fingerprint>`, after comparing that fingerprint with one published outside the repository. When all keys are lost, make a release that lists only a new key and is signed with it, and say this in its notes. |
 
 `--verify` names the earlier versions, from `min_from` on, that know no key of the new release. Stop signing with
 the old key only when you accept that for all of them.
 
-An installation upgraded by hand does not change its keys by itself. The option for that, and the updater that
-uses all this, come with a later version.
+An installation upgraded by hand changes neither its keys nor its updater by itself. `provision.sh` says so when the
+folder has other keys, and takes over both with `--replace-release-key SHA256:...[,SHA256:...]`, which must name exactly
+the keys in `vm/release-signers` (`SPEC.md`, section 12).

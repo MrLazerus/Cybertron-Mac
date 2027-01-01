@@ -44,6 +44,7 @@ for _name, _value in (
     ("CYBERTRON_ETC", str(_SESSION_DIR / "etc")),
     ("CYBERTRON_RUN", str(_SESSION_DIR / "run")),
     ("CYBERTRON_DATA", str(_SESSION_DIR / "data")),
+    ("CYBERTRON_UPDATE", str(_SESSION_DIR / "update")),
 ):
     os.environ.setdefault(_name, _value)
 for _name in ("CYBERTRON_ETC", "CYBERTRON_RUN", "CYBERTRON_DATA"):

@@ -1,0 +1,14 @@
+# The upgrade to a signed release (SPEC section 12). Started by `gridctl update-apply` only, never enabled. It has
+# its own control group, so restarting the server does not end it. When it dies, the recovery unit takes over.
+# This unit belongs to the trust root: it is installed with the updater, not with the rest of the code. Its
+# command must stay as it is, because units and updater can come from different versions for a moment.
+[Unit]
+Description=Cybertron upgrade
+Documentation=file:///opt/cybertron/README.md
+OnFailure=cybertron-update-recover.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I /usr/local/lib/cybertron-update/current/cybertron-update upgrade
+WorkingDirectory=/
+UMask=0022

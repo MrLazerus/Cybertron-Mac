@@ -729,9 +729,10 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   installer, or `sudo bash vm/provision.sh` in the VM). It keeps your programs, their desktops and
   data. Every grid carries a small record, `/etc/cybertron/layout`, that updates check before they
   change anything.
-- **Do not change the grid by hand while an upgrade is running.** Nothing stops you, and the upgrade
-  does not notice: your change can be overwritten, or the grid can end up with a mix of old and new
-  settings. This means everything outside the UI: a second run of an installer or of
+- **Do not change the grid by hand while an upgrade is running.** Almost nothing stops you, and the
+  upgrade does not notice: your change can be overwritten, or the grid can end up with a mix of old and
+  new settings. (Only an upgrade from the web makes `provision.sh` and changes of programs refuse.)
+  This means everything outside the UI: a second run of an installer or of
   `provision.sh` (also for one setting, like `--auth password`), edits to
   `/etc/cybertron/cybertron.env`, `gridctl` commands, and your own scripts or cron jobs that write
   below `/var/lib/cybertron` (the database and the brain files). Wait until the upgrade has
@@ -766,8 +767,25 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   print the `sha256` in `manifest.json`. Also look at `repo` and `version` there, which must be the ones you
   wanted, and at `expires_at`, which must not have passed: an old release is still correctly signed. If your
   folder is from before v0.2.0, it has no `vm/release-signers`; take that file from this repository and
-  compare the fingerprint. GitHub's own "Source code" downloads are not signed. Upgrading from Settings is
-  not possible yet.
+  compare the fingerprint. GitHub's own "Source code" downloads are not signed.
+- **Upgrades from the web are off** until you switch them on, in the VM:
+  `sudo bash /opt/cybertron/vm/provision.sh --skip-packages --web-updates on` (`off` switches them off again).
+  The button in Settings comes with a later version. Without a login, everybody who can open the UI will then be
+  able to start one, but only to the newest signed release. Until then start an upgrade with
+  `sudo /opt/cybertron/vm/gridctl update-apply vX.Y.Z` and watch it with `journalctl -u cybertron-update -f`.
+  It works on Ubuntu 24.04 only and needs about 2.5 GB of free disk space. Stop your programs' work first: it is
+  interrupted when the server restarts.
+- **When such an upgrade fails, the old version comes back by itself**, also after a power cut in the middle.
+  **Your data then is as it was just before the upgrade, and everything after that is lost**: chats, settings and
+  other changes made while the upgrade was running. Two things are kept: a kill switch that was switched on stays
+  on, and a session that was ended stays ended. Brain files, uploads and the programs' own files are not put back.
+  The newer database is kept in `/var/lib/cybertron/update/replaced` until the next upgrade. How it went is in
+  `/var/lib/cybertron-update/status.json`, and the details are in `update.log` next to it (readable by root).
+- **The release keys a grid trusts** are set when the updater is installed, and after that only an upgrade from the
+  web changes them. Installing by hand never does: it tells you when the folder has other keys. To take those over,
+  compare the fingerprint it shows with the one published here, and then run this in the VM:
+  `sudo bash /opt/cybertron/vm/provision.sh --skip-packages --replace-release-key SHA256:...`. The same is needed
+  once when a grid has only been upgraded by hand for a long time and says that a release needs a newer updater.
 
 ## Operating it
 

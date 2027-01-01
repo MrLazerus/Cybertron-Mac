@@ -1,0 +1,958 @@
+"""The updater, vm/cybertron-update (SPEC section 12): upgrades that succeed, are refused, or fail and go back.
+
+It runs here on real files, databases and signatures in a temporary folder; update_support.py plays systemd,
+provision.sh, GitHub and the clock. Interruptions have a file of their own, test_update_recovery.py.
+"""
+from __future__ import annotations
+
+import contextlib
+import errno
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from release_support import Key, needs_ssh_keygen
+from update_support import NEW, OLD, POLICIES, REPO, REWRITTEN, TAG, TOKEN, Grid, Release, code_tree, picture, put, rows
+
+GRID: Grid | None = None
+FOLDER = None
+
+
+def setUpModule():
+    global GRID, FOLDER
+    if os.access("/usr/bin/ssh-keygen", os.X_OK):
+        FOLDER = tempfile.TemporaryDirectory(prefix="ct-update-")
+        GRID = Grid(Path(FOLDER.name))
+
+
+def tearDownModule():
+    if FOLDER:
+        FOLDER.cleanup()
+
+
+SYSTEM = ("opt", "etc", "usr")          # everything but the data, which is compared by content
+DATA = "var/lib/cybertron/"
+STATE = "var/lib/cybertron-update/"
+
+
+@needs_ssh_keygen
+class UpdateCase(unittest.TestCase):
+    def machine(self, **attributes):
+        machine = GRID.machine(**attributes)
+        self.addCleanup(shutil.rmtree, machine.root, True)
+        return machine
+
+    def offer(self, machine, version=NEW, signer=None, tree=None, **changes):
+        """Another release than the good one."""
+        machine.release = Release(signer or GRID.key, tree or GRID.tree, version, **changes)
+
+    def messages(self, machine):
+        return [row[0] for row in rows(machine.root / DATA / "grid.db", "SELECT content FROM messages ORDER BY id")]
+
+    def sessions(self, machine):
+        return {row[0] for row in rows(machine.root / DATA / "grid.db", "SELECT token_hash FROM sessions")}
+
+    def setting(self, machine, key):
+        found = rows(machine.root / DATA / "grid.db", "SELECT value FROM settings WHERE key='%s'" % key)
+        return found[0][0] if found else None
+
+    def assert_clean(self, machine):
+        """Nothing is left of an upgrade that is over."""
+        self.assertIsNone(machine.marker())
+        self.assertEqual({name for name in os.listdir(machine.root / STATE)} - {"status.json", "seen.json", "update.log", ".lock"}, set())
+        self.assertEqual({name for name in os.listdir(machine.root / "opt")} - {"cybertron", "cybertron.prev"}, set())
+        self.assertFalse((machine.root / "etc/cybertron/.update-reserve").exists())
+        self.assertNotIn("database", machine.status())
+        work = machine.root / DATA / "update"
+        if work.exists():
+            self.assertEqual(set(os.listdir(work)) - {"previous.db", "replaced"}, set())
+
+
+class SuccessTests(UpdateCase):
+    def test_an_upgrade(self):
+        machine = self.machine()
+        before = picture(machine.root, "opt/cybertron")
+        program = picture(machine.root, "etc/cybertron/programs", "etc/sudoers.d/cybertron-program-scout")
+        status = machine.upgrade()
+        self.assertEqual((status["state"], status["tag"], status["from_version"]), ("done", TAG, OLD), status)
+        self.assertEqual(machine.version(), NEW)
+        self.assert_clean(machine)
+        # the version before is kept, and so is its database
+        kept = {"opt/cybertron" + name[len("opt/cybertron.prev"):]: value
+                for name, value in picture(machine.root, "opt/cybertron.prev").items()}
+        self.assertEqual(kept, before)
+        self.assertEqual(rows(machine.root / DATA / "update/previous.db", "SELECT content FROM messages"),
+                         [("from before the upgrade",)])
+        self.assertEqual(self.messages(machine), ["from before the upgrade", "written by the new version"])
+        self.assertEqual(picture(machine.root, "etc/cybertron/programs", "etc/sudoers.d/cybertron-program-scout"), program)
+        self.assertEqual(json.loads((machine.root / STATE / "seen.json").read_text())["version"], NEW)
+        self.assertEqual(machine.server_starts, [(NEW, False, False)])
+
+    def test_options_of_the_installation(self):
+        machine = self.machine()
+        machine.upgrade()
+        (script, options), = machine.provision_runs
+        self.assertEqual(script, "/" + STATE + "staging/tree/cybertron-mac-%s/vm/provision.sh" % TAG)
+        self.assertEqual(options, ["--browser", "chromium", "--source-commit", machine.release.manifest["commit"],
+                                   "--release-date", "2027-01-20T00:00:00Z"])
+
+    def test_the_trust_root_is_replaced_after_the_health_check(self):
+        machine = self.machine()
+        trust = machine.root / "usr/local/lib/cybertron-update"
+        seen = []
+        answer = machine.answer
+        machine.answer = lambda *where: (seen.append(os.readlink(trust / "current")), answer(*where))[1]
+        status = machine.upgrade()
+        self.assertEqual(status["warnings"], ["a warning of 0.3.0"])
+        self.assertEqual(set(seen), {OLD})
+        self.assertEqual((os.readlink(trust / "current"), os.readlink(trust / "previous")), (NEW, OLD))
+        self.assertEqual(sorted(os.listdir(trust)), [OLD, NEW, "current", "previous"])
+        self.assertIn("systemctl enable cybertron-update-boot.service cybertron-update-recover.service", machine.log)
+
+    def test_what_was_installed_is_on_the_disk_before_the_upgrade_counts_as_good(self):
+        """After a power loss in ``committing`` nobody looks any more whether the new files are whole."""
+        machine = self.machine()
+        synced = []
+        machine.sync = lambda: synced.append((machine.marker()["state"], machine.version()))
+        self.assertEqual(machine.upgrade()["state"], "done")
+        self.assertEqual(synced, [("backing_up", OLD), ("checking", NEW), ("committing", NEW)])
+
+    def test_units_of_the_updater_that_cannot_be_renewed(self):
+        machine = self.machine(failing={"systemctl enable": 1})
+        status = machine.upgrade()
+        self.assertEqual(status["state"], "done")
+        self.assertTrue([text for text in status["warnings"] if text.startswith("The units of the updater could not be renewed")])
+        self.assertFalse([text for text in status["warnings"] if "old one stays" in text])
+        self.assertEqual(os.readlink(machine.root / "usr/local/lib/cybertron-update/current"), NEW)
+
+    def test_space_is_set_aside_on_every_disk(self):
+        files = {"/var/lib/cybertron-update": STATE + "reserve", "/opt": "opt/cybertron.reserve",
+                 "/etc": "etc/cybertron/.update-reserve", "/usr": "usr/local/lib/cybertron-update/.reserve"}
+        for disks, expected in (({}, {STATE + "reserve"}), ({"/opt": 2}, {STATE + "reserve", "opt/cybertron.reserve"}),
+                                ({path: number for number, path in enumerate(files)}, set(files.values()))):
+            with self.subTest(disks):
+                machine = self.machine(devices=disks)
+                machine.module.RESERVE = machine.module.MIB
+                found = set()
+                machine.during_provision = lambda: found.update(
+                    name for name in files.values() if (machine.root / name).exists()
+                    and (machine.root / name).stat().st_size == machine.module.MIB)
+                self.assertEqual(machine.upgrade()["state"], "done")
+                self.assertEqual(found, expected)
+                self.assert_clean(machine)
+                self.assertFalse((machine.root / files["/usr"]).exists())
+
+    def test_a_new_list_of_keys_is_taken_over(self):
+        machine = self.machine()
+        other = Key(machine.root, "other")
+        tree = code_tree(machine.root / "tree", NEW, GRID.key.line + other.line)
+        self.offer(machine, tree=tree)
+        self.assertEqual(machine.upgrade()["state"], "done")
+        signers = machine.root / "usr/local/lib/cybertron-update/current/release-signers"
+        self.assertEqual(signers.read_text(), GRID.key.line + other.line)
+
+    def test_a_list_of_keys_that_would_lock_the_grid_out_is_not_taken_over(self):
+        """The release installed just now must verify with the new list."""
+        for name, line in (("empty", ""), ("other", None)):
+            with self.subTest(name):
+                machine = self.machine()
+                line = Key(machine.root, "other").line if line is None else line
+                self.offer(machine, tree=code_tree(machine.root / "tree", NEW, line))
+                trust = picture(machine.root, "usr/local/lib/cybertron-update")
+                status = machine.upgrade()
+                self.assertEqual((status["state"], machine.version()), ("done", NEW))
+                self.assertTrue([text for text in status["warnings"] if "old one stays" in text], status["warnings"])
+                after = picture(machine.root, "usr/local/lib/cybertron-update")
+                self.assertEqual({name: value for name, value in after.items() if "/.new" not in name}, trust)
+
+    def test_the_next_upgrade_deletes_what_the_one_before_kept(self):
+        machine = self.machine()
+        machine.upgrade()
+        newer = "0.4.0"
+        tree = code_tree(machine.root / "tree", newer, GRID.key.line)
+        self.offer(machine, newer, tree=tree, released_at="2027-01-25T00:00:00Z")
+        status = machine.upgrade("v" + newer)
+        self.assertEqual((status["state"], machine.version()), ("done", newer), status)
+        kept = json.loads((machine.root / "opt/cybertron.prev/VERSION.json").read_text())
+        self.assertEqual(kept["version"], NEW)
+        trust = machine.root / "usr/local/lib/cybertron-update"
+        self.assertEqual(sorted(os.listdir(trust)), [NEW, newer, "current", "previous"])
+
+    def test_what_everybody_may_read_has_no_secret(self):
+        machine = self.machine()
+        machine.provision_output = {NEW: ["Setup token: abcdefgh12345678", "[cybertron] Setup token:  abcdefgh12345678",
+                                          "\x1b[1;36m[cybertron]\x1b[0m the token is %s, really" % TOKEN]}
+        machine.upgrade()
+        path = machine.root / STATE / "status.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        for text in (path.read_text(), (machine.root / STATE / "update.log").read_text()):
+            self.assertNotIn(TOKEN, text)
+            self.assertNotIn("abcdefgh12345678", text)
+        lines = machine.status()["lines"]
+        self.assertIn("[cybertron] installing 0.3.0", lines)
+        self.assertIn("[cybertron] the token is (hidden), really", lines)
+        self.assertEqual([line for line in lines if not line.startswith("[cybertron]") or "\x1b" in line], [])
+        self.assertIn("some output of apt", (machine.root / STATE / "update.log").read_text())
+        self.assertEqual((machine.root / STATE / "update.log").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((machine.root / STATE / "seen.json").stat().st_mode & 0o777, 0o600)
+
+    def test_a_tool_daemon_that_stays_off_is_only_a_warning(self):
+        machine = self.machine()
+        machine.during_provision = lambda: machine.units.update({"cybertron-programd@scout.service": "failed"})
+        status = machine.upgrade()
+        self.assertEqual(status["state"], "done")
+        self.assertIn("These tool daemons are not running any more: cybertron-programd@scout.service", status["warnings"])
+
+    def test_a_server_that_refuses_this_machine_has_answered(self):
+        machine = self.machine()
+        env = machine.root / "etc/cybertron/cybertron.env"
+        env.write_text(env.read_text().replace("127.0.0.1", "192.168.1.5") + "CYBERTRON_ALLOW_FROM=192.168.1.9\n")
+        checked = mock.Mock(return_value=403)
+        machine.answer = checked
+        machine.during_provision = lambda: env.write_text(env.read_text().replace("127.0.0.1", "192.168.1.5"))
+        self.assertEqual(machine.upgrade()["state"], "done")
+        checked.assert_called_with("192.168.1.5", 7717)
+        machine = self.machine(answer=mock.Mock(return_value=403))
+        self.assertNotEqual(machine.upgrade()["state"], "done")     # bound to this machine: 403 is no answer
+
+
+class RefusedTests(UpdateCase):
+    """Nothing but the status and the log may change."""
+
+    def refused(self, machine, expected, tag=TAG, downloaded=False):
+        before = picture(machine.root, *SYSTEM)
+        messages = self.messages(machine)
+        status = machine.upgrade(tag)
+        self.assertEqual(status["state"], "failed", status)
+        self.assertRegex(status["message"], expected)
+        self.assertRegex(status["message"], r"Nothing was changed\.\Z")
+        self.assertEqual(picture(machine.root, *SYSTEM), before)
+        self.assertEqual(self.messages(machine), messages)
+        self.assertEqual(machine.server_starts, [])
+        self.assertEqual(machine.provision_runs, [])
+        self.assertEqual("fetch tarball" in machine.log, downloaded)
+        self.assert_clean(machine)
+        return status
+
+    def settings(self, machine, old, new):
+        path = machine.root / "etc/cybertron/cybertron.env"
+        self.assertIn(old, path.read_text())
+        path.write_text(path.read_text().replace(old, new))
+
+    # --- policy and setup ---
+
+    def test_web_upgrades_are_off_unless_root_switched_them_on(self):
+        for line in ("", "CYBERTRON_WEB_UPDATES=off\n", "CYBERTRON_WEB_UPDATES=yes\n"):
+            with self.subTest(line):
+                machine = self.machine()
+                self.settings(machine, "CYBERTRON_WEB_UPDATES=on\n", line)
+                self.refused(machine, "switched o")
+                self.assertEqual([text for text in machine.log if "fetch" in text], [])
+
+    def test_other_systems(self):
+        machine = self.machine()
+        put(machine.root / "etc/os-release", 'ID=ubuntu\nVERSION_ID="26.04"\n')
+        self.refused(machine, "only upgraded from the web on Ubuntu 24.04")
+
+    def test_provision_running_by_hand(self):
+        self.refused(self.machine(by_hand=True), "by hand right now")
+
+    def test_a_refusal_leaves_the_folders_of_a_running_installation_alone(self):
+        """For a moment the only copy of the code is in them."""
+        for line, reason in (("on", "by hand right now"), ("off", "switched off")):
+            with self.subTest(reason):
+                machine = self.machine(by_hand=True)
+                self.settings(machine, "CYBERTRON_WEB_UPDATES=on", "CYBERTRON_WEB_UPDATES=" + line)
+                for name in ("cybertron.new.123", "cybertron.old.123"):
+                    put(machine.root / "opt" / name / "file", "x")
+                before = picture(machine.root, *SYSTEM)
+                self.assertRegex(machine.upgrade()["message"], reason)
+                self.assertEqual(picture(machine.root, *SYSTEM), before)
+
+    def test_an_older_copy_of_the_code(self):
+        """Kept since the last upgrade. It stays until the copy of this one is complete."""
+        machine = self.machine()
+        put(machine.root / "opt/cybertron.prev/VERSION.json", '{"version": "0.1.0"}')
+        self.settings(machine, "CYBERTRON_WEB_UPDATES=on", "CYBERTRON_WEB_UPDATES=off")
+        self.refused(machine, "switched off")
+        self.settings(machine, "CYBERTRON_WEB_UPDATES=off", "CYBERTRON_WEB_UPDATES=on")
+        with mock.patch.object(machine.module.shutil, "copytree", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            self.refused(machine, "No space left on device", downloaded=True)
+        installed = picture(machine.root, "opt/cybertron")
+        machine.helper_errors = {"snapshot": "no"}
+        self.assertEqual(machine.upgrade()["state"], "failed")
+        self.assertEqual(picture(machine.root, "opt/cybertron"), installed)
+        self.assert_clean(machine)
+
+    def test_settings_that_the_installation_would_fill_in(self):
+        for name in ("CYBERTRON_PORT", "CYBERTRON_BIND", "CYBERTRON_AUTH"):
+            with self.subTest(name):
+                machine = self.machine()
+                path = machine.root / "etc/cybertron/cybertron.env"
+                path.write_text(re.sub(r"(?m)^%s=.*\n" % name, "", path.read_text()))
+                self.refused(machine, "no line %s=" % name)
+        machine = self.machine()
+        self.settings(machine, "CYBERTRON_BIND=127.0.0.1", "CYBERTRON_BIND=0.0.0.0")
+        self.refused(machine, "no line CYBERTRON_ALLOW_FROM=")
+        machine = self.machine()
+        self.settings(machine, "CYBERTRON_DATA=/var/lib/cybertron", "CYBERTRON_DATA=/srv/data")
+        self.refused(machine, "data of this grid is not in")
+
+    def test_a_trust_root_that_others_can_change(self):
+        for name in ("usr/local/lib", "usr/local/lib/cybertron-update/0.2.0/release-signers"):
+            with self.subTest(name):
+                machine = self.machine()
+                os.chmod(machine.root / name, 0o777)
+                self.refused(machine, "can be changed by others than root")
+
+    def test_no_key(self):
+        machine = self.machine()
+        put(machine.root / "usr/local/lib/cybertron-update/0.2.0/release-signers", "# none\n")
+        self.refused(machine, "No release key is installed")
+        self.assertEqual([text for text in machine.log if "fetch" in text], [])
+
+    # --- the release ---
+
+    def test_downgrades(self):
+        """The same answer whether or not this grid has already seen a newer release."""
+        for version in ("0.1.9", "0.0.1"):
+            machine = self.machine()
+            self.offer(machine, version, tree=code_tree(machine.root / "tree", version, GRID.key.line), min_from="0.0.1",
+                       min_updater="0.0.1", launcher_min={"mac": "0.0.1", "windows": "0.0.1"})
+            self.refused(machine, "The installed version 0.2.0 is newer than the newest release", "v" + version)
+
+    def test_the_same_version(self):
+        machine = self.machine()
+        self.offer(machine, OLD, tree=code_tree(machine.root / "tree", OLD, GRID.key.line))
+        self.refused(machine, "Version 0.2.0 is already installed", "v" + OLD)
+
+    def test_a_release_older_than_one_already_seen(self):
+        machine = self.machine()
+        put(machine.root / STATE / "seen.json", json.dumps({"version": "0.4.0", "released_at": "2027-01-21T00:00:00Z"}), 0o600)
+        self.refused(machine, "already seen v0.4.0")
+        self.assertEqual(json.loads((machine.root / STATE / "seen.json").read_text())["version"], "0.4.0")
+
+    def test_releases_that_are_not_accepted(self):
+        for changes, expected in (
+                ({"expires_at": "2027-01-31T00:00:00Z"}, "expired on 2027-01-31"),
+                ({"released_at": "2027-02-04T00:00:00Z"}, "in the future"),
+                ({"manual": True, "manual_reason": "new layout"}, "by hand: new layout"),
+                ({"layout": 3}, "another layout"),
+                ({"min_from": "0.2.1"}, "can be installed from version 0.2.1 on"),
+                ({"min_updater": "0.2.1"}, "needs updater 0.2.1"),
+                ({"repo": "MrLazerus/Cybertron"}, "only updated from MrLazerus/Cybertron-Mac"),
+                ({"edition": "windows", "tarball": None}, "windows|manifest|tarball")):
+            with self.subTest(changes):
+                machine = self.machine()
+                if "tarball" in changes:
+                    changes["tarball"] = {**machine.release.manifest["tarball"], "name": "cybertron-windows-v0.3.0.tar.gz"}
+                self.offer(machine, **changes)
+                self.refused(machine, expected)
+
+    def test_an_updater_that_is_too_old_says_how_to_renew_it(self):
+        """Upgrading by hand alone would not help: that leaves the updater as it is."""
+        machine = self.machine()
+        self.offer(machine, min_updater="0.2.1")
+        message = self.refused(machine, "provision.sh --replace-release-key")["message"]
+        self.assertIn("The keys installed here: %s." % GRID.key.fingerprint, message)
+
+    def test_another_tag_than_the_newest(self):
+        self.refused(self.machine(), "The newest release is v0.3.0, not v0.2.5", "v0.2.5")
+
+    def test_signatures(self):
+        machine = self.machine()
+        self.offer(machine, signer=Key(machine.root, "other"))
+        self.refused(machine, "key that is not installed here")
+        machine = self.machine()
+        self.offer(machine)
+        machine.release.raw = machine.release.raw.replace(b"0.3.0", b"0.3.1")
+        self.refused(machine, "signature of this release is not valid")
+
+    def test_another_tarball(self):
+        machine = self.machine()
+        self.offer(machine)
+        machine.release.tarball = machine.release.tarball[:-1] + b"x"
+        self.refused(machine, "not the one that was signed", downloaded=True)
+
+    def test_layouts_that_do_not_match(self):
+        machine = self.machine()
+        put(machine.root / "etc/cybertron/layout", "3\n")
+        self.refused(machine, "another layout")
+        machine = self.machine()
+        tree = code_tree(machine.root / "tree", NEW, GRID.key.line)
+        put(tree / "vm/provision.sh", "LAYOUT_VERSION=3\n")
+        self.offer(machine, tree=tree)
+        self.refused(machine, "layout in the release file is 3", downloaded=True)
+
+    # --- the machine ---
+
+    def test_not_enough_space(self):
+        machine = self.machine(free=1900 * 1024 * 1024)
+        self.refused(machine, "not enough free disk space for .*/opt")
+        # a small data disk of its own, where the two others have plenty
+        machine = self.machine(devices={"/var/lib/cybertron": 2}, frees={2: 350 * 1024 * 1024})
+        self.refused(machine, "not enough free disk space for /var/lib/cybertron:")
+        self.refused(self.machine(inodes=1000), "more files only")
+
+    def test_space_that_runs_out_during_the_backup(self):
+        machine = self.machine()
+        database = machine.database
+
+        def snapshot(arguments, beat):
+            if arguments[0] == "snapshot":
+                machine.free = 1900 * 1024 * 1024
+            return database(arguments, beat)
+        machine.database = snapshot
+        self.refused(machine, "not enough free disk space", downloaded=True)
+
+    def test_a_backup_that_fails(self):
+        machine = self.machine(helper_errors={"snapshot": "the copy of the database is damaged (x)"})
+        self.refused(machine, "the copy of the database is damaged", downloaded=True)
+        machine = self.machine()
+        with mock.patch.object(machine.module.shutil, "copytree", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            self.refused(machine, "No space left on device", downloaded=True)
+
+    def test_a_damaged_database_is_noticed_before_anything_is_changed(self):
+        machine = self.machine()
+        database = machine.root / DATA / "grid.db"
+        for name in ("grid.db-wal", "grid.db-shm"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(machine.root / DATA / name)
+        raw = bytearray(database.read_bytes())
+        raw[4096 * 3:4096 * 12] = os.urandom(4096 * 9)
+        database.write_bytes(raw)
+        before = picture(machine.root, *SYSTEM)
+        status = machine.upgrade()
+        self.assertEqual((status["state"], machine.provision_runs), ("failed", []))
+        self.assertEqual(picture(machine.root, *SYSTEM), before)
+
+    def test_requests_that_make_no_sense(self):
+        for text in (None, "", "[]", "{}", '{"tag": "v1"}', '{"tag": "../../x"}', '{"tag": ["v0.3.0"]}'):
+            machine = self.machine()
+            if text is not None:
+                put(machine.root / STATE / "request.json", text)
+            self.assertEqual(machine.updater().upgrade(), 1)
+            self.assertFalse((machine.root / STATE / "status.json").exists())
+            self.assertIsNone(machine.marker())
+
+    def test_leftovers_of_an_earlier_run_are_removed(self):
+        machine = self.machine()
+        for name in ("cybertron.new.123", "cybertron.old.7", "cybertron.failed", "cybertron.prev.tmp"):
+            put(machine.root / "opt" / name / "file", "x")
+        put(machine.root / "opt/cybertron.new.mine/file", "not ours")
+        machine.upgrade()
+        self.assertEqual(sorted(os.listdir(machine.root / "opt")), ["cybertron", "cybertron.new.mine", "cybertron.prev"])
+
+
+class RollbackTests(UpdateCase):
+    def rolled_back(self, machine, expected=".", state="rolled_back"):
+        """Every file is as it was, except the ones a rollback leaves alone on purpose."""
+        before = picture(machine.root, *SYSTEM)
+        status = machine.upgrade()
+        self.assertEqual(status["state"], state, status)
+        self.assertRegex(status["message"], expected)
+        self.assert_restored(machine, before)
+        self.assert_clean(machine)
+        return status
+
+    def assert_restored(self, machine, before):
+        """Folders that the new version made for its files may stay, empty."""
+        after = picture(machine.root, *SYSTEM)
+        new = {name for name in after if name not in before and after[name][1] is None}
+        self.assertEqual({name: value for name, value in after.items() if name not in new}, before)
+
+    def test_a_server_that_does_not_answer(self):
+        machine = self.machine(broken={NEW})
+        status = self.rolled_back(machine, r"did not answer within 90 seconds")
+        self.assertEqual(machine.version(), OLD)
+        self.assertEqual(self.messages(machine), ["from before the upgrade"])
+        self.assertEqual(machine.server_starts, [(NEW, False, False), (OLD, False, False)])
+        self.assertRegex(status["message"], r"back on 0\.2\.0\. Your data is as it was at 2027-02-01 12:\d\d UTC, just before "
+                                            r"the upgrade\. Changes made after that were lost\.")
+        self.assertEqual(machine.provision_runs[1], ("/opt/cybertron/vm/provision.sh", ["--browser", "chromium", "--skip-packages"]))
+        # the newer database is kept until the next upgrade
+        kept = machine.root / DATA / "update/replaced/grid.db"
+        self.assertIn(("written by the new version",), rows(kept, "SELECT content FROM messages"))
+
+    def test_every_file_of_the_table_comes_back(self):
+        """The test machine really changes them all. Otherwise the comparison above would prove nothing."""
+        machine = self.machine(broken={NEW})
+        before = picture(machine.root, *SYSTEM)
+        changed = {}
+        go_back = machine.module.Updater.roll_back
+
+        def look(updater, reason):
+            after = picture(machine.root, *SYSTEM)
+            changed.update({name: after.get(name) for name in set(before) | set(after) if before.get(name) != after.get(name)})
+            go_back(updater, reason)
+        with mock.patch.object(machine.module.Updater, "roll_back", look):
+            machine.upgrade()
+        for name in ("etc/cybertron/cybertron.env", "etc/cybertron/setup-token", "etc/cybertron/allow-no-sandbox", "etc/wsl.conf",
+                     "etc/binfmt.d/WSLInterop.conf", "etc/apparmor.d/cybertron-new-profile", *POLICIES, *REWRITTEN,
+                     "etc/systemd/system/cybertron-extra.service", "etc/systemd/system/ssh.service.d/cybertron.conf",
+                     "etc/systemd/system/multi-user.target.wants/cybertron-extra.service"):
+            self.assertIn(name, changed)
+        self.assert_restored(machine, before)
+
+    def test_absent_files_and_other_kinds_of_files(self):
+        """The layout record, the browser and the two marker files in /etc/cybertron, present and absent."""
+        machine = self.machine(broken={NEW})
+        etc = machine.root / "etc"
+        os.unlink(etc / "cybertron/browser")
+        os.unlink(machine.root / "usr/bin/chromium")
+        put(etc / "cybertron/allow-wsl-host-access", "")
+
+        def change():
+            put(etc / "cybertron/layout", "9\n")
+            put(etc / "cybertron/browser", "/usr/bin/other\n")
+            os.unlink(etc / "cybertron/allow-wsl-host-access")
+            os.unlink(etc / "systemd/system/multi-user.target.wants/cybertron.service")
+            os.unlink(etc / "sudoers.d/cybertron")
+            (etc / "sudoers.d/cybertron").mkdir()
+        machine.during_provision = change
+        original = machine.provision
+
+        def provision(tree, options, seconds, line):
+            if "--skip-packages" in options:
+                return original(tree, options, seconds, line)
+            with mock.patch.dict(REWRITTEN):
+                del REWRITTEN["etc/sudoers.d/cybertron"]
+                return original(tree, options, seconds, line)
+        machine.provision = provision
+        self.rolled_back(machine)
+        self.assertEqual(machine.provision_runs[0][1][:3], ["--browser", "none", "--wsl-keep-windows-drives"])
+        self.assertEqual(machine.provision_runs[1][1], ["--browser", "none", "--wsl-keep-windows-drives", "--skip-packages"])
+
+    def test_the_order(self):
+        """Nothing of Cybertron runs while its files are changed, and the old script finds its own layout."""
+        machine = self.machine(broken={NEW})
+        layouts = []
+        original = machine.provision
+        machine.provision = lambda *given: (layouts.append((machine.root / "etc/cybertron/layout").read_text()), original(*given))[1]
+        machine.during_provision = lambda: put(machine.root / "etc/cybertron/layout", "9\n")
+        machine.upgrade()
+        log = machine.log
+        steps = [log.index("systemctl stop cybertron-firewall-check.timer"), log.index("systemctl stop cybertron.service"),
+                 log.index("database restore"), log.index("systemctl stop cybertron-extra.service"), log.index("visudo -c"),
+                 log.index("dpkg --force-confdef --force-confold --configure -a"), log.index("nft delete table ip6 cybertron_new")]
+        self.assertEqual(steps, sorted(steps))
+        self.assertEqual(layouts, ["2\n", "2\n"])
+        self.assertEqual(machine.tables, ["inet cybertron", "ip filter"])
+
+    def test_the_firewall_was_missing_for_a_moment(self):
+        """Something had flushed it when the backup was made. It is no table of the new version, and without it the
+        programs could reach each other."""
+        for attributes, state in (({"broken": {NEW}}, "rolled_back"), ({"provision_error": {NEW: "before"}}, "failed")):
+            with self.subTest(state):
+                machine = self.machine(tables=["ip filter"], **attributes)
+                original = machine.provision
+                machine.provision = lambda *given: (machine.start("cybertron-firewall.service"), original(*given))[1]
+                self.assertEqual(machine.upgrade()["state"], state)
+                self.assertIn("inet cybertron", machine.tables)
+
+    def test_profiles_that_only_the_new_version_has(self):
+        machine = self.machine(broken={NEW})
+        (machine.root / "sys/kernel/security/apparmor").mkdir(parents=True)
+        machine.upgrade()
+        self.assertIn("apparmor_parser -R /etc/apparmor.d/cybertron-new-profile", machine.log)
+
+    def test_failures_before_the_code_is_replaced(self):
+        """Not a rollback: the new version never ran. The server and the programs go on, and so does the data."""
+        machine = self.machine(provision_error={NEW: "before"})
+
+        def provision(tree, options, seconds, line, original=machine.provision):
+            with contextlib.closing(sqlite3.connect(machine.root / DATA / "grid.db")) as connection, connection:
+                connection.execute("INSERT INTO messages(program_id, content) VALUES(1, 'meanwhile')")
+            return original(tree, options, seconds, line)
+        machine.provision = provision
+        status = self.rolled_back(machine, r"The installation failed: no network Cybertron 0\.2\.0 is still installed, and your "
+                                           r"data was not changed", "failed")
+        self.assertEqual(self.messages(machine), ["from before the upgrade", "meanwhile"])
+        self.assertEqual((machine.server_starts, len(machine.provision_runs)), ([], 1))
+        self.assertEqual([text for text in machine.log if re.match("systemctl (stop|restart|start) ", text)], [])
+        self.assertIn("dpkg --force-confdef --force-confold --configure -a", machine.log)
+        self.assertEqual(status["warnings"], [])
+
+    def test_an_installation_that_hangs(self):
+        machine = self.machine(provision_error={NEW: "hang"})
+        self.rolled_back(machine, "did not finish within 60 minutes", "failed")
+
+    def test_failures_after_the_code_is_replaced(self):
+        machine = self.machine(provision_error={NEW: "after"})
+        self.rolled_back(machine, "The installation failed: the disk is full")
+        self.assertEqual(machine.server_starts, [(OLD, False, False)])
+
+    def test_everything_that_counts_as_not_healthy(self):
+        def stops_again(machine):
+            def sleep(seconds):
+                machine.ticks += seconds
+                if seconds == machine.module.STAY_SECONDS and machine.version() == NEW:
+                    machine.start("cybertron.service")
+            machine.sleep = sleep
+
+        def no_firewall(machine):
+            machine.failing = {}
+            start = machine.start
+            machine.start = lambda unit: (start(unit), machine.units.update(
+                {"cybertron-firewall.service": "failed" if machine.version() == NEW else "active"}))
+
+        def not_restarted(machine):
+            start = machine.start
+            machine.start = lambda unit: None if machine.version() == NEW and unit == "cybertron.service" else start(unit)
+
+        def other_version(machine):
+            start = machine.start
+            machine.start = lambda unit: (start(unit), machine.version() == NEW and put(
+                machine.root / "opt/cybertron/VERSION.json", '{"version": "0.3.1"}'))
+
+        for change, expected in ((stops_again, "stopped again"), (no_firewall, "firewall rules could not be loaded"),
+                                 (not_restarted, "was not restarted"), (other_version, "Version 0.3.0 is not in place")):
+            with self.subTest(change.__name__):
+                machine = self.machine()
+                change(machine)
+                self.rolled_back(machine, expected)
+
+    def test_a_full_disk(self):
+        """Even the marker cannot be written until the space that was set aside is free again."""
+        def fill(machine):
+            write, full = machine.module.write_file, []
+
+            def write_file(path, *rest):
+                if full and (machine.root / STATE / "reserve").exists():
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                write(path, *rest)
+            return full, mock.patch.object(machine.module, "write_file", write_file)
+
+        # provision.sh fails because of it, or the updater itself right after it
+        for error, expected in (({NEW: "after"}, "the disk is full"), ({}, "No space left on device")):
+            with self.subTest(expected):
+                machine = self.machine(provision_error=error)
+                full, patch = fill(machine)
+                machine.during_provision = lambda: full.append(True)
+                with patch:
+                    self.rolled_back(machine, expected)
+                self.assertTrue(full)
+        # after the health check nothing is rolled back any more, and the upgrade still comes to its end
+        machine = self.machine()
+        full, patch = fill(machine)
+        answer = machine.answer
+        machine.answer = lambda *where: (full.append(True), answer(*where))[1]
+        with patch:
+            self.assertEqual(machine.upgrade()["state"], "done")
+        self.assertTrue(full)
+        self.assert_clean(machine)
+
+    def test_leftovers_that_cannot_be_deleted(self):
+        """They keep no upgrade from its end: everything else works by then. The next one does not begin with them."""
+        for state, name, attributes in (("done", "staging", {}), ("rolled_back", "cybertron.failed", {"broken": {NEW}}),
+                                        ("rolled_back", "backup", {"broken": {NEW}}),
+                                        ("failed", "cybertron.prev", {"provision_error": {NEW: "before"}})):
+            with self.subTest(name):
+                machine = self.machine(**attributes)
+                remove = machine.module.remove
+
+                def fails(path):
+                    if path.name == name and os.path.lexists(path) and machine.provision_runs:
+                        raise OSError(errno.EIO, "Input/output error")
+                    remove(path)
+                with mock.patch.object(machine.module, "remove", fails):
+                    self.assertEqual(machine.upgrade()["state"], state)
+                    self.assertIsNone(machine.marker())
+                    self.assertEqual(machine.units["cybertron.service"], "active")
+                    if state != "done":
+                        status = machine.upgrade()
+                        self.assertEqual(status["state"], "failed")
+                        self.assertIn("Input/output error", status["message"])
+                        self.assertIsNone(machine.marker())
+                if state != "done":
+                    machine.broken, machine.provision_error = set(), {}
+                    self.assertEqual(machine.upgrade()["state"], "done")
+
+    def test_the_trust_root_stays_as_it_was(self):
+        machine = self.machine(broken={NEW})
+        self.assertNotIn("changed during the upgrade", "".join(self.rolled_back(machine)["warnings"]))
+        machine = self.machine(broken={NEW})
+        machine.during_provision = lambda: put(
+            machine.root / "usr/local/lib/cybertron-update/0.2.0/release-signers", "# somebody else\n")
+        self.assertIn("have changed during the upgrade", "".join(machine.upgrade()["warnings"]))
+
+    # --- the old version itself ---
+
+    def test_an_old_installation_that_fails(self):
+        machine = self.machine(broken={NEW}, provision_error={OLD: "before"})
+        status = machine.upgrade()
+        self.assertEqual((status["state"], machine.version()), ("rolled_back", OLD))
+        self.assertTrue([text for text in status["warnings"] if "was started directly" in text and "no network" in text])
+        for text in ("restart cybertron-firewall.service", "restart cybertron.service",
+                     "try-restart cybertron-programd@*.service", "start cybertron-firewall-check.timer"):
+            self.assertIn("systemctl " + text, machine.log)
+        self.assertEqual(machine.units["cybertron-firewall-check.timer"], "active")
+
+    def test_an_old_installation_with_another_layout_is_not_started(self):
+        machine = self.machine(broken={NEW})
+        provision = machine.root / "opt/cybertron/vm/provision.sh"
+        provision.write_text(provision.read_text().replace("LAYOUT_VERSION=2", "LAYOUT_VERSION=1"))
+        status = machine.upgrade()
+        self.assertEqual((status["state"], len(machine.provision_runs)), ("rolled_back", 1))
+        self.assertTrue([text for text in status["warnings"] if "version 0.2.0 needs 1" in text], status)
+        self.assertEqual(machine.server_starts[-1], (OLD, False, False))
+
+    def test_an_old_version_that_does_not_work_either(self):
+        machine = self.machine(broken={NEW, OLD})
+        status = machine.upgrade()
+        self.assertEqual(status["state"], "rollback_failed")
+        self.assertIn("sudo bash /opt/cybertron/vm/provision.sh --skip-packages", status["message"])
+        self.assertIn("Changes made after that were lost", status["message"])
+        self.assertIsNone(machine.marker())         # final: a later start does not restore the snapshot again
+        self.assertTrue((machine.root / "opt/cybertron.failed").exists())
+        self.assertEqual(self.messages(machine), ["from before the upgrade"])
+
+    def test_the_old_version_is_gone(self):
+        """Somebody deleted it, or put something else there: the other version is not put back by mistake."""
+        for replace in (False, True):
+            with self.subTest(replace):
+                machine = self.machine(broken={NEW})
+
+                def change():
+                    shutil.rmtree(machine.root / "opt/cybertron.prev")
+                    if replace:
+                        put(machine.root / "opt/cybertron.prev/VERSION.json", '{"version": "0.1.0"}')
+                machine.during_provision = change
+                status = machine.upgrade()
+                self.assertEqual((status["state"], machine.version()), ("rollback_failed", NEW))
+                self.assertIn("The old version is not in /opt/cybertron.prev any more", status["message"])
+                self.assertIn("written by the new version", self.messages(machine))     # it keeps its own data
+                self.assertEqual([start[0] for start in machine.server_starts], [NEW, NEW])     # it was stopped, and started again
+                self.assertIsNone(machine.marker())
+
+    def test_a_warning_when_packages_are_not_complete(self):
+        machine = self.machine(broken={NEW}, failing={"dpkg --force": 1})
+        status = self.rolled_back(machine)
+        self.assertTrue([text for text in status["warnings"] if "dpkg --configure -a" in text])
+
+
+class DatabaseTests(UpdateCase):
+    """The snapshot always comes back. Only the kill switch and ended sessions are carried over."""
+
+    def change(self, machine, *statements):
+        """After the snapshot, before the rollback."""
+        def work():
+            with contextlib.closing(sqlite3.connect(machine.root / DATA / "grid.db")) as connection, connection:
+                for statement in statements:
+                    connection.execute(statement)
+        machine.during_provision = work
+
+    def test_the_old_version_could_have_used_the_newer_one(self):
+        """It is restored all the same: that is the owner's decision, not a question of need."""
+        machine = self.machine(provision_error={NEW: "after"})
+        self.change(machine, "INSERT INTO messages(program_id, content) VALUES(1, 'after the snapshot')")
+        machine.upgrade()
+        self.assertEqual(self.messages(machine), ["from before the upgrade"])
+        self.assertEqual(rows(machine.root / DATA / "grid.db", "PRAGMA quick_check"), [("ok",)])
+
+    def test_a_log_next_to_the_newer_database_is_not_replayed(self):
+        machine = self.machine(provision_error={NEW: "after"})
+        opened = []
+
+        def work():
+            connection = sqlite3.connect(machine.root / DATA / "grid.db")
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA wal_autocheckpoint=0")
+            connection.execute("INSERT INTO messages(program_id, content) VALUES(1, 'only in the log')")
+            connection.execute("UPDATE settings SET value='1' WHERE key='kill'")
+            connection.commit()
+            opened.append(connection)               # the server was killed: the log stays
+        machine.during_provision = work
+        self.addCleanup(lambda: [connection.close() for connection in opened])
+        original = machine.database
+
+        def database(arguments, beat):
+            if arguments[0] == "restore":
+                self.assertGreater((machine.root / DATA / "grid.db-wal").stat().st_size, 0)
+            return original(arguments, beat)
+        machine.database = database
+        machine.upgrade()
+        self.assertEqual(self.messages(machine), ["from before the upgrade"])
+        self.assertEqual(self.setting(machine, "kill"), "1")        # which only the log knew
+
+    def test_the_kill_switch(self):
+        for before, after, expected in (("0", "0", "0"), ("0", "1", "1"), ("1", "0", "1"), ("1", "1", "1"), ("0", "on", "1")):
+            with self.subTest(before=before, after=after):
+                machine = self.machine(broken={NEW})
+                with contextlib.closing(sqlite3.connect(machine.root / DATA / "grid.db")) as connection, connection:
+                    connection.execute("UPDATE settings SET value=? WHERE key='kill'", (before,))
+                self.change(machine, "UPDATE settings SET value='%s' WHERE key='kill'" % after)
+                machine.upgrade()
+                self.assertEqual(self.setting(machine, "kill"), expected)
+
+    def test_a_kill_switch_that_was_never_used(self):
+        machine = self.machine(broken={NEW})
+        with contextlib.closing(sqlite3.connect(machine.root / DATA / "grid.db")) as connection, connection:
+            connection.execute("DELETE FROM settings WHERE key='kill'")
+        self.change(machine, "INSERT INTO settings(key, value) VALUES('kill', '1')")
+        machine.upgrade()
+        self.assertEqual(self.setting(machine, "kill"), "1")
+
+    def test_sessions(self):
+        machine = self.machine(broken={NEW})
+        self.change(machine, "DELETE FROM sessions WHERE token_hash='one'", "INSERT INTO sessions(token_hash) VALUES('three')")
+        machine.upgrade()
+        self.assertEqual(self.sessions(machine), {"two"})
+
+    def test_a_newer_database_that_cannot_be_read(self):
+        def damage(path):
+            path.write_bytes(b"not a database" * 1000)
+        for what in (damage, os.unlink):
+            with self.subTest(what.__name__):
+                machine = self.machine(provision_error={NEW: "after"})
+
+                def work():
+                    for name in ("grid.db-wal", "grid.db-shm"):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(machine.root / DATA / name)
+                    what(machine.root / DATA / "grid.db")
+                machine.during_provision = work
+                status = machine.upgrade()
+                self.assertEqual(status["state"], "rolled_back")
+                self.assertEqual((self.setting(machine, "kill"), self.sessions(machine)), ("1", set()))
+                self.assertEqual(self.messages(machine), ["from before the upgrade"])
+                self.assertTrue([text for text in status["warnings"] if "could not be read" in text and "kill" in text], status)
+
+    def test_a_snapshot_that_cannot_be_used(self):
+        """The newer data stays, with a warning. An older snapshot is never taken instead."""
+        def delete(path):
+            os.unlink(path)
+
+        def damage(path):
+            with open(path, "r+b") as handle:
+                handle.seek(4096)
+                handle.write(os.urandom(4096 * 8))
+
+        def other(path):
+            shutil.copyfile(path, path.with_name("x"))
+            os.replace(path.with_name("x"), path)
+
+        for what in (delete, damage, other):
+            with self.subTest(what.__name__):
+                machine = self.machine(broken={NEW})
+                work = machine.root / DATA / "update"
+                work.mkdir(mode=0o700)
+                shutil.copyfile(machine.root / DATA / "grid.db", work / "previous.db")
+                machine.during_provision = lambda: what(work / "snapshot.db")
+                status = machine.upgrade()
+                self.assertEqual((status["state"], machine.version()), ("rolled_back", OLD))
+                self.assertIn("with the data of the newer version", status["message"])
+                self.assertTrue([text for text in status["warnings"] if "could not be restored to the time before" in text])
+                self.assertEqual(self.messages(machine), ["from before the upgrade", "written by the new version"])
+                self.assertFalse([start for start in machine.server_starts if start[2]])
+
+    def test_a_restore_that_keeps_failing(self):
+        machine = self.machine(broken={NEW}, helper_errors={"restore": "OSError: Input/output error"})
+        status = machine.upgrade()
+        self.assertEqual(status["state"], "rolled_back")
+        self.assertEqual(self.messages(machine), ["from before the upgrade", "written by the new version"])
+        self.assertEqual(machine.log.count("database restore"), 2)
+        self.assertIsNone(machine.marker())
+        # for whoever wants to do it by hand. The next upgrade deletes it
+        self.assertEqual(rows(machine.root / DATA / "update/snapshot.db", "SELECT content FROM messages"),
+                         [("from before the upgrade",)])
+
+    def test_a_database_that_is_lost(self):
+        """No empty grid in its place: the server stays off, and the next start tries again."""
+        machine = self.machine(broken={NEW})
+        work, database = machine.root / DATA / "update", machine.root / DATA / "grid.db"
+
+        def lose():
+            os.rename(work / "snapshot.db", work / "hidden")
+            os.rename(database, work / "hidden-too")
+        original = machine.command
+
+        def command(verb, *names):
+            if (verb, names) == ("stop", ("cybertron.service",)):
+                lose()
+            return original(verb, *names)
+        machine.command = command
+        status = machine.upgrade()
+        self.assertEqual((status["state"], status["database"]), ("rollback_failed", "restoring"))
+        self.assertIn("The server stays off", status["message"])
+        self.assertEqual(machine.marker()["state"], "rolling_back")
+        self.assertEqual(machine.server_starts, [(NEW, False, False)])
+        machine.command = original
+        machine.boot()                                      # still not there
+        self.assertEqual(machine.server_starts, [(NEW, False, False)])
+        self.assertFalse(database.exists())
+        os.rename(work / "hidden", work / "snapshot.db")    # somebody finds it
+        machine.boot()
+        self.assertEqual(machine.status()["state"], "rolled_back")
+        self.assertEqual(self.messages(machine), ["from before the upgrade"])
+        self.assertEqual({start[2] for start in machine.server_starts}, {False})
+
+    def test_replaced_files_are_never_overwritten(self):
+        machine = self.machine(broken={NEW})
+        replaced = machine.root / DATA / "update/replaced"
+
+        def work():
+            put(replaced / "grid.db", "somebody put this here")
+        machine.during_provision = work
+        status = machine.upgrade()
+        self.assertEqual(status["state"], "rolled_back")
+        self.assertEqual((replaced / "grid.db").read_text(), "somebody put this here")
+        self.assertIn(("written by the new version",), rows(replaced / "grid.db.2", "SELECT content FROM messages"))
+        self.assertEqual(self.setting(machine, "kill"), "1")        # no telling which files belong together
+        self.assertEqual(self.messages(machine), ["from before the upgrade"])
+
+    def test_a_log_is_only_put_back_next_to_its_own_database(self):
+        """The copy is in place already, and the record that would say so is lost."""
+        machine = self.machine()
+        work = machine.root / DATA
+        for name in ("grid.db", "grid.db-wal"):
+            put(work / "update/replaced" / name, "of the newer one")
+        self.assertEqual(machine.module.DatabaseWork().put_back(0), {"state": "kept"})
+        self.assertFalse((work / "grid.db-wal").exists())
+        self.assertEqual(self.messages(machine), ["from before the upgrade"])
+        os.unlink(work / "update/replaced/grid.db")         # interrupted after the log was moved away, and nothing else
+        machine.module.DatabaseWork().put_back(0)
+        self.assertEqual((work / "grid.db-wal").read_text(), "of the newer one")
+
+    def test_the_next_upgrade_deletes_the_replaced_database(self):
+        machine = self.machine(broken={NEW})
+        machine.upgrade()
+        replaced = machine.root / DATA / "update/replaced"
+        self.assertTrue(replaced.exists())
+        # not before the new snapshot is good
+        machine.helper_errors = {"snapshot": "no"}
+        machine.upgrade()
+        self.assertTrue(replaced.exists())
+        machine.helper_errors, machine.broken = {}, set()
+        self.assertEqual(machine.upgrade()["state"], "done")
+        self.assertFalse(replaced.exists())
+
+    def test_permissions(self):
+        """These files hold the keys of the model providers."""
+        machine = self.machine(broken={NEW})
+        previous = os.umask(0o077)                      # as the process of the helper has it
+        self.addCleanup(os.umask, previous)
+        database = machine.database
+        modes = {}
+
+        def look(arguments, beat):
+            answer = database(arguments, beat)
+            for path in (machine.root / DATA / "update").rglob("*"):
+                modes[path.name] = path.stat().st_mode & 0o077
+            return answer
+        machine.database = look
+        os.umask(0o077)
+        machine.upgrade()
+        self.assertEqual((machine.root / DATA / "update").stat().st_mode & 0o777, 0o700)
+        self.assertTrue({"snapshot.db", "replaced"} <= set(modes))
+        self.assertEqual(modes["snapshot.db"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

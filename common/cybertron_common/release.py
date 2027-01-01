@@ -440,8 +440,9 @@ def check_upgrade(manifest: Manifest, *, installed: str, updater: str, layout: i
         raise ReleaseError("min_from", "%s can be installed from version %s on, and this grid has %s. Upgrade by hand."
                            % (manifest.tag, manifest.min_from, installed))
     if parse_version(updater) < parse_version(manifest.min_updater):
-        raise ReleaseError("min_updater", "%s needs updater %s or newer, and this grid has %s. Upgrade by hand."
-                           % (manifest.tag, manifest.min_updater, updater))
+        raise ReleaseError("min_updater", "%s needs updater %s or newer, and this grid has %s. Upgrade by hand, "
+                                          "and renew the updater with it: provision.sh --replace-release-key, see "
+                                          "Updating in the README." % (manifest.tag, manifest.min_updater, updater))
 
 
 # --- download ---------------------------------------------------------------------------------

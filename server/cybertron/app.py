@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import warnings
@@ -35,11 +36,13 @@ try:
     _NOVNC_DIR = Path(_paths.NOVNC_DIR)
     _SETUP_TOKEN_FILE = Path(_paths.SETUP_TOKEN_FILE)
     _DB_NAME = _paths.DB_NAME
+    _UPDATE_STATUS_FILE = Path(_paths.UPDATE_STATUS_FILE)
 except Exception:  # pragma: no cover
     _DATA_DIR = Path("/var/lib/cybertron")
     _NOVNC_DIR = Path("/usr/share/novnc")
     _SETUP_TOKEN_FILE = Path("/etc/cybertron/setup-token")
     _DB_NAME = "grid.db"
+    _UPDATE_STATUS_FILE = Path("/var/lib/cybertron-update/status.json")
 
 MAX_JSON_BODY = 4 * 1024 * 1024
 
@@ -277,6 +280,20 @@ async def _on_cleanup(app: web.Application) -> None:
     ctx.db.close()
 
 
+def refuse_while_restoring(status_file: Path) -> None:
+    """A rollback puts the old code back first, then moves the database away, and then the one from
+    before the upgrade takes its place (vm/cybertron-update, SPEC section 12). Started in between, this
+    would use the newer database, or SQLite would make an empty one and the grid would look as if
+    everything was gone. systemd starts the server again every 2 seconds."""
+    try:
+        status = json.loads(status_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(status, dict) and status.get("database") == "restoring":
+        raise RuntimeError("the database is being put back after a failed upgrade. If this does not end, see: "
+                           "journalctl -u cybertron-update -u cybertron-update-boot -u cybertron-update-recover")
+
+
 def create_app(
     *,
     data_dir: str | os.PathLike | None = None,
@@ -309,6 +326,7 @@ def create_app(
     ctx.web_dir = Path(web_dir or env.get("CYBERTRON_WEB") or Path(__file__).resolve().parents[2] / "web")
     ctx.novnc_dir = Path(novnc_dir or env.get("CYBERTRON_NOVNC") or _NOVNC_DIR)
 
+    refuse_while_restoring(_UPDATE_STATUS_FILE)
     ctx.db = Database(ctx.data_dir / _DB_NAME)
     # Programs whose env file write failed (api_resources.py): kept in the database, so a failed
     # write (e.g. one removing a revoked shared secret) is retried after a restart too.

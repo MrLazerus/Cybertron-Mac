@@ -28,7 +28,7 @@ common/cybertron_common/      toolspecs.py (program tool schemas), paths.py (con
 server/cybertron/             control server package  (python3 -m cybertron)
 programd/cybertron_programd/  per-program tool daemon  (python3 -m cybertron_programd)
 web/                          index.html login.html css/tron.css js/*.js
-vm/                           provision.sh gridctl systemd/*.service session/* nft/*
+vm/                           provision.sh gridctl cybertron-update (§12) systemd/*.service session/* nft/*
 windows/                      Install-Cybertron.ps1 Start-Cybertron.ps1 README.md
 scripts/                      mock_llm.py dev-parallels.sh make_release.py check_compat.py
 tests/                        pytest (stdlib unittest style is fine; run with python3 -m pytest)
@@ -44,10 +44,11 @@ tests/                        pytest (stdlib unittest style is fine; run with py
 | Program Linux user | `program-<slug>`, home `/home/program-<slug>`, primary group `program-<slug>`, also in `cybertron-programs` |
 | slug | `^[a-z][a-z0-9-]{0,23}$`, unique, derived from program name |
 | Data dir | `/var/lib/cybertron` (0750 cybertron) — `grid.db`, `brain/shared/*.md`, `programs/<slug>/brain/*.md` |
-| Config | `/etc/cybertron/cybertron.env` (`CYBERTRON_BIND=` `127.0.0.1` under WSL, `0.0.0.0` on any other VM; `CYBERTRON_PORT=7717`, `CYBERTRON_DATA=...`, `CYBERTRON_AUTH=none`, `CYBERTRON_ALLOW_FROM=<ips/cidrs>`; see §4.1) |
+| Config | `/etc/cybertron/cybertron.env` (`CYBERTRON_BIND=` `127.0.0.1` under WSL, `0.0.0.0` on any other VM; `CYBERTRON_PORT=7717`, `CYBERTRON_DATA=...`, `CYBERTRON_AUTH=none`, `CYBERTRON_ALLOW_FROM=<ips/cidrs>`; see §4.1. `CYBERTRON_WEB_UPDATES=on\|off`, no such line = off; see §12) |
 | Setup token | `/etc/cybertron/setup-token` (0640 root:cybertron) — only with `CYBERTRON_AUTH=password`: needed once to set the admin password. Not created otherwise. |
 | Layout record | `/etc/cybertron/layout` (0644 root): `2`. Written by `provision.sh` before anything else; see §8 |
 | Version record | `/opt/cybertron/VERSION.json` (0644 root): what is installed. Written by `provision.sh` together with the code; see §9 |
+| Updater | `/usr/local/lib/cybertron-update/current` (root): the updater, its checks and the release keys in force. State in `/var/lib/cybertron-update` (root; only `status.json` is readable by others). The version before the last upgrade: `/opt/cybertron.prev`. See §12 |
 | Per-program config | `/etc/cybertron/programs/<slug>.conf` (0644): `DISPLAY_NUM=`, `CDP_PORT=`, `GEOMETRY=1440x900` |
 | Per-program secrets env | `/etc/cybertron/programs/<slug>.env` (0640 root:program-<slug>): `KEY=value` lines for resources |
 | Per-program run dir | `/run/cybertron/<slug>/` (2770 program-<slug>:cybertron) |
@@ -55,7 +56,7 @@ tests/                        pytest (stdlib unittest style is fine; run with py
 | programd socket | `/run/cybertron/<slug>/programd.sock` (0660) |
 | Display | `:<DISPLAY_NUM>` — allocated by the server from 10 upward; `CDP_PORT = 9300 + DISPLAY_NUM` |
 | Program state dir | `~/.cybertron/` — `terminal.log` (shell transcript), `chrome-profile/`, `inbox/` (user uploads) |
-| systemd units | `cybertron.service`, `cybertron-desktop@<slug>.service`, `cybertron-programd@<slug>.service`, `cybertron-firewall.service` |
+| systemd units | `cybertron.service`, `cybertron-desktop@<slug>.service`, `cybertron-programd@<slug>.service`, `cybertron-firewall.service`; `cybertron-update.service`, `cybertron-update-boot.service`, `cybertron-update-recover.service` (§12) |
 | Server port | 7717 |
 
 The LLM API key never leaves the server process: programs (which have a shell) cannot read it. The
@@ -81,6 +82,10 @@ print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
 | `firewall-sync` | rebuild nft table `inet cybertron` from all `.conf` files: (a) each `CDP_PORT` on loopback reachable only by that program's uid; (b) programs with `INTERNET=off` may only reach loopback; (c) program uids may not connect to other programs' anything on loopback except port 7717 is NOT needed by programs either — block it for `cybertron-programs`; (d) the UI port restriction of §4.1 (chain `input`), from `cybertron.env`. |
 | `access` | read-only: `{"auth","bind","port","restricted":bool,"allow_from":[..],"invalid":[..],"summary":str}` — who may reach the UI port (§4.1) |
 | `allow-from-check <list>` | read-only: validate a `CYBERTRON_ALLOW_FROM` value strictly → `{"allow_from":"a,b","entries":[..]}`, exit 2 on an invalid entry |
+| `update-policy` | read-only: `{"allowed":bool,"reason":str}`, may this grid be upgraded from the web (§12) |
+| `update-wait <tag>` | writes `waiting` into `status.json`, with a deadline two hours from now that the caller cannot choose or extend → `{"state","tag","deadline"}` |
+| `update-cancel` | ends that wait. Refused once the upgrade has started |
+| `update-apply <tag>` | writes the tag for the updater and starts `cybertron-update.service`; returns at once |
 | `list` | `{"programs":[{"slug":..,"display":..,"desktop":..,"programd":..}]}` |
 
 Desktop unit (`cybertron-desktop@.service`, `User=program-%i`, `PAMName=login`): runs
@@ -833,7 +838,7 @@ writes the record as the first thing on the machine, on every run.
   plain commit. `"unknown"` when it cannot be told, also when git refuses the folder or cannot say whether it
   was changed.
 - `source`: `release` with `--release-date <UTC time>`, which also fills `released_at`; else `source` and
-  `null`. No launcher passes it.
+  `null`. The updater (§12) passes it, and no launcher.
 - `launcher`: `--launcher mac|windows:<version>`, the kind of launcher that ran this installation and the
   version of the one in the installed folder; without the option the recorded value is kept; `null` when there
   is none. The launcher puts that version on the host at the end of its run, so after a run that failed there
@@ -855,7 +860,8 @@ asked for it, `--allow-downgrade`; each one only when the folder's `vm/provision
 
 **During an upgrade** the grid must not be changed by hand (README, "Updating"). There is no lock: a second
 `provision.sh`, an edit of `cybertron.env`, `gridctl` commands and processes that write below
-`/var/lib/cybertron` are neither prevented nor noticed.
+`/var/lib/cybertron` are neither prevented nor noticed. Only an upgrade from the web (§12) makes `provision.sh`
+and the `gridctl` commands that change programs refuse.
 
 ## 10. What is copied from the source folder (`vm/source-files.sh`)
 
@@ -880,9 +886,9 @@ the same in PowerShell: it copies these files to a temporary folder and packs th
 
 ## 11. Signed releases (`common/cybertron_common/release.py`)
 
-How a release on GitHub looks, and what has to be true before its code may be installed from the web. Nothing in
-the grid uses this yet: the updater and its page in Settings come later. The module uses the standard library only
-and imports nothing else of Cybertron, because the updater will keep a copy of this one file. It never runs
+How a release on GitHub looks, and what has to be true before its code may be installed from the web. The updater
+(§12) uses it; its page in Settings comes later. The module uses the standard library only
+and imports nothing else of Cybertron, because the updater keeps a copy of this one file. It never runs
 anything from a download. How a release is made: `docs/RELEASING.md`.
 
 **Files of a release** `vX.Y.Z` (three numbers without leading zeros, at most four digits each; nothing after them):
@@ -963,6 +969,135 @@ they can add commits and tags, so the owner tags the commit that was reviewed, n
 
 **Tests** make throw-away keys in a temporary folder. No private key is ever in the repository, and
 `tests/test_release_signers.py` looks for one in every tracked file.
+
+## 12. Upgrades from the web (`vm/cybertron-update`)
+
+A root process installs a signed release (§11) with that release's own `provision.sh`, checks that the grid works,
+and otherwise puts the old version back, **together with the database from before the upgrade** (the one exception, a
+copy that cannot be used, is below). The page in Settings, and holding back programs and changes during an upgrade, come
+later; then the server will only pass on a tag. Until then root running `gridctl update-apply` is the way to start one.
+
+**Off by default.** `gridctl update-policy` allows upgrades only when `cybertron.env` has `CYBERTRON_WEB_UPDATES=on`,
+whatever the address and the login are. Only root can write that line: `provision.sh --web-updates on|off`. The updater
+asks again before it starts.
+
+**Trust root**, `/usr/local/lib/cybertron-update/`: folders `<version>/` with `cybertron-update`, `release.py`,
+`release-signers` and `units/`, and the links `current` and `previous`. The code and the keys that decide about a release
+are those in `current`, never those of the download or of `/opt/cybertron`. From `/opt/cybertron`, which only root can
+change too, the updater reads what is installed (repository, edition, version and its date), and asks its `gridctl` for
+the policy.
+- `provision.sh` run by hand installs it when there is none and the folder has a release key. An existing one stays as it
+  is, also when the folder has a newer one; other keys in the folder give a warning with both fingerprints. Only a damaged
+  one (`--self-check` fails) is replaced, when the folder has the same keys.
+  `--replace-release-key SHA256:...[,SHA256:...]` replaces it, and only when these are exactly the keys of the folder
+  (compared before anything is changed, and again when they are installed). An installed list without a key counts as none.
+- An upgrade replaces it in `committing`, after the health check: the new one is written next to the old, must accept
+  the release just installed with its own keys (`--self-check`), and is put in force by renaming one link. If that fails
+  the old one stays, with a warning. A rollback never touches it.
+- The updater has the version of its folder, which is what `min_updater` is compared with.
+
+**Units.** They belong to the trust root. `cybertron-update.service` (`upgrade`) is started by `gridctl` only and has
+its own control group. `cybertron-update-boot.service` (`recover-boot`) and `cybertron-update-recover.service` (`recover`)
+run at boot when there is a marker, the first before the firewall, the server and the desktops, the second after the
+firewall and the server; the second also after a crash (`OnFailure=`). Two, because the old `provision.sh` restarts the
+server, and a unit that the server waits for could not wait for that.
+
+**Files** in `/var/lib/cybertron-update/`: `in-progress.json` (the marker), `status.json` (0644, for the UI),
+`request.json`, `seen.json` (the highest release accepted so far; also kept after a rollback), `update.log` (all output
+of `provision.sh`), `staging/`, `backup/`. The marker is there from the first moment to a final state. Each step is
+written to it and synced before it is taken. A final state is in `status.json` before the marker goes. Only the marker
+says that an upgrade is going on: an active state in `status.json` without one is a leftover. `status.json` takes only the
+lines of `provision.sh` that start with `[cybertron]`, without colours and without the setup token. `.lock` here (one
+updater at a time) and the lock of `gridctl`, `/etc/cybertron/.lock`, are 0600: whoever can read a file can lock it, and
+keep everybody else waiting. (`.gridctl.lock`, from before v0.2.0, could be read by every program, and one that has it
+open keeps it open.)
+
+| State | What happens | If it fails |
+|---|---|---|
+| `preflight` | owner of the trust root, policy, Ubuntu 24.04, nobody runs `provision.sh`, options | `failed`, nothing changed |
+| `downloading`, `verifying` | §11, steps 1 to 6. The downloads run as `nobody`. Disk space for everything to come, on each filesystem | `failed`, nothing changed |
+| `backing_up` | copy of `/opt/cybertron` as `/opt/cybertron.prev`, the system files below, a checked copy of the database; 32 MB set aside on each filesystem | `failed`, nothing changed; what an earlier upgrade kept (`/opt/cybertron.prev`, `update/replaced/`) can be gone |
+| `installing` | the new `provision.sh`, at most 60 minutes | rollback |
+| `checking` | the server was restarted, answers within 90 s, is still the same process 15 s later; the firewall is loaded; the version is right. Tool daemons that stay off are a warning | rollback |
+| `committing` | before it, everything is synced to the disk. Trust root, cleanup; the database copy stays as `update/previous.db` until the next success, or an installation by hand that ends an upgrade | `done`, with a warning |
+
+Final states: `done`, `failed` (the old version was never replaced, or an installation by hand took the place of an
+interrupted upgrade or a failed rollback; the message says which), `rolled_back`, `rollback_failed`. In between there is
+`rolling_back`, or `recovering` for a rollback after an interruption (`rolling_back` in the marker). Before the updater
+starts, `status.json` can also say `waiting` or `cancelled`.
+
+**Options of `provision.sh`.** What is in `cybertron.env` stays: port, address, login, allow-list. The upgrade is refused
+when `CYBERTRON_PORT`, `CYBERTRON_BIND` or `CYBERTRON_AUTH` is missing there, or `CYBERTRON_ALLOW_FROM` on a grid without
+a login that others can reach: `provision.sh` would fill in a default. `--browser` names the recorded browser, or `none` where
+any other value would install or record a different one. The upgrade is also refused when the browser would change all the
+same, when `CYBERTRON_AUTH` is neither `none` nor `password`, and with data outside `/var/lib/cybertron`.
+`PROVISION_OPTIONS` in the updater has a decision for every option, and a test compares it with the script.
+
+**Rollback**, each step repeatable:
+1. Free the space set aside, stop the server and the firewall timer.
+2. `/opt/cybertron.prev` becomes `/opt/cybertron` again. The inodes in the marker tell what is what. If the code was
+   never replaced, the stopping in step 1, step 2 and step 3 are skipped, and step 6 as well while the old server works;
+   the result is then `failed`.
+3. The database, see below.
+4. The system files, the layout record first: `SYSTEM_FILES` in the updater, and everything with `cybertron` in its name in
+   `/etc/systemd/system` (also links and drop-ins), `sudoers.d`, `tmpfiles.d`, `apparmor.d`, `polkit-1/rules.d` and
+   `sshd_config.d`. Files that only the new version has are removed. Not touched: what belongs to single programs, apt
+   packages and sources, the units of the updater. A release that writes a file anywhere else needs an updater that knows
+   it first, and then `min_updater`; `tests/test_vm_update.py` fails on a path that is not decided.
+5. `dpkg --configure -a`.
+6. The old `provision.sh --skip-packages`, if its layout matches. Otherwise, or when it fails, the services are started
+   directly, with a warning. Desktops that ran before the upgrade and are off now are started.
+7. Firewall tables only the new version has are deleted (never `inet cybertron`), and the health check runs for the old
+   version.
+
+**The database.** Copied with SQLite's backup function and checked with `quick_check` at the end of `backing_up`. All work on
+it is done as the user `cybertron` in `/var/lib/cybertron/update/` (0700); root opens no file there. Every rollback after the
+code was replaced restores this copy, also when the old version could use the newer database. What was written after it is
+lost, and the message says so, with the time. The newer database stays in `update/replaced/` until the next upgrade has a
+new copy. Two things are carried over from it: the kill switch is on when it is on in either database, and a session counts
+only when it is in both. If the newer one cannot be read, the kill switch is on and all sessions are ended. If the copy is
+missing, damaged or not the one of this upgrade, the newer database stays, with a warning; an older copy is never used.
+From before step 2 until the database is back, `status.json` has `"database": "restoring"`, and `create_app` refuses to
+start: it would run the old code on the newer database, or make an empty one. If there is no database at all in the end,
+that and the marker stay, and the next start tries again. While that entry is there, also without a marker, no new upgrade
+starts: it would overwrite it.
+
+**Older versions and newer data.** A release must work with what the next one writes, down to `min_from` (§11,
+`check_compat.py`): brain files and uploads are not restored, and a copy of the database can turn out to be unusable.
+
+**After an interruption** (crash, power loss, a stopped WSL distribution):
+
+| State in the marker | Boot unit | Recovery unit |
+|---|---|---|
+| `preflight` to `backing_up` | clean up, `failed` | nothing left |
+| `installing`, `checking`, `rolling_back` | steps 1 to 4, starts nothing | the rest |
+| `committing` | nothing | finishes the upgrade |
+
+After a crash without a restart the recovery unit does both. The old server does not start before the database step is
+decided, so it only ever runs on the newer database when the copy cannot be used, or when the newer version had to be
+started again because the old code seemed to be lost. No later start restores the copy again.
+
+**By hand.** `provision.sh` refuses to run while one of the three units is at work or, with a marker, waits for its turn
+at the start of the machine, and the updater while somebody runs `provision.sh`. After an interrupted upgrade,
+`provision.sh` first finishes the database step of a rollback that had begun (`manual-begin`), and removes the marker when
+everything is in place, before it restarts the server (`manual-end`), so that the next start of the machine does not undo
+the installation. In between no server starts (`"database": "restoring"`) if the code was replaced and the rollback is not
+complete: should this installation fail too, the next start puts the copy of the database back, and what a server wrote
+until then would be lost. Otherwise the old server goes on, and the database is left alone, then and later. If the marker
+cannot be removed, the installation fails and the server is stopped. `provision.sh` uses the installed updater for all
+this, or a copy of the one in its own folder when the installed one is damaged. From `backing_up` on, `gridctl` refuses
+`program-create`, `-delete`, `-env`, `-sudo`, `-internet` and `-localnet`. `--uninstall` removes all of this.
+
+**Tests** run the real updater on a grid in a temporary folder (`CYBERTRON_UPDATE_ROOT`, only together with `DRY_RUN=1`) and
+play systemd, `provision.sh`, GitHub and the clock. `tests/test_update_recovery.py` ends it before each kind of change it
+makes (of a row of equal ones, like the files of one copy, before some) and lets it recover.
+
+**Limits.** Changes made in the UI after the copy of the database was taken are lost by a rollback. A program with sudo is
+root and can do anything, here too. Once upgrades are switched on and Settings has the page, whoever can use the UI can
+start one, but only to the newest signed release; a server that was taken over can do that without the page. A program that
+takes the server's port while the server restarts makes the health check fail. The env file of a program that `gridctl`
+refuses to write during an upgrade is written with the next change of resources or the next start of the server. Networks
+that need a proxy are not supported.
 
 ## Deviations
 

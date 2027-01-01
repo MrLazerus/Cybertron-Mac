@@ -100,7 +100,8 @@ ROOT = os.environ.get("GRIDCTL_ROOT", "").rstrip("/") if DRY else ""
 
 MUTATING = frozenset(
     "program-create program-delete desktop-start desktop-stop desktop-restart program-env "
-    "program-sudo program-internet program-localnet firewall-sync firewall-check".split()
+    "program-sudo program-internet program-localnet firewall-sync firewall-check "
+    "update-wait update-cancel update-apply".split()
 )
 
 USAGE = """usage: gridctl <command> [args]
@@ -118,6 +119,10 @@ USAGE = """usage: gridctl <command> [args]
   access                    who may reach the UI port (read-only)
   wsl-lockdown              WSL: switch Windows interop off in the kernel
   allow-from-check <list>   validate a CYBERTRON_ALLOW_FROM value (read-only)
+  update-policy             may the grid be upgraded from the web (read-only)
+  update-wait <tag>         note that an upgrade to this release waits for the programs to finish
+  update-cancel             end that wait
+  update-apply <tag>        start the upgrade to this release, which must be the newest one
   list
   session-prep <slug>       (internal: ExecStartPre of the desktop unit)
   resolver-sync             (internal: ExecStartPost of systemd-resolved)"""
@@ -1605,11 +1610,19 @@ def wsl_host_exposure() -> list:
     return found
 
 
+def open_lock():
+    """The file of the gridctl lock. Only root may open it: whoever can read a file can also lock it, and a program
+    could keep every command here from running. The name is not the one older versions used: everybody could read that
+    file, and a program that has it open keeps it open, whatever its mode is later."""
+    os.makedirs(P("/etc/cybertron"), mode=0o755, exist_ok=True)
+    descriptor = os.open(P("/etc/cybertron/.lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    return os.fdopen(descriptor, "r+b", buffering=0)
+
+
 def try_lock():
     """The gridctl lock without waiting, or None when another command holds it."""
     try:
-        os.makedirs("/etc/cybertron", mode=0o755, exist_ok=True)
-        handle = open("/etc/cybertron/.gridctl.lock", "a")
+        handle = open_lock()
     except OSError:
         return None
     try:
@@ -2056,6 +2069,160 @@ def cmd_resolver_sync() -> dict:
     return {"ok": True, "offline": len(uids)}
 
 
+# --------------------------------------------------------------------------
+# upgrades from the web (SPEC section 12)
+# --------------------------------------------------------------------------
+# The work is done by vm/cybertron-update, which systemd starts. What gridctl passes on is a
+# release tag and nothing else; the updater finds out by itself what belongs to it.
+
+UPDATE_DIR = "/var/lib/cybertron-update"
+UPDATE_TRUST = "/usr/local/lib/cybertron-update/current"
+UPDATE_UNIT = "cybertron-update.service"
+UPDATE_UNITS = (UPDATE_UNIT, "cybertron-update-boot.service", "cybertron-update-recover.service")
+UPDATE_WAIT_SECONDS = 2 * 3600
+TAG_RE = re.compile(r"v(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}")
+# In these states of the updater nothing has been copied yet; from backing_up on a changed program
+# could be missing in the copy.
+UPDATE_EARLY = frozenset(("preflight", "downloading", "verifying"))
+NOT_DURING_UPDATE = frozenset(
+    "program-create program-delete program-env program-sudo program-internet program-localnet".split())
+
+
+def check_tag(value: str) -> str:
+    if not isinstance(value, str) or not TAG_RE.fullmatch(value):
+        raise UsageError("invalid release tag (must look like v1.2.3)")
+    return value
+
+
+def utc(seconds: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+
+def read_json_file(path: str) -> dict:
+    """{} when the file is missing or damaged."""
+    try:
+        with open(P(path), "r", encoding="utf-8") as handle:
+            data = json.loads(handle.read(4 * 1024 * 1024))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def update_state() -> str:
+    """The state of a running or interrupted upgrade, "" when there is none. Only the marker of the
+    updater counts: it is there before the status shows an active state, and goes after it. So an active
+    state in status.json without a marker is a leftover and does not keep the grid frozen."""
+    if not os.path.lexists(P(UPDATE_DIR + "/in-progress.json")):
+        return ""
+    state = read_json_file(UPDATE_DIR + "/in-progress.json").get("state")
+    return state if isinstance(state, str) and state else "unknown"
+
+
+def update_running() -> bool:
+    """One of the updater's units is at work, also in the moment before it writes the marker."""
+    _, out, _ = run(["systemctl", "show", "-p", "ActiveState", "--value"] + list(UPDATE_UNITS), check=False, timeout=30)
+    return any(word not in ("inactive", "failed") for word in out.split())
+
+
+def refuse_during_update(command: str) -> None:
+    if command in NOT_DURING_UPDATE and update_state() not in UPDATE_EARLY | {""}:
+        raise GridError("an upgrade of Cybertron is running; try again when it has finished")
+
+
+def update_policy() -> tuple:
+    """(allowed, reason). Off unless root has switched it on (provision.sh --web-updates on)."""
+    if not os.path.isfile(P(UPDATE_TRUST + "/release-signers")):
+        return False, "the updater is not installed (run vm/provision.sh from an up-to-date folder)"
+    value = server_env().get("CYBERTRON_WEB_UPDATES", "").strip().lower()
+    if value == "on":
+        return True, ""
+    if value == "off":
+        return False, "upgrades from the web are switched off on this grid"
+    return False, ("upgrades from the web are not switched on; to allow them, run: "
+                   "sudo bash /opt/cybertron/vm/provision.sh --skip-packages --web-updates on")
+
+
+def require_update_allowed() -> None:
+    allowed, reason = update_policy()
+    if not allowed:
+        raise GridError(reason)
+    if update_state() or update_running():
+        raise GridError("an upgrade is already running, or was interrupted and is not finished yet")
+    if read_json_file(UPDATE_DIR + "/status.json").get("database"):
+        # without a marker: it was damaged. The server waits because of this entry, which nobody may overwrite
+        raise GridError("the database of this grid has to be put back first, after an interrupted upgrade; install "
+                        "Cybertron by hand from an up-to-date folder")
+
+
+def boot_mark() -> str:
+    """Another value after every start of the machine. A WSL distribution that is started again can keep
+    the kernel, and with it the boot id, so the start time of process 1 counts too."""
+    try:
+        with open(P("/proc/sys/kernel/random/boot_id"), "r") as handle:
+            boot = handle.read(64).strip()
+        with open(P("/proc/1/stat"), "r") as handle:
+            started = handle.read(4096).rpartition(")")[2].split()[19]
+    except (OSError, IndexError):
+        return "unknown"
+    return "%s:%s" % (boot, started)
+
+
+def write_update_file(name: str, data: dict, mode: int) -> None:
+    write_file(P("%s/%s" % (UPDATE_DIR, name)), json.dumps(data, sort_keys=True) + "\n", mode)
+
+
+def cmd_update_policy() -> dict:
+    allowed, reason = update_policy()
+    return {"allowed": allowed, "reason": reason}
+
+
+def cmd_update_wait(tag: str) -> dict:
+    """The deadline is set here: the server cannot choose it, nor extend a wait it has."""
+    require_update_allowed()
+    status = read_json_file(UPDATE_DIR + "/status.json")
+    now = time.time()
+    if status.get("state") == "waiting" and str(status.get("deadline", "")) > utc(now):
+        raise GridError("an upgrade is already waiting")
+    deadline = utc(now + UPDATE_WAIT_SECONDS)
+    write_update_file("status.json", {
+        "schema": 1, "state": "waiting", "tag": tag, "requested_at": utc(now), "deadline": deadline, "boot": boot_mark(),
+        "from_version": read_json_file(INSTALL_DIR + "/VERSION.json").get("version")}, 0o644)
+    return {"ok": True, "state": "waiting", "tag": tag, "deadline": deadline}
+
+
+def cmd_update_cancel() -> dict:
+    if read_json_file(UPDATE_DIR + "/status.json").get("state") == "waiting":
+        # Before looking: an updater that has not read this yet does nothing without it, and one that has is seen below.
+        remove_file(P(UPDATE_DIR + "/request.json"))
+    if update_state() or update_running():
+        raise GridError("the upgrade has already started and cannot be cancelled")
+    status = read_json_file(UPDATE_DIR + "/status.json")
+    if status.get("state") != "waiting":
+        raise GridError("no upgrade is waiting")
+    status.update(state="cancelled", finished_at=utc(time.time()))
+    write_update_file("status.json", status, 0o644)
+    return {"ok": True, "state": "cancelled"}
+
+
+def cmd_update_apply(tag: str) -> dict:
+    """Waits for nothing once the unit is started, so the lock is free again before the updater needs it."""
+    require_update_allowed()
+    status = read_json_file(UPDATE_DIR + "/status.json")
+    if status.get("state") == "waiting":
+        if status.get("tag") != tag:
+            raise GridError("an upgrade to another release is waiting; cancel that first")
+        if str(status.get("deadline", "")) <= utc(time.time()):
+            raise GridError("the upgrade has waited too long; cancel it and start again")
+    write_update_file("request.json", {"schema": 1, "tag": tag, "requested_at": utc(time.time())}, 0o600)
+    try:
+        run(["systemctl", "reset-failed", UPDATE_UNIT], check=False, timeout=30)
+        run(["systemctl", "start", "--no-block", UPDATE_UNIT], timeout=30)
+    except GridError:
+        remove_file(P(UPDATE_DIR + "/request.json"))
+        raise
+    return {"ok": True, "tag": tag}
+
+
 def cmd_list() -> dict:
     programs = []
     for slug, conf in all_confs():
@@ -2080,6 +2247,7 @@ def need(args: list, count: int) -> None:
 
 
 def dispatch(command: str, args: list) -> dict:
+    refuse_during_update(command)
     if command == "program-create":
         if len(args) == 3:
             return cmd_program_create(check_slug(args[0]), check_display(args[1]), check_onoff(args[2]))
@@ -2124,6 +2292,18 @@ def dispatch(command: str, args: list) -> dict:
     if command == "resolver-sync":
         need(args, 0)
         return cmd_resolver_sync()
+    if command == "update-policy":
+        need(args, 0)
+        return cmd_update_policy()
+    if command == "update-wait":
+        need(args, 1)
+        return cmd_update_wait(check_tag(args[0]))
+    if command == "update-cancel":
+        need(args, 0)
+        return cmd_update_cancel()
+    if command == "update-apply":
+        need(args, 1)
+        return cmd_update_apply(check_tag(args[0]))
     if command == "list":
         need(args, 0)
         return cmd_list()
@@ -2137,9 +2317,7 @@ def acquire_lock():
     """Serialise mutating commands (firewall rebuilds, user changes)."""
     if DRY:
         return None
-    path = "/etc/cybertron/.gridctl.lock"
-    os.makedirs("/etc/cybertron", mode=0o755, exist_ok=True)
-    handle = open(path, "a")
+    handle = open_lock()
     deadline = time.time() + 120
     while True:
         try:

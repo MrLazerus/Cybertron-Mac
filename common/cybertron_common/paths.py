@@ -3,10 +3,11 @@
 Everything here is a plain value or a tiny pure helper so that the server, programd and tests can
 all import it without side effects. Environment overrides exist only for development/tests:
 
-  CYBERTRON_ETC   replaces /etc/cybertron
-  CYBERTRON_RUN   replaces /run/cybertron
-  CYBERTRON_DATA  replaces /var/lib/cybertron
-  CYBERTRON_ROOT  replaces /opt/cybertron
+  CYBERTRON_ETC     replaces /etc/cybertron
+  CYBERTRON_RUN     replaces /run/cybertron
+  CYBERTRON_DATA    replaces /var/lib/cybertron
+  CYBERTRON_ROOT    replaces /opt/cybertron
+  CYBERTRON_UPDATE  replaces /var/lib/cybertron-update
 """
 
 from __future__ import annotations
@@ -34,6 +35,11 @@ WEB_DIR = INSTALL_DIR / "web"
 NOVNC_DIR = Path("/usr/share/novnc")
 GRIDCTL = INSTALL_DIR / "vm" / "gridctl"
 VERSION_FILE = INSTALL_DIR / "VERSION.json"   # what is installed; written by provision.sh (SPEC section 9)
+
+# The updater, vm/cybertron-update (SPEC section 12). Both folders belong to root.
+UPDATE_DIR = Path(os.environ.get("CYBERTRON_UPDATE", "/var/lib/cybertron-update"))
+UPDATE_STATUS_FILE = UPDATE_DIR / "status.json"     # how an upgrade is going; the one file in it that others may read
+RELEASE_SIGNERS_FILE = Path("/usr/local/lib/cybertron-update/current/release-signers")  # the keys in force
 
 ENV_FILE = ETC_DIR / "cybertron.env"
 SETUP_TOKEN_FILE = ETC_DIR / "setup-token"

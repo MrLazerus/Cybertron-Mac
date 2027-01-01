@@ -1,0 +1,16 @@
+# Finishes an upgrade that was cut off: at boot, after cybertron-update-boot.service has put the files back and the
+# server has started, or right away when the updater died (OnFailure= in cybertron-update.service). See SPEC section 12.
+[Unit]
+Description=Cybertron: finish an interrupted upgrade
+Documentation=file:///opt/cybertron/README.md
+ConditionPathExists=/var/lib/cybertron-update/in-progress.json
+After=cybertron-update-boot.service cybertron-firewall.service cybertron.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I /usr/local/lib/cybertron-update/current/cybertron-update recover
+WorkingDirectory=/
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

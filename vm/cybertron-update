@@ -1,0 +1,1946 @@
+#!/usr/bin/python3 -I
+"""cybertron-update - install a signed release, and put the old version back when that fails (SPEC section 12).
+
+systemd starts it as root, always with one fixed word:
+
+  upgrade         cybertron-update.service: install the release that gridctl wrote into request.json
+  recover-boot    cybertron-update-boot.service: an upgrade was interrupted. Put the files and the database back
+                  before anything of Cybertron starts
+  recover         cybertron-update-recover.service: finish that, or do all of it after a crash without a restart
+
+vm/provision.sh uses these:
+
+  trust-check KEYS          the release keys of this folder are exactly KEYS (--replace-release-key)
+  trust-install [--replace KEYS]    put updater, keys and units in place; an installed updater that works stays,
+                            unless --replace names the keys of this folder
+  manual-begin              before a manual installation: finish the database step of an interrupted rollback
+  manual-end                when all of it is in place, before the server starts: an interrupted upgrade is over
+  --self-check [FOLDER]     this copy is complete; the updater itself asks a new one before it is trusted
+
+and the updater itself ``helper-...`` for the parts that run as another user.
+
+The code and the keys that decide about a release are those of the trust root,
+/usr/local/lib/cybertron-update/current: this file, release.py and the keys. None of them ever comes from the
+download that they decide about.
+
+Every step is written to the marker, in-progress.json, before it is taken, and can be repeated. Whatever
+happens, the marker says what is left to do. It is removed when a final state is reached.
+
+Testing: CYBERTRON_UPDATE_ROOT relocates every system path, only together with DRY_RUN=1. Then Machine.run
+only prints its commands. The tests replace the rest of Machine. Neither variable is set in the units.
+
+Standard library only, Python 3.12.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import selectors
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Iterator, NamedTuple
+from urllib.parse import quote
+
+sys.dont_write_bytecode = True      # nothing is written next to this file
+
+HERE = Path(os.path.realpath(__file__)).parent
+DRY = os.environ.get("DRY_RUN") == "1"
+ROOT = os.environ.get("CYBERTRON_UPDATE_ROOT", "").rstrip("/") if DRY else ""
+
+
+def _load_release():
+    """release.py next to this file (the trust root), or the one of the folder this file is in."""
+    for path in (HERE / "release.py", HERE.parent / "common" / "cybertron_common" / "release.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("cybertron_release", path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+            return module
+    raise SystemExit("cybertron-update: release.py is missing")
+
+
+release = _load_release()
+
+INSTALL = "/opt/cybertron"
+PREVIOUS = "/opt/cybertron.prev"            # the version before, kept after an upgrade
+PREVIOUS_NEW = "/opt/cybertron.prev.tmp"    # a copy that is not complete yet
+REPLACED = "/opt/cybertron.failed"          # the new version during a rollback
+LEFTOVER_RE = re.compile(r"cybertron\.(?:new|old)\.[0-9]+")     # of a provision.sh that was stopped
+ETC = "/etc/cybertron"
+DATA = "/var/lib/cybertron"                 # belongs to the server: root never opens a file in it
+STATE = "/var/lib/cybertron-update"
+TRUST = "/usr/local/lib/cybertron-update"
+SYSTEMD = "/etc/systemd/system"
+GRIDCTL_LOCK = ETC + "/.lock"
+LAYOUT = ETC + "/layout"
+
+SERVER = "cybertron.service"
+FIREWALL = "cybertron-firewall.service"
+FIREWALL_TIMER = "cybertron-firewall-check.timer"
+MAIN_TABLE = ["inet", "cybertron"]          # of gridctl: what keeps the programs apart
+UNITS = ("cybertron-update.service", "cybertron-update-boot.service", "cybertron-update-recover.service")
+ENABLED_UNITS = UNITS[1:]                   # the first one is only started by gridctl
+
+# nothing of the installation was changed in these states, so there is nothing to put back
+UNCHANGED = ("preflight", "downloading", "verifying", "backing_up")
+ACTIVE = UNCHANGED + ("installing", "checking", "committing", "rolling_back", "recovering")
+
+MIB = 1024 * 1024
+RESERVE = 32 * MIB                          # kept free on each filesystem for a rollback
+LOG_LIMIT = 8 * MIB
+INSTALL_SECONDS = 60 * 60
+ROLLBACK_SECONDS = 30 * 60
+HELPER_SECONDS = 10 * 60
+ANSWER_SECONDS = 90                         # until the server answers
+STAY_SECONDS = 15                           # and then it must not have been restarted
+BEAT_SECONDS = 15
+
+ENVIRONMENT = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "HOME": "/root",
+               "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a", "NEEDRESTART_SUSPEND": "1"}
+PYTHON = "/usr/bin/python3"
+ROOT_UID = os.getuid() if DRY else 0
+if DRY:
+    ENVIRONMENT = {**os.environ, "DRY_RUN": "1", "CYBERTRON_UPDATE_ROOT": ROOT}
+    PYTHON = sys.executable
+
+
+class Stop(Exception):
+    """This cannot go on. The text is for the user."""
+
+
+class CodeLost(Stop):
+    """The old version cannot be put back."""
+
+
+class DatabaseLost(Stop):
+    """No database is in place, and none can be put there."""
+
+
+# --- files ------------------------------------------------------------------------------------
+
+def P(path: str) -> Path:
+    """An absolute system path, below the root of a test when there is one."""
+    return Path(ROOT + path)
+
+
+TEMPORARY = ".cybertron-update.tmp"
+
+
+def sync_folder(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def write_file(path: Path, data: bytes, mode: int, uid: int = 0, gid: int = 0) -> None:
+    """Replace a file in one step, and only return when it is on the disk. Only for folders of root."""
+    temporary = path.with_name(TEMPORARY)
+    remove(temporary)                       # of an interrupted run
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with open(descriptor, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        if not DRY:
+            os.fchown(descriptor, uid, gid)
+        os.fchmod(descriptor, mode)
+        os.fsync(descriptor)
+    os.replace(temporary, path)
+    sync_folder(path.parent)
+
+
+def write_link(path: Path, target: str) -> None:
+    temporary = path.with_name(TEMPORARY)
+    remove(temporary)
+    os.symlink(target, temporary)
+    os.replace(temporary, path)
+    sync_folder(path.parent)
+
+
+def write_json(path: Path, data: dict, mode: int) -> None:
+    write_file(path, (json.dumps(data, sort_keys=True, indent=1) + "\n").encode(), mode)
+
+
+def read_json(path: Path) -> dict | None:
+    """None when the file is missing, ValueError when it is not a JSON object."""
+    try:
+        with open(path, "rb") as handle:
+            data = json.loads(handle.read(4 * MIB))
+    except FileNotFoundError:
+        return None
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+    if not isinstance(data, dict):
+        raise ValueError("no JSON object")
+    return data
+
+
+def remove(path: Path) -> None:
+    """A file, a link or a whole folder. Nothing happens when it is not there."""
+    try:
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def inode(path: Path) -> int | None:
+    try:
+        return os.lstat(path).st_ino
+    except FileNotFoundError:
+        return None
+
+
+def folder_size(path: Path) -> tuple[int, int]:
+    """(bytes on the disk, number of files and folders)"""
+    size = count = 0
+    for folder, _, names in os.walk(path):
+        for name in names + ["."]:
+            with contextlib.suppress(FileNotFoundError):
+                found = os.lstat(os.path.join(folder, name))
+                size += max(found.st_size, found.st_blocks * 512)
+                count += 1
+    return size, count
+
+
+def allocate(path: Path, size: int) -> None:
+    """A file that really takes up this space."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        if hasattr(os, "posix_fallocate"):
+            os.posix_fallocate(descriptor, 0, size)
+        else:
+            for _ in range(0, size, MIB):
+                os.write(descriptor, bytes(MIB))
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def open_lock(path: Path):
+    """A file to lock. Only root may open it: whoever can read a file can also lock it, and keep everybody else out."""
+    return open(os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600), "r+b", buffering=0)
+
+
+def plain(text: str, limit: int = 500) -> str:
+    """One line without control characters."""
+    return "".join(c if c.isprintable() else " " for c in text)[:limit].strip()
+
+
+# --- settings of this installation ------------------------------------------------------------
+
+def server_settings() -> dict[str, str]:
+    """The assignments in cybertron.env, as provision.sh reads them: the last one counts."""
+    found = {}
+    for line in P(ETC + "/cybertron.env").read_text("utf-8", "replace").splitlines():
+        match = re.fullmatch(r"(CYBERTRON_[A-Z0-9_]+)=(.*)", line)
+        if match:
+            found[match.group(1)] = match.group(2).replace('"', "").replace("'", "").strip()
+    return found
+
+
+def is_loopback(address: str) -> bool:
+    return address.startswith("127.") or address in ("::1", "localhost")
+
+
+def installed_version() -> str:
+    """"" when it cannot be read."""
+    try:
+        version = (read_json(P(INSTALL + "/VERSION.json")) or {}).get("version")
+        release.parse_version(version)
+        return version
+    except (OSError, ValueError, release.ReleaseError):
+        return ""
+
+
+def installed_release_date() -> datetime | None:
+    try:
+        return release.parse_time((read_json(P(INSTALL + "/VERSION.json")) or {}).get("released_at"))
+    except (OSError, ValueError, release.ReleaseError):
+        return None
+
+
+def recorded_layout() -> int:
+    try:
+        return int(P(LAYOUT).read_text("ascii").split("\n")[0].strip())
+    except (OSError, ValueError, IndexError):
+        raise Stop("The layout record %s cannot be read." % LAYOUT) from None
+
+
+# --- the options of provision.sh --------------------------------------------------------------
+
+# Every option of provision.sh, and what the updater does with it. A test compares the list with the script.
+PROVISION_OPTIONS = {
+    "--port": "kept in cybertron.env; refused when the line is missing",
+    "--bind": "kept in cybertron.env; refused when the line is missing",
+    "--auth": "kept in cybertron.env; refused when the line is missing",
+    "--allow-from": "kept in cybertron.env; refused when it is missing and matters",
+    "--allow-from-default": "as --allow-from",
+    "--web-updates": "kept in cybertron.env",
+    "--browser": "passed, see browser_option",
+    "--with-node": "not passed: an installed Node.js stays",
+    "--skip-packages": "passed for a rollback only",
+    "--restart-programs": "never: it closes the programs' browsers",
+    "--no-start": "never",
+    "--allow-unsupported": "never",
+    "--allow-no-sandbox": "not passed: the file it makes stays",
+    "--wsl-keep-windows-drives": "passed when /etc/cybertron/allow-wsl-host-access exists",
+    "--uninstall": "never",
+    "--allow-downgrade": "never",
+    "--source-commit": "passed, from the signed manifest",
+    "--release-date": "passed, from the signed manifest",
+    "--launcher": "not passed: the recorded one is kept",
+    "--replace-release-key": "never",
+    "--help": "never",
+}
+
+CHROME, CHROMIUM, CHROMIUM_BROWSER = BROWSERS = (       # in the order in which provision.sh looks for them
+    "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser")
+
+
+def browser_option(recorded: str, architecture: str, exists: Callable[[str], bool]) -> str:
+    """The value for --browser with which provision.sh installs no other browser and records the same one.
+    ``recorded`` is the content of /etc/cybertron/browser."""
+    def option(path: str) -> str:
+        if path == CHROME:                  # elsewhere provision.sh would install Chromium instead
+            return "chrome" if architecture == "amd64" else "none"
+        # chromium looks only for /usr/bin/chromium, and would install the PPA build next to the other one
+        return "chromium" if path == CHROMIUM else "none"
+
+    installed = [path for path in BROWSERS if exists(path)]
+    if not recorded or not exists(recorded):
+        return option(installed[0]) if installed else "none"
+    if recorded in (CHROME, CHROMIUM):
+        return option(recorded)
+    if installed and installed[0] != recorded:
+        raise Stop("The programs use the browser %s, and an upgrade from the web would change that to %s. "
+                   "Upgrade by hand." % (plain(recorded, 200), installed[0]))
+    return "none"
+
+
+def provision_options(architecture: str) -> list[str]:
+    """The options that keep this installation as it is, for the upgrade and for a rollback."""
+    try:
+        settings = server_settings()
+    except OSError:
+        raise Stop("%s/cybertron.env cannot be read." % ETC) from None
+    missing = [name for name in ("CYBERTRON_PORT", "CYBERTRON_BIND", "CYBERTRON_AUTH") if not settings.get(name)]
+    if missing:
+        raise Stop("%s/cybertron.env has no line %s=, and an upgrade would fill in a default. Add it, or upgrade by "
+                   "hand." % (ETC, missing[0]))
+    if settings["CYBERTRON_AUTH"] not in ("none", "password"):
+        raise Stop("CYBERTRON_AUTH in %s/cybertron.env must be none or password." % ETC)
+    if settings["CYBERTRON_AUTH"] == "none" and not is_loopback(settings["CYBERTRON_BIND"]) \
+            and "CYBERTRON_ALLOW_FROM" not in settings:
+        raise Stop("%s/cybertron.env has no line CYBERTRON_ALLOW_FROM=, and an upgrade would decide by itself who can "
+                   "reach the grid. Add it, or upgrade by hand." % ETC)
+    if settings.get("CYBERTRON_DATA", DATA) != DATA:
+        raise Stop("The data of this grid is not in %s, so a rollback could not restore it. Upgrade by hand." % DATA)
+    try:
+        recorded = P(ETC + "/browser").read_text("utf-8", "replace").split("\n")[0].strip()
+    except FileNotFoundError:
+        recorded = ""
+    options = ["--browser", browser_option(recorded, architecture,
+                                           lambda path: path.startswith("/") and os.access(P(path), os.X_OK))]
+    if P(ETC + "/allow-wsl-host-access").exists():
+        options.append("--wsl-keep-windows-drives")
+    return options
+
+
+# --- disk space -------------------------------------------------------------------------------
+
+class Space(NamedTuple):
+    device: int
+    free: int               # bytes that an ordinary user could still write
+    inodes: int | None      # None: this filesystem has no fixed number
+
+
+def space_problem(needs: dict[str, int], files: int, space: Callable[[str], Space]) -> str:
+    """"" or what is missing. Locations on the same filesystem need their space together. ``files`` is the
+    number of free inodes that /opt and the updater's own folder must have."""
+    devices: dict[int, tuple[list[str], int]] = {}
+    for path, need in needs.items():
+        paths, total = devices.setdefault(space(path).device, ([], RESERVE))
+        devices[space(path).device] = (paths + [path], total + need)
+    for paths, total in devices.values():
+        found = space(paths[0])
+        required = total * 11 // 10 + 256 * MIB
+        if found.free < required:
+            return ("There is not enough free disk space for %s: the upgrade needs %d MB there, and %d MB are free."
+                    % (" and ".join(paths), required // MIB + 1, found.free // MIB))
+        if found.inodes is not None and found.inodes < files and {"/opt", STATE}.intersection(paths):
+            return ("The disk with %s has room for %d more files only, and the upgrade needs %d."
+                    % (" and ".join(paths), found.inodes, files))
+    return ""
+
+
+# --- the trust root ---------------------------------------------------------------------------
+
+TRUST_FILES = {                             # name in the trust root: (path in a Cybertron folder, mode)
+    "cybertron-update": ("vm/cybertron-update", 0o755),
+    "release.py": ("common/cybertron_common/release.py", 0o644),
+    "release-signers": (release.SIGNERS_FILE, 0o644),
+    **{"units/" + name: ("vm/systemd/" + name, 0o644) for name in UNITS},
+}
+VERSION_FOLDER_RE = re.compile(r"([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})(?:\+[0-9]{1,6})?")
+
+
+def trust_folder() -> Path | None:
+    """The folder that ``current`` points to; None when no updater is installed."""
+    try:
+        name = os.readlink(P(TRUST + "/current"))
+    except OSError:
+        return None
+    return P(TRUST) / name if VERSION_FOLDER_RE.fullmatch(name) else None
+
+
+def trusted_signers(folder: Path | None) -> tuple:
+    """The keys this machine accepts releases from. Empty when nothing usable is installed."""
+    try:
+        return release.parse_signers((folder / "release-signers").read_bytes()) if folder else ()
+    except FileNotFoundError:
+        return ()
+
+
+def updater_version(folder: Path) -> str:
+    return VERSION_FOLDER_RE.fullmatch(folder.name).group(1)
+
+
+def check_owner(path: Path) -> None:
+    """``path``, everything above it, and everything in it can only be changed by root."""
+    above = [folder for folder in path.parents if str(folder).startswith(ROOT + "/")]
+    for item in [path, *above, *path.rglob("*")]:
+        found = os.lstat(item)
+        if found.st_uid != ROOT_UID or (not stat.S_ISLNK(found.st_mode) and found.st_mode & 0o022):
+            raise Stop("%s can be changed by others than root, so the updater cannot be trusted." % item)
+
+
+def trust_digest() -> str:
+    """Changes when anything in the trust root in force, or one of its units, changes."""
+    folder = trust_folder()
+    digest = hashlib.sha256(str(folder).encode())
+    paths = [folder / name for name in TRUST_FILES] if folder else []
+    for path in paths + [P(SYSTEMD) / name for name in UNITS]:
+        try:
+            content = path.read_bytes()
+        except OSError:
+            content = b"missing"
+        digest.update(hashlib.sha256(content).digest())
+    return digest.hexdigest()
+
+
+def trust_content(tree: Path) -> dict[str, bytes]:
+    """The files of a new trust root, from a Cybertron folder."""
+    read = release.folder_reader(tree)
+    return {name: read(path) for name, (path, _) in TRUST_FILES.items()}
+
+
+def replace_trust(content: dict[str, bytes], version: str, self_check: Callable[[Path], object]) -> None:
+    """Put a new updater with its keys in force, with one rename. Until then the old one stays as it is."""
+    root = P(TRUST)
+    root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    current = trust_folder()
+    if current and updater_version(current) == version:
+        with contextlib.suppress(OSError):
+            if {name: (current / name).read_bytes() for name in TRUST_FILES} == content:
+                return                      # a repeated step
+    new = root / ".new"
+    remove(new)
+    for folder in (new, new / "units"):
+        folder.mkdir(mode=0o755)
+        os.chmod(folder, 0o755)
+    for name, (_, mode) in TRUST_FILES.items():
+        write_file(new / name, content[name], mode)
+    self_check(new)
+    name, number = version, 1
+    while os.path.lexists(root / name):     # the same version once more, with other content
+        number += 1
+        name = "%s+%d" % (version, number)
+    os.rename(new, root / name)
+    sync_folder(root)
+    if current:
+        write_link(root / "previous", current.name)
+    write_link(root / "current", name)
+    for entry in sorted(root.iterdir()):
+        if VERSION_FOLDER_RE.fullmatch(entry.name) and entry.name not in (name, current.name if current else ""):
+            remove(entry)
+
+
+def install_units(machine: Machine, folder: Path) -> None:
+    changed = False
+    for name in UNITS:
+        data, target = (folder / "units" / name).read_bytes(), P(SYSTEMD) / name
+        if not target.is_file() or target.read_bytes() != data:
+            write_file(target, data, 0o644)
+            changed = True
+    if changed:
+        machine.must(["systemctl", "daemon-reload"])
+    machine.must(["systemctl", "enable", *ENABLED_UNITS])
+
+
+def self_check(folder: Path | None) -> None:
+    """This copy works, and its keys accept the release in ``folder`` (manifest.json and its signatures)."""
+    signers = release.parse_signers((HERE / "release-signers").read_bytes())
+    if not signers:
+        raise Stop("The new updater has no release key.")
+    for name in UNITS:
+        if b"/current/cybertron-update " not in (HERE / "units" / name).read_bytes():
+            raise Stop("The unit %s of the new updater is damaged." % name)
+    if folder is not None:
+        signatures = [(folder / name).read_bytes() for name in release.SIGNATURES if (folder / name).is_file()]
+        release.verify_signature((folder / release.MANIFEST).read_bytes(), signatures, signers)
+
+
+# --- the files of the system ------------------------------------------------------------------
+
+# Written by provision.sh, and put back by a rollback. The layout record comes first: with another one the
+# old provision.sh would refuse to run.
+SYSTEM_FILES = (
+    LAYOUT, ETC + "/cybertron.env", ETC + "/setup-token", ETC + "/browser", ETC + "/allow-no-sandbox",
+    ETC + "/allow-wsl-host-access", "/etc/wsl.conf", "/etc/binfmt.d/WSLInterop.conf",
+    "/etc/opt/chrome/policies/managed/cybertron.json", "/etc/chromium/policies/managed/cybertron.json",
+)
+# In these folders every file with "cybertron" in its name belongs to us, also one that only a new version has.
+SYSTEM_FOLDERS = (SYSTEMD, "/etc/sudoers.d", "/etc/tmpfiles.d", "/etc/apparmor.d", "/etc/polkit-1/rules.d",
+                  "/etc/ssh/sshd_config.d")
+# Not touched: what belongs to single programs (gridctl refuses to change it during an upgrade, and restoring it
+# could give a program back what was taken from it), and the units of the trust root.
+LEFT_ALONE_RE = re.compile(r"cybertron-program-.+|cybertron-(?:desktop|programd)@[^.]+\.service"
+                           r"|cybertron-update(?:-boot|-recover)?\.service")
+PROGRAM_FILES = ETC + "/programs"
+
+
+def our_system_files() -> list[str]:
+    """Paths of the files in SYSTEM_FOLDERS that are ours, now."""
+    found = []
+    folders = list(SYSTEM_FOLDERS)
+    with contextlib.suppress(FileNotFoundError):        # links that enable a unit, and drop-ins
+        folders += sorted("%s/%s" % (SYSTEMD, entry.name) for entry in os.scandir(P(SYSTEMD))
+                          if entry.name.endswith((".wants", ".requires", ".d")) and entry.is_dir(follow_symlinks=False))
+    for folder in folders:
+        with contextlib.suppress(FileNotFoundError):
+            found += sorted("%s/%s" % (folder, entry.name) for entry in os.scandir(P(folder))
+                            if "cybertron" in entry.name and not entry.name.startswith(".")
+                            and not LEFT_ALONE_RE.fullmatch(entry.name) and not entry.is_dir(follow_symlinks=False))
+    return found
+
+
+def describe_file(path: str) -> dict:
+    """What is at ``path``: {"path", "kind": "absent" | "link" | "file", ...}, with "content" for a file."""
+    try:
+        found = os.lstat(P(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return {"path": path, "kind": "absent"}
+    if stat.S_ISLNK(found.st_mode):
+        return {"path": path, "kind": "link", "target": os.readlink(P(path))}
+    if not stat.S_ISREG(found.st_mode):
+        raise Stop("%s is not an ordinary file." % path)
+    return {"path": path, "kind": "file", "mode": stat.S_IMODE(found.st_mode), "uid": found.st_uid, "gid": found.st_gid,
+            "content": P(path).read_bytes()}
+
+
+def save_system_files(folder: Path) -> None:
+    """A copy of all of them in ``folder``, with a list that also says which ones did not exist."""
+    remove(folder)
+    folder.mkdir(mode=0o700)
+    entries = []
+    for number, path in enumerate(dict.fromkeys([*SYSTEM_FILES, *our_system_files()])):
+        entry = describe_file(path)
+        if entry["kind"] == "file":
+            write_file(folder / str(number), entry.pop("content"), 0o600)
+            entry["copy"] = str(number)
+        entries.append(entry)
+    write_json(folder / "list.json", {"schema": 1, "files": entries}, 0o600)
+
+
+def restore_system_file(folder: Path, entry: dict) -> bool:
+    """True when something had to be changed."""
+    wanted = {key: value for key, value in entry.items() if key != "copy"}
+    if "copy" in entry:
+        wanted["content"] = (folder / entry["copy"]).read_bytes()
+    try:
+        if describe_file(entry["path"]) == wanted:
+            return False
+    except Stop:
+        pass                                # a folder or something else is there now: remove() takes it away
+    path = P(entry["path"])
+    if entry["kind"] == "absent" or (path.is_dir() and not path.is_symlink()):
+        remove(path)
+    if entry["kind"] != "absent":
+        path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if entry["kind"] == "link":
+            write_link(path, entry["target"])
+        else:
+            write_file(path, wanted["content"], entry["mode"], entry["uid"], entry["gid"])
+    return True
+
+
+# --- the database: these run as the user cybertron, in a process of their own -------------------
+#
+# update/snapshot.db   made in backing_up. A rollback uses this file, and only when it is the one in the marker
+# update/previous.db   the snapshot of the last upgrade that succeeded, or that an installation by hand ended
+# update/replaced/     the database of the new version after a rollback, kept until the next upgrade
+
+DATABASE = ("grid.db-wal", "grid.db-shm", "grid.db")    # the database itself is moved last
+
+
+def _open_database(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect("file:%s?mode=rw" % quote(str(path)), uri=True, timeout=60, isolation_level=None)
+
+
+def _check_database(connection: sqlite3.Connection) -> None:
+    found = connection.execute("PRAGMA quick_check(1)").fetchall()
+    if found != [("ok",)]:
+        raise Stop("the copy of the database is damaged (%s)" % plain(str(found[0][0] if found else "no answer"), 200))
+
+
+def _is_on(value: object) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "on", "yes")       # as runtime.py reads it
+
+
+def _carry_over(snapshot: Path, newer: Path | None) -> dict:
+    """Into the snapshot: the kill switch when it is on in the newer database, and out of it: the sessions that
+    the newer one does not have any more. When it cannot be read, the safe side of both."""
+    kill, sessions, unreadable = True, set(), "it is missing"
+    if newer is not None:
+        try:
+            with contextlib.closing(_open_database(newer)) as connection:
+                row = connection.execute("SELECT value FROM settings WHERE key='kill'").fetchone()
+                sessions = {row_[0] for row_ in connection.execute("SELECT token_hash FROM sessions")}
+                kill, unreadable = _is_on(row[0] if row else None), ""
+        except sqlite3.Error as exc:
+            kill, sessions, unreadable = True, set(), plain(str(exc), 200) or "it cannot be read"
+    with contextlib.closing(_open_database(snapshot)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if kill:
+            connection.execute("INSERT INTO settings(key, value) VALUES('kill', '1') "
+                               "ON CONFLICT(key) DO UPDATE SET value='1'")
+        ended = [row for row in connection.execute("SELECT token_hash FROM sessions") if row[0] not in sessions]
+        connection.executemany("DELETE FROM sessions WHERE token_hash=?", ended)
+        connection.execute("COMMIT")
+    return {"kill": kill, "sessions_ended": len(ended), "unreadable": unreadable}
+
+
+class DatabaseWork:
+    """The commands of ``helper-database``. ``expected`` is the inode of the snapshot in the marker."""
+
+    def __init__(self) -> None:
+        self.data = P(DATA)
+        self.live = self.data / "grid.db"
+        self.work = self.data / "update"
+        self.snapshot_file = self.work / "snapshot.db"
+        self.replaced = self.work / "replaced"
+
+    def size(self) -> dict:
+        return {"bytes": sum(path.stat().st_size for name in DATABASE if (path := self.data / name).is_file()),
+                "device": os.stat(self.data).st_dev}
+
+    def snapshot(self) -> dict:
+        self.work.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.work, 0o700)
+        self.discard()
+        if not self.live.is_file():
+            raise Stop("there is no database")
+        new = self.work / "snapshot.tmp"
+        with contextlib.closing(_open_database(self.live)) as live, \
+                contextlib.closing(sqlite3.connect(new, isolation_level=None)) as copy:
+            live.backup(copy)               # in one step: one consistent state, also while the server writes
+            copy.execute("PRAGMA journal_mode=DELETE")      # a single file, without a log next to it
+            _check_database(copy)
+        with open(new, "rb+") as handle:
+            os.fsync(handle.fileno())
+        os.rename(new, self.snapshot_file)
+        sync_folder(self.work)
+        # kept from an earlier rollback; only now there is a new copy
+        remove(self.replaced)
+        return {"inode": os.stat(self.snapshot_file).st_ino}
+
+    def check(self, expected: int) -> dict:
+        """complete: the snapshot is the database already. ready: it can be. unusable: it cannot."""
+        if inode(self.live) == expected:
+            return {"state": "complete"}
+        if inode(self.snapshot_file) != expected:
+            return {"state": "unusable", "reason": "the copy of the database is missing, or is not the one that was "
+                                                   "made for this upgrade"}
+        try:
+            with contextlib.closing(_open_database(self.snapshot_file)) as connection:
+                _check_database(connection)
+        except (Stop, sqlite3.Error) as exc:
+            return {"state": "unusable", "reason": str(exc)}
+        return {"state": "ready"}
+
+    def restore(self, expected: int) -> dict:
+        found = self.check(expected)
+        if found["state"] == "complete":
+            return {}
+        if found["state"] != "ready":
+            raise Stop(found["reason"])
+        self.replaced.mkdir(mode=0o700, exist_ok=True)
+        readable = True
+        for name in DATABASE:
+            target = self.replaced / name
+            number = 1
+            while os.path.lexists(self.data / name) and os.path.lexists(target):    # never overwrite what is there
+                number += 1
+                target = self.replaced / ("%s.%d" % (name, number))
+                readable = False            # two of them: no telling which files belong together
+            if os.path.lexists(self.data / name):
+                os.rename(self.data / name, target)
+        sync_folder(self.replaced)
+        newer = self.replaced / "grid.db"
+        result = _carry_over(self.snapshot_file, newer if readable and newer.is_file() else None)
+        os.rename(self.snapshot_file, self.live)
+        sync_folder(self.data)
+        sync_folder(self.work)
+        return result
+
+    def put_back(self, expected: int) -> dict:
+        """The snapshot cannot be used: the newer database goes back to its place, if it was moved already."""
+        if inode(self.live) == expected:
+            return {"state": "complete"}
+        if self.live.is_file() != (self.replaced / "grid.db").is_file():
+            # With two of them the one in place is whole, and the log in the other folder is not its own. With none, a log
+            # is of no use, and would be taken for that of a copy that somebody puts there.
+            for name in DATABASE:
+                if os.path.lexists(self.replaced / name) and not os.path.lexists(self.data / name):
+                    os.rename(self.replaced / name, self.data / name)
+        sync_folder(self.data)
+        if not self.live.is_file():
+            raise Stop("there is no database")
+        return {"state": "kept"}
+
+    def keep(self) -> dict:
+        """After a successful upgrade: this snapshot takes the place of the one before."""
+        if self.snapshot_file.is_file():
+            os.rename(self.snapshot_file, self.work / "previous.db")
+            sync_folder(self.work)
+        return self.release()
+
+    def discard(self) -> dict:
+        if self.work.is_dir():
+            for name in sorted(os.listdir(self.work)):
+                if name.startswith("snapshot."):
+                    remove(self.work / name)
+        return self.release()
+
+    def reserve(self) -> dict:
+        allocate(self.work / "reserve", RESERVE)
+        return {}
+
+    def release(self) -> dict:
+        remove(self.work / "reserve")
+        return {}
+
+
+# --- everything outside our own files ---------------------------------------------------------
+
+class Machine:
+    """Commands, other processes, the network and the clock. The tests put another one in its place."""
+
+    def now(self) -> datetime:
+        return datetime.now(timezone.utc).replace(microsecond=0)
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def sync(self) -> None:
+        """Everything that any program has written so far is on the disk."""
+        if not DRY:
+            os.sync()
+
+    def space(self, path: str) -> Space:
+        place = P(path)
+        while not place.exists():
+            place = place.parent
+        found = os.statvfs(place)
+        return Space(os.stat(place).st_dev, found.f_bavail * found.f_frsize, found.f_favail if found.f_files else None)
+
+    def run(self, command: list[str], seconds: float = 120) -> tuple[int, str]:
+        """(exit code, output). Never a shell."""
+        if DRY:
+            sys.stderr.write("+ %s\n" % shlex.join(command))
+            return 0, ""
+        try:
+            done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  timeout=seconds, cwd="/", env=ENVIRONMENT, encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return 127, "%s is missing" % command[0]
+        except subprocess.TimeoutExpired:
+            return 124, "it did not finish within %d seconds" % seconds
+        return done.returncode, done.stdout
+
+    def must(self, command: list[str], seconds: float = 120) -> str:
+        code, output = self.run(command, seconds)
+        if code:
+            raise Stop("%s failed (exit %d): %s" % (" ".join(command[:3]), code, plain(output[-300:])))
+        return output
+
+    def unit(self, name: str) -> dict[str, str]:
+        """ActiveState, MainPID and InvocationID, which is new with every start."""
+        _, output = self.run(["systemctl", "show", "-p", "ActiveState,MainPID,InvocationID", name], 30)
+        return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+
+    ANSWER_LIMIT = 5.0      # seconds for one try, all of it
+
+    def answer(self, host: str, port: int) -> int | None:
+        """The HTTP status of /api/auth; None when nothing answers. Only the first line counts, and it has to be there
+        in time: while the server is down a program can take its port, and answer one byte at a time for ever."""
+        end, start = time.monotonic() + self.ANSWER_LIMIT, b""
+        name = "[%s]" % host if ":" in host else host
+        request = "GET /api/auth HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n" % (name, port)
+        try:
+            with socket.create_connection((host, port), timeout=self.ANSWER_LIMIT) as connection:
+                connection.sendall(request.encode("ascii"))
+                while b"\n" not in start and len(start) < 1024:
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        return None
+                    connection.settimeout(left)
+                    chunk = connection.recv(1024)
+                    if not chunk:
+                        break
+                    start += chunk
+        except (OSError, ValueError):
+            return None
+        found = re.match(rb"HTTP/1\.[01] ([0-9]{3})[ \r\n]", start)
+        return int(found.group(1)) if found else None
+
+    PROC = Path("/proc")
+
+    def manual_run(self) -> bool:
+        """Somebody is running provision.sh right now. It has to be a bash of root: with sudo, or another program that
+        becomes root and then waits for a password, every account could have that name in a process of root. The command
+        line is read last and only in part: a program can have thousands of processes, each with megabytes of it."""
+        for entry in self.PROC.glob("[0-9]*"):
+            with contextlib.suppress(OSError):
+                if os.stat(entry).st_uid == ROOT_UID \
+                        and os.path.basename(os.readlink(entry / "exe")).split(" ")[0] == "bash":
+                    with open(entry / "cmdline", "rb", buffering=0) as handle:
+                        words = handle.read(16 * 1024).split(b"\0")
+                    if any(os.path.basename(word) == b"provision.sh" for word in words[:3]):
+                        return True
+        return False
+
+    def stream(self, command: list[str], seconds: float, line: Callable[[str], None], beat: Callable[[], None]) -> int:
+        """Run a command and pass on each line of its output. After ``seconds`` it is stopped with everything it
+        has started, and subprocess.TimeoutExpired is raised."""
+        end = time.monotonic() + seconds
+        environment = {**ENVIRONMENT, "CYBERTRON_UPDATE_RUN": "1", "TERM": "dumb"}
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              cwd="/", env=environment, start_new_session=True) as process:
+            try:
+                rest = b""
+                for chunk in self._read(process, end):
+                    beat()
+                    *lines, rest = (rest + chunk).split(b"\n")
+                    for text in lines + ([rest] if len(rest) > 64 * 1024 else []):
+                        line(text.decode("utf-8", "replace"))
+                    if len(rest) > 64 * 1024:
+                        rest = b""
+                if rest:
+                    line(rest.decode("utf-8", "replace"))
+                if process.poll() is None and time.monotonic() > end:
+                    raise subprocess.TimeoutExpired(command, seconds)
+            except BaseException:
+                self._kill(process)
+                raise
+            return process.wait(60)
+
+    @staticmethod
+    def _read(process: subprocess.Popen, end: float) -> Iterator[bytes]:
+        """The output, with b"" at least once a second. Ends with the process, also when something it left
+        running keeps the pipe open."""
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            gone = False
+            while time.monotonic() <= end:
+                if selector.select(0 if gone else 1):
+                    chunk = os.read(process.stdout.fileno(), 64 * 1024)
+                    if not chunk:
+                        process.wait(max(1.0, end - time.monotonic()))
+                        return
+                    yield chunk
+                elif gone:
+                    return
+                else:
+                    yield b""
+                gone = process.poll() is not None
+
+    PATIENCE = 10       # seconds for a process that should end now, before it is killed
+
+    def _kill(self, process: subprocess.Popen) -> None:
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, number)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(self.PATIENCE if number == signal.SIGTERM else 30)
+        # children that left the process group are still in the control group of our unit
+        for path in self._control_group():
+            for _ in range(20):
+                others = [int(word) for word in path.read_text().split() if int(word) != os.getpid()]
+                if not others:
+                    break
+                for other in others:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(other, signal.SIGKILL)
+                time.sleep(0.2)
+
+    @staticmethod
+    def _control_group() -> list[Path]:
+        """The list of processes in our own unit. Nothing when this was started by hand."""
+        found = []
+        with contextlib.suppress(OSError):
+            for entry in Path("/proc/self/cgroup").read_text().splitlines():
+                _, controllers, group = entry.split(":", 2)
+                if controllers in ("", "name=systemd") and re.search(r"/cybertron-update[a-z-]*\.service$", group):
+                    found += [path for base in ("", "/systemd", "/unified")
+                              if (path := Path("/sys/fs/cgroup" + base + group + "/cgroup.procs")).is_file()]
+        return found
+
+    def helper(self, user: str, group: str, arguments: list[str], *, sink: Callable[[bytes], object], limit: int,
+               seconds: float, beat: Callable[[], None], source: Path | None = None) -> None:
+        """Run a part of this program as another user. What it writes is counted and passed to ``sink``, and
+        nobody may rely on it: that user's other processes can do anything to this one."""
+        who = {} if DRY else {"user": user, "group": group, "extra_groups": []}
+        end = time.monotonic() + seconds
+        received, problem = 0, b""
+        with contextlib.ExitStack() as stack:
+            given = stack.enter_context(open(source, "rb")) if source else subprocess.DEVNULL
+            process = stack.enter_context(subprocess.Popen(
+                [PYTHON, "-I", str(HERE / "cybertron-update"), *arguments],
+                stdin=given, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd="/", env=ENVIRONMENT, umask=0o077,
+                start_new_session=True, **who))
+            try:
+                with selectors.DefaultSelector() as selector:
+                    for stream in (process.stdout, process.stderr):
+                        selector.register(stream, selectors.EVENT_READ)
+                    while selector.get_map():
+                        if time.monotonic() > end:
+                            raise Stop("It took too long and was stopped.")
+                        for key, _ in selector.select(1):
+                            chunk = os.read(key.fd, 64 * 1024)
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                            elif key.fileobj is process.stderr:
+                                problem = (problem + chunk)[-4096:]
+                            else:
+                                received += len(chunk)
+                                if received > limit:
+                                    raise Stop("More data arrived than is allowed.")
+                                sink(chunk)
+                        beat()
+                try:
+                    code = process.wait(self.PATIENCE)
+                except subprocess.TimeoutExpired:
+                    raise Stop("It did not end and was stopped.") from None
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                raise
+        if code:
+            last = problem.decode("utf-8", "replace").strip().split("\n")[-1]
+            raise Stop(plain(last) or "It ended with exit code %d." % code)
+
+    def database(self, arguments: list[str], beat: Callable[[], None]) -> dict:
+        """DatabaseWork, as the user of the server."""
+        output = bytearray()
+        self.helper("cybertron", "cybertron", ["helper-database", *arguments], sink=output.extend, limit=64 * 1024,
+                    seconds=HELPER_SECONDS, beat=beat)
+        try:
+            answer = json.loads(bytes(output))
+            if not isinstance(answer, dict):
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise Stop("The work on the database gave no answer.") from None
+        return answer
+
+    def fetch_manifest(self, identity, beat: Callable[[], None]) -> tuple[bytes, list[bytes]]:
+        """The newest release on GitHub, not checked in any way."""
+        output = bytearray()
+        self.helper("nobody", "nogroup", ["helper-manifest", identity.repo, identity.edition], sink=output.extend,
+                    limit=2 * release.MAX_MANIFEST, seconds=4 * release.SMALL_SECONDS, beat=beat)
+        try:
+            answer = json.loads(bytes(output))
+            raw, *signatures = [base64.b64decode(part, validate=True) for part in answer]
+            return raw, signatures[:len(release.SIGNATURES)]
+        except (ValueError, TypeError, RecursionError):
+            raise Stop("The download gave no usable answer.") from None
+
+    def fetch_tarball(self, folder: Path, size: int, target: Path, beat: Callable[[], None]) -> None:
+        with open(target, "xb") as handle:
+            self.helper("nobody", "nogroup", ["helper-tarball"], source=folder / release.MANIFEST, sink=handle.write,
+                        limit=size, seconds=release.TARBALL_SECONDS + 60, beat=beat)
+
+
+# --- the upgrade ------------------------------------------------------------------------------
+
+COLOURS_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+TOKEN_RE = re.compile(r"([Ss]etup token:\s*)\S+")       # in the report at the end of provision.sh
+BY_HAND = "sudo bash %s/vm/provision.sh --skip-packages" % INSTALL
+
+
+def readable_time(text: str) -> str:
+    """"2027-01-01T12:34:56Z" -> "2027-01-01 12:34 UTC\""""
+    return "%s %s UTC" % (text[:10], text[11:16])
+
+
+class Updater:
+    def __init__(self, machine: Machine):
+        self.machine = machine
+        self.marker: dict | None = None
+        self.status: dict = {}
+        self.last_beat = 0.0
+        self.last_error = ""                # what provision.sh gave as the reason of a failure
+        self.token = ""                     # the setup token, to keep it out of the log
+        self.before: dict[str, str] = {}    # the server as it ran before the upgrade
+
+    # --- marker, status, log ---
+
+    def load(self) -> bool:
+        """Read the marker and the status of an earlier run. False when there is no marker."""
+        try:
+            self.status = read_json(P(STATE + "/status.json")) or {}
+        except (OSError, ValueError):
+            self.status = {}
+        try:
+            self.marker = read_json(P(STATE + "/in-progress.json"))
+            if self.marker is not None and self.marker.get("state") not in ACTIVE:
+                raise ValueError("no known state")
+        except ValueError as exc:
+            # It is replaced in one step, so this is a damaged disk. Nothing says what to put back. A flag that
+            # keeps the server from starting without its database stays; manual_begin deals with it.
+            self.say("the marker is damaged (%s)" % exc)
+            self.show("rollback_failed", finished_at=release.format_time(self.machine.now()),
+                      message="An upgrade was interrupted, and its record is damaged. Install Cybertron by hand from an "
+                              "up-to-date folder.")
+            os.replace(P(STATE + "/in-progress.json"), P(STATE + "/in-progress.damaged"))
+            self.marker = None
+        return self.marker is not None
+
+    def save(self, **changes: object) -> None:
+        self.marker.update(changes)
+        write_json(P(STATE + "/in-progress.json"), self.marker, 0o600)
+
+    def show(self, state: str | None = None, **changes: object) -> None:
+        """Update status.json, which everybody may read."""
+        if state:
+            self.status["state"] = state
+        self.status.update(changes)
+        for name in [name for name, value in self.status.items() if value is None]:
+            del self.status[name]
+        self.status["heartbeat"] = release.format_time(self.machine.now())
+        self.last_beat = self.machine.monotonic()
+        write_json(P(STATE + "/status.json"), self.status, 0o644)
+
+    def beat(self) -> None:
+        if self.machine.monotonic() - self.last_beat >= BEAT_SECONDS:
+            with contextlib.suppress(OSError):      # a full disk must not stop anything here
+                self.show()
+
+    def enter(self, state: str) -> None:
+        """The marker first: it must be there whenever the status shows that something is going on."""
+        self.save(state=state)
+        self.say("state: %s" % state)
+        self.show(state)
+
+    def finish(self, state: str, message: str) -> None:
+        """The final state is on the disk before the marker goes."""
+        self.machine.sync()
+        self.say("%s: %s" % (state, message))
+        self.show(state, message=message, finished_at=release.format_time(self.machine.now()), database=None,
+                  warnings=self.marker.get("warnings", []))
+        remove(P(STATE + "/in-progress.json"))
+        sync_folder(P(STATE))
+        self.marker = None
+
+    def warn(self, text: str) -> None:
+        text = plain(text)
+        self.say("warning: %s" % text)
+        warnings = self.marker.setdefault("warnings", [])
+        if text not in warnings and len(warnings) < 30:
+            warnings.append(text)
+
+    def say(self, text: str) -> None:
+        """For the system log and update.log."""
+        print("cybertron-update: %s" % text, flush=True)
+        self.log("%s %s" % (release.format_time(self.machine.now()), text))
+
+    def log(self, line: str) -> None:
+        path = P(STATE + "/update.log")
+        with contextlib.suppress(OSError):
+            if path.exists() and path.stat().st_size > LOG_LIMIT - 64 * 1024:
+                os.replace(path, path.with_name("update.log.1"))
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            with open(descriptor, "w", encoding="utf-8", errors="replace") as handle:
+                handle.write(line[:64 * 1024 - 2] + "\n")
+
+    def provision_line(self, line: str) -> None:
+        """One line from provision.sh: all of it for the log, and for the status only what it says itself."""
+        line = TOKEN_RE.sub(r"\1(hidden)", COLOURS_RE.sub("", line))
+        if self.token:
+            line = line.replace(self.token, "(hidden)")
+        self.log(line)
+        if not line.startswith("[cybertron]"):
+            return
+        line = plain(line)
+        if line.startswith("[cybertron] WARNING: "):
+            self.warn(line[len("[cybertron] WARNING: "):])
+        elif line.startswith("[cybertron] ERROR: "):
+            self.last_error = line[len("[cybertron] ERROR: "):]
+        self.status["lines"] = (self.status.get("lines", []) + [line])[-100:]
+        with contextlib.suppress(OSError):
+            self.show()
+
+    def database(self, *arguments: object) -> dict:
+        try:
+            return self.machine.database([str(argument) for argument in arguments], self.beat)
+        except OSError as exc:              # the process could not be started, for example
+            raise Stop("%s: %s" % (type(exc).__name__, exc)) from None
+
+    # --- cybertron-update.service ---
+
+    def upgrade(self) -> int:
+        if self.load():
+            self.say("an earlier upgrade was interrupted; cybertron-update-recover.service finishes it")
+            return 1
+        if self.status.get("database"):
+            # the marker was lost during a rollback. A new upgrade would drop this flag, the server would make an empty
+            # database, and the copy of that one would take the place of the real one
+            self.say("the database of this grid has to be put back first. Install Cybertron by hand from an up-to-date folder.")
+            remove(P(STATE + "/request.json"))
+            return 1
+        try:
+            request = read_json(P(STATE + "/request.json")) or {}
+            tag = request.get("tag")
+            version = release.parse_tag(tag)
+        except (ValueError, release.ReleaseError):
+            self.say("there is no usable request")
+            return 1
+        self.marker = {"schema": 1, "state": "preflight", "tag": tag, "version": version,
+                       "from_version": installed_version(), "started_at": release.format_time(self.machine.now()),
+                       "warnings": []}
+        self.status = {"schema": 1, "lines": [], "warnings": [],
+                       **{name: self.marker[name] for name in ("tag", "version", "from_version", "started_at")}}
+        self.enter("preflight")
+        remove(P(STATE + "/request.json"))
+        try:
+            options = self.preflight()
+            manifest = self.download()
+            self.verify(manifest)
+            self.back_up(manifest, options)
+        except Exception as exc:
+            if not isinstance(exc, (Stop, release.ReleaseError, OSError)):
+                self.log(traceback.format_exc())
+            self.give_up(str(exc) if isinstance(exc, (Stop, release.ReleaseError)) else
+                         "%s: %s" % (type(exc).__name__, exc))
+            return 0
+        try:
+            problem = self.install() or self.check()
+        except OSError as exc:              # a full disk, for example
+            problem = "%s: %s" % (type(exc).__name__, exc)
+        if problem:
+            self.say(problem)
+            self.roll_back(problem)
+        else:
+            self.commit()
+        return 0
+
+    def preflight(self) -> list[str]:
+        folder = trust_folder()
+        if not trusted_signers(folder):
+            raise Stop("No release key is installed, so releases cannot be checked.")
+        check_owner(folder)
+        if not DRY and folder != HERE:
+            raise Stop("This is not the installed updater.")
+        policy = json.loads(self.machine.must([str(P(INSTALL + "/vm/gridctl")), "update-policy"]).strip().split("\n")[-1])
+        if policy.get("allowed") is not True:
+            raise Stop(plain(str(policy.get("reason") or "Upgrades from the web are not allowed on this grid.")))
+        if not self.marker["from_version"]:
+            raise Stop("The installed version cannot be read. Upgrade by hand.")
+        system = dict(line.split("=", 1) for line in P("/etc/os-release").read_text("utf-8", "replace").splitlines()
+                      if "=" in line)
+        if (system.get("ID", "").strip('"'), system.get("VERSION_ID", "").strip('"')) != ("ubuntu", "24.04"):
+            raise Stop("Cybertron is only upgraded from the web on Ubuntu 24.04.")
+        if self.machine.manual_run():
+            raise Stop("Somebody is running provision.sh by hand right now. Try again when it has finished.")
+        self.clean_up(strict=True)
+        remove(P(REPLACED))
+        return provision_options(self.machine.must(["dpkg", "--print-architecture"]).strip())
+
+    def download(self):
+        self.enter("downloading")
+        staging = P(STATE + "/staging")
+        staging.mkdir(mode=0o700)
+        identity = release.parse_identity(release.folder_reader(P(INSTALL))(release.IDENTITY_FILE))
+        folder = trust_folder()
+        raw, signatures = self.machine.fetch_manifest(identity, self.beat)
+        found = release.open_release(raw, signatures, trusted_signers(folder), identity, self.marker["tag"])
+        manifest = found.manifest
+        seen = self.seen()
+        release.check_fresh(manifest, clock=self.machine.now(), installed_released_at=installed_release_date(), seen=seen)
+        if seen is None or release.parse_version(manifest.version) >= release.parse_version(seen.version):
+            latest = max(manifest.released_at, seen.released_at) if seen else manifest.released_at
+            write_json(P(STATE + "/seen.json"), {"schema": 1, "version": manifest.version,
+                                                 "released_at": release.format_time(latest)}, 0o600)
+        try:
+            release.check_upgrade(manifest, installed=self.marker["from_version"], updater=updater_version(folder),
+                                  layout=recorded_layout())
+        except release.ReleaseError as exc:
+            if exc.code != "min_updater":
+                raise
+            raise Stop("%s The keys installed here: %s." % (exc, fingerprints(trusted_signers(folder)))) from None
+        write_file(staging / release.MANIFEST, raw, 0o600)
+        for name, signature in zip(release.SIGNATURES, signatures):
+            write_file(staging / name, signature, 0o600)
+        self.check_space(manifest, before=True)
+        self.machine.fetch_tarball(staging, manifest.tarball_size, staging / "release.tar.gz", self.beat)
+        return manifest
+
+    def seen(self):
+        """The highest release accepted so far, as root remembers it. The server's word does not count."""
+        try:
+            data = read_json(P(STATE + "/seen.json"))
+            if data is None:
+                return None
+            release.parse_version(data.get("version"))
+            return release.Seen(data["version"], release.parse_time(data.get("released_at")))
+        except (ValueError, release.ReleaseError):
+            raise Stop("%s/seen.json is damaged. Upgrade by hand." % STATE) from None
+
+    def verify(self, manifest) -> None:
+        self.enter("verifying")
+        staging = P(STATE + "/staging")
+        with open(staging / "release.tar.gz", "rb") as handle:
+            tree = release.extract(handle, manifest, staging / "tree")
+        release.check_tree(tree, manifest)          # the layout in the code is that of the manifest, and so of this grid
+        self.save(tree=tree.name)
+        remove(staging / "release.tar.gz")
+
+    def tree(self) -> Path:
+        return P(STATE + "/staging/tree") / self.marker["tree"]
+
+    def check_space(self, manifest, before: bool) -> None:
+        """Before the download for everything, after the backup for what is still to come."""
+        installed, files = folder_size(P(INSTALL))
+        needs = {STATE: 16 * MIB, "/opt": 2 * manifest.unpacked_size, DATA: 64 * MIB, "/usr": 1024 * MIB,
+                 "/var/cache/apt": 512 * MIB}
+        if before:
+            system = sum(len(describe_file(path).get("content", b"")) for path in [*SYSTEM_FILES, *our_system_files()])
+            needs[STATE] += manifest.tarball_size + manifest.unpacked_size + system
+            needs["/opt"] += installed
+            needs[DATA] += int(self.database("size")["bytes"])
+        problem = space_problem(needs, 2 * (files + 2 * manifest.entries) + 1000, self.machine.space)
+        if problem:
+            raise Stop(problem)
+
+    def back_up(self, manifest, options: list[str]) -> None:
+        self.save(options={"rollback": [*options, "--skip-packages"],
+                           "upgrade": [*options, "--source-commit", manifest.commit,
+                                       "--release-date", release.format_time(manifest.released_at)]},
+                  inodes={"install": inode(P(INSTALL))}, trust=trust_digest())
+        self.enter("backing_up")
+        remove(P(PREVIOUS_NEW))
+        shutil.copytree(P(INSTALL), P(PREVIOUS_NEW), symlinks=True)
+        self.machine.sync()
+        self.marker["inodes"]["previous"] = inode(P(PREVIOUS_NEW))      # which it keeps
+        self.save(browser=describe_browser(), tables=self.tables(), programds=self.running("cybertron-programd@*.service"),
+                  desktops=self.running("cybertron-desktop@*.service"))
+        remove(P(PREVIOUS))
+        os.rename(P(PREVIOUS_NEW), P(PREVIOUS))
+        sync_folder(P("/opt"))
+        # gridctl refuses changes of programs from this state on. The lock waits for one that had begun before.
+        with self.gridctl_lock():
+            save_system_files(P(STATE + "/backup"))
+        self.save(snapshot_at=release.format_time(self.machine.now()))
+        self.marker["inodes"]["snapshot"] = int(self.database("snapshot")["inode"])
+        self.save()
+        self.check_space(manifest, before=False)
+        for path in self.reserve_files():
+            allocate(path, RESERVE)
+        if int(self.database("size")["device"]) not in {self.machine.space(path).device for path in RESERVE_FILES}:
+            self.database("reserve")
+
+    def reserve_files(self) -> list[Path]:
+        """One for each filesystem that a rollback writes to."""
+        found = {self.machine.space(folder).device: P(name) for folder, name in reversed(RESERVE_FILES.items())}
+        return list(found.values())
+
+    @contextlib.contextmanager
+    def gridctl_lock(self) -> Iterator[None]:
+        with open_lock(P(GRIDCTL_LOCK)) as handle:
+            end = self.machine.monotonic() + 120
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if self.machine.monotonic() > end:
+                        raise Stop("Another change of the grid does not finish.") from None
+                    self.machine.sleep(0.2)
+            yield
+
+    def tables(self) -> list[list[str]]:
+        """Our tables in the firewall: [family, name]"""
+        words = [line.split() for line in self.machine.run(["nft", "list", "tables"], 30)[1].splitlines()]
+        return sorted(line[1:] for line in words if len(line) == 3 and line[0] == "table" and "cybertron" in line[2])
+
+    def running(self, pattern: str) -> list[str]:
+        """The units with such a name that are active."""
+        _, output = self.machine.run(["systemctl", "list-units", "--plain", "--no-legend", "--state=active", pattern], 30)
+        return sorted(line.split()[0] for line in output.splitlines() if line.split())
+
+    def remove_copy(self) -> None:
+        """The copy in PREVIOUS, when it is one of what is installed."""
+        previous = self.marker.get("inodes", {}).get("previous")
+        if previous and inode(P(PREVIOUS)) == previous:
+            self.try_remove(P(PREVIOUS))
+
+    def try_remove(self, path: Path) -> None:
+        """What cannot be removed must not keep an upgrade from its end. The next one tries again, and insists."""
+        try:
+            remove(path)
+        except OSError as exc:
+            self.say("%s could not be removed: %s" % (path, exc))
+
+    def give_up(self, reason: str) -> None:
+        """Nothing was changed yet."""
+        self.remove_copy()
+        self.clean_up()
+        try:
+            self.database("discard")
+        except (Stop, OSError) as exc:
+            self.warn("The copy of the database could not be deleted: %s" % exc)
+        self.finish("failed", "%s Nothing was changed." % reason)
+
+    def clean_up(self, by_hand: bool = False, strict: bool = False) -> None:
+        """Everything that is only needed during an upgrade, and the folders that a provision.sh left behind. Not
+        while one is running: they are where it is working. ``by_hand``: that one has called us, and is done with them.
+        ``strict``: an error is raised, for the beginning of an upgrade."""
+        leftovers = []
+        if by_hand or not self.machine.manual_run():
+            leftovers = [P("/opt") / name for name in os.listdir(P("/opt")) if LEFTOVER_RE.fullmatch(name)]
+        for path in [P(STATE + "/request.json"), P(STATE + "/staging"), P(STATE + "/backup"), P(PREVIOUS_NEW),
+                     *map(P, RESERVE_FILES.values()), *leftovers]:
+            remove(path) if strict else self.try_remove(path)
+
+    def provision(self, script: Path, options: list[str], seconds: int) -> str:
+        """"" when it succeeded, otherwise why not."""
+        self.last_error = ""
+        with contextlib.suppress(OSError):
+            self.token = P(ETC + "/setup-token").read_text("utf-8", "replace").strip()
+        self.say("running %s %s" % (script, shlex.join(options)))
+        try:
+            code = self.machine.stream(["/bin/bash", str(script), *options], seconds, self.provision_line, self.beat)
+        except subprocess.TimeoutExpired:
+            return "The installation did not finish within %d minutes and was stopped." % (seconds // 60)
+        except OSError as exc:
+            return "The installation could not be started (%s)." % exc
+        return "The installation failed: %s" % (self.last_error or "exit code %d" % code) if code else ""
+
+    def install(self) -> str:
+        self.before = self.machine.unit(SERVER)
+        self.enter("installing")
+        return self.provision(self.tree() / "vm" / "provision.sh", self.marker["options"]["upgrade"], INSTALL_SECONDS)
+
+    def check(self) -> str:
+        self.enter("checking")
+        if self.machine.unit(SERVER).get("InvocationID") == self.before.get("InvocationID"):
+            return "The server was not restarted."
+        return self.health(self.marker["version"])
+
+    def health(self, version: str) -> str:
+        """"" when this version is running and works."""
+        if installed_version() != version:
+            return "Version %s is not in place." % version
+        try:
+            settings = server_settings()
+            address, port = settings.get("CYBERTRON_BIND", "127.0.0.1"), int(settings.get("CYBERTRON_PORT", "7717"))
+        except (OSError, ValueError):
+            return "%s/cybertron.env cannot be read." % ETC
+        # Bound to one address of a network, the server may refuse this machine itself. That is an answer too.
+        expected = (200,) if is_loopback(address) or address in ("0.0.0.0", "::") else (200, 403)
+        address = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(address, address)
+        end = self.machine.monotonic() + ANSWER_SECONDS
+        while True:
+            self.beat()
+            running = self.machine.unit(SERVER)
+            if running.get("ActiveState") == "active" and self.machine.answer(address, port) in expected:
+                break
+            if self.machine.monotonic() > end:
+                return "The server did not answer within %d seconds." % ANSWER_SECONDS
+            self.machine.sleep(1)
+        self.machine.sleep(STAY_SECONDS)
+        later = self.machine.unit(SERVER)
+        if later.get("ActiveState") != "active" or later.get("InvocationID") != running.get("InvocationID"):
+            return "The server stopped again after it had started."
+        if self.machine.unit(FIREWALL).get("ActiveState") != "active":
+            return "The firewall rules could not be loaded."
+        stopped = sorted(set(self.marker.get("programds", [])) - set(self.running("cybertron-programd@*.service")))
+        if stopped:
+            self.warn("These tool daemons are not running any more: %s" % ", ".join(stopped))
+        return ""
+
+    def commit(self) -> None:
+        """The new version works. From here on nothing is rolled back."""
+        # A power loss after this is no reason to go back, so what provision.sh wrote has to be on the disk by now.
+        self.machine.sync()
+        self.free_reserve()                 # no rollback any more, and a full disk must not stop the rest
+        self.enter("committing")
+        if not self.marker.get("trust_done"):
+            try:
+                replace_trust(trust_content(self.tree()), self.marker["version"], lambda folder: self.machine.must(
+                    [PYTHON, "-I", str(folder / "cybertron-update"), "--self-check", str(P(STATE + "/staging"))]))
+            except (Stop, release.ReleaseError, OSError) as exc:
+                self.warn("The updater itself could not be renewed, so the old one stays: %s" % exc)
+            else:
+                try:
+                    install_units(self.machine, trust_folder())
+                except (Stop, OSError) as exc:
+                    self.warn("The units of the updater could not be renewed: %s" % exc)
+            self.save(trust_done=True)
+        if describe_browser() != self.marker["browser"]:
+            self.warn("The browser of the programs has changed. Before: %s. Now: %s."
+                      % (self.marker["browser"] or "none", describe_browser() or "none"))
+        try:
+            self.database("keep")
+        except Stop as exc:
+            self.warn("The copy of the database could not be put away: %s" % exc)
+        self.clean_up()
+        self.finish("done", "Cybertron %s is installed." % self.marker["version"])
+
+    # --- rollback ---
+
+    def roll_back(self, reason: str) -> None:
+        self.free_space()                   # first: with a full disk even the marker could not be written
+        self.save(state="rolling_back", reason=self.marker.get("reason") or reason)
+        self.show("rolling_back")
+        self.go_back()
+
+    def go_back(self) -> None:
+        try:
+            if not self.marker.get("restored"):
+                self.restore(running=True)
+        except CodeLost as exc:
+            try:                            # an installation by hand that was cut off can have moved the database away
+                found = self.database("put-back", self.marker["inodes"]["snapshot"]).get("state")
+            except Stop as problem:
+                self.stay_off(problem)
+                return
+            # The version that is there goes on with the data that is there. That is decided before it starts: if this
+            # is interrupted, a later try may find the old version after all, and must leave the data alone.
+            self.save(database="restored" if found == "complete" else "kept")
+            self.show(database=None)
+            self.start_another(str(exc))
+            return
+        except DatabaseLost as exc:
+            self.stay_off(exc)
+            return
+        self.start_old()
+
+    def start_another(self, why: str) -> None:
+        """The old version is not what is there, so that one goes on."""
+        there = "There is no version in %s now." % INSTALL
+        if inode(P(INSTALL)) is not None:
+            self.start_directly()
+            there = "The version that is there now (%s) was started." % (installed_version() or "unknown")
+        self.finish("rollback_failed", "%s %s %s%s Install Cybertron by hand from an up-to-date folder."
+                    % (self.marker["reason"], why, there, self.restored_note()))
+
+    def stay_off(self, problem: Stop) -> None:
+        """The marker stays, and the flag that keeps the server from making an empty database is set. No server has
+        run since, so trying again at the next start loses nothing."""
+        message = ("%s The database could not be put back in place (%s). The server stays off, so that no empty grid "
+                   "takes its place. The files are in %s/update. If they are gone, first put another copy in place: delete "
+                   "grid.db-wal and grid.db-shm in %s and in its folder update/replaced, and put one of yours, or "
+                   "update/previous.db from an earlier upgrade, there as grid.db, which the user cybertron must own. To try "
+                   "again restart this machine, or run: %s"
+                   % (self.marker["reason"], problem, DATA, DATA, BY_HAND))
+        self.say(message)
+        self.show("rollback_failed", message=message, finished_at=release.format_time(self.machine.now()),
+                  database="restoring")
+
+    def restored_note(self) -> str:
+        """For the message at the end, whoever put the database back: what that means. Starts with a space."""
+        if self.marker.get("database") != "restored":
+            return ""
+        return (" Your data is as it was at %s, just before the upgrade. Changes made after that were lost. The newer "
+                "database is kept in %s/update/replaced until the next upgrade."
+                % (readable_time(self.marker["snapshot_at"]), DATA))
+
+    def swapped(self) -> bool:
+        """The code was replaced, or is gone. Otherwise the new version never ran. (manual_begin writes it down.)"""
+        return bool(self.marker.get("swapped")) or inode(P(INSTALL)) != self.marker.get("inodes", {}).get("install")
+
+    def free_reserve(self) -> None:
+        for path in map(P, RESERVE_FILES.values()):
+            with contextlib.suppress(OSError):
+                remove(path)
+        with contextlib.suppress(Stop, OSError):
+            self.database("release")
+
+    def free_space(self) -> None:
+        self.free_reserve()
+        with contextlib.suppress(OSError):
+            remove(P(STATE + "/staging"))
+
+    def restore(self, running: bool) -> None:
+        """Steps 1 to 4: the old code, the database, the files of the system. Each can be repeated. ``running``:
+        not during the start of the machine, when nothing of Cybertron is running and nothing may be started."""
+        swapped = self.swapped()
+        self.free_space()
+        if swapped:
+            if running:
+                for unit in (FIREWALL_TIMER, SERVER):
+                    self.machine.run(["systemctl", "stop", unit])
+            if not self.marker.get("database"):
+                # Before the code: when this ends in between, the old server must not start on the newer database.
+                self.show(database="restoring")
+            self.put_back_code()
+        lost = None
+        if swapped:
+            try:
+                self.put_back_database()
+                self.show(database=None)
+            except DatabaseLost as exc:
+                lost = exc
+        self.put_back_system_files(running)
+        if lost:
+            raise lost
+        self.save(restored=True, swapped=swapped)
+
+    def put_back_code(self) -> None:
+        known, installed = self.marker["inodes"], inode(P(INSTALL))
+        try:
+            if installed != known["previous"]:
+                if inode(P(PREVIOUS)) != known["previous"]:
+                    raise CodeLost("The old version is not in %s any more." % PREVIOUS)
+                if installed is not None:
+                    remove(P(REPLACED))
+                    os.rename(P(INSTALL), P(REPLACED))
+                os.rename(P(PREVIOUS), P(INSTALL))
+                sync_folder(P("/opt"))
+        except OSError as exc:
+            if installed is None or inode(P(INSTALL)) != installed:
+                # In the middle of it: the marker and the flag stay, and the next try goes on.
+                with contextlib.suppress(OSError):
+                    self.show(message="%s The old version could not be put back completely (%s). The server stays off. Restart "
+                                      "this machine, or install Cybertron by hand from an up-to-date folder."
+                                      % (self.marker["reason"], exc))
+                raise
+            raise CodeLost("The old version could not be put back (%s)." % exc) from None
+        self.say("the code of %s is back" % self.marker["from_version"])
+
+    def put_back_database(self) -> None:
+        """The snapshot becomes the database again, whether or not the old version could use the newer one. Once
+        decided ("restored", "kept", or "unchanged" by manual_begin), it is never done again: after that the server may
+        have new data. The caller has set the flag that keeps the server from starting, and clears it when one may run."""
+        if self.marker.get("database"):
+            return
+        expected = self.marker["inodes"]["snapshot"]
+        outcome, problem = "", ""
+        for _ in range(2):
+            try:
+                found = self.database("check", expected)
+                if found.get("state") == "ready":
+                    self.note_carried(self.database("restore", expected))
+                elif found.get("state") != "complete":
+                    raise Stop(plain(str(found.get("reason") or "the copy of the database cannot be used")))
+                outcome = "restored"
+                break
+            except Stop as exc:
+                problem = str(exc)
+                self.say("the database was not restored: %s" % problem)
+        if not outcome:
+            try:
+                outcome = {"complete": "restored", "kept": "kept"}[self.database("put-back", expected).get("state")]
+            except (Stop, KeyError) as exc:
+                raise DatabaseLost(problem or str(exc)) from None
+        if outcome == "kept":
+            self.warn("Your data could not be restored to the time before the upgrade (%s). The data of the new "
+                      "version is still in use." % problem)
+        self.save(database=outcome)
+        self.say("database: %s" % outcome)
+
+    def note_carried(self, result: dict) -> None:
+        unreadable = plain(str(result.get("unreadable") or ""), 200)
+        if unreadable:
+            self.warn("The newer database could not be read (%s). To be safe, all programs are stopped with the kill "
+                      "switch, and everybody has to sign in again." % unreadable)
+        elif result.get("kill") is True:
+            self.warn("The kill switch is on, as it was before the rollback.")
+
+    def put_back_system_files(self, running: bool) -> None:
+        folder = P(STATE + "/backup")
+        try:
+            entries = (read_json(folder / "list.json") or {})["files"]
+        except (OSError, ValueError, KeyError):
+            self.warn("The copies of the system files are missing, so these files were not restored.")
+            return
+        known = {entry["path"] for entry in entries}
+        for path in [path for path in our_system_files() if path not in known]:
+            name = os.path.basename(path)
+            if running and os.path.dirname(path) == SYSTEMD:
+                self.machine.run(["systemctl", "stop", name.replace("@.", "@*.")])
+            if os.path.dirname(path) == "/etc/apparmor.d" and P("/sys/kernel/security/apparmor").exists():
+                self.machine.run(["apparmor_parser", "-R", str(P(path))])
+            entries.append({"path": path, "kind": "absent"})
+        for entry in entries:
+            try:
+                if restore_system_file(folder, entry):
+                    self.say("restored %s" % entry["path"])
+                remove(P(entry["path"]).with_name(TEMPORARY))
+            except OSError as exc:
+                self.warn("%s could not be restored (%s)." % (entry["path"], exc.strerror or type(exc).__name__))
+        if self.machine.run(["visudo", "-c"])[0]:
+            self.warn("The sudo configuration has an error (run: sudo visudo -c).")
+        self.machine.run(["systemctl", "daemon-reload"])
+
+    def start_old(self) -> None:
+        """Steps 5 to 7."""
+        version, swapped = self.marker["from_version"], self.marker["swapped"]
+        if installed_version() != version:
+            self.start_another("After that, another version was being installed by hand, and that was interrupted.")
+            return
+        code, output = self.machine.run(["dpkg", "--force-confdef", "--force-confold", "--configure", "-a"], 20 * 60)
+        if code:
+            self.warn("Some packages are not completely installed (run: sudo dpkg --configure -a): %s" % output[-200:])
+        # When the code was never replaced, the old server is still running, and programs may be working.
+        if swapped or self.health(version):
+            problem = self.old_layout_problem() or self.provision(
+                P(INSTALL + "/vm/provision.sh"), self.marker["options"]["rollback"], ROLLBACK_SECONDS)
+            if problem:
+                self.warn("The old version was started directly, because its own installation did not run to the end. %s"
+                          % problem)
+                self.start_directly()
+            # After a power loss their unit file can have been empty when systemd decided what to start, and without a
+            # firewall they give up after a few tries. For those that are running this does nothing.
+            for unit in self.marker.get("desktops", []):
+                self.machine.run(["systemctl", "reset-failed", unit])
+                self.machine.run(["systemctl", "start", "--no-block", unit])
+        else:
+            self.load_apparmor()
+        for table in self.tables():
+            # the main one always stays: it can have been missing for a moment when the backup was made
+            if table not in self.marker.get("tables", []) and table != MAIN_TABLE:
+                self.machine.run(["nft", "delete", "table", *table])
+        problem = self.health(version)
+        if self.marker.get("trust") and trust_digest() != self.marker["trust"]:
+            self.warn("The updater or its keys in %s have changed during the upgrade. Check who did that." % TRUST)
+        reason = self.marker["reason"]
+        if problem:
+            # the backup and the failed version stay, for whoever has to repair this
+            self.finish("rollback_failed", "%s The old version %s was put back, but does not work: %s%s Run: %s"
+                        % (reason, version, problem, self.restored_note(), BY_HAND))
+            return
+        self.try_remove(P(REPLACED))
+        self.clean_up()
+        if not swapped:
+            self.remove_copy()
+            with contextlib.suppress(Stop):
+                self.database("discard")
+            self.finish("failed", "%s Cybertron %s is still installed, and your data was not changed." % (reason, version))
+        elif self.marker.get("database") == "kept":
+            self.finish("rolled_back", "%s Cybertron is back on %s, with the data of the newer version." % (reason, version))
+        elif self.marker.get("database") == "unchanged":
+            self.finish("rolled_back", "%s Cybertron is back on %s, and your data was not changed." % (reason, version))
+        else:
+            self.finish("rolled_back", "%s Cybertron is back on %s.%s" % (reason, version, self.restored_note()))
+
+    def old_layout_problem(self) -> str:
+        """The old provision.sh refuses another layout. It is not even started then."""
+        try:
+            expected = release.read_layout(release.folder_reader(P(INSTALL)))
+            found = recorded_layout()
+        except (Stop, release.ReleaseError) as exc:
+            return str(exc)
+        return "" if found == expected else "The layout record says %d, and version %s needs %d." % (
+            found, self.marker["from_version"], expected)
+
+    def load_apparmor(self) -> None:
+        profile = P("/etc/apparmor.d/cybertron-chromium")
+        if profile.exists() and P("/sys/kernel/security/apparmor").exists():
+            self.machine.run(["apparmor_parser", "-r", str(profile)])
+
+    def start_directly(self) -> None:
+        self.load_apparmor()
+        for command in (["restart", FIREWALL], ["restart", SERVER], ["try-restart", "cybertron-programd@*.service"],
+                        ["start", FIREWALL_TIMER]):
+            code, output = self.machine.run(["systemctl", *command])
+            if code:
+                self.warn("systemctl %s failed: %s" % (" ".join(command), plain(output[-200:])))
+
+    # --- after an interruption ---
+
+    INTERRUPTED = "The upgrade was interrupted."
+
+    def recover_boot(self) -> int:
+        """Before the firewall, the server and the desktops start. Starts nothing."""
+        if not self.load():
+            return 0
+        self.say("an upgrade was interrupted in the state %s" % self.marker["state"])
+        if self.marker["state"] in UNCHANGED:
+            self.give_up(self.INTERRUPTED)
+        elif self.marker["state"] != "committing":
+            self.take_over()
+            if not self.marker.get("restored"):
+                self.restore(running=False)
+        return 0
+
+    def recover(self) -> int:
+        if not self.load():
+            return 0
+        self.say("an upgrade was interrupted in the state %s" % self.marker["state"])
+        if self.marker["state"] in UNCHANGED:
+            self.give_up(self.INTERRUPTED)
+        elif self.marker["state"] == "committing":
+            self.commit()                   # the new version had passed its check
+        else:
+            self.take_over()
+            self.go_back()
+        return 0
+
+    def take_over(self) -> None:
+        self.free_space()
+        self.save(state="rolling_back", reason=self.marker.get("reason") or self.INTERRUPTED)
+        self.status.setdefault("schema", 1)
+        for name in ("tag", "version", "from_version", "started_at"):
+            self.status[name] = self.marker.get(name)
+        self.show("recovering")
+
+    # --- a manual installation ---
+
+    def manual_begin(self) -> int:
+        """provision.sh is about to install something by hand. An interrupted rollback must not leave the old code
+        on the newer database, or the server on none."""
+        if self.load():
+            # (once all of it was put back, the old server may have been running since, and goes on)
+            pending = self.marker["state"] in ("installing", "checking", "rolling_back") and not self.marker.get("restored")
+            if pending and not self.swapped():
+                # The new version never ran, and the old one may have worked with the database since. When this installation
+                # is cut off after it has replaced the code, the copy is too old to be put back.
+                self.save(database="unchanged")
+            elif pending:
+                # Written down, because the folder that this installation makes can get the number of the deleted one.
+                self.save(swapped=True)
+                # The flag stays until manual_end, or until the rollback goes on: when this installation fails, the next
+                # start puts the copy back, and what a server wrote until then would be lost, or would meet the old code.
+                self.show(database="restoring")
+                self.machine.run(["systemctl", "stop", SERVER])
+                back = self.marker["state"] == "rolling_back"
+                if back:
+                    self.put_back_database()
+                stays = self.marker.get("database") in ("kept", "unchanged")
+                tell("an upgrade was interrupted%s. The server is off until this installation has finished. If it fails, run "
+                     "it again, or restart this machine to go back to version %s%s."
+                     % (" while it was going back" if back else "", self.marker.get("from_version"),
+                        "" if stays else ", with the data from before the upgrade"), True)
+                if self.restored_note():
+                    tell(self.restored_note().strip(), True)
+        elif self.status.get("database"):
+            # No marker any more, and the server waits for its database. What was moved away goes back. The flag stays
+            # until manual_end: this can be the newer database, and the code that is there the old one.
+            tell("an upgrade was interrupted, and its record is damaged. The server stays off until this installation has "
+                 "finished. If it fails, run it again.", True)
+            self.database("put-back", 0)
+        return 0
+
+    def manual_end(self) -> int:
+        """It is installed, and the server will be restarted next. Without this the next start of the machine would roll
+        back the repair, and the database with it. Later would be too late: the new server writes to a database that an
+        interrupted rollback calls restored."""
+        work, note = "", ""
+        if self.load():
+            work = "discard" if self.marker["state"] in UNCHANGED else "keep"
+            note = self.restored_note()
+            self.free_reserve()
+        elif self.status.get("database"):
+            self.marker = {}
+            note = (" Its record was damaged, so the database was left as it was found: it can be the one from before the "
+                    "upgrade, or the newer one.")
+        elif self.status.get("state") in (*ACTIVE, "rollback_failed"):
+            self.marker = {}                # the status alone says so, and nothing is left to do
+        else:
+            return 0
+        before = ("The upgrade failed, and so did going back" if self.status.get("state") == "rollback_failed" else
+                  "The upgrade was interrupted")
+        self.finish("failed", "%s, and Cybertron was then installed by hand.%s" % (before, note))
+        if work:                            # only now: as long as there is a marker, a rollback needs all of this
+            self.clean_up(by_hand=True)
+            self.try_remove(P(REPLACED))
+            try:
+                self.database(work)
+            except Stop as exc:             # the next upgrade does it then
+                self.say("the copy of the database could not be put away: %s" % exc)
+        return 0
+
+
+RESERVE_FILES = {STATE: STATE + "/reserve", "/opt": "/opt/cybertron.reserve", "/etc": ETC + "/.update-reserve",
+                 "/usr": TRUST + "/.reserve"}
+
+
+def describe_browser() -> str:
+    try:
+        return plain(P(ETC + "/browser").read_text("utf-8", "replace"), 200)
+    except OSError:
+        return ""
+
+
+# --- called by provision.sh -------------------------------------------------------------------
+
+def tell(text: str, warning: bool = False) -> None:
+    """In the form of provision.sh's own messages."""
+    if warning:
+        sys.stderr.write("\033[1;33m[cybertron] WARNING:\033[0m %s\n" % text)
+    else:
+        print("\033[1;36m[cybertron]\033[0m %s" % text, flush=True)
+
+
+def fingerprints(signers: tuple) -> str:
+    return ",".join(sorted(signer.fingerprint for signer in signers)) or "none"
+
+
+def folder_signers() -> tuple:
+    return release.parse_signers(release.folder_reader(HERE.parent)(release.SIGNERS_FILE))
+
+
+def trust_check(given: str) -> int:
+    """Only root's own word, compared with another source, replaces installed keys."""
+    expected = fingerprints(folder_signers())
+    if ",".join(sorted(given.split(","))) != expected:
+        raise Stop("--replace-release-key does not name the keys of this folder, which are: %s. Compare them with the "
+                   "fingerprints that the owner of Cybertron has published." % expected)
+    return 0
+
+
+def trust_install(machine: Machine, replace: str = "") -> int:
+    """From the folder this file is in. An installed updater that works and its keys stay, unless ``replace`` names the
+    keys of this folder."""
+    tree, new, current, old = HERE.parent, folder_signers(), trust_folder(), ()
+    if replace:                             # installed keys do not count then, also when they are damaged
+        trust_check(replace)                # once more: the folder can have changed since the first time
+    else:
+        old = trusted_signers(current)
+    if not new and not old:
+        return 0                            # a build without a key: installing it would pin an empty list for good
+    same = fingerprints(new) == fingerprints(old)
+    if old and same and machine.run([PYTHON, "-I", str(current / "cybertron-update"), "--self-check"])[0]:
+        tell("the installed updater is damaged and will be replaced. Its release keys stay the same.", True)
+        old = ()
+    if old:
+        if not same:
+            tell("this folder has other release keys than this machine. The installed keys stay in force: %s. Keys of this "
+                 "folder: %s. To take them over, compare them with the published fingerprints first, and then run this "
+                 "again with --replace-release-key %s" % (fingerprints(old), fingerprints(new), fingerprints(new)), True)
+        install_units(machine, current)     # in case somebody removed one
+        return 0
+    P(STATE).mkdir(mode=0o755, parents=True, exist_ok=True)
+    version = release.describe_tree(release.folder_reader(tree)).version
+    replace_trust(trust_content(tree), version, lambda folder: machine.must(
+        [PYTHON, "-I", str(folder / "cybertron-update"), "--self-check"]))
+    install_units(machine, trust_folder())
+    tell("updater installed. It accepts releases signed with: %s" % fingerprints(new))
+    return 0
+
+
+# --- the parts that run as another user --------------------------------------------------------
+
+def helper_database(arguments: list[str]) -> int:
+    work = DatabaseWork()
+    command, *rest = arguments
+    actions = {"size": work.size, "snapshot": work.snapshot, "check": work.check, "restore": work.restore,
+               "put-back": work.put_back, "keep": work.keep, "discard": work.discard, "reserve": work.reserve,
+               "release": work.release}
+    try:
+        print(json.dumps(actions[command](*[int(word) for word in rest])))
+    except (sqlite3.Error, OSError) as exc:
+        raise Stop("%s: %s" % (type(exc).__name__, exc)) from None
+    return 0
+
+
+def helper_manifest(repo: str, edition: str) -> int:
+    raw, signatures = release.download_manifest(release.Identity(repo, edition))
+    print(json.dumps([base64.b64encode(part).decode() for part in [raw, *signatures]]))
+    return 0
+
+
+def helper_tarball() -> int:
+    """The manifest comes on stdin. Root has checked it, and checks the file again that this sends."""
+    release.download_tarball(release.parse_manifest(sys.stdin.buffer.read(release.MAX_MANIFEST + 1)), sys.stdout.buffer)
+    sys.stdout.buffer.flush()
+    return 0
+
+
+@contextlib.contextmanager
+def only_one() -> Iterator[None]:
+    """Two of these never work at the same time."""
+    P(STATE).mkdir(mode=0o755, parents=True, exist_ok=True)
+    with open_lock(P(STATE + "/.lock")) as handle:
+        for attempt in range(150):
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if attempt == 149:
+                    raise Stop("Another updater is running.") from None
+                time.sleep(0.2)
+        yield
+
+
+def main(arguments: list[str]) -> int:
+    command, *rest = arguments or [""]
+    os.umask(0o077 if command.startswith("helper-") else 0o022)     # the database has the keys of the model providers
+    helpers = {"helper-database": lambda: helper_database(rest), "helper-manifest": lambda: helper_manifest(*rest),
+               "helper-tarball": helper_tarball,
+               "--self-check": lambda: self_check(Path(rest[0]) if rest else None) or 0,
+               "trust-check": lambda: trust_check(*rest)}
+    updater = Updater(Machine())
+    actions = {"upgrade": updater.upgrade, "recover-boot": updater.recover_boot, "recover": updater.recover,
+               "manual-begin": updater.manual_begin, "manual-end": updater.manual_end,
+               "trust-install": lambda: trust_install(updater.machine, *rest[1:])}
+    option = ["--replace"] if command == "trust-install" and len(rest) == 2 else []
+    try:
+        if command in helpers:
+            return helpers[command]()
+        if command not in actions or rest[:1] != option:
+            print(__doc__, file=sys.stderr)
+            return 2
+        if DRY and not ROOT:                # half of it would happen to the real system, and the other half would not
+            raise Stop("DRY_RUN=1 is for the tests, and needs CYBERTRON_UPDATE_ROOT")
+        if not DRY and os.geteuid() != 0:
+            raise Stop("cybertron-update must run as root")
+        if command == "upgrade":            # ended by SIGTERM, a unit has not failed, and nobody would go on
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+        with only_one():
+            return actions[command]()
+    except (Stop, release.ReleaseError) as exc:
+        print("%s" % exc, file=sys.stderr)
+    except OSError as exc:
+        print("%s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
