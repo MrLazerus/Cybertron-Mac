@@ -1227,7 +1227,7 @@ themselves, as after every restart.
 
 *Freeze*: from `backing_up` to a final state every request that is not `GET`, `HEAD` or `OPTIONS` gets 409, because a
 rollback would lose what it saves. `auth_middleware` asks when the request arrives, and `api_util.body_is_read` once more
-when its body is there (an upload to a program is then ended in the middle, and the program keeps nothing of it). Allowed
+when its body is there (an upload to a program is then ended in the middle, and the program keeps no file of it). Allowed
 are login, logout, `POST /api/ticket` and switching the kill switch **on**;
 `post_kill` refuses "off" and `post_setup` the first setup. Neither hold nor freeze ends after some time. When the last
 heartbeat is 10 minutes old and none of the three units is at work, the upgrade counts as interrupted: both stay, and the
@@ -1253,14 +1253,16 @@ and goes on by itself. Afterwards it offers to reload itself, because its own fi
 are switched off it shows the command for this host, and no button. Commands are shown as they are typed on the computer
 that hosts the grid (Terminal on the Mac, PowerShell, or the grid machine itself). Each of its requests has a time limit,
 because a port forward can take a connection although no server is there. When the start of an upgrade gets no answer, the
-page looks whether it has begun.
+page looks whether it has begun. An upgrade that could not be started, or whose updater gives no sign of life for a minute,
+is shown with the reason, until the next one or a restart of the server.
 
 **Tests** run the real updater on a grid in a temporary folder (`CYBERTRON_UPDATE_ROOT`, only together with `DRY_RUN=1`) and
 play systemd, `provision.sh`, GitHub and the clock. `tests/test_update_recovery.py` ends it before each kind of change it
 makes (of a row of equal ones, like the files of one copy, before some) and lets it recover.
 
 **Limits.** A rollback loses what was written to the database after the copy was taken. The UI refuses changes from then on,
-so that is the rest of a request that was being worked on at that moment, new logins, and what programs still do when the
+so that is the rest of a request that was being worked on at that moment, new logins, access of a program that the server
+has corrected meanwhile (the next look at the program finds it again), and what programs still do when the
 upgrade was started on the command line, which does not wait for them. A program with sudo is root and can do anything,
 here too. Once upgrades are switched on, whoever can use the UI can
 start one, but only to the newest signed release; a server that was taken over can do that without the page. A program that

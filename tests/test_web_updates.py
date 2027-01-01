@@ -175,7 +175,7 @@ let timerId = 0;
 globalThis.setTimeout = (fn, ms) => { timers.set(timerId += 1, { fn, ms }); return timerId; };
 globalThis.clearTimeout = (id) => { timers.delete(id); };
 const polls = () => [...timers.values()].filter((t) => t.ms === 2000 || t.ms === 10000);
-const poll = async () => { const [id, t] = [...timers].find(([, x]) => x.ms === 2000 || x.ms === 10000); timers.delete(id); t.fn(); await flush(); };
+const poll = async () => { const [id, t] = [...timers].find(([, x]) => x.ms === 2000 || x.ms === 10000) || []; timers.delete(id); t?.fn(); await flush(); };
 
 // --- a server ---------------------------------------------------------------------------------
 const sent = [];
@@ -283,7 +283,7 @@ check('focus_after_that', document.activeElement === offered('Check for updates'
 await click(offered('Check for updates'));
 grid.policy = { allowed: false, reason: 'They are switched off.', command: '' };
 await click(offered('Upgrade to 0.3.0'));
-check('not_allowed_any_more', !dialog() && shown(body).includes('Upgrades from the web are not allowed any more, so nothing was started.'), shown(body));
+check('not_allowed_any_more', !dialog() && shown(body).includes('Nothing was started. They are switched off.'), shown(body));
 grid.policy = { allowed: true, reason: '', command: '' };
 await click(offered('Check for updates'));
 grid.status = upgrade('preflight');
@@ -311,7 +311,18 @@ await poll();
 check('nothing_old_is_said_meanwhile', spoken() === '', spoken());
 await tooLate(checkLimit);
 check('a_check_gives_up', !offered('Check for updates').disabled && shown(body).includes('Cannot reach the Grid') && spoken() === 'Version 0.3.0 is available', spoken());
+await click(offered('Check for updates'));
+const lateCheck = limits.at(-1);
+grid.status = upgrade('downloading'); // meanwhile root starts an upgrade, and it ends
+await poll();
+check('an_upgrade_is_said_during_a_check', spoken() === 'Download the release', spoken());
+grid.status = { ...idle, state: 'failed', tag: 'v0.3.0', message: 'The disk is full.', finished_at: new Date().toISOString() };
+await poll();
+await tooLate(lateCheck);
+check('and_its_end_after_it', spoken() === 'The upgrade to 0.3.0 failed', spoken());
 silent = '';
+grid.status = idle;
+await poll();
 
 // --- the question before it starts ------------------------------------------------------------------
 await click(offered('Upgrade to 0.3.0'));
@@ -335,6 +346,9 @@ grid.status = upgrade('starting');
 await tooLate();
 check('no_answer_but_it_began', !dialog() && text().includes('Upgrading to 0.3.0'), text());
 silent = '';
+grid.status = { ...idle, state: 'failed', tag: 'v0.3.0', message: 'The upgrade could not be started. Root is busy.', finished_at: new Date().toISOString() };
+await poll();
+check('and_then_it_did_not_begin_after_all', text().includes('Result of the upgrade') && text().includes('Root is busy.') && !text().includes('To see why') && Boolean(offered('Upgrade to 0.3.0')), text());
 grid.status = idle;
 await poll();
 await click(offered('Upgrade to 0.3.0'));
@@ -387,9 +401,17 @@ await poll();
 check('a_poll_waits', limits.at(-1).ms === 10000 && polls().length === 0 && !text().includes('Restarting'), limits.at(-1).ms);
 await tooLate();
 check('a_poll_gives_up', text().includes('Restarting. This page goes on by itself.') && polls().length === 1, text());
-silent = '';
+silent = 'GET /api/update'; // the server is back, and root takes its time to say what is allowed
+store.emit('resync');
+await flush();
 await poll();
-check('and_asks_again', !text().includes('Restarting'), text());
+check('and_asks_again', !text().includes('Restarting') && sent.at(-1).url === '/api/update/status', text());
+const slowLook = limits.at(-2);
+grid.status = upgrade('checking');
+await poll();
+check('the_progress_waits_for_nothing', spoken() === 'Check that the new version works' && polls()[0].ms === 2000, spoken());
+silent = '';
+await tooLate(slowLook);
 down = true;
 await poll();
 check('restarting', text().includes('Restarting. This page goes on by itself.') && polls().length === 1, text());
@@ -550,7 +572,7 @@ class UpdateViewTests(_Harness):
     SOURCE = VIEW
 
     def test_all(self):
-        self.check_all(88)
+        self.check_all(92)
 
 
 class UpdateTabStaticTests(unittest.TestCase):

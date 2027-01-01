@@ -414,6 +414,7 @@ class Updates:
                 raise ApiError(409, NOT_OFFERED)
             # From here on no work starts, so what is counted now cannot grow.
             self._asking = self._held = True
+            before = self._result_key(self.look())
             try:
                 programs = self.ctx.runtime.busy_programs()
                 if programs and running == "refuse":
@@ -436,8 +437,9 @@ class Updates:
                 else:
                     await self._start(tag)
             except GridctlError as exc:
-                self.ctx.audit.log("system", "update.result", {"tag": tag, "state": "failed", "message": _reason(exc)})
-                raise ApiError(409 if self.look().active else 502, "The upgrade could not be started. " + _reason(exc))
+                message = "The upgrade could not be started. " + _reason(exc)
+                self._note_not_started(tag, message, before)
+                raise ApiError(409 if self.look().active else 502, message)
             finally:
                 self._asking = False
                 self._let_go()
@@ -628,11 +630,16 @@ class Updates:
         elif self.monotonic() >= until and not await self.units_active():
             self._started = None
             message = "The upgrade did not start: the updater gave no sign of life."
-            self._not_started = ({"state": "failed", "tag": tag, "from_version": self.version(),
-                                  "finished_at": release.format_time(self.now()), "message": message}, before)
-            self.ctx.audit.log("system", "update.result", {"tag": tag, "state": "failed", "message": message})
+            self._note_not_started(tag, message, before, LOG_COMMAND)
             if found.state == "waiting":
                 self._drop(found.status, message)
+
+    def _note_not_started(self, tag: str, message: str, before: tuple, command: str = "") -> None:
+        """The updater has written nothing about this upgrade, and the browser may have stopped waiting for the
+        answer, so the page learns it from here. ``before``: the result in the file when it was asked for."""
+        self._not_started = ({"state": "failed", "tag": tag, "from_version": self.version(), "message": message,
+                              "finished_at": release.format_time(self.now()), "command": command}, before)
+        self.ctx.audit.log("system", "update.result", {"tag": tag, "state": "failed", "message": message})
 
     def _never_began(self, found: Found) -> dict | None:
         """What to show for an upgrade that never began, until something else happens, also on the command line."""
@@ -676,8 +683,7 @@ class Updates:
             if self.monotonic() >= self._started[0]:
                 command = LOG_COMMAND           # it takes longer than it should
         elif (never_began := self._never_began(found)) is not None:
-            state, source = never_began["state"], never_began
-            command = LOG_COMMAND
+            state, source, command = never_began["state"], never_began, never_began["command"]
         out: dict[str, Any] = {name: source[name] for name in (
             "tag", "version", "from_version", "started_at", "finished_at", "message", "requested_at", "deadline",
             "heartbeat") if isinstance(source.get(name), str)}

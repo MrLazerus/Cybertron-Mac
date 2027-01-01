@@ -260,6 +260,7 @@ export function mountUpdates(container) {
     let failure = null;
     await busy(checkBtn, async () => {
       checking = true;
+      checked = true; // until an upgrade begins or ends in the meantime
       spoken.textContent = ''; // so that the same answer is said again
       try {
         await api.post('/api/update/check', {}, within(CHECK_MS));
@@ -272,7 +273,6 @@ export function mountUpdates(container) {
       } catch (err) {
         failure = failure || err;
       }
-      checked = true;
       checking = false;
       render();
     });
@@ -285,7 +285,7 @@ export function mountUpdates(container) {
   /** Why this release cannot be had any more; '' when it can. */
   function gone(check) {
     if (status.active) return 'An upgrade was started in the meantime, so this one was not.';
-    if (!info.policy.allowed) return 'Upgrades from the web are not allowed any more, so nothing was started.';
+    if (!info.policy.allowed) return `Nothing was started. ${info.policy.reason}`;
     const last = info.last_check;
     return last && last.outcome === 'available' && last.tag === check.tag ? ''
       : 'Something has changed since this page was loaded, so nothing was started. Check for updates again.';
@@ -366,7 +366,7 @@ export function mountUpdates(container) {
       draw(findings, [info.last_check, info.policy, info.installed.platform, state.auth], foundParts);
     }
     if (focused) refocus(focused);
-    const text = checking ? '' : whatToSay(live) || '';
+    const text = checking && !status.active ? '' : whatToSay(live) || '';
     if (spoken.textContent !== text) spoken.textContent = text;
   }
 
@@ -402,7 +402,8 @@ export function mountUpdates(container) {
       if (dead) return;
       lostSince = 0;
       // another version may be installed now, also by an upgrade that this page did not see
-      if (due || (status.active && !next.active) || next.installed !== info.installed.version) {
+      const old = due || status.active || next.installed !== info.installed.version;
+      if (old && !next.active) { // during an upgrade that can wait for the end, and the progress must not wait for it
         await refresh().catch(() => { // still due, so the next poll tries again
           if (!dead) take(next);
         });

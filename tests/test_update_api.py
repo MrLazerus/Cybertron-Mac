@@ -30,6 +30,7 @@ from release_support import IDENTITY, Key, encode, manifest_for, needs_ssh_keyge
 from test_foundation_support import H, PASSWORD, TOKEN, FakeRuntime  # noqa: E402
 
 from cybertron import api_update, gridctl as gridctl_client  # noqa: E402
+from cybertron.api_util import ApiError  # noqa: E402
 from cybertron.app import create_app  # noqa: E402
 from cybertron.gridctl import FakeBackend, Gridctl, GridctlBusy, GridctlError  # noqa: E402
 from cybertron.runtime import HoldError, Runtime  # noqa: E402
@@ -714,8 +715,49 @@ class ApplyTests(Case):
             await self.no_hold()
             self.assertEqual(self.runtime.calls[-1], ("start_queued",))
             self.assertEqual((await self.status())["active"], False)
-            self.assertEqual(self.audit()[-1], ("update.result", {"tag": "v0.3.0", "state": "failed",
-                                                                 "message": "The disk is full."}))
+            self.assertEqual(self.audit()[-1], ("update.result", {
+                "tag": "v0.3.0", "state": "failed", "message": "The upgrade could not be started. The disk is full."}))
+
+    async def test_gridctl_refuses_when_nobody_waits_for_the_answer_any_more(self):
+        """It was slow, and the browser gave up. Until then the page showed that the upgrade starts; now it has to
+        say why it did not, and not how an earlier one ended."""
+        self.world.finish("done", "From the last time.")
+        await self.tick()
+        slow, real = asyncio.Event(), self.world.run
+
+        async def run(cmd, args, stdin):
+            if cmd == "update-apply":
+                await slow.wait()
+            return await real(cmd, args, stdin)
+
+        self.world.run, self.world.refuse = run, {"update-apply": "the disk is full"}
+        asked = asyncio.ensure_future(self.updates.apply("v0.3.0", "refuse"))
+        while (await self.status())["state"] != "starting":
+            await asyncio.sleep(0.01)
+        self.world.ticks += 1
+        slow.set()
+        with self.assertRaises(ApiError):
+            await asked
+        for _ in range(2):
+            status = await self.status()
+            self.assertEqual((status["state"], status["active"], status["tag"], status["message"]), (
+                "failed", False, "v0.3.0", "The upgrade could not be started. The disk is full."))
+            self.assertNotIn("command", status)         # the log of the updater says nothing about this
+            await self.tick()
+        self.world.refuse = {}
+        self.assertEqual((await self.apply())["state"], "starting")
+
+    async def test_gridctl_gives_up_too_early(self):
+        """It was ended after its time limit, but root went on: what the updater says counts."""
+        for end in (False, True):       # the page looks while the updater works, or only after it
+            self.world.refuse = {"update-apply": "timed out"}
+            await self.apply(expect=502)
+            self.world.ticks += 1
+            self.world.at("preflight")
+            if not end:
+                self.assertEqual((await self.status())["state"], "preflight")
+            self.world.finish("failed", "There is not enough space.")
+            self.assertEqual((await self.status())["message"], "There is not enough space.")
 
     async def test_cancelling(self):
         self.assertEqual((await self.call("POST", "/api/update/cancel", expect=409))["error"], "No upgrade is waiting.")
