@@ -21,7 +21,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 from . import audience, team_tools
 from .tools_server import IDENTITY_FILE, MEMORY_FILE, BrainAccess
@@ -412,10 +412,15 @@ def load_resources(ctx: Any, program_id: int) -> list[dict]:
 
 
 async def build_system_prompt(ctx: Any, program: dict, control: str = "program", env: EnvFacts | None = None,
-                              mcp_tools: dict | None = None, team: dict | None = None) -> str:
+                              mcp_tools: dict | None = None, team: dict | None = None,
+                              hide: Callable[[str], str] | None = None) -> str:
     """The full system prompt for one run of ``program`` (a ``programs`` row). ``mcp_tools`` maps the id
     of an MCP resource to the function names it contributes to this run. ``team``: for a run with the
-    tools for messages to other programs (``TeamMessages.prompt_info``)."""
+    tools for messages to other programs (``TeamMessages.prompt_info``). ``hide``: what a text of the user
+    goes through before only the beginning of it is taken."""
     env = env or gather_env(program)
-    selection = select_brain(await load_brain(ctx, program["id"]))
-    return compose(program, env, selection, load_resources(ctx, program["id"]), control=control, mcp_tools=mcp_tools, team=team)
+    brain, resources = await load_brain(ctx, program["id"]), load_resources(ctx, program["id"])
+    if hide is not None:
+        brain = [(entry, hide(content)) for entry, content in brain]
+        resources = [{**res, "notes": hide(str(res.get("notes") or ""))} for res in resources]
+    return compose(program, env, select_brain(brain), resources, control=control, mcp_tools=mcp_tools, team=team)

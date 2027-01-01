@@ -121,7 +121,7 @@ class Ctx:
         self.closing = False
         self.auth_lock = asyncio.Lock()
         self.env_dirty: set[int] = set()     # replaced by a db-backed set in create_app (api_resources.py)
-        self.env_writing: dict[int, list] = {}      # env files that are being written now (api_resources.EnvChange)
+        self.env_writing: dict = {}         # env files that are being written now (api_resources.EnvChange)
 
 
 # -- middlewares -----------------------------------------------------------------------------

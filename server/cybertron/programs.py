@@ -753,7 +753,7 @@ class ProgramService:
         nobody can say what the program can get at, and it takes no part in messages. Not while an env file is
         being written and nothing has failed yet."""
         writing = getattr(self.ctx, "env_writing", {})
-        out = {p: "environment" for p in getattr(self.ctx, "env_dirty", ()) if p not in writing or writing[p][1]}
+        out = {p: "environment" for p in getattr(self.ctx, "env_dirty", ()) if p not in writing or writing[p].failed}
         slugs = {slug for slug, _ in self._unsure}
         for slug in slugs:
             row = self.ctx.db.one("SELECT id FROM programs WHERE slug=?", (slug,))
@@ -896,6 +896,9 @@ class ProgramService:
             audience.remove_program(db, program_id)
             # Out of every unit, rule and confirmation, for the same reason.
             teams.remove_program(db, program_id)
+        env_file = getattr(self.ctx, "env_writing", {}).get(program_id)
+        if env_file is not None:                # somebody is writing it: the next program starts with an empty one
+            env_file.text, env_file.failed = "", False
 
     def _remove_brain(self, program_id: int, slug: str, keep_files: bool = False) -> None:
         try:

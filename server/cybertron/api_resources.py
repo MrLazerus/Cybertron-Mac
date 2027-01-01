@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import re
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -109,57 +110,70 @@ def _env_dirty(ctx) -> set:
     return dirty
 
 
+@dataclass
+class _EnvFile:
+    """What is known about the env file of a program for as long as somebody changes it. All of them share it: what
+    one does counts for the others."""
+    text: str | None            # what is in it; None: nobody can say
+    failed: bool                # ... because the last write has failed
+    users: int = 0              # how many changes are going on
+
+
 class EnvChange:
     """``with EnvChange(ctx, program_ids) as change``: what these programs find in their env files changes, on the
     VM and in the database. Both can happen only one after the other, so for as long as it takes nobody can say
     what such a program can get at, and no message is delivered to it or from it. It is marked in
     ``ctx.env_dirty`` from the start: also when the server ends in the middle, the file is written again.
-    The mark goes when the file has been written and agrees with the database, or was not touched."""
+    When the last of several changes at the same time ends, the mark goes if the file agrees with the database."""
 
     def __init__(self, ctx, program_ids: list[int]) -> None:
         self.ctx, self.ids = ctx, list(program_ids)
-        self.before = {program_id: program_env_text(ctx, program_id) for program_id in self.ids}
-        self.owed = _env_dirty(ctx) & set(self.ids)     # an earlier write has failed: written even if nothing changes
-        self.touched: set[int] = set()
-        self.written: set[int] = set()
-        self.gone: set[int] = set()                     # deleted meanwhile: the mark is that of another program now
 
     def _shown(self) -> dict[int, str]:
         """What the pages say about these programs."""
-        return {p: what for p, what in self.ctx.programs.unclear_access().items() if p in self.before}
+        return {p: what for p, what in self.ctx.programs.unclear_access().items() if p in self.ids}
 
     def __enter__(self) -> "EnvChange":
+        ctx, writing = self.ctx, _env_writing(self.ctx)
         self.shown = self._shown()
-        for program_id in self.ids:
-            entry = _env_writing(self.ctx).setdefault(program_id, [0, program_id in self.owed])
-            entry[0] += 1
-        with self.ctx.db.tx():
+        owed = _env_dirty(ctx) & set(self.ids)          # an earlier write has failed: written even if nothing changes
+        known = {p: _EnvFile(None if p in owed else program_env_text(ctx, p), p in owed) for p in self.ids if p not in writing}
+        with ctx.db.tx():
             for program_id in self.ids:
-                _env_dirty(self.ctx).add(program_id)
+                _env_dirty(ctx).add(program_id)
+        writing.update(known)                           # from here on nothing can fail: ``__exit__`` has to follow
+        for program_id in self.ids:
+            writing[program_id].users += 1
         return self
 
+    def differs(self, program_id: int, text: str | None = None) -> bool:
+        """Is something else in the file than this, or than what the database says?"""
+        return _env_writing(self.ctx)[program_id].text != (program_env_text(self.ctx, program_id) if text is None else text)
+
     async def write(self, program: dict, text: str | None = None) -> None:
-        """The caller adds the program to ``written`` once the database says the same. Raises GridctlError."""
-        self.touched.add(program["id"])
-        await self.ctx.gridctl.run("program-env", program["slug"],
-                                   stdin=program_env_text(self.ctx, program["id"]) if text is None else text)
+        """Raises GridctlError. After a timeout the file can have been written all the same."""
+        entry, text = _env_writing(self.ctx)[program["id"]], program_env_text(self.ctx, program["id"]) if text is None else text
+        whose, entry.text, failed = self._whose(program["id"]), None, True
+        try:
+            await self.ctx.gridctl.run("program-env", program["slug"], stdin=text)
+            failed = False
+        finally:
+            if self._whose(program["id"]) == whose:     # otherwise the id belongs to another program by now
+                entry.text, entry.failed = None if failed else text, failed
+
+    def _whose(self, program_id: int) -> dict | None:
+        return self.ctx.db.one("SELECT slug, created_at FROM programs WHERE id=?", (program_id,))
 
     def __exit__(self, *exc: object) -> None:
-        ctx, writing = self.ctx, _env_writing(self.ctx)
+        ctx, writing, last = self.ctx, _env_writing(self.ctx), []
+        for program_id in self.ids:
+            writing[program_id].users -= 1
+            if not writing[program_id].users:
+                last.append((program_id, writing.pop(program_id).text))
         try:
             with ctx.db.tx():
-                for program_id in self.ids:
-                    writing[program_id][0] -= 1
-                    if writing[program_id][0]:
-                        continue                        # whoever else writes it decides
-                    del writing[program_id]
-                    if program_id in self.gone:
-                        continue
-                    if ctx.db.one("SELECT 1 AS n FROM programs WHERE id=?", (program_id,)) is None:
-                        _env_dirty(ctx).discard(program_id)
-                        continue
-                    untouched = program_id not in self.touched | self.owed
-                    if program_id in self.written or (untouched and program_env_text(ctx, program_id) == self.before[program_id]):
+                for program_id, text in last:
+                    if self._whose(program_id) is None or text == program_env_text(ctx, program_id):
                         _env_dirty(ctx).discard(program_id)
         finally:
             if self._shown() != self.shown:
@@ -169,8 +183,7 @@ class EnvChange:
                 messages.poke()                         # what has waited for the end of this
 
 
-def _env_writing(ctx) -> dict[int, list]:
-    """``{program: [how many changes to its file are going on, had an earlier one failed?]}``"""
+def _env_writing(ctx) -> dict[int, _EnvFile]:
     if getattr(ctx, "env_writing", None) is None:
         ctx.env_writing = {}
     return ctx.env_writing
@@ -191,7 +204,6 @@ async def sync_program_env(ctx, program: dict) -> None:
     async with _env_turn(ctx, program["id"]):
         with EnvChange(ctx, [program["id"]]) as change:
             await change.write(program)
-            change.written.add(program["id"])
 
 
 async def retry_dirty_env(ctx) -> int:
@@ -560,7 +572,7 @@ async def put_resources(request: web.Request) -> web.Response:
                                 "ones included; switch one off first")
         env_text = env_file_text([*_env_of(shared_rows), *new])
         with EnvChange(ctx, [program["id"]]) as change:
-            if env_text != change.before[program["id"]] or program["id"] in change.owed:
+            if change.differs(program["id"], env_text):
                 try:
                     await change.write(program, env_text)
                 except GridctlError as exc:         # after a timeout it can have been written all the same
@@ -568,9 +580,8 @@ async def put_resources(request: web.Request) -> web.Response:
                     raise ApiError(exc.status, f"Could not update the program's environment: {exc}")
                 # Deleted meanwhile, or it could not be created? The next program may have its id.
                 ctx.programs.require_same(program)
-            _store(ctx, program["id"], old_rows, new)
             # A shared resource can have changed during the write. Whoever did that waits for its turn here.
-            change.written.add(program["id"])
+            _store(ctx, program["id"], old_rows, new)
     ctx.audit.log("user", "resources.update", {"slug": program["slug"], "resources": _audit_list(new)})
     return json_response(_resources_reply(ctx, program["id"]))
 
@@ -607,14 +618,10 @@ async def _push_env(ctx, programs: list[dict], change: EnvChange) -> list[str]:
     for program in programs:
         async with _env_turn(ctx, program["id"]):
             row = ctx.db.one("SELECT slug FROM programs WHERE id=?", (program["id"],))
-            if row is None or row["slug"] != program["slug"]:
-                change.gone.add(program["id"])
-                continue
-            if program_env_text(ctx, program["id"]) == change.before[program["id"]] and program["id"] not in change.owed:
+            if row is None or row["slug"] != program["slug"] or not change.differs(program["id"]):
                 continue
             try:
                 await change.write(program)
-                change.written.add(program["id"])
             except GridctlError as exc:
                 warnings.append(f"Could not update the environment of {program['name']}: {exc}")
                 ctx.audit.log("system", "resources.env_failed", {"slug": program["slug"], "error": str(exc)})

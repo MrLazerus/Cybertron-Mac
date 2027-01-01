@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import inspect
 import json
 import logging
@@ -1645,6 +1646,9 @@ class Runtime:
                         more: dict = {} if mcp_tools is None else {"mcp_tools": mcp_tools}
                         if state.toolset is not None and state.toolset.names & team_tools.TEAM_TOOL_NAMES:
                             more["team"] = teams.prompt_info(team)
+                        secrets = self._secrets_to_hide(program_id)
+                        if secrets:
+                            more["hide"] = functools.partial(team_tools.mask, secrets=secrets)
                         system_prompt = await prompt.build_system_prompt(self.ctx, program, control=state.control, **more)
                     if calls_left is not None:
                         self._keep_calls_for_reply(state, run_id, calls_left[0])
@@ -1890,11 +1894,9 @@ class Runtime:
         skip = dict(skip or {})
         rows = self._hist_rows(program_id)
         secrets = self._secrets_to_hide(program_id)
-        own = self._own_part(rows, run_id) if secrets else []
-        known, mine = team_tools.own_words(own), {id(msg) for msg in own if msg.get("role") == "assistant"}
         prepared: list[dict] = []
-        for _, rid, original in rows:
-            msg = dict(original)
+        for _, rid, msg in rows:
+            msg = dict(msg)
             if msg.get("role") == "assistant" and "reasoning_content" in msg:
                 keep = mode == "all" or (mode == "run" and rid == run_id and bool(msg.get("tool_calls")))
                 if not keep or not msg["reasoning_content"]:
@@ -1905,13 +1907,15 @@ class Runtime:
                 # model is somewhere else meanwhile: the user has not agreed to send it there.
                 if rid != run_id or msg["_team"].get("provider") != self._address(provider):
                     msg["content"] = self._teams.reference(msg["_team"]) if self._teams is not None else compact.team_text(msg)
-            elif secrets and id(original) not in mine:
-                msg = team_tools.mask_message(msg, secrets, known)
+            elif secrets and not (rid == run_id and msg.get("role") == "assistant"):
+                # Not what the model has written in this run. It has not been shown a secret, so that can only be a
+                # guess, and the sender could have made it repeat a list of them and say which one is hidden.
+                msg = team_tools.mask_message(msg, secrets)
             prepared.append(msg)
         prepared = compact.sanitize(prepared)
         shots, with_user_images = select_images(prepared, provider.vision, provider.context_tokens)
         self._fit_request_bytes(prepared, shots, with_user_images, skip)
-        out: list[dict] = [{"role": "system", "content": team_tools.mask(system_prompt, secrets, known)}]
+        out: list[dict] = [{"role": "system", "content": team_tools.mask_whole(system_prompt, secrets)}]
         pending_images: list[dict] = []
 
         def note_sent(key: tuple, tokens: int) -> None:
@@ -1997,13 +2001,6 @@ class Runtime:
         if self._teams is None or state is None or not self._teams.read_only(state.team):
             return team_tools.Secrets()
         return team_tools.secrets_of(self.ctx.db, program_id)
-
-    @staticmethod
-    def _own_part(rows: list[tuple], run_id: int) -> list[dict]:
-        """The part of this run that comes after the first message of another program. What the model writes there
-        is not masked: the sender can have made it repeat guesses, and would learn which one was hidden."""
-        messages = [msg for _, rid, msg in rows if rid == run_id]
-        return messages[next((n for n, msg in enumerate(messages) if isinstance(msg.get("_team"), dict)), len(messages)):]
 
     def _count_call(self, program_id: int) -> None:
         """One call of the model counts, whatever it is for and however it ends."""
@@ -2316,15 +2313,14 @@ class Runtime:
             # Claude models that always think spend part of the limit before the summary starts.
             cap = 8000 if provider.protocol == "anthropic" else 2000
             self._count_call(state.program_id)
-            secrets = self._secrets_to_hide(state.program_id)
-            known = team_tools.own_words(self._own_part(rows, run_id)) if secrets else ""
-            request = [team_tools.mask_message(msg, secrets, known) for msg in request]
             reply = await client.chat(request, model=model, max_tokens=min(provider.max_output_tokens or cap, cap))
             return reply.content
 
+        secrets = self._secrets_to_hide(state.program_id)
         new, action = await self._interruptible(
             state, compact.compact(messages, provider.context_tokens, summarize, overhead, force=force,
-                                   reserve_tokens=reserve, ratio=ratio))
+                                   reserve_tokens=reserve, ratio=ratio,
+                                   hide=(lambda msg: team_tools.mask_message(msg, secrets)) if secrets else None))
         if action == "none":
             return
         db = self.ctx.db

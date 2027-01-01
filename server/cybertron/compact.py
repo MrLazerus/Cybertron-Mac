@@ -424,12 +424,13 @@ def truncated_count(messages: list[dict]) -> int:
 
 async def compact(history: list[dict], context_tokens: int, summarize: Summarizer,
                   overhead_tokens: int = 0, force: bool = False, reserve_tokens: int = 0,
-                  ratio: float = 1.0) -> tuple[list[dict], str]:
+                  ratio: float = 1.0, hide: Callable[[dict], dict] | None = None) -> tuple[list[dict], str]:
     """Shrink ``history`` if it is over budget.
 
     ``overhead_tokens`` is what the system prompt and tool schemas cost on every request,
     ``reserve_tokens`` the room kept for the answer, ``ratio`` the calibration of the estimate
-    (see :func:`history_budget`). ``summarize(messages) -> str`` performs one model call.
+    (see :func:`history_budget`). ``summarize(messages) -> str`` performs one model call. ``hide``
+    is what each message goes through before it is put into that request and cut.
 
     ``force`` is for when the provider has just rejected the request as too long, i.e. the
     estimate was wrong: compaction then runs regardless of the estimate and aims for half the
@@ -472,7 +473,8 @@ async def compact(history: list[dict], context_tokens: int, summarize: Summarize
     if len(head) == 1 and head[0].get("_summary"):
         return last_resort(clipped, action)     # nothing new to fold in
     try:
-        text = (await summarize(summary_request(head, context_tokens, ratio)) or "").strip()
+        shown = [hide(msg) for msg in head] if hide is not None else head
+        text = (await summarize(summary_request(shown, context_tokens, ratio)) or "").strip()
     except Exception as exc:            # LLMError, timeouts… never let compaction kill a run
         if getattr(exc, "model_missing", False):
             raise                       # the run's own call would fail too: keep the transcript whole

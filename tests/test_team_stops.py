@@ -276,6 +276,21 @@ class StopTests(StopCase):
                 await self.release()
                 self.seen.clear()
 
+    async def test_the_user_stops_a_chain_that_was_closed_before(self):
+        """Nova was reset, and the run that the user has joined went on."""
+        await self.team("Nova", "Atlas")
+        hold = await self.working("Atlas", [DONE])
+        await self.post("/api/programs/%d/messages" % self.ids["Atlas"], {"text": "WATER THE PLANTS"})
+        await self.post("/api/programs/%d/reset" % self.ids["Nova"])
+        self.assertEqual((self.chain(), self.status_of("Atlas")), (("closed", "reset"), "working"))
+        for _ in range(2):
+            out = await self.post("/api/teams/chains/1/stop")
+            self.assertEqual((out["state"], out["reason"]), ("closed", "user"))
+        hold.set()
+        await self.rest()
+        self.assertEqual(self.runs(program_id=self.ids["Atlas"])[-1]["outcome"], "stopped")
+        self.assertEqual(len(await self.log_of("team.chain_stop")), 1)
+
     async def test_the_next_run_keeps_its_servers(self):
         """A run is called off, and its MCP servers are still being stopped when the next one begins."""
         await self.team("Nova", "Atlas")
@@ -746,6 +761,33 @@ class RestartTests(StopCase):
         self.assertEqual((self.hold("Atlas"), (await self.call("GET", "/api/teams"))["problem"]), ("restart", None))
         await self.release()
         self.assertEqual(self.rows()[0]["state"], "answered")
+
+
+    async def test_no_run_starts_while_it_is_not_in_order(self):
+        """The delivery waits for the VM. Meanwhile the kill switch goes on and off, and closing the chains fails twice."""
+        await self.team("Nova", "Atlas")
+        self.quiet_server()
+        asked, go, known = asyncio.Event(), asyncio.Event(), self.ctx.programs.access_is_known
+
+        async def slow(program_id, running=False):
+            if running and program_id == self.ids["Atlas"]:
+                asked.set()
+                await go.wait()
+            return await known(program_id, running=running)
+        with mock.patch.object(self.ctx.programs, "access_is_known", slow):
+            await self.act("Nova", "team_send", to="atlas", kind="question", subject="s", text="t")
+            self.plays["Atlas"] = [inbox(), DONE]
+            self.deliver()
+            await asyncio.wait_for(asked.wait(), 5)
+            with mock.patch.object(self.msgs, "kill", side_effect=sqlite3.OperationalError("disk I/O error")), self.assertLogs("cybertron", "ERROR"):
+                for on in (True, False):
+                    await self.post("/api/kill", {"on": on})
+                self.assertFalse(self.msgs.in_order)
+                go.set()
+                await self.until(lambda: self.msgs._pumping is None or self.msgs._pumping.done())
+        self.assertEqual((self.runs(kind="wake"), self.seen.get("Atlas")), ([], None))
+        self.msgs.tick()
+        self.assertEqual((self.msgs.in_order, self.rows()[0]["state"]), (True, "stopped"))
 
 
 class DeleteTests(StopCase):

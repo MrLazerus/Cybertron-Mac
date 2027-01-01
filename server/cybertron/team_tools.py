@@ -12,7 +12,7 @@ import json
 import re
 import unicodedata
 from functools import cached_property
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
 from . import audience, serialize
 from . import team_policy as policy
@@ -72,7 +72,13 @@ MIN_SECRET = 8
 MIN_PIECE = 32                      # so much of a longer secret counts like all of it when a message is sent
 # What the server and programd write where they have cut a text: files.py, result.py and shell.py of programd,
 # compact.py, mcp.py, programd_client.py, tools_server.py.
-_CUT = re.compile(r"(?:\[\.\.\.|\u2026 \[)[^\n\]]{0,400}\](?: \u2026)?")
+# Such a mark does not begin again inside itself: what is between an earlier "[..." of the text and the mark is text.
+_CUT = re.compile(r"(?:\[\.\.\.|\u2026 \[)(?:(?!\[\.\.\.|\u2026 \[)[^\n\]]){0,400}\](?: \u2026)?")
+_CUT_WORDS = re.compile(r"cut|clipped|dropped|omitted|truncated")
+# A text can be cut twice, and the second cut can be in the words of the first one: what is left of them.
+_HALF_MARK = 128
+_BEGUN_MARK = re.compile(r"(?:\[|\u2026)[^\]]{0,%d}\Z" % _HALF_MARK)
+_ENDED_MARK = re.compile(r"[^\[]{0,%d}\]|\u2026" % _HALF_MARK)
 
 _JOINERS = "\u200c\u200d"                   # invisible, but some scripts and emoji need them
 _SELECTORS = "\ufe0e\ufe0f"                 # the same: how the character before them is drawn
@@ -298,9 +304,9 @@ class Secrets(dict):
         return sorted(found, key=len, reverse=True)
 
     @cached_property
-    def joined(self) -> str:
-        """To look for a piece in all of them at once."""
-        return "\0".join(self.forms)
+    def margin(self) -> int:
+        """How much next to a cut can be a piece of one of them. Rounded up, because it can be seen."""
+        return -(-len(self.forms[0]) // 64) * 64
 
 
 def secrets_of(db, program_id: int) -> Secrets:
@@ -346,77 +352,67 @@ def _piece_in(text: str, value: str) -> bool:
     return False
 
 
-def mask(text: str, secrets: Secrets, known: str = "") -> str:
-    """The text with every secret in it replaced, also with what is left of one where the server has cut the
-    text. ``known``: what the model has written itself. A piece that is in there stays: it can have put the
-    words of a cut next to its guess, and would otherwise learn whether the guess is right."""
+def mask(text: str, secrets: Secrets) -> str:
+    """The text with every secret in it replaced. Where a text was cut, a piece of one can be left: everything
+    next to a cut goes that could be one, whatever it is. If only what fits a secret went, a list of guesses with
+    the words of a cut behind each would tell which one is right, and the next letter could be guessed after it."""
     if not secrets or not text:
         return text
-    out, at = [], 0
+    text, out, at = mask_whole(text, secrets), [], 0
     for cut in _CUT.finditer(text):
-        out += [_mask_ends(text[at:cut.start()], secrets, known, head=at > 0, tail=True), cut.group()]
-        at = cut.end()
-    text = "".join(out) + _mask_ends(text[at:], secrets, known, head=at > 0, tail=False)
-    for form in secrets.forms:
+        if _CUT_WORDS.search(cut.group()):
+            out += [_without_ends(text[at:cut.start()], secrets.margin, head=at > 0, tail=True), cut.group()]
+            at = cut.end()
+    return "".join(out) + _without_ends(text[at:], secrets.margin, head=at > 0, tail=False)
+
+
+def mask_whole(text: str, secrets: Secrets) -> str:
+    """Only whole values: for a text that is put together of parts which were masked before they were cut."""
+    for form in secrets.forms if secrets else ():
         if form in text:
             text = text.replace(form, MASK)
     return text
 
 
-def _mask_ends(text: str, secrets: Secrets, known: str, head: bool, tail: bool) -> str:
-    """``head``, ``tail``: is this end of the text a cut?"""
-    if tail:
-        end = len(text.rstrip())
-        size = _piece_size(secrets, end, lambda n: text[end - n:end])
-        if size and text[end - size:end] not in known:
-            text = text[:end - size] + MASK + text[end:]
-    if head:
+def _without_ends(text: str, size: int, head: bool, tail: bool) -> str:
+    """``head``, ``tail``: is this end of the text a cut? The spaces and line breaks at the very end stay."""
+    if tail and (end := len(text.rstrip())):
+        more = _HALF_MARK if _BEGUN_MARK.search(text, max(0, end - _HALF_MARK - 1), end) else 0
+        text = text[:max(0, end - size - more)] + MASK + text[end:]
+    if head and text.strip():
         start = len(text) - len(text.lstrip())
-        size = _piece_size(secrets, len(text) - start, lambda n: text[start:start + n])
-        if size and text[start:start + size] not in known:
-            text = text[:start] + MASK + text[start + size:]
+        more = _HALF_MARK if _ENDED_MARK.match(text, start) else 0
+        text = text[:start] + MASK + text[start + size + more:]
     return text
 
 
-def _piece_size(secrets: Secrets, longest: int, piece: Callable[[int], str]) -> int:
-    """How many characters at this end of a text belong to a secret; 0 for fewer than MIN_SECRET."""
-    def inside(size: int) -> bool:
-        return piece(size) in secrets.joined
-    low, high = MIN_SECRET, min(longest, len(secrets.forms[0]))
-    if high < low or not inside(low):
-        return 0
-    while low < high:                           # a shorter piece of a piece is in there, too
-        middle = (low + high + 1) // 2
-        low, high = (middle, high) if inside(middle) else (low, middle - 1)
-    return low
+def _mask_arguments(text: str, secrets: Secrets) -> str:
+    """The arguments of a tool call, which have to be JSON afterwards, too."""
+    def masked(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {mask(key, secrets): masked(one) for key, one in value.items()}
+        if isinstance(value, list):
+            return [masked(one) for one in value]
+        return mask(value, secrets) if isinstance(value, str) else value
+    try:
+        args = serialize.loads(text, None)
+        if not isinstance(args, dict):
+            return mask(text, secrets)
+        return text if (fresh := masked(args)) == args else json.dumps(fresh, ensure_ascii=False, allow_nan=False)
+    except (RecursionError, ValueError):        # hundreds of brackets in each other; 1e999, which JSON cannot say again
+        return "{}"
 
 
-def own_words(messages: Iterable[dict]) -> str:
-    """What the model has written in these messages of the transcript, as text and as arguments."""
-    found = []
-    for msg in messages:
-        if msg.get("role") == "assistant":
-            found += [msg["content"]] if isinstance(msg.get("content"), str) else []
-            for c in msg.get("tool_calls") or ():
-                arguments = c["function"].get("arguments") or ""
-                found += [arguments, *(v for v in _values(serialize.loads(arguments, None)))]
-    return "\n".join(found)
-
-
-def _values(args: Any) -> list[str]:
-    return [v for v in args.values() if isinstance(v, str)] if isinstance(args, dict) else []
-
-
-def mask_message(msg: dict, secrets: Secrets, known: str = "") -> dict:
+def mask_message(msg: dict, secrets: Secrets) -> dict:
     """The same for a message of the transcript. Only its texts: a secret can be a word like "assistant", and
     roles, names of tools and ids have to stay what they are."""
     if not secrets:
         return msg
-    msg = {**msg, **{key: mask(msg[key], secrets, known) for key in ("content", "reasoning_content") if isinstance(msg.get(key), str)}}
+    msg = {**msg, **{key: mask(msg[key], secrets) for key in ("content", "reasoning_content") if isinstance(msg.get(key), str)}}
     if isinstance(msg.get("content"), list):
-        msg["content"] = [{**part, "text": mask(part["text"], secrets, known)}
+        msg["content"] = [{**part, "text": mask(part["text"], secrets)}
                           if isinstance(part, dict) and isinstance(part.get("text"), str) else part for part in msg["content"]]
     if msg.get("tool_calls"):
-        msg["tool_calls"] = [{**c, "function": {**c["function"], "arguments": mask(c["function"].get("arguments") or "", secrets, known)}}
+        msg["tool_calls"] = [{**c, "function": {**c["function"], "arguments": _mask_arguments(c["function"].get("arguments") or "", secrets)}}
                              for c in msg["tool_calls"]]
     return msg

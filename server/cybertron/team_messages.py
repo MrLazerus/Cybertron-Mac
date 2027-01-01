@@ -1017,6 +1017,8 @@ class TeamMessages:
 
     def _not_now(self, program_id: int) -> str:
         """Why no run may start for a message to this program now."""
+        if not self.in_order:
+            return "not in order"
         runtime = self.ctx.runtime
         row = self.db.one("SELECT p.slug, t.hold FROM programs p LEFT JOIN team_programs t ON t.program_id=p.id WHERE p.id=?", (program_id,))
         if row is None or program_id in self._leaving:
@@ -1236,11 +1238,16 @@ class TeamMessages:
     def stop_chain(self, chain_id: int) -> dict:
         """POST /api/teams/chains/{id}/stop."""
         with self.change() as after:
-            row = self.db.one("SELECT state FROM team_chains WHERE id=?", (chain_id,))
+            row = self.db.one("SELECT state, reason FROM team_chains WHERE id=?", (chain_id,))
             if row is None:
                 raise ApiError(404, "No such chain")
-            if row["state"] == OPEN or self.db.one("SELECT 1 AS n FROM team_messages WHERE chain_id=? AND state='waiting' LIMIT 1", (chain_id,)):
+            # A run that the user has joined goes on after its chain was closed for another reason, until now.
+            running = row["reason"] not in ("user", "kill") and self.db.one(
+                "SELECT 1 AS n FROM team_runs WHERE chain_id=? AND kind='wake' AND outcome IS NULL LIMIT 1", (chain_id,))
+            if (row["state"] == OPEN or running
+                    or self.db.one("SELECT 1 AS n FROM team_messages WHERE chain_id=? AND state='waiting' LIMIT 1", (chain_id,))):
                 self._close_chain(after, chain_id, "user")
+                self.db.x("UPDATE team_chains SET reason='user' WHERE id=?", (chain_id,))
                 after.audit.append(("user", "team.chain_stop", {"chain_id": chain_id}))
         return self.chain(chain_id)
 

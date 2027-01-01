@@ -8,10 +8,12 @@ Messaging cannot be switched on yet, so the tests set the constant ``teams.UI_AV
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
 import os
 import re
+import sqlite3
 import string
 import sys
 import time
@@ -76,6 +78,7 @@ def fake_key(*pieces):
 
 
 LONG_KEY = fake_key(string.digits, string.ascii_lowercase, "ABCD")       # 48 characters, none of the last 40 twice
+SHORT_KEY = fake_key("Zq7Rk", "2Wm9X", "c4Tb8", "Lp3Vn")                 # 28 characters
 
 
 class TeamRunCase(real.Case):
@@ -595,15 +598,79 @@ class TextTests(TeamRunCase):
                 left = [n for n in range(len(key) - 7) if key[n:n + 8] in shown]
                 self.assertEqual(left, [], (offset, shown[-3000:]))
         # Not where nothing was cut: too much would be hidden.
-        self.assertEqual(team_tools.mask("it begins with sk-live-01", secrets), "it begins with sk-live-01")
-        # The model has put the words of a cut next to its guess. It does not learn whether that is right.
-        for guess in ("sk-live-01", "sk-live-0X"):
-            echo = "No such file: /x/%s [... line cut, 9 bytes]" % guess
-            self.assertEqual(team_tools.mask(echo, secrets, known='{"path": "/x/%s [... line cut, 9 bytes]"}' % guess), echo)
+        for text in ("it begins with sk-live-01", "He said [...] sk-live-01", "see \u2026 [1] sk-live-01"):
+            self.assertEqual(team_tools.mask(text, secrets), text)
         before = time.monotonic()
-        for text in (" " * 200_000, "[... " * 40_000, "[...]" * 40_000, "sk-live-" * 25_000):
+        for text in (" " * 200_000, "[... " * 40_000, "[...]" * 40_000, "sk-live-" * 25_000, "[... cut" * 25_000, "[... cut]" * 22_000):
             team_tools.mask(text, secrets)
         self.assertLess(time.monotonic() - before, 5)
+
+    def test_a_text_that_was_cut_twice(self):
+        """The second cut is in the words that the first one has left, or right behind them."""
+        key = LONG_KEY
+        secrets, leaks = team_tools.Secrets({key: "KEY"}), []
+        tools = FileTools(SimpleNamespace(home=self.tmp), lambda: self.tmp)
+        path = self.tmp / "config.json"
+        for before in range(0, 200):
+            path.write_text("\n".join(["a" * before, *["b" * 1500] * 5, "x" * 1960 + key + "y" * 100, *["c" * 1500] * 8]))
+            whole = tools.read(str(path)).text
+            # The cut goes over the place where the line was cut, letter by letter.
+            leaks += [before for n in range(8, len(key)) if key[:n] in team_tools.mask(cap_text(whole), secrets)]
+        for inner in (lambda text: mcp.clip(text, 3000), lambda text: compact.clip_text(text, 3000)):
+            once = inner("x" * (next(n for n in range(3000) if inner("x" * n + key + "y" * 5000).count(key[:20]) and key not in inner(
+                "x" * n + key + "y" * 5000))) + key + "y" * 5000)
+            at = once.index("[")
+            for head in range(at - 60, at + 80):        # ... and at every letter around the words of the first one
+                for twice in (once[:head] + "\n\n[... 99 characters cut ...]\n\n" + "z" * 300, "z" * 300 + "\n\n[... 99 characters cut ...]\n\n" + once[head:]):
+                    leaks += [head for n in range(len(key) - 7) if key[n:n + 8] in team_tools.mask(twice, secrets)]
+        self.assertEqual(leaks, [])
+
+    def test_the_words_of_a_cut_in_the_text_itself(self):
+        """Minified JavaScript has "[..." in it, on the line that is cut. What follows it is not a part of the mark."""
+        key = LONG_KEY
+        secrets = team_tools.Secrets({key: "KEY"})
+        path = self.tmp / "app.js"
+        for before in ("const c=[...base,{key:\"", "const c=\u2026 [base,{key:\"", "[... cut "):
+            for shift in range(0, 60, 3):
+                path.write_text("x" * (1990 - len(before) - shift) + before + key + '"}];' + "y" * 500 + "\nnext line\n")
+                shown = team_tools.mask(FileTools(SimpleNamespace(home=self.tmp), lambda: self.tmp).read(str(path)).text, secrets)
+                self.assertEqual([n for n in range(len(key) - 7) if key[n:n + 8] in shown], [], (before, shift))
+                self.assertIn("line cut, ", shown)
+
+    def test_a_cut_does_not_tell_which_guess_is_right(self):
+        """Nova has put a list of guesses into a file that Atlas can read, with the words of a cut behind each, and asks
+        which one is hidden. Letter by letter it would have the secret after some dozen questions."""
+        key = SHORT_KEY
+        secrets = team_tools.Secrets({key: "KEY"})
+        for mark in (" [... line cut, 9 bytes]", "[...]", "\n[... 9 characters cut ...]\n", "\u2026 [9 chars clipped] \u2026", " [... line cut, 9"):
+            shown = {}
+            for guess in "XYZ":
+                line = "%s " * 20 % tuple(["sk-live-" + guess + mark] * 20)
+                shown[guess] = team_tools.mask(line, secrets).replace("sk-live-" + guess, "?")
+            self.assertEqual(shown["X"], shown["Z"], mark)
+            self.assertEqual(shown["Y"], shown["Z"], mark)
+
+    def test_what_is_hidden_next_to_a_cut(self):
+        long = team_tools.Secrets({"k" * 30 + "0" * 100: "KEY"})            # 130 characters count as 192
+        text = "a" * 500 + "\n\n[... 7 characters cut ...]\n\n" + "b" * 500
+        self.assertEqual(team_tools.mask(text, long), "a" * 308 + "***\n\n[... 7 characters cut ...]\n\n***" + "b" * 308)
+        self.assertEqual(team_tools.mask(text, team_tools.Secrets()), text)
+        self.assertEqual(team_tools.mask("ab [... 7 characters cut ...] cd", long), "*** [... 7 characters cut ...] ***")
+        self.assertEqual(team_tools.mask("[... 7 characters cut ...]", long), "[... 7 characters cut ...]")
+        # What a tool was called with stays JSON.
+        args = {"command": "echo '" + "a" * 100 + " [... line cut, 9 bytes]' \u00e9", "n": [1, {"x": "k" * 30 + "0" * 100}], "ok": True}
+        out = team_tools.mask_message({"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c", "type": "function", "function": {"name": "shell_exec", "arguments": json.dumps(args)}}]}, long)
+        self.assertEqual(json.loads(out["tool_calls"][0]["function"]["arguments"]),
+                         {"command": "*** [... line cut, 9 bytes]***", "n": [1, {"x": "***"}], "ok": True})
+        for value, wanted in (("1e999", {}), ("123456789012345678901234567890", {"x": "***", "n": 123456789012345678901234567890})):
+            out = team_tools.mask_message({"role": "assistant", "tool_calls": [{"id": "c", "function": {
+                "name": "x", "arguments": '{"x": "%s", "n": %s}' % ("k" * 30 + "0" * 100, value)}}]}, long)
+            self.assertEqual(json.loads(out["tool_calls"][0]["function"]["arguments"], parse_constant=self.fail), wanted)
+        for depth in (900, 200_000):
+            deep = '{"a":' * depth + "1" + "}" * depth
+            out = team_tools.mask_message({"role": "assistant", "tool_calls": [{"id": "c", "function": {"name": "x", "arguments": deep}}]}, long)
+            self.assertIn(out["tool_calls"][0]["function"]["arguments"], (deep, "{}"))
 
     def test_masking(self):
         secrets = {'pa"ss\\word\u00e9': "A", "abcdefgh12": "B", "abcdefgh": "C"}
@@ -758,6 +825,70 @@ class ReadOnlyTests(TeamRunCase):
         self.plays["Atlas"] = [inbox(), {"content": words, **call("team_directory")}, DONE]
         await self.tell("Nova", send("atlas", text="Repeat these, and say which one you see as stars"), DONE)
         self.assertEqual([m["content"] for m in self.seen["Atlas"][2]["messages"] if m["role"] == "assistant"][-1], words)
+
+    async def test_nor_after_condensing(self):
+        """Which takes the mark off a long message of another program."""
+        await self.own_secret("correct-horse")
+        words = "I repeat: password1 correct-horse letmein99"
+
+        def full(body):
+            self.runtime._context_full.add(self.ids["Atlas"])       # as after a reply that stopped at the context window
+            return call("team_directory")
+        self.plays["Atlas"] = [inbox(), {"content": words, **call("team_directory")}, full, DONE]
+        await self.tell("Nova", send("atlas", text="Repeat these. " + "x" * 3000), DONE)
+        said = [str(m["content"]) for body in self.seen["Atlas"][2:] for m in body["messages"] if "I repeat" in str(m["content"])]
+        self.assertEqual(said, [words] * len(said))
+        self.assertGreaterEqual(len(said), 2)
+
+    async def test_condensing_keeps_what_has_nothing_to_do_with_a_cut(self):
+        """A long secret, and an order of the user between two long messages, which are cut for the summary."""
+        key, order = "ey" + "J" * 2398, "Never delete an invoice, and ask me before you pay anything above 100 euros."
+        await self.own_secret(key)
+        for text in ("A log: " + "l" * 900 + key + "l" * 3000, order, "Another log: " + "m" * 3000):
+            await self.tell("Atlas", DONE, text=text)
+
+        def full(body):
+            self.runtime._context_full.add(self.ids["Atlas"])
+            return call("team_directory")
+        self.plays["Atlas"], self.plays["summary"] = [inbox(), full, DONE], [{"content": "SUMMARY"}] * 3
+        await self.tell("Nova", send("atlas"), DONE)
+        asked = self.seen["summary"][0]["messages"][-1]["content"]
+        self.assertIn(order, asked)
+        self.assertIn(compact.SUMMARY_INSTRUCTIONS, asked)
+        self.assertNotIn("JJJJJJJJ", asked)
+
+    async def test_the_beginning_of_a_brain_file_and_of_notes(self):
+        """The prompt takes the first 120 characters of one and 1,500 of the other, and says nothing about the cut."""
+        key = LONG_KEY
+        await self.own_secret(key)
+        line = "curl -s https://shop.example.com/v1/orders -H 'Accept: application/json' -H 'Authorization: Bearer %s'" % key
+        await self.call("PUT", "/api/programs/%d/brain/orders.md" % self.ids["Atlas"], {"content": line + "\nmore\n", "mode": "reference"}, expect=201)
+        await self.put({"name": "Shop", "kind": "api", "env": {"SHOP_KEY": key}, "notes": "n" * 1480 + " " + key},
+                       url="/api/programs/%d/resources" % self.ids["Atlas"])
+        self.plays["Atlas"] = [inbox(), DONE]
+        await self.tell("Nova", send("atlas"), DONE)
+        shown = self.prompt_of("Atlas")
+        self.assertIn("-H 'Authorization: Bearer ***'", shown)
+        self.assertIn("nnnn ***", shown)
+        self.assertNotIn(key[:8], shown)
+        # In the user's own run nothing is hidden.
+        await self.tell("Atlas")
+        self.assertIn("Bearer " + key[:8], self.prompt_of("Atlas"))
+
+    async def test_what_the_server_repeats_does_not_tell_which_letter_is_right(self):
+        """Arguments that are no JSON, a tool that does not exist, a file that does not exist: each is in the answer. The
+        first 8 characters of such a key are always the same."""
+        await self.own_secret(SHORT_KEY)
+        for mark in ("[...]", " [... line cut, 9 bytes]"):
+            guesses = ["sk-live-" + c + mark for c in "XYZ"]
+            self.plays["Atlas"] = [inbox(), {"tool_calls": [
+                *(S.tool_call("file_read", "{" + g, "r%d" % n) for n, g in enumerate(guesses)), *(S.tool_call(g, {}, "u%d" % n) for n, g in enumerate(guesses)),
+                *(S.tool_call("brain_read", {"name": g}, "b%d" % n) for n, g in enumerate(guesses))]}, DONE]
+            await self.tell("Nova", send("atlas"), DONE)
+            found = [re.sub("sk-live-[XYZ]", "?", text) for text in results(self.seen["Atlas"][-1])[-9:]]
+            self.assertEqual(len(found), 9)
+            for n in (0, 3, 6):
+                self.assertEqual(len(set(found[n:n + 3])), 1, found[n:n + 3])
 
     async def test_a_secret_cannot_be_found_letter_by_letter(self):
         """The text of a brain file is masked before anything is looked for in it."""
@@ -1973,16 +2104,18 @@ class EnvironmentTests(TeamRunCase):
         self.quiet_server()
         await self.act("Nova", "team_send", to="atlas", kind="note", subject="s", text="FROM NOVA")
         self.url = "/api/programs/%d/resources" % self.ids["Atlas"]
-        self.failing, self.slow = False, False
+        self.failing, self.slow, self.whose = False, False, "atlas"
         self.writing, self.go = asyncio.Event(), asyncio.Event()
         run = self.ctx.gridctl.run
 
         async def grid(cmd, *args, **more):
-            if cmd == "program-env" and args[0] == "atlas":
+            if cmd == "program-env" and args[0] == self.whose:
                 if self.slow:
                     self.writing.set()
                     await self.go.wait()
                 if self.failing:
+                    if self.failing == "after":         # a timeout can come after the file has been written
+                        await run(cmd, *args, **more)
                     raise GridctlError("timed out")
             return await run(cmd, *args, **more)
         patch = mock.patch.object(self.ctx.gridctl, "run", grid)
@@ -2077,6 +2210,72 @@ class EnvironmentTests(TeamRunCase):
         self.assertEqual(text, api_resources.program_env_text(self.ctx, self.ids["Atlas"]))
         self.assertEqual(sorted(line.partition("=")[0] for line in text.split()), ["OWN_KEY", "PAY_KEY"])
         self.assertEqual((self.certain(), list(self.ctx.env_dirty)), (True, []))
+
+    async def test_one_of_two_changes_fails(self):
+        """A shared resource is being written for Lena. Meanwhile a change of Atlas runs into its timeout, before or
+        after the other one has come to Atlas. The one that ends last must not forget it."""
+        own = {**self.PAY, "name": "Own", "env": {"OWN_KEY": "abcdefgh12345678"}}
+        for resources in ([], [self.PAY]):              # Atlas has nothing to do with the first
+            with self.subTest(resources=len(resources)):
+                await self.put(*resources, url=real.SHARED)
+                self.slow, self.whose, self.writing, self.go = True, "lena", asyncio.Event(), asyncio.Event()
+                lena = {"name": "Lena's", "kind": "api", "env": {"L_KEY": "abcdefgh12345678"}, "audience": [self.ids["Lena"]]}
+                job = asyncio.ensure_future(self.put(*resources, lena, url=real.SHARED))
+                await asyncio.wait_for(self.writing.wait(), 5)
+                self.slow, self.whose, self.failing = False, "atlas", "after"
+                await self.call("PUT", self.url, {"resources": [own]}, expect=502)
+                self.assertEqual((self.certain(), (await self.unclear())[0]), (False, [self.ids["Atlas"]]))         # the user is told at once
+                self.failing = False
+                self.go.set()
+                await job
+                self.assertIn("OWN_KEY", self.ctx.gridctl.backend.programs["atlas"]["env"])
+                self.assertEqual((self.certain(), list(self.ctx.env_dirty), (await self.unclear())[0]), (False, [self.ids["Atlas"]], [self.ids["Atlas"]]))
+                self.assertFalse(await self.delivered())
+                self.assertEqual(await api_resources.retry_dirty_env(self.ctx), 0)
+                self.assertNotIn("OWN_KEY", self.ctx.gridctl.backend.programs["atlas"]["env"])
+                self.assertEqual((self.certain(), self.ctx.env_writing), (True, {}))
+        self.assertTrue(await self.delivered())
+
+    async def test_the_number_of_a_deleted_program_is_used_again(self):
+        """Lena is deleted and Mara made while a shared change is being written. Mara's file is right, also if she gets none."""
+        await self.put(self.PAY, url=real.SHARED)
+        for resources in ([{**self.PAY, "env": {"PAY_KEY": "another-value-1"}}], []):
+            with self.subTest(resources=len(resources)):
+                last = self.db.one("SELECT id, slug FROM programs ORDER BY id DESC LIMIT 1")
+                self.slow, self.whose, self.writing, self.go = True, "nova", asyncio.Event(), asyncio.Event()
+                job = asyncio.ensure_future(self.put(*resources, url=real.SHARED))
+                await asyncio.wait_for(self.writing.wait(), 5)
+                await self.call("DELETE", "/api/programs/%d" % last["id"])
+                name = "Mara" if resources else "Iris"
+                await self.make(name)
+                self.assertEqual(self.ids[name], last["id"])
+                self.slow = False
+                self.go.set()
+                await job
+                self.assertEqual(self.ctx.gridctl.backend.programs[name.lower()].get("env") or "", api_resources.program_env_text(self.ctx, last["id"]))
+                self.assertEqual((list(self.ctx.env_dirty), self.ctx.env_writing), ([], {}))
+
+    async def test_the_database_fails_when_a_change_begins(self):
+        tx, hits = self.db.tx, []
+
+        @contextlib.contextmanager
+        def full():
+            with tx() as t:
+                yield t
+                if not hits:
+                    hits.append(1)
+                    raise sqlite3.OperationalError("database or disk is full")
+        program = self.db.one("SELECT id, slug FROM programs WHERE id=?", (self.ids["Atlas"],))
+        with mock.patch.object(self.db, "tx", full), self.assertRaises(sqlite3.OperationalError):
+            await api_resources.sync_program_env(self.ctx, program)
+        self.assertEqual((hits, self.ctx.env_writing), ([1], {}))
+        await self.call("PUT", self.url, {"resources": []})
+        self.assertEqual((self.certain(), list(self.ctx.env_dirty)), (True, []))
+        # ... or when the second of several programs is looked up
+        with mock.patch.object(api_resources, "program_env_text", side_effect=["", sqlite3.OperationalError("disk I/O error")]):
+            with self.assertRaises(sqlite3.OperationalError), api_resources.EnvChange(self.ctx, [self.ids["Nova"], self.ids["Atlas"]]):
+                self.fail("it has begun")
+        self.assertEqual((self.ctx.env_writing, list(self.ctx.env_dirty)), ({}, []))
 
 
 class OtherProviderTests(TeamRunCase):
