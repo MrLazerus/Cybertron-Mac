@@ -21,7 +21,7 @@ VM = REPO / "vm"
 WINDOWS = REPO / "windows"
 BASH = shutil.which("bash")
 
-SHELL_SCRIPTS = sorted(list((VM / "session").glob("*.sh")) + [VM / "provision.sh", REPO / "scripts/dev-parallels.sh"])
+SHELL_SCRIPTS = sorted(list((VM / "session").glob("*.sh")) + [VM / "provision.sh", VM / "source-files.sh", REPO / "scripts/dev-parallels.sh"])
 UNITS = ["cybertron.service", "cybertron-firewall.service", "cybertron-desktop@.service", "cybertron-programd@.service"]
 
 # Options that imply NoNewPrivileges=yes for a service with User= set. They would silently
