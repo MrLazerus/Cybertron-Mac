@@ -1,13 +1,14 @@
 // Program settings tab (SPEC §5 "Program settings"): identity, model, approvals, limits,
 // desktop power, reset, delete.
 
-import { api } from '../api.js';
+import { api, unwrap, errorText } from '../api.js';
 import { add, h, button, icon, replace, busy, fullTime } from '../dom.js';
-import { state, getProgram, scope, removeProgram, upsertProgram } from '../store.js';
+import { state, getProgram, getProvider, defaultProvider, scope, removeProgram, upsertProgram } from '../store.js';
 import { avatar, squarePicture, uploadAvatar, AVATAR_ACCEPT, AVATAR_SIZE } from '../avatars.js';
 import { dropTimeline } from '../messages.js';
 import { confirmDialog, promptDialog, toast, toastError } from '../modal.js';
-import { field, segmented, colorPicker, providerSelect, modelInput } from '../forms.js';
+import { field, segmented, colorPicker, providerSelect, modelField } from '../forms.js';
+import { modelTestView } from '../model-choice.js';
 import { toolLabel } from '../tools.js';
 
 export function mountProgramSettings(container, programId, ctx) {
@@ -28,23 +29,100 @@ export function mountProgramSettings(container, programId, ctx) {
   const saveBtn = button('Save changes', { icon: 'check', cls: 'primary', type: 'submit' });
   saveBtn.disabled = true;
   let editCount = 0;
+  let saving = false;
+  let gone = false; // the tab was left
   const mark = () => {
     dirty = true;
     editCount += 1;
     saveBtn.disabled = false;
+    refreshTest();
   };
 
   const name = h('input', { type: 'text', value: program?.name || '', maxLength: 60, required: true, onInput: mark });
   const role = h('input', { type: 'text', value: program?.role || '', maxLength: 160, placeholder: 'Research analyst', onInput: mark });
   const color = colorPicker(program?.color, mark);
   const provider = providerSelect(program?.provider_id);
-  const model = modelInput(program?.model || '');
-  model.input.addEventListener('input', mark);
-  provider.node.addEventListener('change', () => {
+  // Provider and override can change while this tab is open (another tab, the local model setup).
+  // The form follows until the user edits one of them, and only sends them when they were edited.
+  let modelEdited = false;
+  const markModel = () => {
+    modelEdited = true;
+    clearTest();
     mark();
+  };
+  const model = modelField(program?.model || '', { onChange: markModel });
+  const storedModel = () => {
+    const now = getProgram(id);
+    return JSON.stringify([now?.provider_id ?? null, now?.model || '']);
+  };
+  let shownModel = storedModel();
+  provider.node.addEventListener('change', () => {
+    markModel();
     model.setProvider(provider.value);
   });
+  model.store(program?.provider_id ?? null, program?.model);
   model.setProvider(provider.value);
+  function followModel() {
+    if (modelEdited || shownModel === storedModel()) return;
+    shownModel = storedModel();
+    const now = getProgram(id);
+    provider.value = now?.provider_id;
+    model.store(now?.provider_id ?? null, now?.model);
+    model.setProvider(provider.value);
+    clearTest();
+  }
+
+  // The test runs on the server with what is saved, exactly as a message would.
+  const testBtn = button('Test this program\'s model', { icon: 'bolt', cls: 'warn' });
+  const testHint = h('p', { class: 'hint', id: 'model-test-hint' });
+  testBtn.setAttribute('aria-describedby', testHint.id);
+  const testResult = h('div', { class: 'test-result', hidden: true, role: 'status' });
+  let testing = 0; // the running test; 0: none
+  let testSeq = 0;
+  // The provider as it is stored now: a test result says nothing about a changed one.
+  const usedProvider = () => JSON.stringify(getProvider(getProgram(id)?.provider_id) || defaultProvider());
+  let testedProvider = '';
+  function refreshTest() {
+    testBtn.disabled = dirty || testing > 0;
+    testBtn.classList.toggle('is-busy', testing > 0);
+    testHint.textContent = dirty
+      ? 'Save your changes first: the test uses the saved settings.'
+      : 'Asks for a short reply and a tool call, with the model this program really uses. Nothing is added to the chat.';
+  }
+  function clearTest() {
+    testing = 0;
+    testResult.hidden = true;
+    replace(testResult);
+    refreshTest();
+  }
+  testBtn.addEventListener('click', async () => {
+    if (testBtn.disabled) return;
+    const mine = (testing = testSeq += 1);
+    testedProvider = usedProvider();
+    refreshTest();
+    testResult.hidden = false;
+    testResult.className = 'test-result is-busy';
+    replace(testResult, h('div', { class: 'spinner small' }), h('span', { text: 'Calling the model… A local model can take a few minutes to load.' }));
+    let view;
+    try {
+      view = modelTestView(await api.post(`/api/programs/${id}/model-test`));
+    } catch (err) {
+      view = { cls: 'is-error', title: 'The test could not run', checks: [], about: '', detail: errorText(err), hint: '' };
+    }
+    if (mine !== testing) return; // the model was changed meanwhile, or the tab was left
+    testing = 0;
+    refreshTest();
+    testResult.className = `test-result ${view.cls}`;
+    replace(testResult, icon(view.cls === 'is-ok' ? 'check' : 'warn'),
+      h('div', null,
+        h('p', { class: 'test-title', text: view.title }),
+        view.checks.length ? h('ul', { class: 'test-checks' }, view.checks.map(([label, verdict, ok]) => h('li', null,
+          h('span', { text: `${label}: ` }), h('strong', { class: ok ? 'ok-text' : 'error-text', text: verdict })))) : null,
+        view.about ? h('p', { class: 'hint', text: view.about }) : null,
+        view.detail ? h('p', { class: 'test-detail', text: view.detail }) : null,
+        view.hint ? h('p', { class: 'hint', text: view.hint }) : null));
+  });
+  refreshTest();
   const approval = segmented('Approval mode', [
     ['auto', 'Auto', 'The program acts without asking'],
     ['ask', 'Ask first', 'You confirm commands, file writes, memory changes and screen actions'],
@@ -162,7 +240,9 @@ export function mountProgramSettings(container, programId, ctx) {
     h('h2', { text: 'Model' }),
     h('div', { class: 'form-grid' },
       field('Provider', provider.node, { hint: state.providers.length ? '' : 'Add an LLM provider in Settings first.' }),
-      field('Model override', model.node, { hint: 'Leave empty to use the provider\'s default model.' })),
+      model.node),
+    h('div', { class: 'model-test' }, testBtn, testHint),
+    testResult,
     h('h2', { text: 'Autonomy' }),
     h('div', { class: 'field' }, h('span', { class: 'label', text: 'Approval mode' }), approval.node,
       h('p', { class: 'hint', text: 'Ask first: shell commands, file writes, memory changes and clicks wait for your approval. Reading the screen and files never needs approval.' })),
@@ -172,6 +252,23 @@ export function mountProgramSettings(container, programId, ctx) {
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (saving) return;
+    saving = true;
+    try {
+      await save();
+    } finally {
+      saving = false;
+    }
+  });
+  async function save() {
+    // This can wait for the model list or an answer, so it comes first: the fields are read after
+    // it, and nothing is saved for a form that was left meanwhile.
+    const sure = !modelEdited || await model.confirm(saveBtn, () => !gone);
+    if (gone) return;
+    if (!sure) {
+      model.focus();
+      return;
+    }
     const steps = Number(maxSteps.value);
     if (!name.value.trim()) {
       toast('The program needs a name.', { kind: 'error' });
@@ -185,28 +282,33 @@ export function mountProgramSettings(container, programId, ctx) {
     }
     const body = {
       name: name.value.trim(), role: role.value.trim(), color: color.value,
-      model: model.value, approval_mode: approval.value, max_steps: steps,
+      approval_mode: approval.value, max_steps: steps,
     };
+    if (modelEdited) body.model = model.value;
     // Only touch the allow-list when the user removed something, and then send the server's
     // current list minus those removals (not the list as it was when the form was opened).
     const dropping = Array.from(removed);
     if (dropping.length) body.allowed_tools = shownAllowed();
-    if (provider.value != null) body.provider_id = provider.value;
+    if (provider.value != null && (modelEdited || getProgram(id)?.provider_id == null)) body.provider_id = provider.value;
     const edits = editCount;
     try {
-      await busy(saveBtn, () => api.put(`/api/programs/${id}`, body));
+      const saved = unwrap(await busy(saveBtn, () => api.put(`/api/programs/${id}`, body)), 'program');
+      if (saved && saved.id === id) upsertProgram(saved); // the live event may arrive later
       for (const tool of dropping) removed.delete(tool);
       renderAllowed();
       // Anything edited while the request was in flight is still unsaved.
       if (editCount === edits) {
         dirty = false;
+        modelEdited = false;
         saveBtn.disabled = true;
+        followModel();
+        clearTest();
       }
       toast('Program settings saved.', { kind: 'ok' });
     } catch (err) {
       toastError(err, 'Save failed');
     }
-  });
+  }
 
   const resetBtn = button('Reset conversation', { icon: 'reset', cls: 'warn' });
   resetBtn.addEventListener('click', async () => {
@@ -287,10 +389,13 @@ export function mountProgramSettings(container, programId, ctx) {
     // "Always allow" from an approval card changes the list while this tab is open.
     // The chips follow the server even while other fields are being edited.
     renderAllowed();
+    followModel();
   });
   subs.on('providers', () => {
-    provider.refresh();
+    if (modelEdited) provider.refresh();
+    else provider.value = getProgram(id)?.provider_id; // it may only be listed now
     model.setProvider(provider.value);
+    if (testedProvider !== usedProvider()) clearTest();
   });
   const beforeUnload = (e) => {
     if (dirty) {
@@ -315,6 +420,8 @@ export function mountProgramSettings(container, programId, ctx) {
       });
     },
     destroy() {
+      gone = true;
+      testing = 0;
       subs.dispose();
       window.removeEventListener('beforeunload', beforeUnload);
       root.remove();

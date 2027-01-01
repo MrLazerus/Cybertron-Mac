@@ -1134,6 +1134,26 @@ class Runtime:
     async def test_provider(self, provider_row: dict) -> dict:
         return await llm.test_provider(provider_row, session=self._http(), backoff_base=self.llm_backoff)
 
+    async def test_program_model(self, program_id: int) -> dict:
+        """The provider test with the provider and model a run of this program would use. Needs no
+        desktop and leaves the chat alone, so it also works while the program is paused."""
+        program = self._program(program_id)
+        if program is None:
+            raise LookupError("No such program")
+        out = {"ok": False, "tools_ok": False, "detail": "", "latency_ms": 0,
+               "provider_id": None, "provider_name": "", "model": "", "override": False}
+        try:
+            row = self._provider_for(program)
+        except _RunError as exc:
+            return dict(out, detail=str(exc))
+        provider = ProviderConfig.from_row(row)
+        override = self._model_override(program)
+        out.update(provider_id=provider.id, provider_name=provider.name,
+                   model=override or provider.model, override=bool(override))
+        out.update(await llm.test_provider(row, session=self._http(), backoff_base=self.llm_backoff,
+                                           override=override))
+        return out
+
     async def list_models(self, provider_row: dict) -> list[str]:
         return await llm.list_models(provider_row, session=self._http())
 
@@ -1252,6 +1272,11 @@ class Runtime:
             state.at_gate = False
         await self._publish_program(state.program_id)
 
+    @staticmethod
+    def _model_override(program: dict) -> str:
+        """The program's own model name; ``""`` = use the provider's."""
+        return (program.get("model") or "").strip()
+
     def _provider_for(self, program: dict) -> dict:
         db = self.ctx.db
         row = None
@@ -1321,7 +1346,8 @@ class Runtime:
                 provider_row = self._provider_for(program)
                 provider = ProviderConfig.from_row(provider_row)
                 provider_key = self._provider_key(provider)
-                model = (program.get("model") or "").strip() or provider.model
+                override = self._model_override(program)
+                model = override or provider.model
                 # The client lives for one step; the set it fills (max_completion_tokens instead
                 # of max_tokens, no temperature…) is ours and is handed to the next one.
                 client = LLMClient(provider, session=self._http(), backoff_base=self.llm_backoff,
@@ -1343,6 +1369,8 @@ class Runtime:
                     await self._set_status(state, "working", "thinking")
                     streamer = _Streamer(self, program_id, run_id, source)
                     result = await self._model_step(state, client, provider, model, system_prompt, run_id, streamer)
+                except LLMError as exc:
+                    raise _RunError(llm.explain_error(exc, provider, override)) from exc
                 finally:
                     # The client lives for one step; what it learnt about the server must not.
                     if client.stream_options_rejected:

@@ -454,6 +454,8 @@ async def compact(history: list[dict], context_tokens: int, summarize: Summarize
     try:
         text = (await summarize(summary_request(head, context_tokens, ratio)) or "").strip()
     except Exception as exc:            # LLMError, timeouts… never let compaction kill a run
+        if getattr(exc, "model_missing", False):
+            raise                       # the run's own call would fail too: keep the transcript whole
         log.warning("summary request failed, using a mechanical digest: %s", exc)
         text = ""
     if not text:

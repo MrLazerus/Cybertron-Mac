@@ -6,7 +6,7 @@ import { add, h, button, icon, clear, replace, bytes, dropZone, readFileText } f
 import { avatar } from './avatars.js';
 import { state, on, upsertProgram } from './store.js';
 import { openModal, confirmDialog, toast } from './modal.js';
-import { field, segmented, colorPicker, providerSelect, modelInput } from './forms.js';
+import { field, segmented, colorPicker, providerSelect, modelField } from './forms.js';
 import { brainName, BRAIN_NAME_RE, BRAIN_ACCEPT, MAX_ZIP, ZIP_TOO_BIG, isZip, importZip, reportImports } from './views/brain.js';
 
 const TEMPLATES = [
@@ -87,6 +87,7 @@ export function openWizard({ navigate, openSettings }) {
   if (active) return;
   let step = 0;
   let creating = false;
+  let checking = false; // waiting for the model list, or for a yes to a model it does not have
   let template = 'blank';
   let identityTouched = false;
   const uploads = []; // {name, file, zip}: markdown files, and .zip archives the grid unpacks
@@ -120,7 +121,7 @@ export function openWizard({ navigate, openSettings }) {
 
   // --- step 2: mind ---
   const provider = providerSelect(null);
-  const model = modelInput('');
+  const model = modelField('');
   const noProvider = h('div', { class: 'callout callout-warn', hidden: true },
     icon('warn'),
     h('div', null,
@@ -146,7 +147,7 @@ export function openWizard({ navigate, openSettings }) {
   const stepMind = h('div', { class: 'wizard-step stack', hidden: true },
     noProvider,
     field('LLM provider', provider.node),
-    field('Model override', model.node, { hint: 'Leave empty to use the provider\'s default model.' }),
+    model.node,
     h('div', { class: 'field' }, h('span', { class: 'label', text: 'Approval mode' }), approval.node,
       h('p', { class: 'hint', text: 'Auto is fastest. Ask first makes the program wait for you before it runs commands, writes files, changes its memory or clicks.' })),
     internetRow);
@@ -343,9 +344,24 @@ export function openWizard({ navigate, openSettings }) {
     if (failed.length) toast(`Brain files not uploaded: ${failed.join('; ')}. Add them in the Brain tab.`, { kind: 'error', timeout: 15000 });
   }
 
-  form.addEventListener('submit', (e) => {
+  form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (creating || !validateStep()) return;
+    if (creating || checking || !validateStep()) return;
+    if (step > 0) {
+      // Also before creating: the providers may have changed since the Mind step.
+      checking = true;
+      const sure = await model.confirm(nextBtn, () => active === modal);
+      checking = false;
+      if (active !== modal) return; // closed meanwhile
+      if (!sure) {
+        if (step !== 1) {
+          step = 1;
+          showStep();
+        }
+        model.focus();
+        return;
+      }
+    }
     if (step < steps.length - 1) {
       step += 1;
       showStep();
@@ -354,7 +370,7 @@ export function openWizard({ navigate, openSettings }) {
     }
   });
   backBtn.addEventListener('click', () => {
-    if (creating || step === 0) return;
+    if (creating || checking || step === 0) return;
     step -= 1;
     showStep();
   });

@@ -7,13 +7,16 @@
 # Commands
 #   install    [--port N] [--cpus N] [--memory GB] [--disk GB] [--with-node]
 #              [--auth none|password] [--browser auto|chrome|chromium|none]
-#              [--browser-profile own|shared] [--private-lima] [--local-llm]
-#              [--no-open] [--verbose] [--yes]
+#              [--browser-profile own|shared] [--private-lima]
+#              [--local-llm|--no-local-llm] [--no-open] [--verbose] [--yes]
 #              Create (or repair) the grid VM, copy this checkout into it,
 #              provision it and add Cybertron.app. Safe to re-run.
 #              --browser-profile own: the UI gets a browser profile of its own
 #              (Chrome, Edge, Brave, Chromium): your extensions never see it, but
 #              it runs as a second copy of the browser. shared (default): yours.
+#              On a Mac with memory for one, it ends by offering to set up a local
+#              model. --local-llm: start that guide without asking; --no-local-llm:
+#              do not offer it. --yes never downloads a model.
 #   start      [--no-open] [--quiet]   Start the VM if needed and open the UI.
 #   stop       [--force]               Stop the VM (all programs stop).
 #   restart                            Stop, then start (hands memory back to macOS).
@@ -27,8 +30,10 @@
 #              Show or change the VM's size (restarts the grid; the disk only grows).
 #   local-llm  [--dry-run] [--model TAG] [--context N] [--remove] [--yes]
 #              A model on this Mac (Ollama) for the programs: checks the memory,
-#              recommends a model, links the VM to Ollama's port and nothing else,
-#              adds the provider and tests it. Ollama is never installed for you.
+#              recommends a model (one you already have, if it fits), links the VM to
+#              Ollama's port and nothing else, adds the provider, tests it and checks
+#              that your programs can use it. Ollama is never installed for you.
+#              --yes keeps a working default provider and never changes a program.
 #   autostart  on|off|status           Start the grid when you log in (off by default).
 #   logs       [--server|--vm|--install|--launcher] [-f]
 #   shell      [command...]            A shell (or one command) inside the VM.
@@ -192,6 +197,16 @@ confirm() {
     esac
     say "Cancelled; nothing was changed."
     exit 130
+}
+
+# ask_yes QUESTION y|n: a question in a terminal, with the answer for a bare Enter. 0 = yes;
+# unlike confirm, a no is an answer and never ends the command.
+ask_yes() {
+    local answer=""
+    printf '%s %s ' "$1" "$( [ "$2" = y ] && printf '[Y/n]' || printf '[y/N]')"
+    read -r answer || { echo; return 1; }
+    case "${answer:-$2}" in y|Y|yes|Yes|YES) return 0 ;; esac
+    return 1
 }
 
 # At most 9 digits: bash's `[ -gt ]` and $(( )) fail (or wrap) on numbers past 2^63, and a
@@ -1012,44 +1027,136 @@ llm_tier() {
     printf '%s' "$best"
 }
 
-# llm_load_model TIER INDEX: sets M_* from the table.
+# llm_budget: this Mac's memory for a model: LLM_TABLE, LLM_VM_MEM, LLM_FRACTION, LLM_RESERVE,
+# LLM_USABLE and LLM_TIER. Returns 1 without a model table.
+llm_budget() {
+    LLM_TABLE="$(share_file local-llm-models.json)"
+    [ -f "$LLM_TABLE" ] || return 1
+    hw_read
+    LLM_VM_MEM="$(vm_sizes | awk '{ print $2 }')"; is_uint "$LLM_VM_MEM" || LLM_VM_MEM=0
+    LLM_FRACTION="$(tbl budget.max_fraction)"; LLM_FRACTION="${LLM_FRACTION:-0.7}"
+    LLM_RESERVE="$(tbl budget.macos_reserve_gb)"; LLM_RESERVE="${LLM_RESERVE:-6}"
+    LLM_USABLE="$(llm_usable "$HW_RAM_GB" "$LLM_VM_MEM" "$LLM_FRACTION" "$LLM_RESERVE")"
+    LLM_TIER="$(llm_tier "$LLM_USABLE")"
+}
+
+# The models Ollama has: "bytes<TAB>name" lines in LLM_TAGS (its API; nothing is started).
+LLM_TAGS=""
+llm_read_tags() {
+    local json n i=0 name size
+    LLM_TAGS=""
+    json="$(curl -fsS -m 10 --noproxy '*' "$OLLAMA_URL/api/tags" 2>/dev/null)" || return 0
+    n="$(printf '%s' "$json" | plutil -extract models raw -o - - 2>/dev/null)"
+    is_uint "$n" || return 0
+    while [ "$i" -lt "$n" ]; do
+        name="$(printf '%s' "$json" | plutil -extract "models.$i.name" raw -o - - 2>/dev/null)"
+        size="$(printf '%s' "$json" | plutil -extract "models.$i.size" raw -o - - 2>/dev/null)"
+        i=$((i + 1))
+        case "$name" in ''|*[!A-Za-z0-9._/:-]*) continue ;; esac
+        case "$size" in ''|*[!0-9]*) size=0 ;; esac
+        LLM_TAGS="$LLM_TAGS$size"$'\t'"$name"$'\n'
+    done
+}
+
+# llm_builds TAG DOWNLOAD_GB: the downloaded models that are the table's TAG, best first: TAG
+# itself, then longer names of the same build ("x:4b-q4_K_M" for "x:4b"). Another quantization
+# has another size, so the size must be within 15 %. Our own aliases never count.
+llm_builds() {
+    printf '%s' "$LLM_TAGS" | awk -F '\t' -v t="$1" -v gb="$2" -v own="$LLM_ALIAS_PREFIX" '
+        index($2, own) == 1 { next }
+        $2 == t { print -1 "\t" $2; next }
+        index($2, t "-") == 1 { want = gb * 1e9; d = $1 - want; if (d < 0) d = -d
+            if (d <= 0.15 * want) printf "%.0f\t%s\n", d, $2 }' | sort -n | cut -f 2
+}
+
+# llm_load_model TIER INDEX: sets M_* from the table (M_AS: the downloaded build, or empty; a
+# build that cannot call tools, such as "x:8b-text-q4_K_M", is of no use here).
 llm_load_model() {
     local p="tiers.$1.models.$2"
     M_TAG="$(tbl "$p.tag")"; M_DL="$(tbl "$p.download_gb")"; M_CTX="$(tbl "$p.context_tokens")"
     M_MAXCTX="$(tbl "$p.max_context_tokens")"; M_OUT="$(tbl "$p.max_output_tokens")"
     M_EST="$(tbl "$p.est_memory_gb")"; M_TOOLS="$(tbl "$p.tools")"; M_VISION="$(tbl "$p.vision")"
     M_NOTE="$(tbl "$p.note")"
+    M_AS=""; M_NOW=0
+    local build
+    while IFS= read -r build; do
+        [ -n "$build" ] && [ "$(ollama_tools "$build")" != no ] && { M_AS="$build"; break; }
+    done <<< "$(llm_builds "$M_TAG" "$M_DL")"
     [ -n "$M_TAG" ]
 }
 
-# llm_find_model TIER TAG: the table entry for TAG (this tier, then lower, then higher).
+# The model set up by an earlier run, while Ollama still has it (else empty).
+LLM_CUR=""
+llm_read_current() {
+    LLM_CUR="$(llm_get MODEL)"
+    [[ "$LLM_CUR" =~ $LLM_TAG_RE ]] || { LLM_CUR=""; return 0; }
+    printf '%s' "$LLM_TAGS" | cut -f 2 | grep -Fx -e "$LLM_CUR" -e "$LLM_CUR:latest" >/dev/null || LLM_CUR=""
+}
+
+# llm_load_choice TIER NUMBER COUNT: sets M_* for entry NUMBER of the list that is shown: the tier's
+# COUNT models, then the model set up before if it is none of them. That one keeps its build, its
+# context and its limits (M_NOW=1), so that running the guide again repairs and changes nothing.
+llm_load_choice() {
+    local v
+    if [ "$2" -gt "$3" ]; then
+        llm_find_model "$1" "$LLM_CUR" || llm_custom_model "$LLM_CUR"
+    else
+        llm_load_model "$1" "$(($2 - 1))"
+        [ -n "$LLM_CUR" ] || return 0
+        [ "$LLM_CUR" = "$M_TAG" ] || llm_builds "$M_TAG" "$M_DL" | grep -Fx -- "$LLM_CUR" >/dev/null || return 0
+    fi
+    M_AS="$LLM_CUR"; M_NOW=1
+    v="$(llm_get CONTEXT)"; is_uint "$v" && [ "$v" -ge 2048 ] && M_CTX="$v"
+    v="$(llm_get MAX_OUTPUT)"; is_uint "$v" && [ "$v" -gt 0 ] && M_OUT="$v"
+    # remembered rounded up; only a real difference (another tier's larger context) counts
+    v="$(llm_get EST_MEMORY_GB)"; is_uint "$v" && num_ge "$v" "$(awk -v e="$M_EST" 'BEGIN { print e + 1 }')" && M_EST="$v"
+    return 0
+}
+
+# Say so when the chosen model needs more than this Mac can spare.
+llm_warn_size() {
+    num_ge "$(awk -v u="$LLM_USABLE" 'BEGIN { print u + 0.25 }')" "$M_EST" ||
+        warn "$1 needs about $(num "$M_EST") GB with its context, more than this Mac can spare: it will be slow or crowd out macOS."
+}
+
+# llm_find_model TIER TAG: the table entry for TAG (this tier, then lower, then higher), else
+# the entry that a downloaded TAG is a build of.
 llm_find_model() {
-    local tier="$1" tag="$2" n order="" i j m
+    local tier="$1" tag="$2" n order="" pass i j m t
     n="$(tbl tiers)"; is_uint "$n" || return 1
     [ "$tier" -lt 0 ] && tier=0
     i="$tier"; while [ "$i" -ge 0 ]; do order="$order $i"; i=$((i - 1)); done
     i=$((tier + 1)); while [ "$i" -lt "$n" ]; do order="$order $i"; i=$((i + 1)); done
-    for i in $order; do
-        m="$(tbl "tiers.$i.models")"; is_uint "$m" || continue
-        j=0
-        while [ "$j" -lt "$m" ]; do
-            if [ "$(tbl "tiers.$i.models.$j.tag")" = "$tag" ]; then llm_load_model "$i" "$j"; return 0; fi
-            j=$((j + 1))
+    for pass in exact build; do
+        for i in $order; do
+            m="$(tbl "tiers.$i.models")"; is_uint "$m" || continue
+            j=0
+            while [ "$j" -lt "$m" ]; do
+                t="$(tbl "tiers.$i.models.$j.tag")"
+                if [ "$pass" = exact ]; then
+                    if [ "$t" = "$tag" ]; then llm_load_model "$i" "$j"; return 0; fi
+                elif llm_builds "$t" "$(tbl "tiers.$i.models.$j.download_gb")" | grep -Fx -- "$tag" >/dev/null; then
+                    llm_load_model "$i" "$j"; M_AS="$tag"; return 0
+                fi
+                j=$((j + 1))
+            done
         done
     done
     return 1
 }
 
 llm_custom_model() {
-    M_TAG="$1"; M_DL=0; M_CTX=8192; M_MAXCTX=0; M_OUT=2048; M_EST=0; M_TOOLS=unknown; M_VISION=false
+    M_TAG="$1"; M_AS=""; M_NOW=0; M_DL=0; M_CTX=8192; M_MAXCTX=0; M_OUT=2048; M_EST=0; M_TOOLS=unknown; M_VISION=false
     M_NOTE="Not in the Cybertron model table: tool calling and memory use were not checked."
 }
 
 llm_print_model() {
-    local size="size unknown" mem=""
+    local size="size unknown" mem="" have=""
     num_ge "$M_DL" 0.01 && size="$(num "$M_DL") GB download"
+    [ -n "$M_AS" ] && { size="no download needed"; have="  ${C_GRN}already downloaded (as $M_AS)${C_OFF}"; }
+    [ "$M_NOW" = 1 ] && have="  ${C_GRN}the one set up now${C_OFF}$( [ "$M_AS" != "$M_TAG" ] && printf ' (as %s)' "$M_AS")"
     num_ge "$M_EST" 0.01 && mem=", about $(num "$M_EST") GB of memory in use"
-    say "   $1${C_BOLD}$M_TAG${C_OFF}"
+    say "   $1${C_BOLD}$M_TAG${C_OFF}$have"
     say "      $size, context $M_CTX tokens$mem, sees pictures: $( [ "$M_VISION" = true ] && printf yes || printf no)"
     say "      ${C_DIM}$M_NOTE${C_OFF}"
 }
@@ -1180,11 +1287,33 @@ llm_print_values() {
     say "       API key:       (leave empty)"
 }
 
+# The guide at the end of an install. Its own questions: --yes answers the install's, not a
+# download of many GB. A subshell, so stopping there (no, no terminal, no Ollama) does not undo
+# a finished install.
+llm_guide_after_install() {
+    ( OPT_YES=0; cmd_local_llm ) || warn "the local model was not set up. Later: $(cli_hint) local-llm"
+}
+
+# Offer the guide on a Mac that can run a useful model; without a terminal (or with --yes) only
+# say how. Never fails the install.
+llm_offer() {
+    [ "$(host_arch)" = arm64 ] || return 0
+    llm_budget || return 0
+    [ "$LLM_TIER" -ge 0 ] && [ "$(tbl "tiers.$LLM_TIER.below_floor")" != true ] || return 0
+    say ""
+    if [ "$OPT_YES" -eq 0 ] && [ -t 0 ]; then
+        say "  This Mac has the memory to run a model itself, instead of a cloud provider (with Ollama)."
+        if ask_yes "Set up a local model on this Mac now?" y; then llm_guide_after_install; return 0; fi
+    fi
+    say "  A model on this Mac instead of a cloud provider: $(cli_hint) local-llm"
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
 cmd_install() {
-    local opt_port="" opt_cpus="" opt_mem="" opt_disk="" opt_node=0 opt_auth="" opt_browser="" opt_profile="" opt_private=0 opt_open=1 opt_llm=0
+    local opt_port="" opt_cpus="" opt_mem="" opt_disk="" opt_node=0 opt_auth="" opt_browser="" opt_profile="" opt_private=0 opt_open=1 opt_llm=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --port) need_uint "$1" "${2:-}"; opt_port="$2"; shift 2 ;;
@@ -1196,7 +1325,9 @@ cmd_install() {
             --browser) case "${2:-}" in auto|chrome|chromium|none) opt_browser="$2" ;; *) die 2 "--browser is auto, chrome, chromium or none" ;; esac; shift 2 ;;
             --browser-profile) case "${2:-}" in own|shared) opt_profile="$2" ;; *) die 2 "--browser-profile is own or shared" ;; esac; shift 2 ;;
             --private-lima) opt_private=1; shift ;;
-            --local-llm) opt_llm=1; shift ;;
+            --local-llm|--no-local-llm)
+                [ -z "$opt_llm" ] || [ "$opt_llm" = "$1" ] || die 2 "--local-llm and --no-local-llm exclude each other"
+                opt_llm="$1"; shift ;;
             --no-open) opt_open=0; shift ;;
             --verbose) OPT_VERBOSE=1; shift ;;
             --yes|-y) OPT_YES=1; shift ;;
@@ -1305,14 +1436,13 @@ cmd_install() {
     cfg_set AUTH "$(guest_auth_mode)"
     print_summary
     # a local model linked earlier (re-install, port change) comes back with the VM
-    [ -f "$LLM_STATE" ] && [ "$opt_llm" -eq 0 ] && llm_relink
-    if [ "$opt_llm" -eq 1 ]; then
+    if [ "$opt_llm" = --local-llm ]; then
         say ""
-        # Its own questions: --yes answers the install's, not a download of many GB. A subshell,
-        # so stopping there (no, no terminal, no Ollama) does not undo a finished install.
-        ( OPT_YES=0; cmd_local_llm ) || warn "the local model was not set up. Later: $(cli_hint) local-llm"
-    elif [ ! -f "$LLM_STATE" ] && [ "$(host_arch)" = arm64 ] && [ "$HW_RAM_GB" -ge 24 ]; then
-        say "  A model on this Mac instead of a cloud provider: $(cli_hint) local-llm --dry-run"
+        llm_guide_after_install
+    elif [ -f "$LLM_STATE" ]; then
+        llm_relink
+    elif [ "$opt_llm" != --no-local-llm ]; then
+        llm_offer
     fi
     [ "$opt_open" -eq 1 ] && open_ui
     return 0
@@ -1713,24 +1843,31 @@ cmd_local_llm() {
     resolve_lima_installed
     if [ "$remove" -eq 1 ]; then llm_remove; return $?; fi
 
-    LLM_TABLE="$(share_file local-llm-models.json)"
-    [ -f "$LLM_TABLE" ] || die 1 "the model table is missing ($(tildify "$LLM_TABLE")). Re-run the install from the Cybertron folder."
-    hw_read
+    llm_budget || die 1 "the model table is missing ($(tildify "$LLM_TABLE")). Re-run the install from the Cybertron folder."
     step "Looking at this Mac"
     if [ "$(host_arch)" != "arm64" ]; then
         say "Local models are not worthwhile on Intel Macs (no usable GPU acceleration); use a cloud or company provider (Settings > LLM Providers)."
         return 0
     fi
-    local vm_mem fraction reserve usable tier
-    vm_mem="$(vm_sizes | awk '{ print $2 }')"; is_uint "$vm_mem" || vm_mem=0
-    fraction="$(tbl budget.max_fraction)"; reserve="$(tbl budget.macos_reserve_gb)"
-    usable="$(llm_usable "$HW_RAM_GB" "$vm_mem" "${fraction:-0.7}" "${reserve:-6}")"
+    local vm_mem="$LLM_VM_MEM" usable="$LLM_USABLE" tier="$LLM_TIER" version=""
     info "Apple silicon, $HW_RAM_GB GB memory shared by macOS, the grid VM ($vm_mem GB ceiling) and a model; $(free_gb) GB free disk"
-    info "usable for a model: about $usable GB (the smaller of $(num "${fraction:-0.7}") x $HW_RAM_GB GB and $HW_RAM_GB - $vm_mem - $(num "${reserve:-6}") GB for macOS)"
-    tier="$(llm_tier "$usable")"
+    info "usable for a model: about $usable GB (the smaller of $(num "$LLM_FRACTION") x $HW_RAM_GB GB and $HW_RAM_GB - $vm_mem - $(num "$LLM_RESERVE") GB for macOS)"
+
+    # What is downloaded already decides the recommendation. A dry run starts nothing.
+    if { [ "$tier" -ge 0 ] || [ -n "$opt_model" ] || [ -n "$(llm_get MODEL)" ]; } && find_ollama; then
+        version="$(ollama_version)"
+        if [ -z "$version" ] && [ "$dry" -eq 0 ]; then
+            info "Ollama is installed but does not answer: starting it"
+            ollama_wake
+            version="$(ollama_version)"
+        fi
+        [ -n "$version" ] && llm_read_tags
+    fi
+    LLM_CUR=""
+    [ -z "$opt_model" ] && llm_read_current
 
     step "Recommendation"
-    local n=0 i below=false floor_msg
+    local n=0 total i pick=0 now=0 below=false floor_msg
     floor_msg="$(tbl floor.message)"
     if [ "$tier" -ge 0 ]; then
         below="$(tbl "tiers.$tier.below_floor")"
@@ -1738,14 +1875,29 @@ cmd_local_llm() {
         [ "$below" = true ] && { say ""; warn "$floor_msg"; }
         n="$(tbl "tiers.$tier.models")"; is_uint "$n" || n=0
         say ""
-        i=0
-        while [ "$i" -lt "$n" ]; do llm_load_model "$tier" "$i"; llm_print_model "$((i + 1))) "; i=$((i + 1)); done
     else
         say "  No model fits next to the grid VM on this Mac."
         say ""
         warn "$floor_msg"
         say "  A smaller VM leaves more room: $(cli_hint) resources --memory N"
     fi
+    # The default: the model set up now, else the first downloaded one, else the first.
+    i=1
+    while [ "$i" -le "$n" ]; do
+        llm_load_choice "$tier" "$i" "$n"
+        llm_print_model "$i) "
+        [ "$M_NOW" = 1 ] && now="$i"
+        [ -n "$M_AS" ] && [ "$pick" = 0 ] && pick="$i"
+        i=$((i + 1))
+    done
+    total="$n"
+    if [ -n "$LLM_CUR" ] && [ "$now" = 0 ]; then
+        total=$((n + 1)); now="$total"
+        llm_load_choice "$tier" "$total" "$n"
+        llm_print_model "$total) "
+    fi
+    [ "$pick" = 0 ] && pick=1
+    [ "$now" = 0 ] || pick="$now"
     info "${C_DIM}(model table checked against the Ollama library on $(tbl checked))${C_OFF}"
 
     # Choose.
@@ -1753,37 +1905,40 @@ cmd_local_llm() {
         if ! llm_find_model "$tier" "$opt_model"; then
             llm_custom_model "$opt_model"
             warn "$opt_model is not in the model table: whether it can call tools is only known after the test."
-        elif ! num_ge "$(awk -v u="$usable" 'BEGIN { print u + 0.25 }')" "$M_EST"; then
-            warn "$opt_model needs about $(num "$M_EST") GB with its context, more than this Mac can spare: it will be slow or crowd out macOS."
+        else
+            llm_warn_size "$opt_model"
         fi
-    elif [ "$tier" -lt 0 ]; then
+    elif [ "$total" -eq 0 ]; then
         say "Nothing was changed. To try a model anyway, name one: $(cli_hint) local-llm --model <tag>"
         return 0
     elif [ "$dry" -eq 1 ] || [ "$OPT_YES" -eq 1 ]; then
-        llm_load_model "$tier" 0
+        llm_load_choice "$tier" "$pick" "$n"
         [ "$below" = true ] && [ "$OPT_YES" -eq 1 ] && [ "$dry" -eq 0 ] && info "(--yes: continuing below the recommended minimum)"
     else
-        [ -t 0 ] || { err "choosing a model needs a terminal. Re-run with --model <tag> or --yes (takes model 1)."; exit 130; }
-        [ "$below" = true ] && confirm "Set a local model up anyway?" "$(cli_hint) local-llm --yes"
+        [ -t 0 ] || { err "choosing a model needs a terminal. Re-run with --model <tag> or --yes (takes model $pick)."; exit 130; }
+        [ "$below" = true ] && [ "$now" = 0 ] && confirm "Set a local model up anyway?" "$(cli_hint) local-llm --yes"
         local answer=""
-        printf 'Which model? [1-%s, Enter = 1] ' "$n"
+        printf 'Which model? [1-%s, Enter = %s] ' "$total" "$pick"
         read -r answer || { echo; exit 130; }
-        [ -z "$answer" ] && answer=1
-        if ! is_uint "$answer" || [ "$answer" -lt 1 ] || [ "$answer" -gt "$n" ]; then die 2 "'$answer' is not one of the numbers."; fi
-        llm_load_model "$tier" "$((answer - 1))"
+        [ -z "$answer" ] && answer="$pick"
+        if ! is_uint "$answer" || [ "$answer" -lt 1 ] || [ "$answer" -gt "$total" ]; then die 2 "'$answer' is not one of the numbers."; fi
+        llm_load_choice "$tier" "$answer" "$n"
     fi
-    local ctx alias
+    [ "$M_NOW" = 1 ] && llm_warn_size "$M_AS"
+    local ctx alias build_of=""
     ctx="${opt_ctx:-$M_CTX}"
+    # The downloaded build is used under its own name; the table's other values still hold.
+    if [ -n "$M_AS" ] && [ "$M_AS" != "$M_TAG" ]; then build_of="$M_TAG"; M_TAG="$M_AS"; fi
     alias="$(llm_alias_for "$M_TAG")"
     if is_uint "$M_MAXCTX" && [ "$M_MAXCTX" -gt 0 ] && [ "$ctx" -gt "$M_MAXCTX" ]; then
         die 2 "$M_TAG handles at most $M_MAXCTX tokens of context; --context $ctx is more."
     fi
     say ""
-    say "  Chosen: ${C_BOLD}$M_TAG${C_OFF} with a context window of $ctx tokens (as the alias model $alias)"
+    say "  Chosen: ${C_BOLD}$M_TAG${C_OFF}${build_of:+ (your download of $build_of)} with a context window of $ctx tokens (as the alias model $alias)"
 
     # Ollama.
     step "Ollama"
-    local version have=no tools=unknown
+    local have=no tools=unknown
     if ! find_ollama; then
         say "  Ollama is not installed. Cybertron does not install it for you. Either:"
         say "    brew install --cask $(tbl ollama.brew_cask)"
@@ -1793,10 +1948,6 @@ cmd_local_llm() {
         exit 3
     fi
     version="$(ollama_version)"
-    if [ -z "$version" ] && [ "$dry" -eq 0 ]; then
-        info "Ollama is installed but does not answer: starting it"
-        ollama_wake && version="$(ollama_version)"
-    fi
     if [ -z "$version" ]; then
         say "  Ollama ($(tildify "$OLLAMA")) does not answer on ${OLLAMA_URL#http://}. Start the Ollama app."
         [ "$dry" -eq 1 ] && return 0
@@ -1817,6 +1968,8 @@ cmd_local_llm() {
         say "  - link the grid VM to Ollama: VM 127.0.0.1:$OLLAMA_PORT -> this Mac's 127.0.0.1:$OLLAMA_PORT, nothing else"
         say "  - add or update the provider '$LLM_PROVIDER_NAME' and run its test (a reply and a tool call)"
         say "  - remember the choice in $(tildify "$LLM_STATE")"
+        say "  - check the grid's default provider and your programs, and test the model with each program"
+        say "    that uses it (a working default provider and programs are only changed after a yes)"
         return 0
     fi
 
@@ -1836,7 +1989,7 @@ cmd_local_llm() {
     say ""
     say "  Next: create the alias $alias in Ollama, link the grid VM to Ollama (only port $OLLAMA_PORT on this"
     say "  Mac's loopback) and add the provider '$LLM_PROVIDER_NAME' to the grid."
-    confirm "Go ahead?" "$(cli_hint) local-llm --model $M_TAG${opt_ctx:+ --context $opt_ctx} --yes"
+    confirm "Go ahead?" "$(cli_hint) local-llm --model $M_TAG$( { [ -n "$opt_ctx" ] || [ "$M_NOW" = 1 ]; } && printf ' --context %s' "$ctx") --yes"
 
     # Alias with the context window (the OpenAI-compatible API cannot set it per request).
     step "Creating the alias model $alias"
@@ -1905,10 +2058,153 @@ cmd_local_llm() {
         sed 's/^/      /' "$LOG_DIR/ollama-ps.log"
     fi
     rm -f "$LOG_DIR/ollama-ps.log"
-    if [ "$okv" != 1 ]; then die 1 "the model did not answer through the grid. The provider stays; fix it and press TEST in Settings > LLM Providers."; fi
-    [ "$toolsv" = 1 ] || warn "Cybertron programs work through tool calls; with this result they will not work reliably. Try another model: $(cli_hint) local-llm --model <tag>"
-    ok "Local model ready: '$pname' ($alias). Choose it for a program in the grid."
+    if [ "$okv" != 1 ]; then die 1 "the model did not answer through the grid, so the default provider and your programs were not checked or changed. The provider stays; fix it and run this again, or press TEST in Settings > LLM Providers."; fi
+    if [ "$toolsv" = 1 ]; then
+        llm_check_grid "$pid" "$pname"
+        ok "Local model ready: '$pname' ($alias)."
+    else
+        warn "Cybertron programs work through tool calls; with this result they will not work reliably. Try another model: $(cli_hint) local-llm --model <tag>"
+        say "  The default provider and your programs were not checked or changed."
+        ok "The provider '$pname' ($alias) was added, but its tool-call test failed."
+    fi
     say "  The link is re-made by '$(cli_hint) start'. Remove it all with: $(cli_hint) local-llm --remove"
+    return 0
+}
+
+# kv KEY TEXT: one value of register-provider.py's KEY=value output.
+kv() { printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -n 1; }
+
+# llm_check_grid ID NAME: after the new provider passed its test, make sure programs can use it.
+# Never fails the guide: what cannot be done is said, and the provider stays.
+llm_check_grid() {
+    local pid="$1" pname="$2" ask=0 known=""
+    [ "$OPT_YES" -eq 0 ] && [ -t 0 ] && ask=1
+    llm_check_default && llm_check_programs && llm_check_use && return 0
+    warn "the rest of the check was skipped. The provider works; to check a program, use \"Test this program's model\" in its settings."
+    return 0
+}
+
+# The three parts below use llm_check_grid's pid, pname and ask.
+# The verdict on the old default goes to known=, so that no provider is tested twice.
+llm_check_default() {
+    local out state did dname issue
+    step "Checking the grid's default provider"
+    out="$(guest_provider default-check --port "$(port)" --id "$pid")" || return 1
+    state="$(kv STATE "$out")"; did="$(kv DEFAULT_ID "$out")"; dname="$(kv DEFAULT_NAME "$out")"
+    case "$state" in
+        already)
+            if [ "$(kv PROVIDERS "$out")" = 1 ]; then info "'$pname' is the only provider, so it is the default"
+            else info "'$pname' is the default"; fi
+            return 0 ;;
+        working)
+            is_uint "$did" && known="--working $did"
+            issue="$(kv DEFAULT_ISSUE "$out")"
+            if [ -n "$issue" ]; then
+                warn "the default '$dname' $issue. If its programs get errors, choose another model for it in Settings > LLM Providers, or another default."
+            else info "the default is '$dname'"; fi
+            if [ "$ask" -eq 0 ] || ! ask_yes "Make '$pname' the default instead (for programs without a provider of their own)?" n; then
+                info "the default stays '$dname'. To change it: Settings > LLM Providers, edit '$pname' and tick Default provider"
+                return 0
+            fi ;;
+        broken)
+            is_uint "$did" && known="--broken $did"
+            info "the default '$dname' does not work: it lists no models and its test failed" ;;
+        none) ;;
+        *) return 1 ;;
+    esac
+    guest_provider default-set --port "$(port)" --id "$pid" >/dev/null || return 1
+    info "'$pname' is now the default"
+}
+
+llm_check_programs() {
+    local out id name reason ids="" rc=0 notes=0
+    step "Checking the programs' providers and models"
+    # shellcheck disable=SC2086 # known is empty or two words
+    out="$(guest_provider programs-check --port "$(port)" --id "$pid" $known)" || return 1
+    while IFS=$'\t' read -r id name reason; do
+        is_uint "$id" || continue
+        say "    $name: $reason"
+        ids="$ids${ids:+,}$id"
+    done <<< "$(printf '%s\n' "$out" | sed -n 's/^PROGRAM=//p')"
+    # The provider's own model is not in its list: some gateways accept that, so nothing is offered.
+    while IFS=$'\t' read -r id name reason; do
+        is_uint "$id" || continue
+        notes=1
+        warn "$name: $reason. If it gets errors, choose another model for that provider in Settings > LLM Providers."
+    done <<< "$(printf '%s\n' "$out" | sed -n 's/^NOTE=//p')"
+    if [ -z "$ids" ]; then
+        [ "$notes" -eq 1 ] || info "no program needs a change"
+        return 0
+    fi
+    if [ "$ask" -eq 0 ]; then
+        say "  No program was changed. In the settings of each one choose the provider '$pname' and clear"
+        say "  Model override, or run this again without --yes: $(cli_hint) local-llm"
+        return 0
+    fi
+    if ! ask_yes "Switch the programs above to '$pname' and clear their Model override?" n; then
+        info "no program was changed"
+        return 0
+    fi
+    out="$(guest_provider programs-fix --port "$(port)" --id "$pid" --programs "$ids")" || rc=1
+    while IFS=$'\t' read -r id name reason; do
+        [ -n "$name" ] && info "$name now uses '$pname' with the provider's model"
+    done <<< "$(printf '%s\n' "$out" | sed -n 's/^FIXED=//p')"
+    while IFS=$'\t' read -r id name reason; do
+        [ -n "$name" ] && warn "$name was not changed: $reason"
+    done <<< "$(printf '%s\n' "$out" | sed -n 's/^FAILED=//p')"
+    # a program that could not be changed is reported; the others are still worth testing
+    [ "$rc" -eq 0 ] || [ -n "$(kv FAILED "$out")" ]
+}
+
+llm_check_use() {
+    local out res rc id name state total list try_id="" try_name="" old=0
+    out="$(guest_provider programs-using --port "$(port)" --id "$pid")" || return 1
+    total="$(kv TOTAL "$out")"
+    list="$(printf '%s\n' "$out" | sed -n 's/^PROGRAM=//p')"
+    if [ "$total" = 0 ]; then
+        say "  There are no programs yet: create one in the grid, choose '$pname' and leave Model override as it is."
+        return 0
+    fi
+    if [ -z "$list" ]; then
+        say "  No program uses '$pname' yet. Choose it in a program's settings and leave Model override as it is."
+        return 0
+    fi
+    step "Testing the model with each program that uses '$pname' (nothing is written to their chats)"
+    while IFS=$'\t' read -r id name state; do
+        is_uint "$id" || continue
+        if [ "$old" -eq 0 ]; then
+            res="$(guest_provider program-test --port "$(port)" --id "$id")"; rc=$?
+            if [ "$rc" -eq 4 ]; then
+                old=1
+                info "this grid's version cannot test a program's model yet (update it with: bash mac/cybertron upgrade)"
+            elif [ "$(kv OK "$res")" = 1 ] && [ "$(kv TOOLS_OK "$res")" = 1 ]; then
+                say "   ${C_GRN}PASS${C_OFF}  $name (reply and tool call, $(kv MODEL "$res"))"
+            else
+                res="$(kv DETAIL "$res")"
+                say "   ${C_RED}FAIL${C_OFF}  $name - ${res:-the test could not run}"
+                continue
+            fi
+        fi
+        [ "$state" = ready ] && [ -z "$try_id" ] && { try_id="$id"; try_name="$name"; }
+    done <<< "$list"
+    [ "$ask" -eq 1 ] || return 0
+    if [ -z "$try_id" ]; then
+        info "no message was sent: no program that can use the model is free (paused, busy or failed above)"
+        return 0
+    fi
+    ask_yes "Send $try_name one real message (\"Reply with the single word OK.\")?" y || return 0
+    info "waiting for the reply, at most 10 minutes (loading the model can take a few)"
+    res="$(guest_provider program-say --port "$(port)" --id "$try_id" --wait 600)"
+    out="$(kv TEXT "$res")"
+    case "$(kv RESULT "$res")" in
+        reply) say "   ${C_GRN}PASS${C_OFF}  $try_name answered: $out" ;;
+        error) say "   ${C_RED}FAIL${C_OFF}  the chat with $try_name shows this error: $out" ;;
+        notice) say "   ${C_RED}FAIL${C_OFF}  no reply; the chat with $try_name says: $out" ;;
+        waiting) info "$try_name is waiting for you in its chat${out:+: $out}" ;;
+        paused|busy) info "$try_name is $(kv RESULT "$res") now, so there is no reply to show; look at its chat" ;;
+        timeout) warn "$try_name has not answered within 10 minutes. It may still be working: look at its chat." ;;
+        *) return 1 ;;
+    esac
     return 0
 }
 

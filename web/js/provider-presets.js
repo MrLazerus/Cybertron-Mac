@@ -26,7 +26,8 @@ export const NO_MODEL_HINT = 'No model is chosen yet. Programs cannot use this p
 
 /**
  * Presets in the two groups the form shows. `focus` is the field the user has to fill in next:
- * the API key for a cloud service, the base URL for an endpoint of their own.
+ * the API key for a cloud service, the base URL for an endpoint of their own. `examples` are shown
+ * as placeholders only, never filled in. `guided`: localGuide() knows a better way on some grids.
  */
 export const PRESET_GROUPS = [
   {
@@ -59,14 +60,69 @@ export const PRESET_GROUPS = [
       },
       {
         id: 'local', label: 'Local',
-        values: { name: 'Local', protocol: 'openai', base_url: 'http://host:11434/v1', model: 'llama3.1', context_tokens: 8192, max_output_tokens: 2048, vision: false, verify_tls: true },
-        note: 'A model server on your own machine: Ollama, LM Studio, vLLM. Replace "host" with that machine\'s address and use its port (11434 is Ollama\'s); it must listen on the network (Ollama: OLLAMA_HOST=0.0.0.0). No API key needed. Press LIST MODELS to see the models it has.',
+        values: { name: 'Local', protocol: 'openai', base_url: '', model: '', context_tokens: 8192, max_output_tokens: 2048, vision: false, verify_tls: true },
+        examples: { base_url: 'e.g. http://192.168.1.20:11434/v1', model: 'e.g. qwen3:8b' },
+        guided: true,
+        note: 'A model server on your own machine: Ollama, LM Studio, vLLM. Enter that machine\'s address with its port (11434 is Ollama\'s) and /v1 at the end; it must listen on the network (Ollama: OLLAMA_HOST=0.0.0.0). No API key needed. Then press LIST MODELS and pick one of the models it has.',
       },
     ],
   },
 ];
 
 export const PRESETS = PRESET_GROUPS.flatMap((group) => group.presets.map((preset) => ({ ...preset, group: group.id, focus: group.focus })));
+
+// How each kind of grid reaches the Ollama of the computer it runs on, set up by one command.
+const LOCAL_GUIDES = {
+  lima: {
+    computer: 'this Mac',
+    command: '~/.cybertron/bin/cybertron local-llm',
+    where: 'Run this one command in Terminal on the Mac:',
+    network: 'Ollama does not need to listen on the network.',
+    hosts: ['127.0.0.1', 'localhost'],
+  },
+  wsl: {
+    computer: 'this PC',
+    command: 'powershell -ExecutionPolicy Bypass -File .\\windows\\Setup-LocalLLM.ps1',
+    where: 'Run this one command in Windows PowerShell, in your Cybertron folder:',
+    network: 'Do not open Ollama to your network yourself: the guide takes care of the connection.',
+    // The second name is what the guide uses when WSL cannot share the PC's 127.0.0.1.
+    hosts: ['127.0.0.1', 'localhost', 'windows-host.cybertron.internal'],
+  },
+};
+
+/** The provider that already uses the Ollama of the computer the grid runs on, or null. */
+function localProvider(providers, hosts) {
+  return providers.find((p) => {
+    const parts = /^http:\/\/([^/:]+):11434\/v1\/*$/i.exec(String(p.base_url || '').trim());
+    return Boolean(parts) && hosts.includes(parts[1].toLowerCase());
+  }) || null;
+}
+
+/**
+ * What the Local preset says for GET /api/host's platform: 'lima' (Mac) and 'wsl' (Windows) have a
+ * guided setup: {title, text, where, command, after, manual}. null for every other grid: there the
+ * preset's own note applies. `login`: the grid has the password login, so the command cannot add the
+ * provider; it prints the values for the form instead.
+ */
+export function localGuide(platform, providers = [], login = false) {
+  const guide = Object.prototype.hasOwnProperty.call(LOCAL_GUIDES, platform) ? LOCAL_GUIDES[platform] : null;
+  if (!guide) return null;
+  const existing = localProvider(providers, guide.hosts);
+  return {
+    title: existing ? `Ollama on ${guide.computer} is already set up` : `A model on ${guide.computer}`,
+    text: existing
+      ? `The provider "${existing.name}" uses it. Select it in the list to test it; you do not need to add it again.`
+      : login
+        ? 'One command sets it up. This grid has a password login, so you then add the provider here yourself.'
+        : 'You do not need to fill in this form.',
+    where: existing ? `To repair it or change the model: ${guide.where[0].toLowerCase()}${guide.where.slice(1)}` : guide.where,
+    command: guide.command,
+    after: login
+      ? `It finds a model that fits ${guide.computer}, links it and prints the base URL, model and context size. Enter these in the form below and leave the API key empty. ${guide.network}`
+      : `It finds a model that fits ${guide.computer}, links it and adds the provider by itself. ${guide.network}`,
+    manual: 'For a model server on another machine (LM Studio, vLLM, Ollama), fill in the form below. That server must listen on the network. No API key needed.',
+  };
+}
 
 export const isProtocol = (value) => PROTOCOLS.some(([id]) => id === value);
 

@@ -3,13 +3,13 @@
 // account (change password, logout; with CYBERTRON_AUTH=none neither exists and the tab only says
 // how the grid is reached).
 
-import { api, listOf, unwrap, errorText, setSessionKey, clearSessionKey, fetchHost } from '../api.js';
+import { api, listOf, unwrap, errorText, setSessionKey, clearSessionKey, fetchHost, authMode } from '../api.js';
 import { add, h, button, icon, clear, replace, busy, fullTime, clockTime } from '../dom.js';
 import { state, scope, setProviders, setSpeech } from '../store.js';
 import { openModal, confirmDialog, toast, toastError } from '../modal.js';
 import { handBackAll } from '../desktop.js';
-import { field, parseJsonObject, segmented, nextId } from '../forms.js';
-import { PROTOCOLS, PRESET_GROUPS, NO_MODEL_HINT, modelOf, protocolOf, protocolTexts, checkProvider } from '../provider-presets.js';
+import { field, parseJsonObject, segmented, nextId, commandLine } from '../forms.js';
+import { PROTOCOLS, PRESET_GROUPS, NO_MODEL_HINT, localGuide, modelOf, protocolOf, protocolTexts, checkProvider } from '../provider-presets.js';
 import { mountBrain } from './brain.js';
 import { mountSharedResources } from './resources.js';
 import { hostRows, pressureHint } from '../host-usage.js';
@@ -27,6 +27,8 @@ export async function refreshProviders() {
 function providersTab(container) {
   const subs = scope();
   let selected = state.providers[0]?.id ?? 'new'; // provider id | 'new'
+  let platform = ''; // of the grid machine; '' until GET /api/host answered
+  let renderGuide = () => {}; // of the visible form
   const listEl = h('ul', { class: 'provider-list' });
   const main = h('div', { class: 'provider-main' });
   const root = h('div', { class: 'providers' },
@@ -101,6 +103,27 @@ function providersTab(container) {
       h('p', { class: 'hint', text: 'How the grid talks to the endpoint. Presets set it.' }));
     applyProtocol(protocol.value);
 
+    // The Local preset: on a Mac or Windows grid one command does it all, so that comes first.
+    let guided = false; // a preset with a guide is chosen
+    let guideKey = '';
+    const guideBox = h('div', { class: 'local-guide', role: 'status' });
+    renderGuide = () => {
+      const guide = guided ? localGuide(platform, state.providers, authMode() === 'password') : null;
+      const key = JSON.stringify(guide);
+      if (key !== guideKey) {
+        guideKey = key;
+        replace(guideBox, guide ? h('div', { class: 'callout' }, icon('terminal'), h('div', null,
+          h('p', { class: 'guide-title', text: guide.title }),
+          h('p', { text: guide.text }),
+          h('p', { text: guide.where }),
+          commandLine(guide.command),
+          h('p', { class: 'hint', text: guide.after }),
+          h('p', { class: 'hint', text: guide.manual }))) : null);
+      }
+      if (guided) presetNote.hidden = Boolean(guide);
+      return Boolean(guide);
+    };
+
     const presetChips = [];
     function applyPreset(preset, group, chip) {
       const v = preset.values;
@@ -115,10 +138,17 @@ function providersTab(container) {
       verify.checked = v.verify_tls;
       presetNote.textContent = preset.note;
       presetNote.hidden = false;
+      if (preset.examples) {
+        baseUrl.placeholder = preset.examples.base_url;
+        model.placeholder = preset.examples.model;
+      }
+      guided = Boolean(preset.guided);
+      const hasGuide = renderGuide();
       for (const other of presetChips) {
         other.classList.toggle('is-on', other === chip);
         other.setAttribute('aria-pressed', String(other === chip));
       }
+      if (hasGuide) return; // nothing to fill in
       // A cloud service only needs its key; an endpoint of your own needs its address first.
       (group.focus === 'api_key' ? apiKey : baseUrl).focus();
       if (group.focus !== 'api_key') baseUrl.select();
@@ -139,7 +169,7 @@ function providersTab(container) {
     const presets = isNew ? h('div', { class: 'field' },
       h('span', { class: 'label', text: 'Start from a preset' }),
       h('div', { class: 'preset-groups' }, PRESET_GROUPS.map(presetGroup)),
-      presetNote) : null;
+      presetNote, guideBox) : null;
     // LIST MODELS turns a new provider into a saved one and shows this form in its place. What the
     // preset said (e.g. "then set the context and output tokens to that model's limits") comes along.
     const carriedNote = !isNew && note ? h('p', { class: 'hint preset-note', role: 'status', text: note }) : null;
@@ -338,9 +368,16 @@ function providersTab(container) {
     show();
   }
 
-  subs.on('providers', renderList);
+  subs.on('providers', () => {
+    renderList();
+    renderGuide(); // the guided setup may just have added its provider
+  });
   renderList();
   show();
+  fetchHost().then((host) => {
+    platform = (host && host.platform) || '';
+    renderGuide();
+  }).catch(() => {}); // unknown: the preset's general note stays
   return { destroy: () => subs.dispose() };
 }
 
