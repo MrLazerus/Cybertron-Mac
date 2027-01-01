@@ -129,6 +129,10 @@ class ProgramService:
         # Operator-facing warnings per slug: {"browser": text, "firewall": text} (SPEC 4.2 Program.alerts).
         self._alerts: dict[str, dict[str, str]] = {}
         self._fw_checked: dict[str, float] = {}
+        self._changing: list[str] = []      # slugs whose access is being changed right now (_access_changes)
+        self._change_count = 0              # goes up at the start and the end of each of those
+        self._unsure: set[tuple[str, str]] = set()      # (slug, column) whose last gridctl command did not end well
+        self._locks: dict[tuple[str, int], asyncio.Lock] = {}       # (_one_at_a_time)
         self._probes: dict[str, asyncio.Task] = {}
         self._watchers: dict[str, asyncio.Task] = {}
         self._shots: dict[int, tuple[float, bytes, str]] = {}
@@ -234,13 +238,13 @@ class ProgramService:
         if row is None:
             return None
         await self.refresh(row["slug"])
-        return self._serialize(row)
+        return self.get(program_id)         # read again: this look may have corrected the row
 
     async def list_fresh(self) -> list[ProgramDict]:
-        rows = self.ctx.db.q(f"SELECT * FROM programs {ORDER_BY}")
+        rows = self.ctx.db.q("SELECT slug FROM programs")
         if rows:
             await asyncio.gather(*(self.refresh(r["slug"]) for r in rows), return_exceptions=True)
-        return [self._serialize(r) for r in rows]
+        return self.list()
 
     # -- desktop state ---------------------------------------------------------------------------
     def _schedule_probe(self, slug: str) -> asyncio.Task | None:
@@ -293,20 +297,14 @@ class ProgramService:
             if (not getattr(self.ctx.gridctl, "fake", False)
                     and now - self._fw_checked.get(slug, -FIREWALL_RECHECK) >= FIREWALL_RECHECK):
                 self._fw_checked[slug] = now
-                try:
-                    st = await self.ctx.gridctl.run("program-status", slug)
-                except GridctlError as exc:
-                    log.warning("program-status %s: %s", slug, exc)
-                else:
+                st, corrected = await self._program_status(slug)
+                if st is not None:
                     changed = self._set_alert(
-                        slug, "firewall", ALERT_FIREWALL if st.get("firewall") == "missing" else "") or changed
+                        slug, "firewall", ALERT_FIREWALL if st.get("firewall") == "missing" else "") or changed or corrected
         else:
-            try:
-                st = await self.ctx.gridctl.run("program-status", slug)
-            except GridctlError as exc:
-                log.warning("program-status %s: %s", slug, exc)
-                st = {"desktop": "failed"}
-            changed = self._set_alert(slug, "browser", "")
+            st, corrected = await self._program_status(slug)
+            st = st or {"desktop": "failed"}
+            changed = self._set_alert(slug, "browser", "") or corrected
             if "firewall" in st:
                 self._fw_checked[slug] = time.monotonic()
                 changed = self._set_alert(
@@ -477,6 +475,9 @@ class ProgramService:
             self._check_color(color)
             slug = self._unique_slug(name)
             display = self._next_display()
+            # Files from before, for example of a database that was lost: a new program takes them over,
+            # and one that cannot be created must not take them along.
+            had_files = os.path.lexists(ctx.brain.data_dir / "programs" / slug)
             now = serialize.now_iso()
             with ctx.db.tx():
                 program_id = ctx.db.x(
@@ -492,17 +493,22 @@ class ProgramService:
             created: dict = {}
             try:
                 extra = () if internet else ("off",)
-                created = await ctx.gridctl.run("program-create", slug, str(display), *extra) or {}
+                with self._access_changes(slug):
+                    created = await ctx.gridctl.run("program-create", slug, str(display), *extra) or {}
             except BaseException as exc:
-                with ctx.db.tx():
-                    ctx.db.x("DELETE FROM programs WHERE id=?", (program_id,))
-                    # It was in the list while its desktop was being made, so the user may have put
-                    # it into a unit. The id goes to the next program.
-                    teams.remove_program(ctx.db, program_id)
+                # It was in the list while its desktop was being made, so the user may have given it
+                # messages, MCP servers or a place in a unit. The id goes to the next program.
+                self._delete_rows(program_id)
+                self._remove_brain(program_id, slug, keep_files=had_files)
+                ctx.events.publish("program.deleted", {"id": program_id})
                 teams.refresh(ctx)
                 self._desk.pop(slug, None)
                 if isinstance(exc, GridctlError):
                     ctx.audit.log("system", "program.create_failed", {"slug": slug, "error": str(exc)})
+                    try:
+                        await ctx.runtime.program_deleted(program_id)      # a run would go on writing
+                    except Exception:
+                        log.exception("runtime.program_deleted(%s) failed", program_id)
                     # A half-created program (Linux user + conf) would keep its display number
                     # reserved in gridctl while the server hands the same number to the next
                     # program. Roll it back, unless gridctl refused because the name/display
@@ -562,10 +568,31 @@ class ProgramService:
         except Exception:
             log.exception("stopping MCP servers of %s failed", slug)
 
+    def same_program(self, row: dict) -> bool:
+        """Is the program of ``row`` still there? Its id may belong to another one by now."""
+        now = self.row(row["id"])
+        return now is not None and (now["slug"], now["created_at"]) == (row["slug"], row["created_at"])
+
+    @contextlib.asynccontextmanager
+    async def _one_at_a_time(self, what: str, row: dict):
+        """Two of the same kind wait for each other. 404 if the program went away during the wait."""
+        async with self._locks.setdefault((what, row["id"]), asyncio.Lock()):
+            if not self.same_program(row):
+                raise ApiError(404, "No such program")
+            yield
+
     async def update(self, program_id: int, data: dict) -> ProgramDict:
         row = self.row(program_id)
         if row is None:
             raise ApiError(404, "No such program")
+        if not any(key in data for key in ("allow_sudo", "allow_internet", "local_network")):
+            return await self._update(row, data)        # a pause does not wait for the VM
+        # "off" sent while "on" is still under way must see what "on" did, or it is no change.
+        async with self._one_at_a_time("access", row):
+            return await self._update(self.row(program_id), data)
+
+    async def _update(self, row: dict, data: dict) -> ProgramDict:
+        program_id, slug = row["id"], row["slug"]
         changes: dict[str, object] = {}
         if "name" in data:
             changes["name"] = as_str(data, "name", max_len=60, required=True)
@@ -593,43 +620,119 @@ class ProgramService:
                 network = localnet.clean_list(data["local_network"], (server_port(),))
             except localnet.LocalNetError as exc:
                 raise ApiError(400, f"Local network access: {exc}")
-            if network == serialize.local_network(row):
+            if network == serialize.local_network(row) and (slug, "local_network") not in self._unsure:
                 network = None
-        changes = {k: v for k, v in changes.items() if row.get(k) != v}
+        paused = as_bool(data, "paused") if "paused" in data else None      # before anything is stored
+        changes = {k: v for k, v in changes.items() if row.get(k) != v or (slug, k) in self._unsure}
         try:
-            await self._store_changes(row, changes, network)
-            if "paused" in data:
-                await self.set_paused(program_id, as_bool(data, "paused"))
+            with self._access_changes(slug):
+                await self._store_changes(row, changes, network)
+            if paused is not None:
+                await self.set_paused(program_id, paused)
         finally:
             self.publish(program_id)        # also when a step failed: the ones before it are stored
-        return self.get(program_id)
+        program = self.get(program_id)
+        if program is None:                 # deleted while this was waiting
+            raise ApiError(404, "No such program")
+        return program
 
     async def _store_changes(self, row: dict, changes: dict[str, object], network: list[str] | None) -> None:
-        ctx, program_id, slug = self.ctx, row["id"], row["slug"]
+        ctx, slug = self.ctx, row["slug"]
+
+        async def run(key: str, what: str, cmd: str, *args: str, **options) -> None:
+            # After a timeout root may go on with it. So until one ends well, the next request for this
+            # goes to gridctl in any case, also when it asks for what the row says.
+            self._unsure.add((slug, key))
+            try:
+                await ctx.gridctl.run(cmd, slug, *args, **options)
+            except GridctlError as exc:
+                raise ApiError(502, f"Could not change {what} access: {exc}")
+            self._unsure.discard((slug, key))
+
+        def store(values: dict[str, object]) -> None:
+            if not self.same_program(row):      # gone during the wait for gridctl
+                raise ApiError(404, "No such program")
+            ctx.db.x("UPDATE programs SET %s WHERE id=?" % ", ".join(f"{k}=?" for k in values), (*values.values(), row["id"]))
+
         # Privilege changes go to gridctl first; the row only changes if they took effect.
-        for key, cmd in (("allow_sudo", "program-sudo"), ("allow_internet", "program-internet")):
+        for key, what in (("allow_sudo", "sudo"), ("allow_internet", "internet")):
             if key in changes:
                 state = "on" if changes[key] else "off"
-                try:
-                    await ctx.gridctl.run(cmd, slug, state)
-                except GridctlError as exc:
-                    raise ApiError(502, f"Could not change {key.replace('allow_', '')} access: {exc}")
-                ctx.db.x(f"UPDATE programs SET {key}=? WHERE id=?", (changes[key], program_id))
+                await run(key, what, "program-" + what, state)
+                store({key: changes[key]})
                 ctx.audit.log("user", f"program.{key}", {"slug": slug, "value": state})
         if network is not None:
-            try:
-                await ctx.gridctl.run("program-localnet", slug, stdin="".join(e + "\n" for e in network))
-            except GridctlError as exc:
-                raise ApiError(502, f"Could not change local network access: {exc}")
-            ctx.db.x("UPDATE programs SET local_network=? WHERE id=?", (serialize.dumps(network) if network else None, program_id))
+            await run("local_network", "local network", "program-localnet", stdin="".join(e + "\n" for e in network))
+            store({"local_network": serialize.dumps(network) if network else None})
             ctx.audit.log("user", "program.local_network", {"slug": slug, "from": serialize.local_network(row),
                                                          "to": network})
         rest = {k: v for k, v in changes.items() if k not in ("allow_sudo", "allow_internet")}
         if rest:
             assert all(k in EDITABLE for k in rest)
-            sets = ", ".join(f"{k}=?" for k in rest)
-            ctx.db.x(f"UPDATE programs SET {sets} WHERE id=?", (*rest.values(), program_id))
+            store(rest)
             ctx.audit.log("user", "program.update", {"slug": slug, "fields": sorted(rest)})
+
+    # -- what the VM says about access -------------------------------------------------------------
+    @contextlib.contextmanager
+    def _access_changes(self, slug: str):
+        """While this is open, and for a status that was asked for before it, what gridctl says about
+        the program's access can be older or newer than the row."""
+        self._changing.append(slug)
+        self._change_count += 1
+        try:
+            yield
+        except (ApiError, GridctlError):
+            self._fw_checked.pop(slug, None)    # it can have taken effect all the same: ask at the next look
+            raise
+        finally:
+            self._changing.remove(slug)
+            self._change_count += 1
+
+    async def _program_status(self, slug: str) -> tuple[dict | None, bool]:
+        """(``gridctl program-status`` or None when it fails, whether the row had to be corrected)"""
+        count = self._change_count
+        try:
+            st = await self.ctx.gridctl.run("program-status", slug)
+        except GridctlError as exc:
+            log.warning("program-status %s: %s", slug, exc)
+            return None, False
+        if slug in self._changing or count != self._change_count:
+            return st, False
+        return st, self._correct_access(slug, st)
+
+    def _correct_access(self, slug: str, st: dict) -> bool:
+        """A command that ran into its timeout can still finish on the VM. The row then says "no sudo"
+        about a program that has it, and nobody can switch it off, because nothing would change. What
+        the VM says counts: for the page, and for who may send messages to whom."""
+        row = self.ctx.db.one("SELECT id, allow_sudo, allow_internet, local_network FROM programs WHERE slug=?", (slug,))
+        if row is None:
+            return False
+        # A program with sudo is root on the VM and could have made this up, to be linked with others as
+        # one that can do less. So about such a one only "more" is believed. Nothing is lost by it:
+        # switching off what the row says is on is a change, and gets to gridctl.
+        believed = not row["allow_sudo"] and st.get("sudo") != "on"
+        found: dict[str, object] = {}
+        # gridctl writes the other two into its own file first and then loads the rules: not true before that.
+        loaded = st.get("firewall") != "missing"
+        for key in ("allow_sudo", "allow_internet") if loaded else ("allow_sudo",):
+            value = {"on": 1, "off": 0}.get(str(st.get(key[len("allow_"):])))
+            if value is not None and bool(row[key]) != bool(value) and (value or believed):
+                found[key] = value
+        if loaded and "localnet" in st:
+            with contextlib.suppress(localnet.LocalNetError):
+                stored = serialize.local_network(row)
+                network = localnet.clean_list(st["localnet"], (server_port(),))
+                if not believed:
+                    network = localnet.clean_list(stored + network, (server_port(),))       # not without end
+                if network != stored:
+                    found["local_network"] = serialize.dumps(network) if network else None
+        if not found:
+            return False
+        self.ctx.db.x("UPDATE programs SET %s WHERE id=?" % ", ".join(f"{k}=?" for k in found), (*found.values(), row["id"]))
+        self.ctx.audit.log("system", "program.access_corrected", {
+            "slug": slug, "from": {k: row[k] for k in found}, "to": found})
+        log.warning("the access of %s was not what the VM says; corrected: %s", slug, ", ".join(sorted(found)))
+        return True
 
     def reorder(self, order) -> list[ProgramDict]:
         """Store a new order of the program list. ``order`` must name every program exactly once
@@ -704,12 +807,35 @@ class ProgramService:
         ctx.audit.log("user", "program.pause" if paused else "program.resume", {"slug": row["slug"]})
         self.publish(program_id)
 
+    def _delete_rows(self, program_id: int) -> None:
+        """Everything the database holds about a program, in one transaction."""
+        db = self.ctx.db
+        with db.tx():
+            for table in ("message_images", "messages", "history", "runs", "approvals", "resources", "routines",
+                          "program_avatars"):
+                db.x(f"DELETE FROM {table} WHERE program_id=?", (program_id,))
+            db.x("DELETE FROM programs WHERE id=?", (program_id,))
+            # Out of every "Shared with" list in the same transaction: the id may be given to
+            # the next program created, which must not inherit this one's shared items.
+            audience.remove_program(db, program_id)
+            # Out of every unit, rule and confirmation, for the same reason.
+            teams.remove_program(db, program_id)
+
+    def _remove_brain(self, program_id: int, slug: str, keep_files: bool = False) -> None:
+        try:
+            self.ctx.brain.remove_program(program_id, "" if keep_files else slug)       # no slug: only the rows
+        except Exception:
+            log.exception("could not remove brain of %s", slug)
+
     async def delete(self, program_id: int) -> None:
-        ctx = self.ctx
         row = self.row(program_id)
         if row is None:
             raise ApiError(404, "No such program")
-        slug = row["slug"]
+        async with self._one_at_a_time("delete", row):
+            await self._delete(row)
+
+    async def _delete(self, row: dict) -> None:
+        ctx, program_id, slug = self.ctx, row["id"], row["slug"]
         # Before anything is awaited: the row still exists while the runtime and the desktop are
         # torn down, and a first-start brain review still owed must not start a run on it.
         watcher = self._watchers.pop(slug, None)
@@ -727,7 +853,8 @@ class ProgramService:
         if vnc is not None:
             await vnc.close_program(program_id)
         try:
-            await ctx.gridctl.run("program-delete", slug)
+            with self._access_changes(slug):        # it takes sudo away first; no news, the program goes
+                await ctx.gridctl.run("program-delete", slug)
         except GridctlError as exc:
             ctx.audit.log("system", "program.delete_failed", {"slug": slug, "error": str(exc)})
             self._desk.pop(slug, None)
@@ -740,26 +867,15 @@ class ProgramService:
         watcher = self._watchers.pop(slug, None)       # a desktop action during the delete
         if watcher is not None:
             watcher.cancel()
-        with ctx.db.tx():
-            for table in ("message_images", "messages", "history", "runs", "approvals", "resources", "routines",
-                          "program_avatars"):
-                ctx.db.x(f"DELETE FROM {table} WHERE program_id=?", (program_id,))
-            ctx.db.x("DELETE FROM programs WHERE id=?", (program_id,))
-            # Out of every "Shared with" list in the same transaction: the id may be given to
-            # the next program created, which must not inherit this one's shared items.
-            audience.remove_program(ctx.db, program_id)
-            # Out of every unit, rule and confirmation, for the same reason.
-            teams.remove_program(ctx.db, program_id)
+        self._delete_rows(program_id)
         if review is not None:
             review.forget(program_id)       # anything registered during the awaits above
             review.unforget(program_id)     # the row is gone; the id may be reused by a new program
-        try:
-            ctx.brain.remove_program(program_id, slug)
-        except Exception:
-            log.exception("could not remove brain of %s", slug)
+        self._remove_brain(program_id, slug)
         self._desk.pop(slug, None)
         self._alerts.pop(slug, None)
         self._fw_checked.pop(slug, None)
+        self._unsure = {entry for entry in self._unsure if entry[0] != slug}
         self._shots.pop(program_id, None)
         self._shot_locks.pop(program_id, None)
         getattr(ctx, "env_dirty", set()).discard(program_id)

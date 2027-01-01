@@ -1264,22 +1264,25 @@ class McpManager:
     def _definitions_changed(self, row: dict, program_id: int, names: list[str], new: list[str] | None = None) -> None:
         """Tools of this server changed their definition: drop their ALWAYS ALLOW grants and
         tell the audit log. (They are left out of runs while ``state["changed"]`` names them.)"""
-        removed_from: list[str] = []
-        for target in self._state_programs(row, program_id):
-            exposed = set((self.describe(target).get(row["id"]) or {}).get("names", {}).get(n) for n in names) - {None}
-            program = self.ctx.db.one("SELECT id, slug, allowed_tools FROM programs WHERE id=?", (target,))
-            allowed = serialize.loads(program.get("allowed_tools"), []) if program else []
-            if not program or not isinstance(allowed, list) or not exposed & set(allowed):
-                continue
-            kept = [n for n in allowed if n not in exposed]
-            self.ctx.db.x("UPDATE programs SET allowed_tools=? WHERE id=?", (serialize.dumps(kept), target))
-            removed_from.append(program["slug"])
-            with contextlib.suppress(Exception):
-                self.ctx.audit.log("system", "approval.grants_removed", {
-                    "slug": program["slug"], "tools": sorted(exposed & set(allowed)),
-                    "reason": "MCP tool definition changed"})
+        removed_from: dict[int, str] = {}           # program id -> slug
+        try:
+            for target in self._state_programs(row, program_id):
+                exposed = set((self.describe(target).get(row["id"]) or {}).get("names", {}).get(n) for n in names) - {None}
+                program = self.ctx.db.one("SELECT id, slug, allowed_tools FROM programs WHERE id=?", (target,))
+                allowed = serialize.loads(program.get("allowed_tools"), []) if program else []
+                if not program or not isinstance(allowed, list) or not exposed & set(allowed):
+                    continue
+                kept = [n for n in allowed if n not in exposed]
+                self.ctx.db.x("UPDATE programs SET allowed_tools=? WHERE id=?", (serialize.dumps(kept), target))
+                removed_from[target] = program["slug"]
+                with contextlib.suppress(Exception):
+                    self.ctx.audit.log("system", "approval.grants_removed", {
+                        "slug": program["slug"], "tools": sorted(exposed & set(allowed)),
+                        "reason": "MCP tool definition changed"})
+        finally:
+            # Only now, so that what depends on all of them (teams.py) is worked out once.
             programs = getattr(self.ctx, "programs", None)
-            if programs is not None:
+            for target in removed_from if programs is not None else ():
                 with contextlib.suppress(Exception):
                     programs.publish(target)
         slug = None
@@ -1290,7 +1293,7 @@ class McpManager:
         with contextlib.suppress(Exception):
             self.ctx.audit.log("system", "mcp.tool_changed", {"resource": row.get("name"), "id": row["id"],
                                                                "tools": names, "new": list(new or []),
-                                                               "slug": slug, "grants_removed": removed_from})
+                                                               "slug": slug, "grants_removed": list(removed_from.values())})
 
     def changed_tool(self, program_id: int, ref: ToolRef) -> str | None:
         """The error for a call to a tool whose definition changed and was not accepted yet."""

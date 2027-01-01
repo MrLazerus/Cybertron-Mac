@@ -352,11 +352,13 @@ def _slug_owners(ctx, program_ids: list[int]) -> dict[int, dict[str, int]]:
     return {program_id: manager.slug_owners(program_id) for program_id in program_ids}
 
 
-def _prune_mcp_grants(ctx, before: dict[int, dict[str, int]]) -> None:
+def _prune_mcp_grants(ctx, before: dict[int, dict[str, int]]) -> list[int]:
     """ALWAYS ALLOW for an MCP tool is stored as its function name ``mcp__<slug>__<tool>``,
     and the slug comes from the resource name. After a change to the resources a grant is kept
     only while its slug still stands for the same resource (id): a server that was added,
-    renamed or deleted must never inherit the approval given to another one."""
+    renamed or deleted must never inherit the approval given to another one.
+    Called in the transaction of that change, so that neither is ever stored without the other.
+    Returns the programs to publish once it is committed."""
     after = _slug_owners(ctx, list(before))
     changed = []
     for program_id, owners in before.items():
@@ -381,9 +383,12 @@ def _prune_mcp_grants(ctx, before: dict[int, dict[str, int]]) -> None:
         ctx.audit.log("system", "approval.grants_removed", {"slug": program["slug"], "tools": removed,
                                                              "reason": "MCP resources changed"})
         changed.append(program_id)
-    # Only now: what the first of these events makes the server work out then holds for all of them.
+    return changed
+
+
+def _publish_programs(ctx, program_ids: list[int]) -> None:
     programs = getattr(ctx, "programs", None)
-    for program_id in changed if programs is not None else ():
+    for program_id in program_ids if programs is not None else ():
         try:
             programs.publish(program_id)
         except Exception:
@@ -422,6 +427,7 @@ def _store(ctx, program_id: int, old_rows: list[dict], new: list[dict]) -> None:
             )
             if not program_id and res.get("audience", _KEEP) is not _KEEP:
                 audience.put(ctx.db, audience.RESOURCE, rid, res["audience"])
+        lost_grants = _prune_mcp_grants(ctx, grants_before)
     manager = getattr(ctx, "mcp", None)
     if manager is not None:
         # Sessions (and stdio processes) of servers that were removed, switched off or are now
@@ -436,7 +442,7 @@ def _store(ctx, program_id: int, old_rows: list[dict], new: list[dict]) -> None:
                 manager.forget_resource(row["id"])
         if not program_id:
             manager.revoke_unshared()
-    _prune_mcp_grants(ctx, grants_before)
+    _publish_programs(ctx, lost_grants)
     ctx.events.publish("resources.updated", {"program_id": program_id or None})
     teams.refresh(ctx)          # the HTTP MCP servers of a program are part of what it can reach
 
@@ -478,7 +484,14 @@ async def put_resources(request: web.Request) -> web.Response:
         except GridctlError as exc:
             raise ApiError(502, f"Could not update the program's environment: {exc}")
         _env_dirty(ctx).discard(program["id"])
-    _store(ctx, program["id"], old_rows, new)
+    if not ctx.programs.same_program(program):
+        # Deleted, or it could not be created, while gridctl worked. The next program may have its id.
+        raise ApiError(404, "No such program")
+    try:
+        _store(ctx, program["id"], old_rows, new)
+    except Exception:
+        _env_dirty(ctx).add(program["id"])      # its file has what was not stored
+        raise
     ctx.audit.log("user", "resources.update", {"slug": program["slug"], "resources": _audit_list(new)})
     return json_response(_resources_reply(ctx, program["id"]))
 
@@ -576,12 +589,13 @@ async def put_shared_audience(request: web.Request) -> web.Response:
     grants_before = _slug_owners(ctx, [program["id"] for program in programs])
     with ctx.db.tx():
         audience.put(ctx.db, audience.RESOURCE, rid, ids)
+        lost_grants = _prune_mcp_grants(ctx, grants_before)
     manager = getattr(ctx, "mcp", None)
     if manager is not None:
         was = {program["id"] for program in programs} if previous is None else set(previous)
         now = {program["id"] for program in programs} if ids is None else set(ids)
         manager.revoke_unshared(rid, was - now)
-    _prune_mcp_grants(ctx, grants_before)
+    _publish_programs(ctx, lost_grants)
     ctx.events.publish("resources.updated", {"program_id": None})    # also reloads every program's tab
     teams.refresh(ctx)
     ctx.audit.log("user", "resources.shared_audience", {"id": rid, "name": row.get("name"),

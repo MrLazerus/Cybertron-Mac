@@ -49,7 +49,7 @@ async def read_json(request: web.Request, *, allow_empty: bool = False) -> dict:
         raise ApiError(400, "JSON body required")
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (ValueError, RecursionError):        # not UTF-8, not JSON, or lists in lists without end
         raise ApiError(400, "Invalid JSON")
     if not isinstance(data, dict):
         raise ApiError(400, "JSON object expected")
