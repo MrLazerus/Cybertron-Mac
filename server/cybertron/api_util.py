@@ -94,6 +94,14 @@ def query_int(request: web.Request, name: str, default: int | None, lo: int, hi:
     return max(lo, min(hi, value))
 
 
+def query_text(request: web.Request, name: str, max_len: int = 200) -> str:
+    """A filter in the address; "" when it is not there."""
+    value = request.query.get(name, "").strip()
+    if len(value) > max_len or "\x00" in value:
+        raise ApiError(400, f"{name} is not valid")
+    return value
+
+
 def require_program(request: web.Request, name: str = "id") -> dict:
     """The programs row addressed by the route, or 404."""
     program_id = path_int(request, name)

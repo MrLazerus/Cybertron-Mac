@@ -222,9 +222,9 @@ def model(tree: Path, folder: Path) -> contextlib.AbstractContextManager[int]:
         _environment(folder, tree), folder, lambda: call(port, "GET", "/", seconds=2)))
 
 
-def grid(tree: Path, data: Path) -> contextlib.AbstractContextManager[int]:
+def grid(tree: Path, data: Path, start: tuple[str, ...] = ("-m", "cybertron")) -> contextlib.AbstractContextManager[int]:
     """The control server of ``tree`` with a simulated grid on the folder ``data``. Yields its port. It runs
-    no real command for its programs (CYBERTRON_FAKE_MCP stays off)."""
+    no real command for its programs (CYBERTRON_FAKE_MCP stays off). ``start``: what Python runs."""
     folder = Path(tempfile.mkdtemp(prefix="run-", dir=data.parent))
     for name in ("etc", "run"):
         (folder / name).mkdir()
@@ -233,7 +233,7 @@ def grid(tree: Path, data: Path) -> contextlib.AbstractContextManager[int]:
                CYBERTRON_ETC=str(folder / "etc"), CYBERTRON_RUN=str(folder / "run"), CYBERTRON_DATA=str(data),
                CYBERTRON_BIND="127.0.0.1")
     return on_free_port(lambda port: process(
-        "the server", [sys.executable, "-P", "-m", "cybertron"], dict(env, CYBERTRON_PORT=str(port)), folder,
+        "the server", [sys.executable, "-P", *start], dict(env, CYBERTRON_PORT=str(port)), folder,
         lambda: call(port, "GET", "/api/auth", seconds=2)))
 
 

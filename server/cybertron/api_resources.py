@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import re
 from urllib.parse import urlsplit
@@ -107,11 +109,89 @@ def _env_dirty(ctx) -> set:
     return dirty
 
 
+class EnvChange:
+    """``with EnvChange(ctx, program_ids) as change``: what these programs find in their env files changes, on the
+    VM and in the database. Both can happen only one after the other, so for as long as it takes nobody can say
+    what such a program can get at, and no message is delivered to it or from it. It is marked in
+    ``ctx.env_dirty`` from the start: also when the server ends in the middle, the file is written again.
+    The mark goes when the file has been written and agrees with the database, or was not touched."""
+
+    def __init__(self, ctx, program_ids: list[int]) -> None:
+        self.ctx, self.ids = ctx, list(program_ids)
+        self.before = {program_id: program_env_text(ctx, program_id) for program_id in self.ids}
+        self.owed = _env_dirty(ctx) & set(self.ids)     # an earlier write has failed: written even if nothing changes
+        self.touched: set[int] = set()
+        self.written: set[int] = set()
+        self.gone: set[int] = set()                     # deleted meanwhile: the mark is that of another program now
+
+    def _shown(self) -> dict[int, str]:
+        """What the pages say about these programs."""
+        return {p: what for p, what in self.ctx.programs.unclear_access().items() if p in self.before}
+
+    def __enter__(self) -> "EnvChange":
+        self.shown = self._shown()
+        for program_id in self.ids:
+            entry = _env_writing(self.ctx).setdefault(program_id, [0, program_id in self.owed])
+            entry[0] += 1
+        with self.ctx.db.tx():
+            for program_id in self.ids:
+                _env_dirty(self.ctx).add(program_id)
+        return self
+
+    async def write(self, program: dict, text: str | None = None) -> None:
+        """The caller adds the program to ``written`` once the database says the same. Raises GridctlError."""
+        self.touched.add(program["id"])
+        await self.ctx.gridctl.run("program-env", program["slug"],
+                                   stdin=program_env_text(self.ctx, program["id"]) if text is None else text)
+
+    def __exit__(self, *exc: object) -> None:
+        ctx, writing = self.ctx, _env_writing(self.ctx)
+        try:
+            with ctx.db.tx():
+                for program_id in self.ids:
+                    writing[program_id][0] -= 1
+                    if writing[program_id][0]:
+                        continue                        # whoever else writes it decides
+                    del writing[program_id]
+                    if program_id in self.gone:
+                        continue
+                    if ctx.db.one("SELECT 1 AS n FROM programs WHERE id=?", (program_id,)) is None:
+                        _env_dirty(ctx).discard(program_id)
+                        continue
+                    untouched = program_id not in self.touched | self.owed
+                    if program_id in self.written or (untouched and program_env_text(ctx, program_id) == self.before[program_id]):
+                        _env_dirty(ctx).discard(program_id)
+        finally:
+            if self._shown() != self.shown:
+                teams.refresh(ctx)
+            messages = getattr(ctx, "team_messages", None)
+            if messages is not None:
+                messages.poke()                         # what has waited for the end of this
+
+
+def _env_writing(ctx) -> dict[int, list]:
+    """``{program: [how many changes to its file are going on, had an earlier one failed?]}``"""
+    if getattr(ctx, "env_writing", None) is None:
+        ctx.env_writing = {}
+    return ctx.env_writing
+
+
+@contextlib.asynccontextmanager
+async def _env_turn(ctx, program_id: int):
+    """One after the other for each program: what is written last has to be what the database says in the end."""
+    if getattr(ctx, "env_turns", None) is None:
+        ctx.env_turns = {}
+    async with ctx.env_turns.setdefault(program_id, asyncio.Lock()):
+        yield
+
+
 async def sync_program_env(ctx, program: dict) -> None:
     """Write the program's env file from the database (new program, or retry after a failed write).
     Raises GridctlError."""
-    await ctx.gridctl.run("program-env", program["slug"], stdin=program_env_text(ctx, program["id"]))
-    _env_dirty(ctx).discard(program["id"])
+    async with _env_turn(ctx, program["id"]):
+        with EnvChange(ctx, [program["id"]]) as change:
+            await change.write(program)
+            change.written.add(program["id"])
 
 
 async def retry_dirty_env(ctx) -> int:
@@ -470,30 +550,27 @@ async def put_resources(request: web.Request) -> web.Response:
     program = require_program(request)
     data = await read_json(request)
     ctx.programs.require_same(program)      # a request can arrive slowly
-    old_rows = _resource_rows(ctx, program["id"])
-    new = _parse_items(data.get("resources"), old_rows)
-    shared_rows = shared_rows_for(ctx, program["id"])
-    if _stdio_count(new) + _stdio_count(shared_rows) > MAX_STDIO_SERVERS:
-        raise ApiError(400, f"A program can run at most {MAX_STDIO_SERVERS} command (stdio) MCP servers, shared "
-                            "ones included; switch one off first")
-    shared_env = _env_of(shared_rows)
-    env_text = env_file_text([*shared_env, *new])
-    old_text = env_file_text([*shared_env, *_env_of(old_rows)])
-    if env_text != old_text or program["id"] in _env_dirty(ctx):
-        try:
-            await ctx.gridctl.run("program-env", program["slug"], stdin=env_text)
-        except GridctlError as exc:
-            ctx.programs.require_same(program)
-            _env_dirty(ctx).add(program["id"])      # after a timeout it can have been written all the same
-            raise ApiError(exc.status, f"Could not update the program's environment: {exc}")
-        # Deleted meanwhile, or it could not be created? The next program may have its id.
+    async with _env_turn(ctx, program["id"]):
         ctx.programs.require_same(program)
-        _env_dirty(ctx).discard(program["id"])
-    try:
-        _store(ctx, program["id"], old_rows, new)
-    except Exception:
-        _env_dirty(ctx).add(program["id"])      # its file has what was not stored
-        raise
+        old_rows = _resource_rows(ctx, program["id"])
+        new = _parse_items(data.get("resources"), old_rows)
+        shared_rows = shared_rows_for(ctx, program["id"])
+        if _stdio_count(new) + _stdio_count(shared_rows) > MAX_STDIO_SERVERS:
+            raise ApiError(400, f"A program can run at most {MAX_STDIO_SERVERS} command (stdio) MCP servers, shared "
+                                "ones included; switch one off first")
+        env_text = env_file_text([*_env_of(shared_rows), *new])
+        with EnvChange(ctx, [program["id"]]) as change:
+            if env_text != change.before[program["id"]] or program["id"] in change.owed:
+                try:
+                    await change.write(program, env_text)
+                except GridctlError as exc:         # after a timeout it can have been written all the same
+                    ctx.programs.require_same(program)
+                    raise ApiError(exc.status, f"Could not update the program's environment: {exc}")
+                # Deleted meanwhile, or it could not be created? The next program may have its id.
+                ctx.programs.require_same(program)
+            _store(ctx, program["id"], old_rows, new)
+            # A shared resource can have changed during the write. Whoever did that waits for its turn here.
+            change.written.add(program["id"])
     ctx.audit.log("user", "resources.update", {"slug": program["slug"], "resources": _audit_list(new)})
     return json_response(_resources_reply(ctx, program["id"]))
 
@@ -523,24 +600,24 @@ def _check_stdio_limit(ctx, programs: list[dict], items: list[dict], audiences: 
                                 f"shared ones included; {program['name']} would exceed that")
 
 
-async def _push_env(ctx, programs: list[dict], before: dict[int, str]) -> list[str]:
-    """Write the env file of every program whose text changed from ``before`` (or that is marked
-    dirty). Returns warnings for the programs whose file could not be written."""
+async def _push_env(ctx, programs: list[dict], change: EnvChange) -> list[str]:
+    """Write the env file of every program whose text has changed (or whose last write failed). Returns
+    warnings for the programs whose file could not be written."""
     warnings: list[str] = []
-    dirty = _env_dirty(ctx)
     for program in programs:
-        if ctx.db.one("SELECT id FROM programs WHERE id=?", (program["id"],)) is None:
-            continue                    # deleted meanwhile
-        text = program_env_text(ctx, program["id"])
-        if text == before.get(program["id"]) and program["id"] not in dirty:
-            continue
-        try:
-            await ctx.gridctl.run("program-env", program["slug"], stdin=text)
-            dirty.discard(program["id"])
-        except GridctlError as exc:
-            dirty.add(program["id"])
-            warnings.append(f"Could not update the environment of {program['name']}: {exc}")
-            ctx.audit.log("system", "resources.env_failed", {"slug": program["slug"], "error": str(exc)})
+        async with _env_turn(ctx, program["id"]):
+            row = ctx.db.one("SELECT slug FROM programs WHERE id=?", (program["id"],))
+            if row is None or row["slug"] != program["slug"]:
+                change.gone.add(program["id"])
+                continue
+            if program_env_text(ctx, program["id"]) == change.before[program["id"]] and program["id"] not in change.owed:
+                continue
+            try:
+                await change.write(program)
+                change.written.add(program["id"])
+            except GridctlError as exc:
+                warnings.append(f"Could not update the environment of {program['name']}: {exc}")
+                ctx.audit.log("system", "resources.env_failed", {"slug": program["slug"], "error": str(exc)})
     return warnings
 
 
@@ -555,10 +632,10 @@ async def put_shared_resources(request: web.Request) -> web.Response:
     programs = ctx.db.q("SELECT id, slug, name FROM programs ORDER BY position, id")
     old_rules = audience.restricted(ctx.db, audience.RESOURCE)
     _check_stdio_limit(ctx, programs, new, [_audience_of(ctx, res, old_rules) for res in new])
-    before = {program["id"]: program_env_text(ctx, program["id"]) for program in programs}
-    _store(ctx, 0, old_rows, new)
-    ctx.audit.log("user", "resources.shared_update", {"resources": _audit_list(new)})
-    warnings = await _push_env(ctx, programs, before)
+    with EnvChange(ctx, [program["id"] for program in programs]) as change:
+        _store(ctx, 0, old_rows, new)
+        ctx.audit.log("user", "resources.shared_update", {"resources": _audit_list(new)})
+        warnings = await _push_env(ctx, programs, change)
     return json_response(_resources_reply(ctx, 0, **({"warnings": warnings} if warnings else {})))
 
 
@@ -587,22 +664,22 @@ async def put_shared_audience(request: web.Request) -> web.Response:
     _check_stdio_limit(ctx, programs, [row, *others],
                        [ids, *(None if str(r["id"]) not in old_rules else old_rules[str(r["id"])] for r in others)])
     previous = audience.get(ctx.db, audience.RESOURCE, rid)
-    before = {program["id"]: program_env_text(ctx, program["id"]) for program in programs}
     grants_before = _slug_owners(ctx, [program["id"] for program in programs])
-    with ctx.db.tx():
-        audience.put(ctx.db, audience.RESOURCE, rid, ids)
-        lost_grants = _prune_mcp_grants(ctx, grants_before)
-    manager = getattr(ctx, "mcp", None)
-    if manager is not None:
-        was = {program["id"] for program in programs} if previous is None else set(previous)
-        now = {program["id"] for program in programs} if ids is None else set(ids)
-        manager.revoke_unshared(rid, was - now)
-    _publish_programs(ctx, lost_grants)
-    ctx.events.publish("resources.updated", {"program_id": None})    # also reloads every program's tab
-    teams.refresh(ctx)
-    ctx.audit.log("user", "resources.shared_audience", {"id": rid, "name": row.get("name"),
-                                                        "from": previous, "to": ids})
-    warnings = await _push_env(ctx, programs, before)
+    with EnvChange(ctx, [program["id"] for program in programs]) as change:
+        with ctx.db.tx():
+            audience.put(ctx.db, audience.RESOURCE, rid, ids)
+            lost_grants = _prune_mcp_grants(ctx, grants_before)
+        manager = getattr(ctx, "mcp", None)
+        if manager is not None:
+            was = {program["id"] for program in programs} if previous is None else set(previous)
+            now = {program["id"] for program in programs} if ids is None else set(ids)
+            manager.revoke_unshared(rid, was - now)
+        _publish_programs(ctx, lost_grants)
+        ctx.events.publish("resources.updated", {"program_id": None})    # also reloads every program's tab
+        teams.refresh(ctx)
+        ctx.audit.log("user", "resources.shared_audience", {"id": rid, "name": row.get("name"),
+                                                            "from": previous, "to": ids})
+        warnings = await _push_env(ctx, programs, change)
     return json_response(_resources_reply(ctx, 0, **({"warnings": warnings} if warnings else {})))
 
 

@@ -141,10 +141,17 @@ class BrainReviewer:
                 status = (runtime.status(program_id) or {}).get("status") or ""
         if status in ("working", "waiting_user", "waiting_approval"):
             return True
+        if self.taken(program_id):
+            return True
         try:
             return self.ctx.db.one("SELECT 1 AS n FROM pending_inputs WHERE program_id=? LIMIT 1", (int(program_id),)) is not None
         except Exception:
             return False
+
+    def taken(self, program_id: int) -> bool:
+        """By a run that another program has started, or is about to start. It may only look things up."""
+        taken = getattr(getattr(self.ctx, "runtime", None), "works_for_others", None)
+        return taken is not None and bool(taken(int(program_id)))
 
     def _kill(self) -> bool:
         value = self.ctx.db.one("SELECT value FROM settings WHERE key='kill'")
@@ -225,6 +232,8 @@ class BrainReviewer:
         """Enqueue the review run through the normal message path. Raises what ``submit`` raises
         (kill switch on -> RuntimeError)."""
         await self.deliver(program)
+        if self.taken(program["id"]):       # that can take minutes, and the review must not become part of such a run
+            raise RuntimeError("The program is busy. Wait for it to finish, or stop it, then start the review.")
         return await self._submit(program, manual)
 
     async def _submit(self, program: dict, manual: bool) -> dict:
@@ -291,7 +300,7 @@ class BrainReviewer:
         # First, because it can take minutes: "done" must not be in the copy of the database that an upgrade
         # makes in the meantime, when the review has not been started.
         await self.deliver(program)
-        if program_id in self._gone or self._held() or self._kill():
+        if program_id in self._gone or self._held() or self._kill() or self.taken(program_id):
             return
         if not self._set(program_id, "done", only_from="pending"):
             return                      # somebody else took it

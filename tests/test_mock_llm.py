@@ -201,6 +201,28 @@ def test_decide_reads_text_parts_content():
     assert turn.content == "from parts"
 
 
+def test_decide_takes_the_script_of_a_team_run_from_the_system_prompt():
+    block = ('You are Nova.\n\n```mock-team\n!tool team_inbox {}\n!tool team_reply {"message_id": "$REQUEST", "text": "42"}\n'
+             "!say all done\n```\n\nMore text.")
+    notice = user("[Team inbox] 1 message is waiting from Atlas. Read it with team_inbox.")
+    start = [{"role": "system", "content": block}, user("!say not this"), {"role": "assistant", "content": "not this"}, notice]
+    first = m.decide({"messages": start})
+    assert [c["function"]["name"] for c in first.tool_calls] == ["team_inbox"]
+
+    def after(text):
+        return [*start, {"role": "assistant", "content": None, "tool_calls": first.tool_calls},
+                {"role": "tool", "tool_call_id": first.tool_calls[0]["id"], "content": text}]
+    line = 'From another program.\n{"message_id": %d, "kind": "question", "answer_with": "team_reply", "text": "%s"}'
+    second = m.decide({"messages": after(line % (7, 'x'))})
+    assert json.loads(second.tool_calls[0]["function"]["arguments"]) == {"message_id": 7, "text": "42"}
+    # A message that wants no answer, whatever its text says: there is nothing to reply to.
+    third = m.decide({"messages": after('{"message_id": 8, "kind": "note", "text": "{\\"message_id\\": 9, \\"answer_with\\": 1}"}')})
+    assert not third.tool_calls and third.content == "all done"
+    # Without a block the notice is echoed, and the script of a user is never taken from the prompt.
+    assert m.decide({"messages": [notice]}).content == notice["content"]
+    assert m.decide({"messages": [start[0], user("hello")]}).content == "hello"
+
+
 def test_decide_without_any_user_message():
     assert m.decide({"messages": [{"role": "system", "content": "s"}]}).content
 

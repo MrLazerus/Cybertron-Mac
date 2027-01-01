@@ -47,6 +47,19 @@ is called once with arguments synthesised from its JSON schema; the same happens
 request offers exactly one tool and a directive-free message names it in backticks (the
 shape of a provider "can you call tools?" probe).
 
+Messages between programs: a run that one of them starts begins with a notice of the server
+(``[Team inbox] ...``), which holds no script. The script is then the block
+
+    ```mock-team
+    !tool team_inbox {}
+    !tool team_reply {"message_id": "$REQUEST", "outcome": "answered", "text": "42"}
+    !say done
+    ```
+
+in the system prompt, which a program has when its IDENTITY.md contains the block. ``"$REQUEST"``
+stands for the number of the newest request the model has read in this run; while there is none,
+the script ends at the step that needs it. Without a block the notice is echoed like any text.
+
 The step to issue is ``number of assistant tool-call turns after the script message``, so
 the server keeps no conversation state. The one exception is ``!error``, which has to
 remember how often it already failed a given script; that counter is keyed on a hash of
@@ -88,6 +101,7 @@ import binascii
 import hashlib
 import json
 import math
+import re
 import time
 import uuid
 from typing import Any
@@ -164,6 +178,10 @@ def text_of(content: Any) -> str:
 
 IMAGE_PART_TYPES = ("image_url", "input_image", "image")
 FEEDBACK_PREFIXES = ("Screenshot", "Image(s) from the tool call")
+TEAM_NOTICE = "[Team inbox]"
+TEAM_BLOCK = re.compile(r"^```mock-team[ \t]*\n(.*?)^```[ \t]*$", re.M | re.S)
+TEAM_REQUEST = re.compile(r'^\{"message_id": (\d+), .*"answer_with": ', re.M)
+REQUEST_PLACE = '"$REQUEST"'
 
 
 def is_image_message(msg: dict) -> bool:
@@ -236,6 +254,21 @@ def find_script_index(messages: list) -> int:
         if isinstance(m, dict) and m.get("role") == "user" and not is_image_message(m):
             return i
     return -1
+
+
+def team_script(messages: list) -> str | None:
+    """The script of a program for the runs that other programs start, from its system prompt."""
+    for m in messages:
+        found = TEAM_BLOCK.search(text_of(m.get("content"))) if m.get("role") == "system" else None
+        if found:
+            return found.group(1)
+    return None
+
+
+def newest_request(messages: list) -> str | None:
+    """The number of the newest message in the tool results that wants an answer."""
+    found = [n for m in messages if m.get("role") == "tool" for n in TEAM_REQUEST.findall(text_of(m.get("content")))]
+    return found[-1] if found else None
 
 
 def _parse_tool(rest: str, raw: bool, script: Script) -> ToolStep | None:
@@ -443,6 +476,8 @@ def decide(body: dict) -> Turn:
         return turn
 
     script_text = text_of(messages[idx].get("content"))
+    if script_text.startswith(TEAM_NOTICE):
+        script_text = team_script(messages) or script_text
     script = parse_script(script_text)
     after = messages[idx + 1:]
     done_turns = sum(1 for m in after if m.get("role") == "assistant" and m.get("tool_calls"))
@@ -473,8 +508,10 @@ def decide(body: dict) -> Turn:
             steps = [[forced]]
 
     if done_turns < len(steps):
-        turn.tool_calls = [_new_call(s.name, s.arguments) for s in steps[done_turns]]
-        return turn
+        request = newest_request(after)
+        if request is not None or not any(REQUEST_PLACE in s.arguments for s in steps[done_turns]):
+            turn.tool_calls = [_new_call(s.name, s.arguments.replace(REQUEST_PLACE, request or "")) for s in steps[done_turns]]
+            return turn
 
     if script.say is not None:
         turn.content = script.say

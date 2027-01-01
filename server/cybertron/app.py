@@ -27,6 +27,7 @@ from .db import Database
 from .events import EventBus
 from .gridctl import Gridctl, fake_mode
 from .mcp import McpManager
+from .team_messages import TeamMessages
 from .teams import TeamService
 
 log = logging.getLogger("cybertron.app")
@@ -100,6 +101,7 @@ class Ctx:
     review: BrainReviewer
     mcp: McpManager                 # MCP sessions and tool cache (mcp.py)
     teams: TeamService              # units, rules and who may send what to whom (teams.py)
+    team_messages: TeamMessages     # the messages between programs: storing, delivering, stopping (team_messages.py)
     runtime: Any
     audit: Audit
     data_dir: Path
@@ -119,6 +121,7 @@ class Ctx:
         self.closing = False
         self.auth_lock = asyncio.Lock()
         self.env_dirty: set[int] = set()     # replaced by a db-backed set in create_app (api_resources.py)
+        self.env_writing: dict[int, list] = {}      # env files that are being written now (api_resources.EnvChange)
 
 
 # -- middlewares -----------------------------------------------------------------------------
@@ -241,8 +244,14 @@ async def _on_startup(app: web.Application) -> None:
     ctx: Ctx = app["ctx"]
     ctx.events.bind_loop(asyncio.get_running_loop())
     ctx.updates.start()         # first: in the middle of an upgrade no work may start
+    try:
+        ctx.team_messages.prepare()     # before anything runs: paused units, and what was going on when the server ended
+    except Exception:
+        log.exception("messages between programs could not be put in order; until they are, none are sent or delivered")
+        ctx.team_messages.in_order = False
     await ctx.runtime.start()
     ctx.programs.start()
+    ctx.team_messages.start()
     ctx.audit.log("system", "server.start", {"fake": ctx.fake})
     if ctx.env_dirty:
         # Env files that could not be written before the restart (kept in the database).
@@ -290,10 +299,11 @@ async def _on_cleanup(app: web.Application) -> None:
         await ctx.review.close()
     except Exception:
         log.exception("review.close() failed")
-    try:
-        await ctx.runtime.close()
-    except Exception:
-        log.exception("runtime.close() failed")
+    for closer in (ctx.team_messages.close, ctx.runtime.close):     # no message may start a run while the others end
+        try:
+            await closer()
+        except Exception:
+            log.exception("%s.close() failed", type(closer.__self__).__name__.lower())
     for closer in (ctx.mcp.close, ctx.programs.close, ctx.programd.close):
         try:
             await closer()
@@ -378,6 +388,7 @@ def create_app(
     ctx.programs = ProgramService(ctx)
     ctx.review = BrainReviewer(ctx)
     ctx.mcp = McpManager(ctx)
+    ctx.team_messages = TeamMessages(ctx)
     ctx.teams = TeamService(ctx)
     ctx.hostinfo = hostinfo.HostInfo(ctx.data_dir)
     ctx.updates = api_update.Updates(ctx)

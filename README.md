@@ -704,9 +704,20 @@ What it does **not** protect against - read this before giving a program real cr
 ### Program teams (in preparation)
 
 Cybertron can store units with members and a manager, and rules about which program may send what to
-which other one. That is all so far: there is no page for it, **programs cannot send each other
-messages, and this version cannot switch that on.** The routes are in [`SPEC.md`](SPEC.md), section
-4.3. What such rules will not do, whatever you set up:
+which other one. The server can also deliver notes and questions between programs, but **this version
+cannot switch that on,** because there is no page yet where you could read and stop them. The routes
+are in [`SPEC.md`](SPEC.md), section 4.3. What to expect once it is on:
+
+- **Nothing is allowed until you allow it.** A question from another program starts a run that can look
+  things up, but not change anything. No program can approve something for another one, or for you.
+- **Two programs with different access need your confirmation** before they can exchange messages, and
+  again when the access of one changes or its provider moves, for example from a local model to one in
+  the cloud. Another model at the same provider does not count as a difference.
+- **There are limits** for hops, messages, runs and model calls, so that programs cannot keep each other
+  busy. STOP, RESET and the kill switch also stop what other programs have asked for, and after a
+  restart nothing goes on until you release it.
+
+What the rules will not do, whatever you set up:
 
 - **They cover what programs do through Cybertron, not every way between them.** Programs can still
   reach each other through a port on loopback, shared folders such as `/var/tmp`, the internet, a
@@ -716,10 +727,12 @@ messages, and this version cannot switch that on.** The routes are in [`SPEC.md`
   something and a difference in access that you have not confirmed. None of them stops what you pass on
   yourself. Two programs that merely have no link can still hear of each other through a third.
 - **A program can be asked for what it knows,** and can quote its files and its conversation with you in
-  the answer. Models can be talked into things; rules limit what follows from that, no more.
-- **An older version of Cybertron ignores units and rules** and keeps them for the next upgrade. When
-  an upgrade from the web fails, the data from before it comes back, and with it the units and rules of
-  that moment: what you changed after it is lost, like all other data ([Updating](#updating)).
+  the answer. Secrets from its resources are held back where they appear word for word, not otherwise.
+  Models can be talked into things; rules limit what follows from that, no more.
+- **An older version of Cybertron ignores units, rules and messages** and keeps them for the next
+  upgrade. When an upgrade from the web fails, the data from before it comes back, and with it the
+  units, rules and messages of that moment: what came after it is lost, like all other data
+  ([Updating](#updating)).
 
 ### On a Mac
 

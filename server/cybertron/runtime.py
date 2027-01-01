@@ -12,7 +12,8 @@
 Private keys on history messages (never sent to a provider): ``_image_msg`` / ``_image_mime``
 (the UI message whose blob holds a screenshot or an ``image_view`` picture), ``_images`` (the
 pictures the user attached: ``[{"id", "mime", "tokens"}]``, ids of ``message_images`` rows),
-``_tool`` (tool name), ``_summary``.
+``_tool`` (tool name), ``_summary``, ``_team`` (a result of ``team_inbox``: which messages it holds) and
+``_team_notice`` (written by the server for a run that a message from another program has started).
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -34,7 +36,7 @@ import aiohttp
 from cybertron_common import images as imagelib
 from cybertron_common.toolspecs import PROGRAM_TOOLS, SCREEN_TOOLS, TOOL_CLASS
 
-from . import attachments, compact, llm, prompt
+from . import attachments, compact, llm, prompt, team_messages, team_tools
 from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig
 from .scheduler import Scheduler, to_iso, utc_now
 from .tools_server import SERVER_TOOL_NAMES, SERVER_TOOLS, ServerTools
@@ -81,7 +83,8 @@ MCP_STOP_WAIT_S = 15
 
 # Tools that never need approval even though they are "screen" class (SPEC 4.7).
 APPROVAL_EXEMPT = {"browser_snapshot", "browser_wait", "desktop_screenshot", "browser_scroll"}
-APPROVAL_SERVER_TOOLS = {"memory_write"}       # server tools that ask in "ask" mode, like write tools
+# Server tools that ask in "ask" mode, like write tools.
+APPROVAL_SERVER_TOOLS = {"memory_write", *team_tools.SENDING_TOOLS}
 
 HUMAN_HAS_CONTROL = (
     "A human has control of the desktop right now, so browser_* and desktop_* tools are unavailable "
@@ -93,6 +96,20 @@ HUMAN_USED_NOTE = ("Note: a human just used the desktop; re-inspect it — pages
 CANCELLED_RESULT = "Cancelled by the user before it finished."
 INTERRUPTED_RESULT = "No result: the server restarted while this call was running."
 DENIED_RESULT = "Denied by the user."
+STOP_REASONS = {        # of a run that not the user has stopped (team_messages.py)
+    "chain": "Stopped, because the messages between programs that this run belongs to were stopped.",
+    "cancelled": "Stopped, because the request from another program that this run worked on was cancelled.",
+    "time": "Stopped, because a run that another program has started may not work for this long. The limit is under Teams.",
+}
+NO_MEMORY_RESULT = ("Not saved: this run has to do with messages from other programs, and what they say must not become a "
+                    "standing instruction. Tell the user what you would save; they can ask you to in a new message.")
+LOOK_ONLY_RESULT = ("Not possible in this run: another program's question started it, so you can look things up but not "
+                    "change anything. If the answer needs more than that, say so in your reply.")
+NO_SECRETS_RESULT = "Not possible in this run: this file holds your own secrets, and another program's question started the run."
+NOBODY_RESULT = ("Nobody answered within %d hours. Go on without the answer, or finish what you were asked to do and say "
+                 "what is missing.")
+ALWAYS_REFUSED = ("\"Always allow\" is not possible here: this run has to do with a message from another program. Approve "
+                  "this one call, or allow the tool in the program's settings.")
 NO_VISION_NOTE = ("\n\n[A screenshot was captured and shown to the user, but this model cannot see images. "
                   "Use browser_snapshot, the window list or shell commands to inspect the screen.]")
 OLD_IMAGE_NOTE = "\n\n[The screenshot from this call is no longer attached; take a new one if you need it.]"
@@ -155,8 +172,15 @@ class HoldError(RuntimeError):
     """No new work starts now, because of an upgrade (api_update.py)."""
 
 
+class AlwaysRefused(PermissionError):
+    """One click on another program's request must not give a lasting permission. Not a 409: the page takes
+    that for "already decided", and would drop an approval that still waits."""
+
+    status, code = 403, "always_refused"
+
+
 class _Stop(Exception):
-    """The user stopped the run."""
+    """The run was stopped."""
 
 
 class _RunError(Exception):
@@ -167,6 +191,24 @@ def now_iso() -> str:
     if _serialize is not None and hasattr(_serialize, "now_iso"):
         return _serialize.now_iso()
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _well_formed(value: Any) -> Any:
+    """The same without halves of a surrogate pair. A model can write one as an escape sequence, and then
+    it is no text that could be stored or sent."""
+    if isinstance(value, str):
+        return value if value.isascii() else value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, list):
+        return [_well_formed(item) for item in value]
+    if isinstance(value, dict):
+        return {_well_formed(key): _well_formed(item) for key, item in value.items()}
+    return value
+
+
+def _behind(origin: dict | None) -> dict:
+    """For an audit entry: the other programs that are behind it, if any. Not all of them, because a long
+    entry is cut."""
+    return {} if origin is None else {"origin": {**origin, "messages": origin["messages"][:5]}}
 
 
 def _loads(value: Any, default: Any) -> Any:
@@ -378,10 +420,13 @@ class _Pending:
     message_id: int | None = None
     routine_id: int | None = None
     llm_text: str | None = None
+    team_run: int | None = None         # the server's notice that starts a run for messages: its row in team_runs
+    chat: str = ""                      # ... and what the user reads in the chat at that place
 
     @property
     def is_routine(self) -> bool:
-        return self.routine_id is not None or self.source == "routine"
+        """A task of its own, which never joins a run in progress."""
+        return self.routine_id is not None or self.source == "routine" or self.team_run is not None
 
 
 @dataclass
@@ -406,10 +451,12 @@ class _ProgramState:
     at_gate: bool = False
     human_used: bool = False
     stop_requested: bool = False
+    stop_reason: str = ""               # for the chat; "" = the user stopped it
     deleted: bool = False
     run_id: int | None = None
     run_routines: set = field(default_factory=set)      # routine ids the current run is working on
     toolset: _RunTools | None = None                    # this run's tools (None between runs)
+    team: Any = None                                    # this run for team_messages.py (TeamRun)
     op: asyncio.Future | None = None
     current_call: tuple[str, str] | None = None
     current_tool: str = ""              # name of the programd tool behind current_call
@@ -421,6 +468,7 @@ class _ProgramState:
     image_bytes: int | None = None                      # stored tool pictures of this program (None: not counted yet)
     resume: asyncio.Event = field(default_factory=asyncio.Event)
     run_done: asyncio.Event = field(default_factory=asyncio.Event)
+    mcp_stop: asyncio.Task | None = None                # the MCP servers are being stopped: the next run waits for it
 
     def __post_init__(self) -> None:
         self.run_done.set()
@@ -632,6 +680,19 @@ class Runtime:
     # ------------------------------------------------------------------------------------
     # small helpers
     # ------------------------------------------------------------------------------------
+    @property
+    def _teams(self) -> Any:
+        """The messages between programs (team_messages.py); None in a test that has no need for them."""
+        return getattr(self.ctx, "team_messages", None)
+
+    def _tell_teams(self, what: str, *args: Any) -> None:
+        """What happens here matters for the messages. A fault there must not keep a program from being stopped."""
+        if self._teams is not None:
+            try:
+                getattr(self._teams, what)(*args)
+            except Exception:
+                log.exception("team messages: %s failed", what)
+
     def _setting(self, key: str) -> str | None:
         row = self.ctx.db.one("SELECT value FROM settings WHERE key=?", (key,))
         return row["value"] if row else None
@@ -687,6 +748,8 @@ class Runtime:
         if state.phase == phase and state.detail == detail:
             return
         state.phase, state.detail = phase, detail
+        if phase in ("waiting_user", "waiting_approval") and state.team is not None and state.team.kind == "wake":
+            self._tell_teams("poke")            # one that waits for the user lets another one begin
         await self._publish_program(state.program_id)
 
     def _touch(self, program_id: int) -> None:
@@ -714,6 +777,14 @@ class Runtime:
                      streaming: bool = False, images: list[dict] | None = None) -> dict:
         """``images``: pictures the user attached (``{data, mime, name, path, size, width,
         height}``); they are stored with the message, before anyone is told about it."""
+        mid = self._store_message(program_id, run_id, role, kind, content, reasoning, tool, source, images)
+        message = self._message(mid, streaming)
+        self._publish("message.created", {"message": message})
+        return message
+
+    def _store_message(self, program_id: int, run_id: int | None, role: str, kind: str, content: str = "",
+                       reasoning: str = "", tool: dict | None = None, source: str = "system",
+                       images: list[dict] | None = None) -> int:
         db = self.ctx.db
         stamp = now_iso()
         with db.tx():
@@ -727,9 +798,7 @@ class Runtime:
                      "height, data, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                      (mid, program_id, position, image["mime"], image.get("name") or "", image.get("path"),
                       len(image["data"]), image.get("width"), image.get("height"), image["data"], stamp))
-        message = self._message(mid, streaming)
-        self._publish("message.created", {"message": message})
-        return message
+        return mid
 
     def _update_message(self, mid: int, content: str | None = None, reasoning: str | None = None,
                         tool: dict | None = None, image: bytes | None = None) -> dict | None:
@@ -843,8 +912,26 @@ class Runtime:
         items = [item for n, item in enumerate(state.queue) if not item.is_routine or (first and n == 0)]
         self._dequeue(state, items)
         for item in items:
+            if item.team_run is not None:
+                # Written by the server, and not a message of the user: see team_tools.notice.
+                with self.ctx.db.tx():
+                    self._team_note(state.program_id, run_id, item.text)
+                    mid = self._store_message(state.program_id, run_id, "system", "notice", item.chat)
+                self._publish("message.created", {"message": self._message(mid)})
+                continue
             self._hist_add(state.program_id, run_id, self._user_message(item))
+            if item.source == "user":
+                self._tell_teams("user_wrote", state.team)
         return items
+
+    def _team_note(self, program_id: int, run_id: int, text: str) -> None:
+        self._hist_add(program_id, run_id, {"role": "user", "content": text, "_team_notice": True})
+
+    def _drop_queue(self, state: _ProgramState) -> None:
+        """Nothing in the queue will be worked on, and nothing of it is kept."""
+        for item in self._dequeue(state):
+            if item.team_run is not None:
+                self._tell_teams("dropped", state.program_id, item.team_run)
 
     def _flush_queue_to_history(self, state: _ProgramState, run_id: int | None,
                                 routine_status: str = "skipped: stopped") -> list[_Pending]:
@@ -853,6 +940,9 @@ class Runtime:
         recorded as if they had been delivered."""
         items = self._dequeue(state)
         for item in items:
+            if item.team_run is not None:
+                self._tell_teams("dropped", state.program_id, item.team_run)
+                continue
             if item.is_routine:
                 if item.routine_id is not None:
                     self.ctx.db.x("UPDATE routines SET last_status=? WHERE id=?", (routine_status, item.routine_id))
@@ -918,6 +1008,7 @@ class Runtime:
         for state in self._states.values():
             if state.queue and not state.paused and not self.kill:
                 self._ensure_worker(state)
+        self._tell_teams("poke")
 
     async def submit(self, program_id: int, text: str, source: str = "user", *, routine_id: int | None = None,
                      llm_text: str | None = None, images: list[dict] | None = None,
@@ -953,6 +1044,8 @@ class Runtime:
             self._add_message(program_id, run_id, "system", "notice", source="system", content=IMAGES_NOT_SAVED % (
                 "image" if len(images) == 1 else "images", delivery_error or "unknown reason"))
         self._touch(program_id)
+        if source == "user":
+            self._tell_teams("user_wrote", state.team)      # from now on no other program can call this run off
         if answers:
             # ask_user / request_human
             state.waiter.set_result(("message", llm_text or text, message["id"]))
@@ -966,13 +1059,103 @@ class Runtime:
         await self._publish_program(program_id)
         return message
 
+    # -- runs that messages from other programs start (team_messages.py) ---------------------
+    def is_free(self, program_id: int) -> bool:
+        """No run, and nothing that waits for one: the user's own messages always go first."""
+        state = self._states.get(program_id)
+        return state is None or (state.run_id is None and not state.queue and not state.deleted)
+
+    def start_team_run(self, program_id: int, team_run: int, text: str, chat: str) -> bool:
+        """Start a run with a notice of the server. ``team_run``: its row, which says what it may do. Nothing
+        is written here: if the run does not come about, the notice is made anew. An older version would
+        take a row in ``pending_inputs`` for a message of the user."""
+        if self._closing or self.routine_blocked(program_id) or not self.is_free(program_id):
+            return False
+        state = self._state(program_id)
+        state.queue.append(_Pending(text=text, source="team", team_run=team_run, chat=chat))
+        if state.phase == "error":
+            state.phase, state.detail = "idle", ""
+        self._ensure_worker(state)
+        return True
+
+    def stop_team_run(self, program_id: int, team_run: int, why: str) -> None:
+        """Stop this run, if it is the one that is going on or waits. Does not wait for its end."""
+        state = self._states.get(program_id)
+        if state is not None and state.team is not None and state.team.id == team_run:
+            if not state.stop_requested:
+                state.stop_reason = STOP_REASONS[why]
+                self._in_background(self._finish_stop(state, self._request_stop(state)))
+                state.mcp_stop = self._in_background(self._stop_mcp(program_id))
+            return
+        self.take_back(program_id, team_run)
+        self._tell_teams("dropped", program_id, team_run)
+
+    def take_back(self, program_id: int, team_run: int) -> None:
+        """The notice of this run is not wanted any more, or its row does not exist."""
+        state = self._states.get(program_id)
+        if state is not None:
+            self._dequeue(state, [item for item in state.queue if item.team_run == team_run])
+
+    def team_run_of(self, program_id: int) -> int | None:
+        """The row in ``team_runs`` of the run that is going on, or of the notice that waits."""
+        state = self._states.get(program_id)
+        if state is None:
+            return None
+        if state.team is not None:
+            return state.team.id
+        return next((item.team_run for item in state.queue if item.team_run is not None), None)
+
+    def has_team_run(self, program_id: int, team_run: int) -> bool:
+        """Is this run going on, or does its notice wait?"""
+        state = self._states.get(program_id)
+        return state is not None and ((state.team is not None and state.team.id == team_run)
+                                      or any(item.team_run == team_run for item in state.queue))
+
+    def works_for_others(self, program_id: int) -> bool:
+        """Is a run going on, or about to start, that another program has started?"""
+        state = self._states.get(program_id)
+        return self.wake_run(program_id) is not None or (
+            state is not None and any(item.team_run is not None for item in state.queue))
+
+    def model_address(self, program_id: int) -> list[str] | None:
+        """Where the next call of this program's model would go."""
+        try:
+            return self._address(ProviderConfig.from_row(self._provider_for(self._program(program_id) or {})))
+        except _RunError:
+            return None
+
+    @staticmethod
+    def _address(provider: ProviderConfig) -> list[str]:
+        return [provider.protocol, provider.base_url]
+
+    def wake_run(self, program_id: int) -> Any:
+        """The run that is going on, if a message from another program has started it."""
+        state = self._states.get(program_id)
+        return state.team if state is not None and state.team is not None and state.team.kind == "wake" else None
+
+    def add_notice(self, program_id: int, text: str) -> None:
+        self._add_message(program_id, None, "system", "notice", source="system", content=text)
+
+    def _in_background(self, job: Any) -> asyncio.Task:
+        task = asyncio.get_running_loop().create_task(job)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+        return task
+
     async def stop(self, program_id: int) -> None:
+        """STOP. Messages from other programs then wait until the user releases them; otherwise the next one
+        would start the program again at once."""
+        self._tell_teams("user_stop", program_id, self.team_run_of(program_id))
+        await self._stop(program_id)
+
+    async def _stop(self, program_id: int) -> None:
         state = self._states.get(program_id)
         if state is None:
             # No run in this process yet, but TEST CONNECTION (or a run before a restart of the
             # control server) may have left a command MCP server running under programd.
             await self._stop_mcp(program_id)
             return
+        state.stop_reason = ""              # also when something else was about to stop it: now it is the user
         if state.run_id is None:
             # Nothing running; messages queued behind a pause stay in the transcript only.
             if state.queue:
@@ -1039,7 +1222,26 @@ class Runtime:
             state.resume.set()
             if state.queue and not self.kill:
                 self._ensure_worker(state)
+            self._tell_teams("poke")
         await self._publish_program(program_id)
+
+    def pauses_changed(self, flags: dict[int, bool]) -> None:
+        """A unit was paused or resumed, and ``programs.paused`` says so already (teams.sync_pauses). All runs
+        notice it at once: stopping MCP servers can take a while for each program."""
+        for program_id, paused in flags.items():
+            state = self._states.get(program_id)
+            if state is not None:
+                state.paused = paused
+                if paused:
+                    state.resume.clear()
+                else:
+                    state.resume.set()
+                    if state.queue and not self.kill:
+                        self._ensure_worker(state)
+        for program_id in [p for p, paused in flags.items() if paused]:
+            stopping = self._in_background(self._stop_mcp(program_id))
+            if program_id in self._states:
+                self._states[program_id].mcp_stop = stopping
 
     async def set_control(self, program_id: int, holder: str) -> None:
         if holder not in ("user", "program"):
@@ -1064,9 +1266,7 @@ class Runtime:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(_maybe_await(self.ctx.programd.cancel(*call)), PROGRAMD_CANCEL_WAIT_S)
 
-            task = asyncio.get_running_loop().create_task(cancel())
-            self._bg.add(task)
-            task.add_done_callback(self._bg.discard)
+            self._in_background(cancel())
         await self._publish_program(program_id)
 
     async def resolve_approval(self, approval_id: int, decision: str, always: bool = False) -> dict:
@@ -1083,9 +1283,12 @@ class Runtime:
         if future is None or future.done():
             # Nobody is waiting for it any more (run stopped / server restarted).
             db.x("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
-            approval = serialize_approval(dict(row, status="expired"))
+            approval = self._approval(row, "expired")
             self._publish("approval.resolved", {"approval": approval})
             raise RuntimeError("This approval is no longer needed; the run has ended.")
+        if (always and decision == "approve" and row["tool"] not in team_tools.SENDING_TOOLS and self._teams is not None
+                and self._teams.protected(state.team)):
+            raise AlwaysRefused(ALWAYS_REFUSED)
         status = "approved" if decision == "approve" else "denied"
         db.x("UPDATE approvals SET status=? WHERE id=?", (status, approval_id))
         if always and decision == "approve":
@@ -1095,20 +1298,28 @@ class Runtime:
                 if row["tool"] not in allowed:
                     allowed.append(row["tool"])
                     db.x("UPDATE programs SET allowed_tools=? WHERE id=?", (_dumps(allowed), row["program_id"]))
-        self._audit("user", "approval." + decision,
-                    {"approval_id": approval_id, "program_id": row["program_id"], "tool": row["tool"], "always": bool(always)})
-        approval = serialize_approval(dict(row, status=status))
+        approval = self._approval(row, status)
+        self._audit("user", "approval." + decision, {"approval_id": approval_id, "program_id": row["program_id"], "tool": row["tool"],
+                                                     "always": bool(always), **_behind(approval.get("origin"))})
         self._publish("approval.resolved", {"approval": approval})
         future.set_result(status)
         if always and decision == "approve":
             await self._publish_program(row["program_id"])
         return approval
 
+    def _approval(self, row: dict, status: str | None = None) -> dict:
+        """The API object, with the other programs that are behind the call (kept in the tool card)."""
+        row = dict(row, status=status or row["status"])
+        if _serialize is not None:
+            _serialize.attach_origins(self.ctx.db, [row])
+        return serialize_approval(row)
+
     async def reset(self, program_id: int) -> None:
         self._require_program(program_id)
-        await self.stop(program_id)
+        self._tell_teams("user_reset", program_id, self.team_run_of(program_id))
+        await self._stop(program_id)
         state = self._state(program_id)
-        self._dequeue(state)
+        self._drop_queue(state)
         self._context_full.discard(program_id)
         db = self.ctx.db
         with db.tx():
@@ -1124,9 +1335,23 @@ class Runtime:
 
     async def set_kill(self, on: bool) -> None:
         on = bool(on)
+        if not on and self.kill:
+            self._tell_teams("released")
         self.kill = on
-        self.ctx.db.x("INSERT INTO settings(key, value) VALUES('kill', ?) "
-                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("1" if on else "0",))
+
+        def store() -> None:
+            self.ctx.db.x("INSERT INTO settings(key, value) VALUES('kill', ?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("1" if on else "0",))
+        if on and self._teams is not None:
+            try:
+                with self._teams.change():      # one transaction: what programs have sent each other ends with it
+                    store()
+                    self._teams.kill()
+            except Exception:
+                log.exception("team messages: closing them for the kill switch failed")
+                store()
+        else:
+            store()
         if on:
             # Every run is halted in this same event-loop tick, before anything is awaited; only
             # then are the slow parts (programd round trips, runs unwinding) waited for, together.
@@ -1138,7 +1363,7 @@ class Runtime:
             for state in states:
                 with contextlib.suppress(Exception):
                     if state.run_id is None:
-                        await self.stop(state.program_id)       # idle: queue to the transcript, clear errors
+                        await self._stop(state.program_id)      # idle: queue to the transcript, clear errors
                 if state.queue:
                     self._flush_queue_to_history(state, None)
             manager = getattr(self.ctx, "mcp", None)
@@ -1151,7 +1376,7 @@ class Runtime:
         state = self._states.get(program_id)
         if state is not None:
             state.deleted = True
-            self._dequeue(state)
+            self._drop_queue(state)
             if state.worker is not None and not state.worker.done():
                 state.stop_requested = True
                 state.worker.cancel()
@@ -1275,7 +1500,7 @@ class Runtime:
                 raise
             except Exception:
                 log.exception("run for program %s crashed", state.program_id)
-                self._dequeue(state)
+                self._drop_queue(state)
 
     async def _interruptible(self, state: _ProgramState, awaitable: Any) -> Any:
         """Await something that ``stop()`` may cancel; raises _Stop when it did."""
@@ -1346,11 +1571,21 @@ class Runtime:
             self._dequeue(state)
             return
         source = state.queue[0].source if state.queue else "user"
+        teams, team = self._teams, None
+        if teams is not None:
+            team_run = state.queue[0].team_run if state.queue else None
+            team = teams.begin(program_id, source, team_run)
+            if team is None:                    # called off before it began
+                self._dequeue(state, [state.queue[0]])
+                self._tell_teams("dropped", program_id, team_run)
+                return
         run_id = db.x("INSERT INTO runs(program_id, source, status, steps, started_at, prompt_tokens, completion_tokens) "
                       "VALUES(?,?,'running',0,?,0,0)", (program_id, source, now_iso()))
         state.run_id = run_id
         state.run_routines = set()
         state.stop_requested = False
+        state.stop_reason = ""
+        state.team = team
         state.run_done.clear()
         routine_ids: list[int] = []
         outcome, error = "done", ""
@@ -1359,7 +1594,12 @@ class Runtime:
         first = True
         streamer: _Streamer | None = None
         try:
+            if team is not None:
+                teams.started(team, run_id)
             await self._set_status(state, "working", "starting")
+            if state.mcp_stop is not None and not state.mcp_stop.done():
+                # Of the run before this one, which was called off: otherwise it would take away those of this run.
+                await self._interruptible(state, asyncio.wait({state.mcp_stop}))
             system_prompt: str | None = None
             while True:
                 if state.stop_requested or self.kill:
@@ -1376,7 +1616,14 @@ class Runtime:
                 if program is None:
                     raise _Stop()
                 max_steps = int(program.get("max_steps") or DEFAULT_MAX_STEPS)
-                if steps >= max_steps:
+                calls_left = teams.calls(team, max_steps) if teams is not None else None
+                if calls_left is not None and calls_left[0] <= 0:
+                    outcome = "max_steps"
+                    self._add_message(program_id, run_id, "system", "notice", source="system", content=(
+                        "Reached the limit of %d model calls for a run that another program has started, and stopped."
+                        % calls_left[1]))
+                    break
+                if calls_left is None and steps >= max_steps:
                     outcome = "max_steps"
                     self._add_message(program_id, run_id, "system", "notice", source="system", content=(
                         "Reached the step limit (%d model calls) for one run and stopped. Send a message to "
@@ -1395,11 +1642,12 @@ class Runtime:
                 try:
                     if system_prompt is None:
                         mcp_tools = await self._prepare_tools(state, program, run_id)
-                        if mcp_tools is None:
-                            system_prompt = await prompt.build_system_prompt(self.ctx, program, control=state.control)
-                        else:
-                            system_prompt = await prompt.build_system_prompt(self.ctx, program, control=state.control,
-                                                                             mcp_tools=mcp_tools)
+                        more: dict = {} if mcp_tools is None else {"mcp_tools": mcp_tools}
+                        if state.toolset is not None and state.toolset.names & team_tools.TEAM_TOOL_NAMES:
+                            more["team"] = teams.prompt_info(team)
+                        system_prompt = await prompt.build_system_prompt(self.ctx, program, control=state.control, **more)
+                    if calls_left is not None:
+                        self._keep_calls_for_reply(state, run_id, calls_left[0])
                     # After a reply that stopped at the context window the estimate has just been
                     # shown wrong, so condense no matter what it says.
                     await self._compact_if_needed(state, client, provider, model, system_prompt, run_id,
@@ -1419,6 +1667,7 @@ class Runtime:
                 db.x("UPDATE runs SET steps=?, prompt_tokens=prompt_tokens+?, completion_tokens=completion_tokens+? "
                      "WHERE id=?", (steps, int(usage.get("prompt_tokens") or 0),
                                     int(usage.get("completion_tokens") or 0), run_id))
+                result.content, result.reasoning = _well_formed(result.content), _well_formed(result.reasoning)
                 streamer.finish(result.content, result.reasoning)
                 streamer = None
                 calls = self._record_assistant(program_id, run_id, result)
@@ -1447,6 +1696,11 @@ class Runtime:
                             "or raise max output tokens in the provider's settings."))
                     if steering:
                         continue            # the user said something while the model was answering
+                    owed = teams.unanswered(team) if team is not None and not team.reminded else []
+                    if owed:
+                        team.reminded = True
+                        self._team_note(program_id, run_id, team_tools.REMINDER % team_tools.numbers(owed))
+                        continue
                     break
                 for call in calls:
                     await self._gate(state)
@@ -1496,7 +1750,7 @@ class Runtime:
                 partial = streamer.text("content").strip()
                 if partial:
                     self._hist_add(program_id, run_id, {"role": "assistant", "content": partial})
-            closing = CANCELLED_RESULT if outcome == "stopped" else (
+            closing = (state.stop_reason or CANCELLED_RESULT) if outcome == "stopped" else (
                 INTERRUPTED_RESULT if outcome == "interrupted" else "No result: the run ended before this call finished.")
             self._close_dangling(program_id, run_id, closing)
             self._sweep_tool_messages(program_id, run_id)
@@ -1506,13 +1760,15 @@ class Runtime:
                 row = db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
                 if row is not None and row["status"] == "pending":
                     db.x("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
-                    self._publish("approval.resolved", {"approval": serialize_approval(dict(row, status="expired"))})
+                    self._publish("approval.resolved", {"approval": self._approval(row, "expired")})
             state.approvals.clear()
-            if outcome in ("stopped", "interrupted"):
-                # Unconsumed steering messages stay in the transcript for the next run.
+            if outcome == "interrupted" or (outcome == "stopped" and (self.kill or not state.stop_reason)):
+                # Unconsumed steering messages stay in the transcript for the next run. When it was not the user
+                # who stopped this one, that run starts now: nobody has called off what is queued.
                 self._flush_queue_to_history(state, run_id)
             if outcome == "stopped":
-                self._add_message(program_id, run_id, "system", "notice", source="system", content="Stopped by the user.")
+                self._add_message(program_id, run_id, "system", "notice", source="system",
+                                  content=state.stop_reason or "Stopped by the user.")
             elif outcome == "error":
                 self._add_message(program_id, run_id, "system", "error", source="system", content=error)
             db.x("UPDATE runs SET status=?, ended_at=?, error=? WHERE id=?", (outcome, now_iso(), error or None, run_id))
@@ -1528,6 +1784,11 @@ class Runtime:
             if streamer is not None and streamer.timer is not None:
                 streamer.timer.cancel()
                 streamer.timer = None
+            team, state.team = state.team, None
+            if team is not None:
+                self._tell_teams("end", team, outcome)      # also lets in what waited for this run to end
+                if team.id is not None:                     # after it: what stays there says what is still open
+                    self._tell_teams("put_away_results", program_id, run_id)
             state.run_id = None
             state.run_routines = set()
             state.toolset = None
@@ -1537,6 +1798,7 @@ class Runtime:
             state.op = None
             state.at_gate = False
             state.stop_requested = False
+            state.stop_reason = ""
             if outcome == "error":
                 state.phase, state.detail = "error", " ".join(error.split())[:200]
             else:
@@ -1554,7 +1816,38 @@ class Runtime:
         return state.toolset if state is not None and state.toolset is not None else self._base_tools
 
     async def _prepare_tools(self, state: _ProgramState, program: dict, run_id: int) -> dict | None:
-        """Build this run's tool list: the fixed tools plus the tools of the program's MCP servers
+        """Build this run's tool list: the fixed tools, those of its MCP servers, and those for messages to
+        other programs. In a run that another program's question has started, only what is on the list of
+        team_tools.READ_ONLY_TOOLS; its MCP servers are then not even contacted. Returns what
+        ``_mcp_tools`` does."""
+        teams = self._teams
+        read_only = teams is not None and teams.read_only(state.team)
+        if read_only:
+            state.toolset, by_resource = self._base_tools, {}
+        else:
+            by_resource = await self._mcp_tools(state, program, run_id)
+        if teams is not None and teams.offers(state.team):
+            self._set_tools(state, [*state.toolset.tools, *team_tools.TEAM_TOOLS])
+        if read_only:
+            self._set_tools(state, [t for t in state.toolset.tools if t["function"]["name"] in team_tools.READ_ONLY_TOOLS])
+        return by_resource
+
+    @staticmethod
+    def _set_tools(state: _ProgramState, tools: list[dict]) -> None:
+        state.toolset = _RunTools(tools, {t["function"]["name"] for t in tools}, compact.estimate_tokens(tools),
+                                  dict(state.toolset.mcp) if state.toolset is not None else {})
+
+    def _keep_calls_for_reply(self, state: _ProgramState, run_id: int, left: int) -> None:
+        """The last calls of a run that other programs have started are for the answers it owes."""
+        team = state.team
+        owed = self._teams.unanswered(team) if left <= team_messages.LAST_CALLS and not team.last_calls else []
+        if owed:
+            team.last_calls = team.reminded = True
+            self._set_tools(state, [t for t in team_tools.TEAM_TOOLS if t["function"]["name"] == "team_reply"])
+            self._team_note(state.program_id, run_id, team_tools.LAST_CALLS % (left, "" if left == 1 else "s", *team_tools.numbers(owed)))
+
+    async def _mcp_tools(self, state: _ProgramState, program: dict, run_id: int) -> dict | None:
+        """The fixed tools plus the tools of the program's MCP servers
         (its own and the shared ones). Servers without a fresh tool list are asked first, with
         a short timeout; one that fails is left out and the user is told once. Returns
         ``{resource id: [function names]}`` for the system prompt (None: no MCP support)."""
@@ -1596,6 +1889,9 @@ class Runtime:
         ``("user", message_images.id)``."""
         skip = dict(skip or {})
         rows = self._hist_rows(program_id)
+        secrets = self._secrets_to_hide(program_id)
+        own = self._own_part(rows, run_id) if secrets else []
+        known, mine = team_tools.own_words(own), {id(msg) for msg in own if msg.get("role") == "assistant"}
         prepared: list[dict] = []
         for _, rid, original in rows:
             msg = dict(original)
@@ -1603,11 +1899,19 @@ class Runtime:
                 keep = mode == "all" or (mode == "run" and rid == run_id and bool(msg.get("tool_calls")))
                 if not keep or not msg["reasoning_content"]:
                     del msg["reasoning_content"]
+            if isinstance(msg.get("_team"), dict):
+                # Another program's text, in full only in the run that has read it, and as it was sent.
+                # (Otherwise the sender could put guesses into it and ask which one was hidden.) Not when the
+                # model is somewhere else meanwhile: the user has not agreed to send it there.
+                if rid != run_id or msg["_team"].get("provider") != self._address(provider):
+                    msg["content"] = self._teams.reference(msg["_team"]) if self._teams is not None else compact.team_text(msg)
+            elif secrets and id(original) not in mine:
+                msg = team_tools.mask_message(msg, secrets, known)
             prepared.append(msg)
         prepared = compact.sanitize(prepared)
         shots, with_user_images = select_images(prepared, provider.vision, provider.context_tokens)
         self._fit_request_bytes(prepared, shots, with_user_images, skip)
-        out: list[dict] = [{"role": "system", "content": system_prompt}]
+        out: list[dict] = [{"role": "system", "content": team_tools.mask(system_prompt, secrets, known)}]
         pending_images: list[dict] = []
 
         def note_sent(key: tuple, tokens: int) -> None:
@@ -1685,6 +1989,27 @@ class Runtime:
             out.append(clean)
         flush_images()
         return out
+
+    def _secrets_to_hide(self, program_id: int) -> team_tools.Secrets:
+        """In a run that another program's question has started, the model does not get to see the program's
+        secrets: also not in a copy of the file, or where an earlier run has printed them."""
+        state = self._states.get(program_id)
+        if self._teams is None or state is None or not self._teams.read_only(state.team):
+            return team_tools.Secrets()
+        return team_tools.secrets_of(self.ctx.db, program_id)
+
+    @staticmethod
+    def _own_part(rows: list[tuple], run_id: int) -> list[dict]:
+        """The part of this run that comes after the first message of another program. What the model writes there
+        is not masked: the sender can have made it repeat guesses, and would learn which one was hidden."""
+        messages = [msg for _, rid, msg in rows if rid == run_id]
+        return messages[next((n for n, msg in enumerate(messages) if isinstance(msg.get("_team"), dict)), len(messages)):]
+
+    def _count_call(self, program_id: int) -> None:
+        """One call of the model counts, whatever it is for and however it ends."""
+        state = self._states.get(program_id)
+        if self._teams is not None and state is not None:
+            self._teams.count_call(state.team)
 
     @staticmethod
     def _data_url(data: bytes, provider: ProviderConfig) -> tuple[str | None, str]:
@@ -1890,6 +2215,7 @@ class Runtime:
             # compared with has to use the same figure, or pictures would pass for dense text.
             estimate = (compact.estimate_tokens(messages) + offered.tokens
                         + sum(p["tokens"] - compact.IMAGE_TOKENS for p in pictures))
+            self._count_call(program_id)
             try:
                 result = await client.chat(messages, tools=offered.tools, model=model, on_delta=on_delta)
             except LLMError as exc:
@@ -1924,18 +2250,18 @@ class Runtime:
             if call_id in seen:
                 call_id = "%s_%d" % (call_id, index)
             seen.add(call_id)
-            text = raw.get("arguments") or "{}"
+            text = _well_formed(raw.get("arguments") or "{}")
             args: Any
             parse_error = ""
             truncated = False
             try:
-                args = json.loads(text)
+                args = _well_formed(json.loads(text))
                 if args is None:
                     args = {}
                 if not isinstance(args, dict):
                     parse_error = "Tool arguments must be a JSON object, got %s." % type(args).__name__
                     args = {}
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:        # the latter: thousands of brackets in each other
                 if (result.finish_reason or "").lower() in _CONTEXT_FINISH:
                     parse_error, truncated = CONTEXT_CALL, True
                 elif (result.finish_reason or "").lower() in _TRUNCATED_FINISH:
@@ -1989,6 +2315,10 @@ class Runtime:
         async def summarize(request: list[dict]) -> str:
             # Claude models that always think spend part of the limit before the summary starts.
             cap = 8000 if provider.protocol == "anthropic" else 2000
+            self._count_call(state.program_id)
+            secrets = self._secrets_to_hide(state.program_id)
+            known = team_tools.own_words(self._own_part(rows, run_id)) if secrets else ""
+            request = [team_tools.mask_message(msg, secrets, known) for msg in request]
             reply = await client.chat(request, model=model, max_tokens=min(provider.max_output_tokens or cap, cap))
             return reply.content
 
@@ -2024,9 +2354,11 @@ class Runtime:
     # tools
     # ------------------------------------------------------------------------------------
     def _tool_result(self, program_id: int, run_id: int, call: dict, text: str, image_mid: int | None = None,
-                     image_mime: str = "", attached: list[dict] | None = None) -> None:
+                     image_mime: str = "", attached: list[dict] | None = None, found: dict | None = None) -> None:
         msg = {"role": "tool", "tool_call_id": call["id"], "content": text if text.strip() else "(no output)",
                "_tool": call["name"]}
+        if found:
+            msg["_team"] = found                # which messages of other programs are in it
         if image_mid is not None:
             msg["_image_msg"] = image_mid
             msg["_image_mime"] = image_mime or "image/png"
@@ -2060,6 +2392,10 @@ class Runtime:
             self._quick_result(program_id, run_id, call, source, "error",
                                "Unknown tool '%s'. Available tools: %s." % (name, ", ".join(sorted(offered.names))))
             return
+        refused = self._refused_here(state, name, args)
+        if refused:
+            self._quick_result(program_id, run_id, call, source, "error", refused)
+            return
         mcp_ref = offered.mcp.get(name)
         if name == "ask_user":
             await self._ask_user(state, run_id, call, source)
@@ -2082,7 +2418,18 @@ class Runtime:
                 self._quick_result(program_id, run_id, call, source, "error", blocked, tool=tool)
                 return
         mid: int | None = None
+        teams, team = self._teams, state.team
+        origin = teams.origin(team, name) if teams is not None else None
+        if origin is not None:
+            tool["origin"] = origin             # which programs are behind it: for the approval and the chat
+        allowed: tuple[int, str] | None = None  # who gets the message that the user is asked about
         if needs_approval(program, name, args):
+            if name in team_tools.SENDING_TOOLS:
+                refused, args, receiver, allowed = teams.rehearse(team, name, args)
+                if refused:
+                    self._quick_result(program_id, run_id, call, source, "error", refused, tool=tool)
+                    return
+                tool.update(args=args, to=receiver)
             tool["status"] = "awaiting_approval"
             mid = self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)["id"]
             approval_id = self.ctx.db.x(
@@ -2093,7 +2440,7 @@ class Runtime:
             row = self.ctx.db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
             future: asyncio.Future = asyncio.get_running_loop().create_future()
             state.approvals[approval_id] = future
-            self._publish("approval.created", {"approval": serialize_approval(row)})
+            self._publish("approval.created", {"approval": self._approval(row)})
             await self._set_status(state, "waiting_approval", tool_summary(name, args))
             try:
                 decision = await self._interruptible(state, asyncio.wait_for(future, APPROVAL_TTL_S))
@@ -2101,7 +2448,7 @@ class Runtime:
                 decision = "expired"
                 state.approvals.pop(approval_id, None)
                 self.ctx.db.x("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
-                self._publish("approval.resolved", {"approval": serialize_approval(dict(row, status="expired"))})
+                self._publish("approval.resolved", {"approval": self._approval(row, "expired")})
             finally:
                 if future.done() and not future.cancelled():
                     state.approvals.pop(approval_id, None)
@@ -2119,16 +2466,24 @@ class Runtime:
         else:
             self._update_message(mid, tool=tool)
         await self._set_status(state, "working", tool_summary(name, args))
-        if mcp_ref is not None:
+        behind = _behind(origin)
+        if name in team_tools.TEAM_TOOL_NAMES:
+            pass                                # team_messages.py writes the entries, without any text
+        elif mcp_ref is not None:
             # Server and tool only: arguments can carry whatever the model was given.
             self._audit("program:%s" % slug, "tool.mcp", {"server": mcp_ref.resource_name, "tool": mcp_ref.tool,
                                                       "name": name, "arg_keys": sorted(map(str, args))[:40],
-                                                      "run_id": run_id})
+                                                      "run_id": run_id, **behind})
         else:
-            self._audit("program:%s" % slug, "tool." + name, {"args": args, "run_id": run_id})
+            self._audit("program:%s" % slug, "tool." + name, {**behind, "args": args, "run_id": run_id})
         try:
-            if name in SERVER_TOOL_NAMES:
-                result = await self._interruptible(state, self.server_tools.execute(program, name, args))
+            if name in team_tools.TEAM_TOOL_NAMES:
+                # A quarter of the context, at two characters a token: dense text must fit too.
+                result = await self._interruptible(state, teams.execute(team, name, args, provider.context_tokens // 4 * 2, allowed))
+            elif name in SERVER_TOOL_NAMES:
+                secrets = self._secrets_to_hide(program_id)
+                result = await self._interruptible(state, self.server_tools.execute(
+                    program, name, args, (lambda text: team_tools.mask(text, secrets)) if secrets else None))
             elif mcp_ref is not None:
                 # Runs in this process (HTTP) or through programd (stdio); the manager applies the
                 # server's own timeout and never raises for a failing server.
@@ -2140,7 +2495,7 @@ class Runtime:
                 result = await self._interruptible(state, asyncio.wait_for(
                     _maybe_await(self.ctx.programd.call_tool(slug, call["id"], name, args, timeout)), timeout + 30))
         except _Stop:
-            tool.update(status="cancelled", result=CANCELLED_RESULT)
+            tool.update(status="cancelled", result=state.stop_reason or CANCELLED_RESULT)
             self._update_message(mid, tool=tool)
             raise
         except asyncio.TimeoutError:
@@ -2173,10 +2528,29 @@ class Runtime:
             text = HUMAN_USED_NOTE + text
         image, mime = self._first_image(result.get("images"))
         tool.update(status="ok" if ok else "error", result=clip_result(text), has_image=image is not None)
+        if result.get("team"):
+            tool["team"] = result["team"]       # senders and numbers, because a long result is cut in the chat
         self._update_message(mid, tool=tool, image=image)
         if image is not None:
             self._prune_tool_images(state, len(image))
-        self._tool_result(program_id, run_id, call, text, image_mid=mid if image is not None else None, image_mime=mime)
+        self._tool_result(program_id, run_id, call, text, image_mid=mid if image is not None else None, image_mime=mime,
+                          found=result.get("found"))
+
+    def _refused_here(self, state: _ProgramState, name: str, args: dict) -> str:
+        """Why this run may not do what the program may do otherwise: because of what it has read from other
+        programs, or because one of them has started it. From the database, whatever was offered."""
+        teams, team = self._teams, state.team
+        if teams is None or team is None:
+            return ""
+        if teams.read_only(team):
+            if name not in team_tools.READ_ONLY_TOOLS:
+                return LOOK_ONLY_RESULT
+            slug = (self._program(state.program_id) or {}).get("slug") or ""
+            if any(team_messages.secrets_file(slug, value) for value in args.values()):
+                return NO_SECRETS_RESULT
+        if name == "memory_write" and teams.protected(team):
+            return NO_MEMORY_RESULT
+        return ""
 
     def _prune_tool_images(self, state: _ProgramState, added: int) -> None:
         """Keep the tool pictures stored for one program within TOOL_IMAGE_BUDGET_BYTES: the oldest
@@ -2235,15 +2609,31 @@ class Runtime:
         return None, ""
 
     async def _wait_for_user(self, state: _ProgramState, kind: str, detail: str) -> tuple[str, str, int | None]:
-        """``(how, text, message id)``: how = "message" (the user's reply and its UI message) or
-        "control" (the desktop was handed back)."""
+        """``(how, text, message id)``: how = "message" (the user's reply and its UI message),
+        "control" (the desktop was handed back) or "nobody" (only in a run that another program has started:
+        it waited long enough)."""
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         state.waiter, state.waiter_kind = future, kind
         await self._set_status(state, "waiting_user", detail)
+        team = state.team
+        hours = self._teams.user_wait_hours(team) if self._teams is not None else None
+        since = time.monotonic()
         try:
-            return await self._interruptible(state, future)
+            if hours is None:
+                return await self._interruptible(state, future)
+            # All the questions of a run together: it must not be able to wait for ever.
+            return await self._interruptible(state, asyncio.wait_for(future, max(0.0, hours * 3600 - team.waited)))
+        except asyncio.TimeoutError:
+            return "nobody", NOBODY_RESULT % hours, None
         finally:
             state.waiter, state.waiter_kind = None, ""
+            if team is not None:
+                team.waited += time.monotonic() - since
+
+    def _origin(self, state: _ProgramState) -> dict | None:
+        """For a question: kept where a tool card has its own, because there is no column for it."""
+        origin = self._teams.origin(state.team) if self._teams is not None else None
+        return None if origin is None else {"origin": origin}
 
     async def _ask_user(self, state: _ProgramState, run_id: int, call: dict, source: str) -> None:
         program_id = state.program_id
@@ -2252,8 +2642,9 @@ class Runtime:
             self._quick_result(program_id, run_id, call, source, "error", "ask_user needs a non-empty 'question'.")
             return
         question = question.strip()
-        self._add_message(program_id, run_id, "assistant", "question", content=question, source=source)
-        self._audit("program:%s" % ((self._program(program_id) or {}).get("slug") or program_id), "tool.ask_user", {"question": question[:500]})
+        self._add_message(program_id, run_id, "assistant", "question", content=question, source=source, tool=self._origin(state))
+        self._audit("program:%s" % ((self._program(program_id) or {}).get("slug") or program_id), "tool.ask_user", {
+            "question": question[:500], **_behind((self._origin(state) or {}).get("origin"))})
         # Always wait for an answer given after the question was shown. Whatever is queued was
         # written before the question existed (or by a routine) and is not consent to anything;
         # it stays queued and reaches the model as a normal message after this tool result.
@@ -2270,13 +2661,16 @@ class Runtime:
         reason = reason.strip()
         self._add_message(program_id, run_id, "assistant", "question", source=source, content=(
             "**I need you at the desktop:** %s\n\nPress TAKE CONTROL, do this step, then HAND BACK — "
-            "or reply here if you would rather not." % reason))
-        self._audit("program:%s" % ((self._program(program_id) or {}).get("slug") or program_id), "tool.request_human", {"reason": reason[:500]})
+            "or reply here if you would rather not." % reason), tool=self._origin(state))
+        self._audit("program:%s" % ((self._program(program_id) or {}).get("slug") or program_id), "tool.request_human", {
+            "reason": reason[:500], **_behind((self._origin(state) or {}).get("origin"))})
         how, text, answer_mid = await self._wait_for_user(state, "human", "Needs you at the desktop: " + reason)
         if how == "control":
             state.human_used = False
             answer = ("The human used the desktop and handed control back. Take a fresh browser_snapshot or "
                       "desktop_screenshot before continuing — the screen has changed.")
+        elif how == "nobody":
+            answer = text
         else:
             answer = "The user replied instead of taking control: " + text
         self._tool_result(program_id, run_id, call, answer, attached=self._attached(answer_mid))

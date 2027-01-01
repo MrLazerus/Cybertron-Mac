@@ -101,9 +101,13 @@ def program_static(row: dict) -> dict:
 
 def message(row: dict) -> dict:
     kind = row.get("kind") or "text"
+    stored = dict(loads(row.get("tool"), {}))
+    # Which other programs are behind a tool call or a question (team_messages.py). It is kept with the
+    # tool card; a question has no card, so there is nothing else in it.
+    origin = stored.pop("origin", None)
     tool = None
-    if kind == "tool_call" or row.get("tool"):
-        tool = loads(row.get("tool"), {})
+    if kind == "tool_call" or stored:
+        tool = stored
         if isinstance(tool, dict) and tool:
             if "image" in row:
                 tool["has_image"] = row["image"] is not None
@@ -125,6 +129,7 @@ def message(row: dict) -> dict:
         "content": row.get("content") or "",
         "reasoning": row.get("reasoning") or "",
         "tool": tool,
+        "origin": origin,
         # Pictures the user attached (SPEC 4.2); the callers fill it with attach_images().
         "images": list(row.get("images") or []),
         "source": row.get("source") or "user",
@@ -164,7 +169,17 @@ def attach_images(db: Any, rows: list[dict]) -> list[dict]:
     return rows
 
 
+def attach_origins(db: Any, rows: list[dict]) -> list[dict]:
+    """Set ``row["origin"]`` and ``row["to"]`` on approvals: they are kept with the message that shows the call."""
+    for row in rows:
+        found = db.one("SELECT tool FROM messages WHERE id=?", (row.get("message_id"),))
+        tool = loads(found["tool"], {}) if found else {}
+        row["origin"], row["to"] = tool.get("origin"), tool.get("to")
+    return rows
+
+
 def approval(row: dict) -> dict:
+    """``row``: from ``approvals``, after ``attach_origins``."""
     return {
         "id": row["id"],
         "program_id": row.get("program_id"),
@@ -172,6 +187,8 @@ def approval(row: dict) -> dict:
         "tool": row.get("tool") or "",
         "args": loads(row.get("args"), {}),
         "status": row.get("status") or "pending",
+        "origin": row.get("origin"),
+        "to": row.get("to"),
         "created_at": row.get("created_at"),
     }
 

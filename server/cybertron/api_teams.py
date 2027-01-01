@@ -1,12 +1,13 @@
-"""Program teams: the organisation, who may send what to whom, and the switch (SPEC 4.3, Deviations
-"Program teams"). The work is done by ``TeamService`` (teams.py). None of these handlers awaits
-anything after the body is read, so a request sees one state from beginning to end."""
+"""Program teams: the organisation, who may send what to whom, the switch, and the log of the messages (SPEC
+4.3, Deviations "Program teams"). The work is done by ``TeamService`` (teams.py) and ``TeamMessages``
+(team_messages.py). None of these handlers awaits anything after the body is read, so a request sees one
+state from beginning to end."""
 
 from __future__ import annotations
 
 from aiohttp import web
 
-from .api_util import ApiError, get_ctx, json_response, read_json
+from .api_util import ApiError, get_ctx, json_response, path_int, query_int, query_text, read_json
 
 
 async def get_teams(request: web.Request) -> web.Response:
@@ -42,6 +43,43 @@ async def post_reach(request: web.Request) -> web.Response:
     return json_response(get_ctx(request).teams.confirm(data))
 
 
+async def _pause_unit(request: web.Request, paused: bool) -> web.Response:
+    await read_json(request, allow_empty=True)
+    return json_response(get_ctx(request).teams.pause_unit(path_int(request, "id"), paused))
+
+
+async def post_unit_pause(request: web.Request) -> web.Response:
+    return await _pause_unit(request, True)
+
+
+async def post_unit_resume(request: web.Request) -> web.Response:
+    return await _pause_unit(request, False)
+
+
+async def get_messages(request: web.Request) -> web.Response:
+    return json_response(get_ctx(request).team_messages.log(
+        before=query_int(request, "before", None, 1, 2**62), limit=query_int(request, "limit", 50, 1, 200),
+        unit=query_int(request, "unit", None, 1, 2**62), chain=query_int(request, "chain", None, 1, 2**62),
+        program=query_text(request, "program"), kind=query_text(request, "kind"), state=query_text(request, "state")))
+
+
+async def get_chain(request: web.Request) -> web.Response:
+    return json_response(get_ctx(request).team_messages.chain(path_int(request, "id")))
+
+
+async def post_chain_stop(request: web.Request) -> web.Response:
+    await read_json(request, allow_empty=True)
+    return json_response(get_ctx(request).team_messages.stop_chain(path_int(request, "id")))
+
+
+async def post_release(request: web.Request) -> web.Response:
+    data = await read_json(request, allow_empty=True)
+    program_id = data.get("program_id")
+    if program_id is not None and (isinstance(program_id, bool) or not isinstance(program_id, int) or not 0 < program_id < 2**63):
+        raise ApiError(400, "program_id must be an id")
+    return json_response(get_ctx(request).team_messages.release(program_id))
+
+
 def setup_routes(app: web.Application) -> None:
     r = app.router
     r.add_get("/api/teams", get_teams)
@@ -49,3 +87,9 @@ def setup_routes(app: web.Application) -> None:
     r.add_post("/api/teams/changes", post_changes)
     r.add_put("/api/teams/settings", put_settings)
     r.add_post("/api/teams/reach", post_reach)
+    r.add_post(r"/api/teams/units/{id:\d+}/pause", post_unit_pause)
+    r.add_post(r"/api/teams/units/{id:\d+}/resume", post_unit_resume)
+    r.add_get("/api/teams/messages", get_messages)
+    r.add_get(r"/api/teams/chains/{id:\d+}", get_chain)
+    r.add_post(r"/api/teams/chains/{id:\d+}/stop", post_chain_stop)
+    r.add_post("/api/teams/release", post_release)

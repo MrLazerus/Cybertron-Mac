@@ -270,6 +270,11 @@ sign-in, so the UI opens straight into the grid, on first run and ever after.
  "position":1,                                    // place in the program list (ascending; gaps allowed)
  "avatar_version":"3f9c…"|null,                   // the program's picture (GET /api/programs/{id}/avatar); null = initials
  "control":"program|user","paused":false,
+ "paused_by":["Coding"],                          // the paused units that cover it: it resumes with them (covered_by_unit)
+ "own_paused":true|false|null,                    // is it paused also without them? null = no paused unit covers it
+ "team_hold":"stopped|restart|failing"|null,      // messages from other programs wait until POST /api/teams/release
+ "team_run":{"started_by":"message|outcome","level":"read|full","chain_id":4,
+             "from":[{"name":"Nova","kind":"question"}]}|null,      // while a message of another program makes it work
  "last_message":"preview text","last_activity_at":"ISO","created_at":"ISO"}
 
 // Message (UI timeline entry; ids ascend)
@@ -278,13 +283,21 @@ sign-in, so the UI opens straight into the grid, on first run and ever after.
  "content":"markdown text","reasoning":"model thinking text or ''",
  "tool":{"call_id":"..","name":"shell_exec","args":{...},
          "status":"awaiting_approval|running|ok|error|denied|cancelled",
-         "result":"truncated result text","has_image":true,"approval_id":3},   // only kind=tool_call
+         "result":"truncated result text","has_image":true,"approval_id":3,
+         "to":{"id":2,"slug":"atlas","name":"Atlas"}},                         // only kind=tool_call; "to" only when a message
+                                                                               // to another program had to be approved
  "images":[{"id":4,"mime":"image/png","name":"photo.png","size":51234,"width":800,"height":600,
             "saved_path":"/home/program-x/.cybertron/inbox/chat-…-1.png"|null}],  // pictures the user attached; [] otherwise
- "source":"user|routine|system","streaming":false,"created_at":"ISO"}
+ "origin":Origin|null,                            // of a tool call or a question
+ "source":"user|routine|system|team","streaming":false,"created_at":"ISO"}   // team: in a run that another program's message started
+
+// Origin: the run has read messages of other programs, so what it asks for may come from them. null = it has read none
+{"started_by":"user|routine|message|outcome","always":false,        // may the approval be for always?
+ "messages":[{"name":"Nova","kind":"note|question|task|reply|outcome","message_id":7}]}
 
 // Approval
-{"id":3,"program_id":1,"message_id":12,"tool":"shell_exec","args":{...},"status":"pending|approved|denied|expired","created_at":"ISO"}
+{"id":3,"program_id":1,"message_id":12,"tool":"shell_exec","args":{...},"status":"pending|approved|denied|expired",
+ "origin":Origin|null,"to":{"id","slug","name"}|null,"created_at":"ISO"}     // to: who gets the message that is to be approved
 
 // Brain file
 {"name":"IDENTITY.md","size":1200,"mode":"always|reference","enabled":true,"scope":"program|shared","updated_at":"ISO","writable_by_program":false,
@@ -336,6 +349,8 @@ client shows the text in every case, and treats a missing or unknown code as an 
 | `limit_reached` | 409 | too many units, levels or rules |
 | `reach_changed` | 409 | the fingerprint that was shown is no longer true, or the pair no longer needs a confirmation |
 | `not_available` | 409 | messages are to be switched on before there is a page that shows them |
+| `covered_by_unit` | 409 | a program is to resume, but a unit that covers it is paused |
+| `always_refused` | 403 | "always" for an approval in a run where it is not offered (`Origin.always`) |
 
 ```
 GET  /api/auth | POST /api/setup | POST /api/login | POST /api/logout
@@ -450,7 +465,8 @@ POST /api/programs/{id}/model-test {}   → {"ok","tools_ok","detail","latency_m
                                           the provider test with the provider and model a run would use; see
                                           Deviations "Model choice and local setup"
 POST /api/programs/{id}/stop            stop current run (cancel LLM stream + running tool)
-POST /api/programs/{id}/pause | /resume  paused programs finish nothing new until resumed
+POST /api/programs/{id}/pause | /resume  paused programs finish nothing new until resumed; /resume (and PUT "paused":false) →
+                                          409 covered_by_unit while a paused unit covers it
 POST /api/programs/{id}/reset           new conversation (history cleared, brain kept)
 GET  /api/programs/{id}/messages/{mid}/image  PNG of a screenshot tool result (or the picture of an image_view call)
 GET  /api/programs/{id}/messages/{mid}/images/{iid}  one picture the user attached to that message
@@ -466,7 +482,8 @@ GET/PUT/DELETE /api/brain/shared[/{name}]   same shapes (+ "audience"; PUT also 
 PUT  /api/brain/shared/{name}/audience {"audience": null | [program id]}  who the file is shared with → BrainFile + "content"; 400 bad/unknown ids, 404 no file
 POST /api/programs/{id}/brain/import?filename=<name>.zip  raw zip body (application/zip, ≤ 50 MB) → {"archive","imported":[{"name","source","chars"}],
 POST /api/brain/shared/import?filename=<name>.zip        "skipped":[{"source","reason"}],"delivered":bool}; 400 = refused archive, 413 = too large
-POST /api/programs/{id}/brain/review    start the brain structure review run now → {"ok":true,"message":Message}; 409 if busy or kill switch on
+POST /api/programs/{id}/brain/review    start the brain structure review run now → {"ok":true,"message":Message}; 409 if busy or kill switch on,
+                                          also if a run that another program has started begins meanwhile
 
 GET/PUT /api/programs/{id}/resources    PUT {"resources":[Resource]} replaces the program's list (env "" = keep existing value)
                                         → {"resources":[own],"shared":[the shared ones shared with this program, read-only here]}
@@ -489,40 +506,82 @@ GET  /api/teams                         the organisation of the programs (server
                                              "template":"managers_peers|managers|none","position","member_ids":[id],"report_ids":[id]}],
                                            "rules":[{"id","effect":"allow|deny","from":Side,"to":Side,"kinds":[kind],"all_kinds":bool,
                                              "created_at","readable":bool}],
-                                           "confirmations":{"open":[Waiting],"given":[{"program_ids","names","confirmed_at","valid":bool}]},
+                                           "confirmations":{"open":[Waiting|Pass],"given":[{"type":"reach|pass","program_ids","names","confirmed_at",
+                                             "valid":bool, and for a pass "carrier_id","carrier_name"}]},
+                                           "paused_unit_ids":[id],"held":[{"program_id","reason":"stopped|restart|failing"}],
+                                           "unclear":[{"program_id","what":"access|environment"}],
+                                           "exposure":[{"program_id","origin_ids":[id]}],
+                                           "activity":{"runs_last_hour","runs_last_day","model_calls_last_day","reached":[name of a limit]},
                                            "limits":{name:{"value","default","min","max"}},
                                            "usage":{"units","max_units","max_levels","rules","max_rules"}}
                                         Side = {"kind":"program|unit","id":int}; kind = note | question | task | reply
-                                        Waiting = {"type":"reach","program_ids":[low,high],"names","differs":[{"what","values":[of low, of high]}],
-                                          "fingerprint":str,"lapsed":bool}; what = internet | sudo (bool), local_network | mcp ([str]),
-                                          approval ("auto|ask"), provider ({"protocol","address"})
+                                        Waiting = {"type":"reach","program_ids":[low,high],"names","models":[str|null,..],
+                                          "differs":[{"what","values":[of low, of high]}],
+                                          "provider_changed":[{"program_id","from":{"protocol","address"}|null,"to":{..}}],
+                                          "fingerprint":str,"lapsed":bool,"passes_needed":[Pass]}; what = internet | sudo (bool),
+                                          local_network | mcp ([str]), approval ("auto|ask"), provider ({"protocol","address"}),
+                                          tools ([{"resource_id","name"}]), credentials ([{"resource_id","name","variables":[str]}])
+                                        Pass = {"type":"pass","program_ids":[low,high],"names","carrier_id","carrier_name",
+                                          "reason":"denied|confirm","fingerprint":str,"lapsed"?:bool}
+                                        exposure: whose text a program has ever read. origin_ids of a deleted program are gone.
+                                        unclear: a change of what the program can get at has failed, so nobody knows whether it was made.
+                                          Nothing is delivered to it or from it until the change has been made again.
+                                        problem: what cannot be read, or that messages could not be put in order after a start or when the
+                                          kill switch was switched off. Nothing is sent or delivered until then; tried again every 30 s.
                                         enabled = messages are on; available = they can be switched on in this version. A rule with
                                         "readable":false shows what is stored, with "kinds":[].
-GET  /api/teams/links                   → {"enabled","problem","links":[{"from":id,"to":id,"kinds":[kind]}]}: every pair that may talk once
-                                          messages are on
-GET  /api/teams/links?from=<id>&to=<id> → {"from","to","enabled","answers":[{"kind","ok":bool,"reason","text","rule_id":int|null,
-                                          "unit_id":int|null}]}: one answer per kind; 404 = no such program
-                                        reason = allowed | denied | not_allowed | confirm | same_program | unreadable
+GET  /api/teams/links                   → {"enabled","problem","links":[{"from":id,"to":id,"kinds":[kind],"from_model","to_model"}]}: every
+                                          pair that may talk once messages are on
+GET  /api/teams/links?from=<id>&to=<id> → {"from","to","from_model","to_model","enabled","answers":[{"kind","ok":bool,"reason","text","rule_id":int|null,
+                                          "unit_id":int|null,"origin_id":int|null}]}: one answer per kind, for what a message could carry
+                                          at this moment; 404 = no such program
+                                        reason = allowed | denied | not_allowed | confirm | passed_on (text of origin_id) | same_program |
+                                          unreadable
 POST /api/teams/changes {"revision","changes":[Change],"dry_run"?:bool}   1-200 changes, all of them or none
                                         → {"revision","dry_run","changed":bool,"enabled","problem","created":{"unit_ids","rule_ids"},
-                                           "links":{"gained":[Link],"lost":[Link]},"waiting":[Waiting]}; created is empty after a dry_run
+                                           "links":{"gained":[Link],"lost":[Link]},"waiting":[Waiting],"requests_ending":[MessageHead],
+                                           "messages_blocked":[MessageHead],"passes_needed":[Pass],"passes_left_out":bool,
+                                           "pausing":[id],"resuming":[id]}
+                                        pausing, resuming: programs that a paused unit covers from now on, or no longer.
+                                        created is empty after a dry_run. MessageHead = {"id","chain_id","kind","from_name","to_name"}
                                         Change = {"op":"unit.add","name","purpose"?,"parent_id"?,"manager_id"?,"template"?,"member_ids"?}
                                           | {"op":"unit.update","id", any of name, purpose, parent_id, manager_id, template, position}
                                           | {"op":"unit.delete","id"} | {"op":"unit.starter"}
                                           | {"op":"member.add|member.remove","unit_id","program_id"}
                                           | {"op":"rule.add","effect","from":Side,"to":Side,"kinds"} | {"op":"rule.delete","id"}
                                           | {"op":"cut","from":Side,"to":Side} | {"op":"confirmation.revoke","program_ids":[id,id]}
+                                          | {"op":"pass.give","program_ids":[id,id],"carrier_id","fingerprint"}
+                                          | {"op":"pass.revoke","program_ids":[id,id],"carrier_id"}
+                                        A cut is made whatever the revision. Passes that come with cuts only are given if the revision is the
+                                        current one and the fingerprint is true, and are left out otherwise ("passes_left_out").
                                         name 1-60 and purpose up to 400 characters, one line each; characters nobody sees are removed. position
                                         0-10000; at most 64 member_ids; kinds may be left out of a deny rule (= everything).
                                         400 = a malformed change, 404 = an unknown program, unit or rule, or nothing to revoke.
 PUT  /api/teams/settings {"revision"?,"enabled"?,"limits"?:{name:int|null},"dry_run"?,"accept_open_routes"?}
                                         → {"revision","dry_run","changed","enabled","available","limits"}; "enabled":true → 409 not_available
                                         limits: null = back to the default; they need the revision, "enabled":false alone does not.
-POST /api/teams/reach {"pairs":[{"program_ids":[id,id],"fingerprint"}]}   confirm 1-2016 pairs that differ in reach, all of them or none
-                                        → {"revision","confirmed":[[low,high]],"links":{"gained":[Link]}}; a pair that is confirmed already
-                                          is not an error and not in "confirmed"
+POST /api/teams/reach {"pairs"?:[{"program_ids":[id,id],"fingerprint"}],"passes"?:[{"program_ids":[id,id],"carrier_id","fingerprint"}]}
+                                        confirm up to 2016 pairs that wait, and give up to 2000 passes, all of it or nothing
+                                        → {"revision","confirmed":[[low,high]],"links":{"gained":[Link]},"passes"?:[{"carrier","program_ids"}]};
+                                          what is confirmed or given already is not an error and not in the answer
+POST /api/teams/units/{id}/pause | /resume   the unit, its manager and everything below it → {"revision","changed","paused_program_ids"}
+GET  /api/teams/messages?before=&limit=50&unit=&program=&kind=&state=&chain=   newest first → {"messages":[TeamMessage],"has_more":bool}
+                                        TeamMessage = {"id","chain_id","hop","level":"read|full"|null,"kind":"note|question|task|reply|outcome",
+                                          "from":{"id":int|null,"slug","name","model"}|null,"to":{..},"reply_to":int|null,"subject","text",
+                                          "may_carry_text_of":[{"id","name"}],"state","reason":str|null,"attempts","created_at","opened_at","ended_at"}
+                                        from is null for an outcome, which the server writes. Names and models are those of the moment it was
+                                        sent; id is null once the program is deleted. program = its name then, or its slug. limit 1-200.
+                                        state = waiting | opened, or how it ended: a request answered | done | failed | declined | unanswered |
+                                          undelivered | expired | cancelled | stopped; a note, reply or outcome undelivered | expired | blocked
+GET  /api/teams/chains/{id}             → {"id","state":"open|done|closed","reason","started_by","program_id","program_name","created_at",
+                                          "messages":[TeamMessage],"runs":[{"id","run_id","kind":"own|wake","started_by","program_id",
+                                          "program_name","level","hop","model_calls","outcome","created_at","started_at","ended_at",
+                                          "opened_message_ids":[id]}]}
+POST /api/teams/chains/{id}/stop        end everything in it → the chain as above
+POST /api/teams/release {"program_id"?} deliver messages again to this program, or to all that are held → {"released":[id]}
 
-GET  /api/audit?limit=200               → {"entries":[{"id","at","actor":"user|program:<slug>|system","action","detail"}]}
+GET  /api/audit?limit=200&before=&actor=&action=   → {"entries":[{"id","at","actor":"user|program:<slug>|system","action","detail"}]}
+                                        newest first; before = older than this id, action=team also finds team.send
 GET  /api/events                        SSE, see 4.4
 ```
 
@@ -544,7 +603,9 @@ GET  /api/events                        SSE, see 4.4
 | `settings.updated` | `{"speech":Speech}` (after PUT /api/settings) |
 | `brain.updated` | `{"program_id":int|null}` |
 | `resources.updated` | `{"program_id":int|null}` (null: the shared list; also sent when an MCP server's cached tool list or error changes) |
-| `teams.updated` | `{"revision":int,"enabled":bool,"needs_you":int}` (something that GET /api/teams shows has changed, also through a program, provider or MCP server; not for a new name of a program, which `program.updated` tells) |
+| `team.message` | `{"id","chain_id","from_id","to_id","kind","state"}`: a message is new or its state has changed. No text; the page fetches it |
+| `team.chain` | `{"id","state":"open|done|closed"}` |
+| `teams.updated` | `{"revision":int,"enabled":bool,"needs_you":int}` (something that GET /api/teams shows has changed, also through a program, provider or MCP server; not for a new name of a program, which `program.updated` tells, nor for `exposure` and `activity`, which change with `team.message`) |
 
 ### 4.5 Database schema (owner: `server/cybertron/db.py`; everyone uses it as written)
 
@@ -554,6 +615,7 @@ GET  /api/events                        SSE, see 4.4
 ```sql
 settings(key TEXT PRIMARY KEY, value TEXT);                 -- admin_pw, kill, schema_version, speech_* (api_speech.py),
                                                             -- team_enabled, team_revision, team_limits (teams.py),
+                                                            -- team_counter (team_messages.py),
                                                             -- update_seen, update_wait_end, update_result (api_update.py)
 sessions(token_hash TEXT PRIMARY KEY, created_at TEXT, expires_at TEXT);
 providers(id INTEGER PRIMARY KEY, name TEXT, base_url TEXT, api_key TEXT, model TEXT, headers TEXT,
@@ -588,14 +650,35 @@ shared_audience(kind TEXT, ref TEXT, program_ids TEXT, PRIMARY KEY(kind, ref));
 -- Program teams (teams.py; Deviations "Program teams"). No REFERENCES and no triggers: an older version, which does
 -- not know these tables, must be able to delete a program. Columns are only ever added.
 team_programs(program_id INTEGER PRIMARY KEY, slug TEXT, created_at TEXT, own_paused INTEGER, hold TEXT);
-          -- which program an id means, because SQLite gives the highest id out again; own_paused, hold: not used yet
+          -- which program an id means, because SQLite gives the highest id out again; own_paused = programs.paused from
+          -- before a paused unit covered it (NULL: none does); hold = stopped | restart | failing: no deliveries
 team_units(id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER, name TEXT, purpose TEXT, manager_id INTEGER,
-          template TEXT, paused INTEGER DEFAULT 0, position INTEGER, created_at TEXT);      -- paused: not used yet
+          template TEXT, paused INTEGER DEFAULT 0, position INTEGER, created_at TEXT);
 team_members(unit_id INTEGER, program_id INTEGER, PRIMARY KEY(unit_id, program_id));
 team_rules(id INTEGER PRIMARY KEY AUTOINCREMENT, effect TEXT, from_kind TEXT, from_id INTEGER, to_kind TEXT, to_id INTEGER,
           kinds TEXT, created_at TEXT);   -- from_kind, to_kind: program | unit; kinds = JSON list, '*' = all (deny rules only)
 team_reach(low_id INTEGER, high_id INTEGER, fingerprint TEXT, confirmed_at TEXT, PRIMARY KEY(low_id, high_id));
           -- a pair of programs that differ in reach, lower id first; confirmed_at NULL = asked for, not confirmed
+-- Messages between programs (team_messages.py)
+team_links(low_id INTEGER, high_id INTEGER, providers TEXT, noted_at TEXT, PRIMARY KEY(low_id, high_id));
+          -- protocol and address of both providers when the user last allowed or confirmed this link (JSON)
+team_chains(id INTEGER PRIMARY KEY AUTOINCREMENT, started_by TEXT, program_id INTEGER, program_name TEXT, state TEXT,
+          reason TEXT, created_at TEXT);                                -- everything that one request sets off
+team_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, kind TEXT, started_by TEXT, chain_id INTEGER, program_id INTEGER,
+          program_name TEXT, level TEXT, hop INTEGER, charged_to INTEGER, model_calls INTEGER DEFAULT 0, named TEXT,
+          user_wrote INTEGER DEFAULT 0, outcome TEXT, created_at TEXT, started_at TEXT, ended_at TEXT);
+          -- wake: started by a message. own: any other run, once it has read or sent one. outcome NULL = not ended
+team_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, chain_id INTEGER, hop INTEGER, level TEXT, reply_level TEXT, kind TEXT,
+          from_id INTEGER, from_slug TEXT, from_name TEXT, from_model TEXT, from_run INTEGER, to_id INTEGER, to_slug TEXT,
+          to_name TEXT, to_model TEXT, reply_to INTEGER, subject TEXT, body TEXT, via TEXT, state TEXT, reason TEXT,
+          quiet INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, failures INTEGER DEFAULT 0, sent_no INTEGER, opened_no INTEGER,
+          created_at TEXT, opened_at TEXT, ended_at TEXT);              -- via = ids of the programs whose text it may carry
+team_opened(team_run_id INTEGER, message_id INTEGER, PRIMARY KEY(team_run_id, message_id));     -- what a run has read
+team_exposure(program_id INTEGER, origin_id INTEGER, since TEXT, PRIMARY KEY(program_id, origin_id));
+          -- whose text a program has ever read; ends only when one of the two is deleted
+team_passes(low_id INTEGER, high_id INTEGER, carrier_id INTEGER, fingerprint TEXT, given_at TEXT,
+          PRIMARY KEY(low_id, high_id, carrier_id));                    -- given_at NULL = asked for, not given
+team_known(program_id INTEGER PRIMARY KEY, slug TEXT, created_at TEXT); -- like team_programs, for these tables
 ```
 
 JSON columns: `headers`, `extra_body`, `allowed_tools`, `tool`, `msg`, `args`, `env`.
@@ -614,6 +697,7 @@ class Ctx:                      # app["ctx"]; built in app.py
     gridctl: Gridctl            # await run("program-create", slug, str(display)) -> dict
     programs: ProgramService    # get(program_id) -> Program dict (serialized, incl. live status); publish(program_id) emits program.updated
     teams: TeamService          # units, rules and who may send what to whom (teams.py); refresh() after a change of reach
+    team_messages: TeamMessages # storing, delivering and stopping messages between programs (team_messages.py)
     runtime: "Runtime"          # set by app.py after constructing Runtime(ctx)
     audit: Audit                # audit.log(actor, action, detail)
     updates: Updates            # upgrades from the web (§12): hold() -> why no new work may start, "" = it may; frozen() -> bool
@@ -647,6 +731,12 @@ class Runtime:
     def held(self) -> str                      # ctx.updates.hold(): new work is refused (HoldError → 409)
     def busy_programs(self) -> list[dict]      # those with a run, also a waiting or paused one: {"id","name","status","queued"}
     def start_queued(self): ...                # after a hold: start what was queued meanwhile
+    # for team_messages.py and teams.py
+    def is_free(self, program_id) -> bool      # no run and nothing queued
+    def start_team_run(self, program_id, team_run, text, chat) -> bool   # a run that begins with a notice of the server
+    def stop_team_run(self, program_id, team_run, why): ...
+    def team_run_of(self, program_id) -> int | None
+    def pauses_changed(self, flags): ...       # programs.paused was changed for a whole unit
 ```
 
 Runtime writes `messages`, `history`, `runs`, `approvals` rows itself and publishes the SSE events
@@ -705,6 +795,8 @@ for them. Foundation routes only call the methods above for anything run-related
 - Routines (`scheduler.py`): 5-field cron (`*`, lists, ranges, steps) and `every <N>(m|h|d)`;
   fire `submit(program_id, prompt, source="routine")`; skipped while paused/kill.
 - Every tool call, approval decision, control change and config change goes to `audit`.
+- Messages between programs: a program with a link gets `team_directory`, `team_send`, `team_inbox` and `team_reply`, and the
+  section "Your team" in its prompt. Everything a run may do because of them: Deviations "Messages between programs".
 - MCP tools (`mcp.py`, `ctx.mcp`): each run adds the tools of the program's enabled MCP servers (own,
   then the shared ones shared with it) to `tools`, named `mcp__<server-slug>__<tool>`; details under Deviations
   "MCP servers and shared resources".
@@ -894,7 +986,8 @@ Terminology in the UI: programs are "PROGRAMS", the user is "USER", the VM is "T
 - `scripts/mock_llm.py [--port 8099]`: OpenAI-compatible fake (`/v1/models`,
   `/v1/chat/completions`, streaming + tool calls) that follows scripted directives embedded in
   the last user message, e.g. `!tool shell_exec {"command":"echo hi"}` then answers with the tool
-  result; plain text otherwise is echoed. Used by tests and the e2e smoke. The same server and
+  result; plain text otherwise is echoed. A run that another program's message starts takes its script
+  from a ```` ```mock-team ```` block in the program's IDENTITY.md. Used by tests and the e2e smoke. The same server and
   script language also speak the Anthropic Messages API (`POST /v1/messages`, streaming or not,
   `GET /v1/models` when the request has `anthropic-version`; needs `x-api-key` and
   `anthropic-version`, and answers 400 to what the real API refuses: missing `max_tokens`, roles
@@ -1411,21 +1504,35 @@ saying so: the upgrade then starts. Cancel on the page does not have this gap.
   (4) **Inbox**: each pasted image is also written to `~/.cybertron/inbox/paste-<UTC yyyymmdd-hhmmss>-<6 hex>.<ext>`, because many apps take only `image/png` from the clipboard, or no image. Nothing deletes these files. If saving fails the paste still counts: `saved_path: null`.
   (5) **Shortcut**: a capture-phase `keydown` listener around the canvas keeps the V from noVNC without `preventDefault`, so the browser fires its `paste` event (this also works on plain http, where `navigator.clipboard` does not exist). After the reply the UI presses Ctrl+V with `rfb.sendKey`, only if the same connection still has control and the desktop still has the focus. Without a paste event within 300 ms it does what the button does: `navigator.clipboard.read()`, else the dialog. Keys typed while an upload is under way reach the desktop before the paste.
   (6) **Latest copy wins**: after Ctrl+C / Ctrl+X in the desktop, or content placed with the button or dialog, the shortcut goes straight through and pastes the desktop's clipboard, until the browser window loses focus or something is copied elsewhere on the page. While this lasts the control bar shows "Ctrl+V: desktop's clipboard"; handing control back or stopping the desktop ends it too, and a send that finishes after the user left the window does not start it. A copy made from a menu inside the desktop is not noticed. On a Mac none of this applies: only Cmd+V is held back and Ctrl+V always reaches the desktop. Cmd+C there is not treated as a copy, because noVNC sends Cmd as Alt or Super and no copy happens.
-- **Program teams** — additions to §4.3, §4.4, §4.5, §4.6; nothing removed. In §2 the sentence about ports on loopback is corrected: it promised more than nft can do, and `gridctl` is unchanged. Units with members and a manager, and rules about which program may send what to which other one. So far only the organisation, the check and the API: **no messages exist, no page shows any of it, and no program sees it or behaves differently because of it.** Code: `server/cybertron/team_policy.py` (the check, pure logic), `teams.py` (what is stored, `TeamService`), `api_teams.py`. Only the user changes it, through the routes in §4.3, which have the same Host, Origin, session and `X-Cybertron` checks as every other one.
+- **Program teams** — additions to §4.3, §4.4, §4.5, §4.6; nothing removed. In §2 the sentence about ports on loopback is corrected: it promised more than nft can do, and `gridctl` is unchanged. Units with members and a manager, and rules about which program may send what to which other one. **No page shows any of it yet, and messages cannot be switched on (1): until then no program sees it or behaves differently because of it,** except that a paused unit pauses its programs. Code: `server/cybertron/team_policy.py` (the check, pure logic), `teams.py` (what is stored, `TeamService`), `api_teams.py`; the messages themselves: next entry. Only the user changes it, through the routes in §4.3, which have the same Host, Origin, session and `X-Cybertron` checks as every other one.
   (1) **The switch**: `teams.UI_AVAILABLE` is a constant, `False` until there is a page to see and stop messages. While it is, `"enabled": true` is refused with `not_available` (also as a dry run), and a stored `team_enabled` has no effect. Switching off needs no revision and always works; a request that also has `limits` needs one. There is no setting and no environment variable for it on purpose.
   (2) **The check** (`Policy.decide(sender, receiver, kind, via)`), in this order: messages are off or something stored cannot be read → no; a deny rule covers the pair and the kind → no; no allow rule and no template covers it → no; the two differ in reach and the user has not confirmed it → no; the message may carry text of a third program (`via`) that may not reach the receiver → no; otherwise yes, with the rule or unit that allows it. A third program may not reach the receiver if a deny rule from it to the receiver lists any kind (unless what is sent is something it may send there itself; a reply counts as a note here), if the two differ in reach and the user has not confirmed it, or if it no longer exists. A deny rule in the other direction and a missing allow rule do not count here. Links, previews and "check a pair" use the same object and leave out the switch only.
   (3) **Kinds**: `note`, `question`, `task`, `reply`. An allow rule lists one or more of the first three. A reply needs no right of its own: it is allowed by whatever allows the question or task in the other direction. A deny rule may list `reply` too; without `kinds`, or with all four, it covers everything, also kinds a later version adds. Rules go in one direction, between programs or units; a unit means its manager and its direct members. A rule is never changed in place. A rule that exists already is not stored twice.
   (4) **Templates** of a unit, worked out each time and never copied into rules: `managers_peers` (default: manager to report note, question, task; report to manager and between members note, question), `managers` (the same without "between members"), `none`. Direct reports are the members of the unit and the managers of the units directly below; the people of a unit below without a manager are overseen by nobody.
-  (5) **Reach**: internet, sudo, local network list, addresses of the enabled HTTP MCP servers that apply to the program, approval mode, and protocol and address of the provider it really uses (own, else default, else first). `ask` counts as `auto` once a tool that would ask is on the always-allow list (`teams.acts` follows `runtime.needs_approval`). If two programs differ in any of it, their link waits for one confirmation by the user, for both directions. It is tied to a fingerprint over both programs (id, slug, creation time, reach) and counts exactly while that is the same: it stays stored when the reach changes, and counts again once both programs are back to what the user confirmed, unless a change of the organisation has made the pair wait anew in between. The model is not compared, only the address it is used through, so an address that passes some models on to somebody else (a gateway, a local server with cloud models) looks the same for all of them.
+  (5) **Reach**: internet, sudo, local network list, addresses of the enabled HTTP MCP servers that apply to the program (with the names of the tools that are switched off for it), its enabled command MCP servers (resource id and a digest of what is run and of the tools that are switched off), the secrets it gets (resource id and names of the variables, for every kind of resource, also an MCP server that is switched off), approval mode, and protocol and address of the provider it really uses (own, else default, else first). What is shared with both is the same for both; what belongs to one of them never is. `ask` counts as `auto` once a tool that would ask is on the always-allow list (`teams.acts` follows `runtime.needs_approval`). If two programs differ in any of it, their link waits for one confirmation by the user, for both directions. It is tied to a fingerprint over both programs (id, slug, creation time, reach) and counts exactly while that is the same: it stays stored when the reach changes, and counts again once both programs are back to what the user confirmed, unless a change of the organisation has made the pair wait anew in between. The model is not compared, only the address it is used through, so an address that passes some models on to somebody else (a gateway, a local server with cloud models) looks the same for all of them. It is shown with every link, confirmation and message. **Each link also has a note of both providers** (`team_links`), from the moment the user allowed or confirmed it. If one of them gets another protocol or address, the link waits again, also if both moved together and do not differ at all (from a local model to one in the cloud, for example). A link without a note, made by a version that had none, waits once. Revoking the confirmation also ends one that was only about the provider.
   (6) **Changes**: one route for all of them, because one step of the user often touches several rows. A preview does the same work in the same transaction and rolls it back. A request names the revision it is based on; only a request made of nothing but cuts works without a current one. Loops and levels are checked once all changes are made. Limits: 64 units, 5 levels, 500 rules (deny rules for everything do not count, so a cut is always possible), 200 changes per request. The revision also goes up when the switch or a limit changes, when a program is deleted or its creation fails, and when the start removes what belonged to a program that is gone; not when a pair is confirmed.
-  (7) **`needs_you`**: pairs whose link closed because a setting changed, plus one if something stored cannot be read. A pair that waits because of a change the user has just made does not count, because the answer to that change listed it (`"lapsed": false`).
+  (7) **`needs_you`**: pairs whose link closed because a setting changed, held programs, limits of the grid that are reached at the moment, programs with a link whose access is `unclear`, passes without which a message that was sent already is not delivered, plus one if something stored cannot be read or messages could not be put in order. A pair that waits because of a change the user has just made does not count, because the answer to that change listed it (`"lapsed": false`).
   (8) **Damaged or newer rows** are never guessed. One rule, unit, member or limit that this version cannot read stops everything, is named in `problem` (which has the first five), and can be deleted or changed through the same route (limits: by saving any limit through `/api/teams/settings`). A confirmation that cannot be read counts as none. Rows that mean nothing (members of a unit that does not exist, members and confirmations without an id) are removed at the next start. A rule or a manager whose id is not a number stays and stops everything like the others: if it went away by itself, a link that it forbids would open. `GET /api/state` always answers: if the teams cannot be worked out at all, it says `{"enabled":false,"needs_you":1}`. Bytes that are not UTF-8 in any text of the database are shown as U+FFFD and no longer stop the start or an answer (`db.py`).
-  (9) **Programs that come and go**: creating and deleting a program updates `team_programs`, and a delete takes it out of units, rules and confirmations, in the same transaction as the row itself; a create that fails does the same. At start `teams.reconcile` compares id, slug and creation time, for programs that an older version created or deleted meanwhile. `tests/test_team_compat.py` runs the version before this on a database with teams. A rollback (§12) restores the teams of that moment with the rest of the database. When `PUT /api/programs/{id}` fails while it stores something, `program.updated` is now sent as well: a step before that one can have been stored (sudo changed, internet not), and links depend on it.
-  (10) **Limits for messages** (`team_limits`, `teams.LIMITS`) are stored and shown; they take effect with the messages.
+  (9) **Programs that come and go**: creating and deleting a program updates `team_programs`, and a delete takes it out of units, rules and confirmations, in the same transaction as the row itself; a create that fails does the same. At start `teams.reconcile` compares id, slug and creation time, for programs that an older version created or deleted meanwhile. `tests/test_team_compat.py` runs the version before teams, and the one before messages, on a database with both. A rollback (§12) restores the teams of that moment with the rest of the database. When `PUT /api/programs/{id}` fails while it stores something, `program.updated` is now sent as well: a step before that one can have been stored (sudo changed, internet not), and links depend on it.
+  (10) **Limits for messages** (`team_limits`, `teams.LIMITS`): each has a default, a minimum and a maximum; only the user changes them.
   (11) **Errors with a code**: `ApiError` and `error_response` take an optional `code`. An exception of the runtime that has an int `status` may also have a str `code`, which `runtime_call` passes on.
-  (12) **Audit**: `team.change {"op",..}`, `team.cut`, `team.reach_confirmed {"program_ids","slugs","differs"}`, `team.settings`. The purpose of a unit is free text and is never in it. A preview leaves no entry.
+  (12) **Audit**: `team.change {"op",..}`, `team.cut`, `team.reach_confirmed {"program_ids","slugs","differs","provider_changed"?}`, `team.settings`, `team.pass`, `team.pause` and `team.resume` (units `{"unit_id","unit","slugs"}`; one program whose pause was set right at the start `{"slug","reason"}`). The purpose of a unit is free text and is never in it. A preview leaves no entry.
+- **Messages between programs** — part of "Program teams"; additions only. `server/cybertron/team_messages.py` (the engine), `team_tools.py` (tools and texts). Text only, no files. A message is data from another program: it never carries authority, whatever it says.
+  (1) **Sending** (`team_send`): notes and questions. Tasks exist in the rules and the tables, and no tool sends them yet. A program never waits for an answer. Subject and text are cleaned (characters nobody sees are left out, NUL and half surrogate pairs refused), size-capped, and refused if they contain a value of the sender's own secrets (environment and header values of its resources, from 8 characters on), or half of one in one piece if that is 32 characters or more; only the name of the variable is mentioned.
+  (2) **Receiving**: a request, a reply and the outcome of a request start a *wake run* of the receiver as soon as it is free; a note never does and is read in a later run. A wake run begins with a notice of the server in the place of the user's message, `[Team inbox] … [End of notice]`, with names and numbers only. **The text of another program reaches a model only as the result of `team_inbox`**, one JSON object per line after a line that says where it is from. A text that is too long for one result comes in parts, always cut at the same places; `part` needs the `message_id`. A message that does not fit next to others stays for the next call. In the chat such a run begins with "Started by a question from Nova, not by you.", and its messages have `"source":"team"`.
+  (3) **Chains and hops**: what one request sets off is one chain. A request from a wake run has one hop more than the highest it has read. One wake run is for one chain and one level. A reply belongs to the chain of its request and has the same hop.
+  (4) **The check is asked three times**: when a message is sent, when a run starts for it, and when it is read; also for what the sender may pass on. Before a run starts, and again before a text is handed over, the VM has confirmed within the last minute what the reader, the sender and everybody whose text it may carry can get at; while a change of one of them is being made to its environment, or has an unknown outcome, the message waits. Changes of one program's environment are made one after the other. A change of rules, units, confirmations or reach is applied to everything that waits: what no confirmation could make possible again ends, the rest waits.
+  (5) **Passed-on text**: what a program sends may carry text of every program whose messages it has ever read (`team_exposure`), also in other runs, after a RESET and a restart. It is refused where one of them may not send to the receiver (check, step "via"). A *pass* of the user lets one program do so for one pair; it ends when the access of one of the two or the rules between them change. The user is asked for each one that somebody needed, and a confirmation also lists those that its link will make necessary, for text of the two themselves and for what each of them has read from others.
+  (6) **What a run may do**: a question starts a run at level `read`: only `file_read`, `file_list`, `image_view`, `brain_read`, `brain_search`, `ask_user` and the team tools, as a fixed list, no MCP server is contacted, and the program's own secrets file and values are masked: in a file of the brain before it is searched or cut, and next to a place where a result was cut also a piece of a value from 8 characters on. What the run itself writes after its first message is not masked. It waits until the program's MCP servers of the run before have ended. A reply to a question that an own run has asked starts a run with all tools. In every run that has read a message, `memory_write` is refused, "always allow" is not offered and refused with `always_refused`, and approvals and questions to the user show whose messages were read (`origin`). In ask mode every message needs an approval, which can be for always only for `team_send` and `team_reply`. It shows the text as it will be sent, nothing but the parameters of the tool, and who gets it (`to`), and is refused afterwards if the name has gone to another program meanwhile (`renamed`; compared are id and creation time). The audit entries of tools, approvals and questions name the messages, too (at most five). An approval is never given by a program.
+  (7) **Afterwards** the results of `team_inbox` in the transcript are replaced by a reference, so later runs, condensing and older versions do not send the text to a model again. What the program itself wrote about it stays. If the program gets another provider while a run goes on, the text is replaced at once, and the new provider never sees it. A program can read a message again (`team_inbox` with its number) as long as it could be sent to it today.
+  (8) **Every request ends**, and whoever asked is told once: by the reply, or by an outcome that the server writes (`unanswered`, `undelivered`, `expired`, `stopped`, `cancelled`, or what became of the reply). An outcome that was named in two runs and not read ends as `undelivered`, and nothing more is said. `settle` works this out at the end of every change, in the same transaction.
+  (9) **Limits** (defaults): 8 hops; 40 messages in a chain, 20 from one program, always with room for the replies still owed; 12 requests and notes an hour on a link, 40 from a program; 20 requests waiting for one program, 5 from one sender; 5 unread notes; 3 wake runs at once (without those that wait for the user or are paused); 40 model calls in a wake run, or fewer if the program's own limit of steps is lower, but never fewer than 5; 120 minutes of work in a wake run; 40 wake runs an hour, 200 a day; 2,000 model calls in them a day. Half of the last three at most for what one program has set off. A wake run waits for the user for 24 hours in all, which are not work; once the user has written in it, the 120 minutes do not count any more. A run that has used them up ends, and so does its request (`unanswered`), unless it has passed something on and waits for that. A message that it was told of and never opened is tried once more, then it is `undelivered`. Requests are open for 24 hours, and finished within 7 days. All of it is counted in the database, so neither a restart nor a clock that is set back gives more. The limit of model calls is looked at before each step; what one step needs for condensing, or for a second try with a shorter text, is counted and can exceed it by a few. Repeating a request that the provider has turned away (429, 5xx) is not counted.
+  (10) **STOP, RESET, kill, pause**: STOP ends the run and its part in the chain, and holds the program: nothing of other programs starts it until the user releases it. STOP in the run that sent the requests ends the whole chain. What is called off this way ends from its far end, so nobody is woken for it, and a run that works on something else goes on; so does what the user or a routine has queued. RESET also ends everything half done, and a failed delete counts as one, because the conversation is gone by then. Kill closes all chains for good and ends every message that waits, notes included; stopping a chain does the same within it. A wake run the user has written in goes on when its chain ends, unless the user stopped that chain or the kill switch is on. An upgrade that stops the running programs counts as STOP. A paused unit pauses its programs, its manager and everything below; each keeps its own switch. After a restart every program with open messages is held, also one that would only hear that its request has expired; notes alone hold nobody, because they start nothing. If putting the messages in order fails at the start, or closing them fails when the kill switch goes off, the programs work and nothing is sent or delivered; `problem` says so, and it is tried again every 30 seconds. The kill switch itself can always be switched off. Two wake runs in a row that end in an error hold the program too (`failing`), unless both have read only text of one and the same program: then it is that text, and its request ends after the second time. A run whose end was not recorded is ended by the next check, every 30 seconds.
+  (11) **Log**: the newest 10,000 messages and at most 64 MB of text; never one that is open or in an open chain, that a running run has read, or that is younger than two hours. Names and models are those of the moment.
+  (12) **Audit and events** hold ids, names, kinds and sizes, never a subject or text: `team.send`, `team.deliver`, `team.reply`, `team.refused`, `team.limit` (one entry per pair, reason and program whose text it carries in ten minutes, with a count; never a name that only the program has written), `team.chain_stop`, `team.release`. The general `tool.` entry is left out for the team tools. `GET /api/audit` can be filtered and paged.
+  (13) **Programs without a link**, and all programs while messages are off, have the tools and the prompt they had before.
 - **What a program may do, when a change goes wrong half-way** — older faults, repaired because links between programs rely on these values. No route changes; nothing removed.
-  (1) **The VM has the last word on access.** A `gridctl` command that runs into its timeout can still finish, because the server may not end a process of root. The row then said "no sudo" about a program that has it, and it could not be switched off, because nothing would have changed. Every `program-status` (§4.2 `alerts`: whenever the desktop is down, at most once a minute while it is up, and at the next look after a change of access failed) is now compared with the row, and the row is corrected: `sudo`, and, unless it also says `"firewall":"missing"`, `internet` and `localnet`. Audit `program.access_corrected {"slug","from","to"}`, then `program.updated`. An answer that was asked for before or during a change by the user is not used, nor is a field that is missing or cannot be read. About a program that has sudo, by the row or by the answer, only *more* access is believed: it is root there and could make itself look harmless. `GET` of programs and of the state answers with the corrected values. Nobody asks while no page is open.
+  (1) **The VM has the last word on access.** A `gridctl` command that runs into its timeout can still finish, because the server may not end a process of root. The row then said "no sudo" about a program that has it, and it could not be switched off, because nothing would have changed. Every `program-status` (§4.2 `alerts`: whenever the desktop is down, at most once a minute while it is up, and at the next look after a change of access failed) is now compared with the row, and the row is corrected: `sudo`, and, unless it also says `"firewall":"missing"`, `internet` and `localnet`. Audit `program.access_corrected {"slug","from","to"}`, then `program.updated`. An answer that was asked for before or during a change by the user is not used, nor is a field that is missing or cannot be read. About a program that has sudo, by the row or by the answer, only *more* access is believed: it is root there and could make itself look harmless. `GET` of programs and of the state answers with the corrected values. While no page is open, nobody asks except before a message between programs is delivered.
   (2) **`PUT /api/programs/{id}`** checks `paused` before it stores anything. Changes of access to one program wait for each other, so that "off" sent while "on" is under way is a change; a request without access fields does not wait. After a command for `allow_sudo`, `allow_internet` or `local_network` failed, the next request for that field goes to `gridctl` even if the row has the value already. If the program was deleted while the request arrived or `gridctl` worked, the answer is 404, and nothing is written to another program that has its id by then. The same holds for `PUT …/resources`, for a second `DELETE` that waited for the first, and for the `DELETE` of a program that was still being made when its create failed. A create whose program was deleted meanwhile is a 404 too.
   (3) **A program that could not be created** leaves nothing behind: messages, resources (with the header values of MCP servers), routines, picture, brain files and a run that had begun are removed like those of a deleted one, and `program.deleted` is sent. Brain files that were there before the create stay. Its id goes to the next program.
   (4) **Resources and grants**: a changed or removed MCP server and the "always allow" grants it ends are stored in one transaction (own and shared resources, and the audience of a shared one). If the command for a program's env file fails, or its resources cannot be stored after it, the file is written again with the next change or start. When the definition of a tool changes, its grants are removed from all programs before the first `program.updated` is sent.

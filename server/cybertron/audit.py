@@ -40,7 +40,20 @@ class Audit:
         except Exception:  # auditing must never break the action being audited
             log.exception("audit write failed (%s %s)", actor, action)
 
-    def entries(self, limit: int = 200) -> list[dict]:
+    def entries(self, limit: int = 200, before: int | None = None, actor: str = "", action: str = "") -> list[dict]:
+        """Newest first. ``before``: only older ones than this id. ``action``: this one and everything below
+        it, so "team" finds "team.send" too."""
         limit = max(1, min(int(limit), 2000))
-        rows = self.db.q("SELECT id, at, actor, action, detail FROM audit ORDER BY id DESC LIMIT ?", (limit,))
+        where, params = ["1=1"], []
+        if before is not None:
+            where.append("id < ?")
+            params.append(before)
+        if actor:
+            where.append("actor = ?")
+            params.append(actor)
+        if action:
+            where.append("(action = ? OR substr(action, 1, ?) = ?)")
+            params += [action, len(action) + 1, action + "."]
+        rows = self.db.q("SELECT id, at, actor, action, detail FROM audit WHERE %s ORDER BY id DESC LIMIT ?" % " AND ".join(where),
+                         (*params, limit))
         return [serialize.audit_entry(r) for r in rows]

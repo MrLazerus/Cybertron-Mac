@@ -16,6 +16,10 @@ summariser callback, so it is easy to test:
 
 Keys starting with ``_`` on a message are private to the server (``_summary``, ``_image_msg``…)
 and are preserved here; the runtime strips them before a request goes out.
+
+A result of ``team_inbox`` (``_team``) holds another program's text and is never cut in the middle or
+summarised: half of it could pass for the program's own words. It is replaced as a whole by a line that
+says which messages it was, so that the program can read them again.
 """
 
 from __future__ import annotations
@@ -168,6 +172,18 @@ def clip_text(text: str, limit: int, note: str = "chars clipped") -> str:
     return text[:head] + "\n… [%d %s] …\n" % (cut, note) + (text[-tail:] if tail else "")
 
 
+def team_text(msg: dict) -> str:
+    """What stands for a result of ``team_inbox`` that is not shown."""
+    return str(msg["_team"].get("text") or "Messages from other programs. Read them again with team_inbox.")
+
+
+def _shorter(msg: dict, limit: int, note: str = "chars clipped") -> dict:
+    """A copy with its text cut to ``limit`` characters."""
+    if isinstance(msg.get("_team"), dict):
+        return {**{k: v for k, v in msg.items() if k != "_team"}, "content": team_text(msg)}
+    return dict(msg, content=clip_text(msg["content"], limit, note))
+
+
 def clip_tool_results(messages: list[dict], limit: int = CLIP_TOOL_CHARS,
                       keep_recent: int = CLIP_KEEP_RECENT) -> tuple[list[dict], list[int]]:
     """Clip tool results older than the last ``keep_recent`` messages to ``limit`` chars.
@@ -180,7 +196,7 @@ def clip_tool_results(messages: list[dict], limit: int = CLIP_TOOL_CHARS,
         msg = out[i]
         content = msg.get("content")
         if msg.get("role") == "tool" and isinstance(content, str) and len(content) > limit + 200:
-            out[i] = dict(msg, content=clip_text(content, limit, "chars of old tool output clipped"))
+            out[i] = _shorter(msg, limit, "chars of old tool output clipped")
             changed.append(i)
     return out, changed
 
@@ -237,8 +253,12 @@ def render_transcript(messages: list[dict], per_message: int = 1500, total: int 
         if isinstance(content, list):
             content = " ".join(str(p.get("text") or "[image]") for p in content if isinstance(p, dict))
         content = clip_text(str(content or ""), per_message)
+        if isinstance(msg.get("_team"), dict):
+            content = team_text(msg)
         if msg.get("_summary"):
             blocks.append("EARLIER SUMMARY:\n" + content)
+        elif msg.get("_team_notice"):
+            blocks.append("SERVER NOTICE:\n" + content)
         elif role == "user":
             blocks.append("USER:\n" + content)
         elif role == "assistant":
@@ -261,7 +281,7 @@ def fallback_summary(messages: list[dict]) -> str:
     lines: list[str] = []
     for msg in messages:
         content = msg.get("content")
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(content, str) or not content.strip() or msg.get("_team_notice"):
             continue
         if msg.get("_summary"):
             lines.append(clip_text(content.replace(SUMMARY_TAG, "").strip(), 3000))
@@ -361,7 +381,7 @@ def _clipped_to(msg: dict, cap: int) -> dict:
     out = msg
     content = msg.get("content")
     if isinstance(content, str) and len(content) > cap:
-        out = dict(out, content=clip_text(content, cap, HARD_CLIP_NOTE))
+        out = _shorter(out, cap, HARD_CLIP_NOTE)
     reasoning = msg.get("reasoning_content")
     if isinstance(reasoning, str) and len(reasoning) > cap:
         out = dict(out, reasoning_content=clip_text(reasoning, cap, HARD_CLIP_NOTE))
@@ -467,7 +487,7 @@ async def compact(history: list[dict], context_tokens: int, summarize: Summarize
     if over(result):
         per = max(500, int(budget * 0.5 * CHARS_PER_TOKEN / max(1, len(tail))))
         result = [result[0]] + [
-            dict(m, content=clip_text(m["content"], per)) if isinstance(m.get("content"), str) and m.get("role") == "tool" else m
+            _shorter(m, per) if isinstance(m.get("content"), str) and len(m["content"]) > per and m.get("role") == "tool" else m
             for m in result[1:]
         ]
     return last_resort(result, "summarized")[0], "summarized"

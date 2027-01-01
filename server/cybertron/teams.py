@@ -2,8 +2,8 @@
 "Program teams"). ``team_policy.py`` decides who may send what to whom; this module reads and writes
 what it decides on.
 
-* Only the user changes any of it, through ``/api/teams`` (api_teams.py). No program sees it, and no
-  messages exist yet: ``UI_AVAILABLE`` keeps the switch off until there is a page that shows them.
+* Only the user changes any of it, through ``/api/teams`` (api_teams.py). The messages themselves are in
+  team_messages.py. ``UI_AVAILABLE`` keeps the switch off until there is a page that shows them.
 * ``load(db)`` never fails on a damaged row. It names it in ``Org.problems``, and the policy then says
   no to everything until the user has deleted or changed that row.
 * No table here refers to another one in the SQL sense: an older version, which knows none of them,
@@ -38,10 +38,10 @@ MAX_PROGRAMS = 64           # as in programs.py, which imports this module
 MAX_PAIRS = MAX_PROGRAMS * (MAX_PROGRAMS - 1) // 2
 STARTER_UNITS = ("R&D", "Marketing", "Accounting", "Coding", "Sales", "Support", "Feature requests")
 ALL_KINDS = "*"             # how team_rules.kinds says "everything, also kinds added later"
+MAX_PASSES = 2000           # given ones; a pass is for one pair and one program in between
 
 KEY_ENABLED, KEY_REVISION, KEY_LIMITS = "team_enabled", "team_revision", "team_limits"
-# Limits for messages: name -> (default, lowest, highest). Stored and shown from now on; they take
-# effect with the messages themselves.
+# Limits for messages: name -> (default, lowest, highest).
 LIMITS = {
     "hops": (8, 1, 20),
     "chain_messages": (40, 2, 200),
@@ -54,6 +54,7 @@ LIMITS = {
     "escalations_per_hour": (6, 1, 60),
     "parallel_runs": (3, 1, 16),
     "model_calls_per_run": (40, 5, 500),
+    "work_minutes_per_run": (120, 5, 1440),
     "runs_per_hour": (40, 1, 1000),
     "runs_per_day": (200, 1, 5000),
     "model_calls_per_day": (2000, 5, 50000),
@@ -64,6 +65,7 @@ LIMITS = {
     "subject_chars": (200, 20, 500),
     "text_chars": (8000, 200, 16000),
 }
+PASS_GIVE = "pass.give"
 # "Always allow" for these does not turn an asking program into one that acts on its own.
 _TALKING_TOOLS = frozenset({"team_send", "team_reply"})
 
@@ -99,38 +101,54 @@ def _approval(row: dict) -> str:
 
 def _programs(db) -> dict[int, Program]:
     """Every program with its reach."""
-    rows = db.q("SELECT id, slug, name, created_at, provider_id, approval_mode, allowed_tools, allow_sudo, "
+    rows = db.q("SELECT id, slug, name, created_at, provider_id, model, approval_mode, allowed_tools, allow_sudo, "
                 "allow_internet, local_network FROM programs ORDER BY id")
-    providers = db.q("SELECT id, protocol, base_url, is_default FROM providers ORDER BY id")
+    providers = db.q("SELECT id, protocol, base_url, model, is_default FROM providers ORDER BY id")
     by_id = {p["id"]: p for p in providers}
     # The same choice as Runtime._provider_for: its own, else the default, else the first.
     fallback = next((p for p in providers if p["is_default"] == 1), providers[0] if providers else None)
-    servers = []
-    for row in db.q("SELECT id, program_id, mcp FROM resources WHERE kind='mcp' ORDER BY id"):
-        cfg = serialize.loads(row["mcp"], {})
-        # HTTP servers are contacted by the control server, so they work with internet off. A command
-        # server runs as the program itself and reaches what the program reaches. Like mcp.py:
-        # everything that is not a command server is an HTTP server.
-        if cfg.get("transport") != "stdio" and cfg.get("enabled") is not False:
-            servers.append((row["id"], row["program_id"], str(cfg.get("url") or "")))
+    servers, commands, secrets = [], [], []             # each: (resource id, its program or 0, what it gives)
+    for row in db.q("SELECT id, program_id, name, kind, env, mcp FROM resources ORDER BY id"):
+        rid, owner, name = row["id"], row["program_id"], str(row["name"] or "")
+        variables = {*map(str, serialize.loads(row["env"], {}))}       # in the program's env file, whatever it belongs to
+        cfg = serialize.loads(row["mcp"], {}) if row["kind"] == "mcp" else {}
+        if row["kind"] == "mcp" and cfg.get("enabled") is not False:
+            # HTTP servers are contacted by the control server, so they work with internet off. A command
+            # server runs as the program itself and reaches what the program reaches, but it can be a tool
+            # the other one lacks. Like mcp.py: everything that is not a command server is an HTTP server.
+            # A tool of it that the user has switched off is one that the other program may have.
+            stdio, off = cfg.get("transport") == "stdio", cfg.get("disabled_tools")
+            off = sorted(map(str, off)) if isinstance(off, list) else []
+            more = cfg.get("env" if stdio else "headers")
+            variables |= {*map(str, more)} if isinstance(more, dict) else set()
+            if stdio:
+                commands.append((rid, owner, (rid, name, policy.digest([cfg.get("command"), cfg.get("args"), *([off] if off else [])]))))
+            else:
+                servers.append((rid, owner, str(cfg.get("url") or "") + (" without " + ", ".join(off) if off else "")))
+        if variables:
+            secrets.append((rid, owner, (rid, name, tuple(sorted(variables)))))
     rules = audience.restricted(db, audience.RESOURCE)
+
+    def of(program_id: int, entries: list[tuple]) -> tuple:
+        return tuple(sorted({what for rid, owner, what in entries
+                             if owner == program_id or (not owner and audience.visible(rules, rid, program_id))}))
     out = {}
     for row in rows:
         provider = by_id.get(row["provider_id"]) or fallback
         out[row["id"]] = Program(
             id=row["id"], slug=row["slug"] or "", name=row["name"] or row["slug"] or "", created_at=row["created_at"],
+            model=row["model"] or (provider["model"] if provider else "") or "",
             reach=Reach(
                 internet=bool(row["allow_internet"]), sudo=bool(row["allow_sudo"]),
-                local_network=tuple(sorted(set(serialize.local_network(row)))),
-                mcp=tuple(sorted({url for rid, owner, url in servers
-                                  if owner == row["id"] or (not owner and audience.visible(rules, rid, row["id"]))})),
+                local_network=tuple(sorted(set(serialize.local_network(row)))), mcp=of(row["id"], servers),
                 approval=_approval(row),
-                provider=(provider["protocol"] or "openai", provider["base_url"] or "") if provider else ("", "")))
+                provider=(provider["protocol"] or "openai", provider["base_url"] or "") if provider else ("", ""),
+                tools=of(row["id"], commands), credentials=of(row["id"], secrets)))
     return out
 
 
 def _units(db, programs: dict[int, Program], problems: list[str]) -> dict[int, Unit]:
-    rows = {r["id"]: r for r in db.q("SELECT id, parent_id, name, purpose, manager_id, template, position "
+    rows = {r["id"]: r for r in db.q("SELECT id, parent_id, name, purpose, manager_id, template, position, paused "
                                      "FROM team_units ORDER BY position, id")}
     members: dict[int, list[int]] = {unit_id: [] for unit_id in rows}
     for row in db.q("SELECT unit_id, program_id FROM team_members ORDER BY unit_id, program_id"):
@@ -148,7 +166,8 @@ def _units(db, programs: dict[int, Program], problems: list[str]) -> dict[int, U
             id=unit_id, name=name, purpose=str(row["purpose"] or ""), template=str(row["template"]),
             parent_id=row["parent_id"] if row["parent_id"] in rows else None,
             manager_id=row["manager_id"] if row["manager_id"] in programs else None,
-            members=tuple(members[unit_id]), position=row["position"] if isinstance(row["position"], int) else 0)
+            members=tuple(members[unit_id]), position=row["position"] if isinstance(row["position"], int) else 0,
+            paused=bool(row["paused"]))
     return units
 
 
@@ -200,6 +219,12 @@ def stored_limits(db) -> dict[str, int] | None:
     return {name: value[name] for name in LIMITS if name in value}
 
 
+def limits(db) -> dict[str, int]:
+    """The limits that apply. When they cannot be read, nothing is sent anyway (``Org.problems``)."""
+    changed = stored_limits(db) or {}
+    return {name: changed.get(name, default) for name, (default, _, _) in LIMITS.items()}
+
+
 def enabled(db) -> bool:
     """Is messaging on? Never while there is no page for it, whatever is stored."""
     return UI_AVAILABLE and db.get_setting(KEY_ENABLED) == "1"
@@ -235,6 +260,12 @@ def load(db) -> Org:
         # A confirmation that cannot be read is none, which is the safe side; the next start deletes it.
         if _int(row["low_id"]) and _int(row["high_id"]) and row["low_id"] < row["high_id"]:
             org.confirmed[(row["low_id"], row["high_id"])] = (str(row["fingerprint"] or ""), str(row["confirmed_at"] or ""))
+    org.noted = {(row["low_id"], row["high_id"]): str(row["providers"] or "")
+                 for row in db.q("SELECT low_id, high_id, providers FROM team_links")}
+    for row in db.q("SELECT program_id, origin_id FROM team_exposure"):
+        org.exposure.setdefault(row["program_id"], set()).add(row["origin_id"])
+    for row in db.q("SELECT low_id, high_id, carrier_id, fingerprint, given_at FROM team_passes"):
+        org.passes[(row["low_id"], row["high_id"], row["carrier_id"])] = (str(row["fingerprint"] or ""), str(row["given_at"] or ""))
     return org
 
 
@@ -247,12 +278,15 @@ def _raise_revision(db) -> None:
 
 
 def add_program(db, program_id: int, slug: str, created_at: str | None) -> None:
-    """Note which program this id means: SQLite can give the id of a deleted program out again."""
-    db.x("INSERT OR REPLACE INTO team_programs(program_id, slug, created_at) VALUES(?,?,?)", (program_id, slug, created_at))
+    """Note which program this id means: SQLite can give the id of a deleted program out again. Twice,
+    because the first version with teams keeps ``team_programs`` correct but knows nothing of messages."""
+    for table in ("team_programs", "team_known"):
+        db.x(f"INSERT OR REPLACE INTO {table}(program_id, slug, created_at) VALUES(?,?,?)", (program_id, slug, created_at))
 
 
 def remove_program(db, program_id: int) -> None:
     """Take a program out of everything here. The next program with its id must inherit nothing."""
+    _remove_messages(db, program_id)
     db.x("DELETE FROM team_programs WHERE program_id=?", (program_id,))
     db.x("DELETE FROM team_members WHERE program_id=?", (program_id,))
     db.x("UPDATE team_units SET manager_id=NULL WHERE manager_id=?", (program_id,))
@@ -260,6 +294,64 @@ def remove_program(db, program_id: int) -> None:
          (PROGRAM, program_id, PROGRAM, program_id))
     db.x("DELETE FROM team_reach WHERE low_id=? OR high_id=?", (program_id, program_id))
     _raise_revision(db)
+
+
+def _remove_messages(db, program_id: int) -> None:
+    """What concerns messages: the texts stay in the log under the name the program had, and everything
+    that still waits for it or comes from it ends. Plain SQL, because it also runs before the server
+    does; ``TeamMessages.settle`` then tells those who waited. Its id stays nowhere."""
+    now = serialize.now_iso()
+    db.x("UPDATE team_chains SET state='closed', reason='deleted' WHERE program_id=? AND state='open'", (program_id,))
+    for states, kinds, final in (("'waiting','opened'", "'question','task'", "cancelled"),
+                                 ("'waiting'", "'note','reply','outcome'", "blocked")):
+        # Whoever asked the program hears of it. The program itself cannot any more.
+        db.x(f"UPDATE team_messages SET state='{final}', reason='deleted', ended_at=?, quiet=MAX(quiet, from_id IS ?) "
+             f"WHERE state IN ({states}) AND kind IN ({kinds}) AND (from_id=? OR to_id=?)",
+             (now, program_id, program_id, program_id))
+    db.x("UPDATE team_runs SET outcome='stopped', ended_at=? WHERE program_id=? AND outcome IS NULL", (now, program_id))
+    for table, column in (("team_messages", "from_id"), ("team_messages", "to_id"), ("team_chains", "program_id"),
+                          ("team_runs", "program_id"), ("team_runs", "charged_to")):
+        db.x(f"UPDATE {table} SET {column}=NULL WHERE {column}=?", (program_id,))
+    for row in db.q("SELECT id, via FROM team_messages WHERE via LIKE ?", (f"%{program_id}%",)):
+        via = serialize.loads(row["via"], [])
+        if program_id in via:
+            db.x("UPDATE team_messages SET via=? WHERE id=?", (serialize.dumps([p for p in via if p != program_id]), row["id"]))
+    db.x("DELETE FROM team_exposure WHERE program_id=? OR origin_id=?", (program_id, program_id))
+    db.x("DELETE FROM team_passes WHERE low_id=? OR high_id=? OR carrier_id=?", (program_id,) * 3)
+    db.x("DELETE FROM team_links WHERE low_id=? OR high_id=?", (program_id, program_id))
+    db.x("DELETE FROM team_known WHERE program_id=?", (program_id,))
+
+
+def covering(db, program_id: int) -> list[str]:
+    """The names of the paused units that hold this program."""
+    row = next(iter(db.q("SELECT own_paused FROM team_programs WHERE program_id=?", (program_id,))), None)
+    if row is None or row["own_paused"] is None:
+        return []
+    # Only the units: this is asked for every program that a page shows.
+    programs = {r["id"]: None for r in db.q("SELECT id FROM programs")}
+    return policy.paused_by(Org(programs=programs, units=_units(db, programs, []))).get(program_id, [])
+
+
+def sync_pauses(db, org: Org) -> dict[int, bool]:
+    """Make ``programs.paused``, the one flag all code reads, agree with the paused units. When a unit
+    comes to cover a program, the program's own flag is kept in ``own_paused`` and comes back when no
+    unit covers it any more. Returns the programs whose flag changed."""
+    covered, changed = policy.paused_by(org), {}
+    for row in db.q("SELECT p.id, p.paused, t.own_paused FROM programs p JOIN team_programs t ON t.program_id=p.id"):
+        paused, own = bool(row["paused"]), row["own_paused"]
+        if row["id"] in covered:
+            if own is None:
+                db.x("UPDATE team_programs SET own_paused=? WHERE program_id=?", (int(paused), row["id"]))
+            wanted = True
+        elif own is not None:
+            db.x("UPDATE team_programs SET own_paused=NULL WHERE program_id=?", (row["id"],))
+            wanted = bool(own)
+        else:
+            continue
+        if wanted != paused:
+            db.x("UPDATE programs SET paused=? WHERE id=?", (int(wanted), row["id"]))
+            changed[row["id"]] = wanted
+    return changed
 
 
 def reconcile(db) -> None:
@@ -284,9 +376,23 @@ def reconcile(db) -> None:
     same = {program_id for program_id, who in noted.items() if programs.get(program_id) == who}
     for program_id in (used | set(noted)) - same:
         remove_program(db, program_id)
+    # Against our own note of it: a version that knows units but no messages has corrected the other one.
+    known = {r["program_id"]: (r["slug"], r["created_at"]) for r in db.q("SELECT program_id, slug, created_at FROM team_known")}
+    used = {r["id"] for r in db.q(
+        "SELECT program_id AS id FROM team_exposure UNION SELECT origin_id FROM team_exposure UNION SELECT low_id FROM team_passes "
+        "UNION SELECT high_id FROM team_passes UNION SELECT carrier_id FROM team_passes UNION SELECT low_id FROM team_links "
+        "UNION SELECT high_id FROM team_links UNION SELECT from_id FROM team_messages UNION SELECT to_id FROM team_messages "
+        "UNION SELECT program_id FROM team_chains UNION SELECT program_id FROM team_runs UNION SELECT charged_to FROM team_runs")} - {None}
+    for program_id in (used | set(known)) - {p for p, who in known.items() if programs.get(p) == who}:
+        _remove_messages(db, program_id)
+        same.discard(program_id)
     for program_id, (slug, created_at) in programs.items():
-        if program_id not in same:
-            add_program(db, program_id, slug, created_at)
+        if program_id not in same or program_id not in known:
+            row = next(iter(db.q("SELECT slug, created_at FROM team_programs WHERE program_id=?", (program_id,))), None)
+            if row is not None and (row["slug"], row["created_at"]) == (slug, created_at):
+                db.x("INSERT OR REPLACE INTO team_known(program_id, slug, created_at) VALUES(?,?,?)", (program_id, slug, created_at))
+            else:
+                add_program(db, program_id, slug, created_at)
 
 
 # =============================================================================================
@@ -335,7 +441,8 @@ class _Batch:
             "unit.add": self.unit_add, "unit.update": self.unit_update, "unit.delete": self.unit_delete,
             "unit.starter": self.unit_starter, "member.add": self.member_add, "member.remove": self.member_remove,
             "rule.add": self.rule_add, "rule.delete": self.rule_delete, "cut": self.cut,
-            "confirmation.revoke": self.confirmation_revoke,
+            "confirmation.revoke": self.confirmation_revoke, "pass.revoke": self.pass_revoke,
+            PASS_GIVE: None,                                # TeamService._give: it needs the policy before and after
         }
 
     def apply(self, change: Any) -> None:
@@ -548,7 +655,20 @@ class _Batch:
         if not self.db.x("UPDATE team_reach SET confirmed_at=NULL WHERE low_id=? AND high_id=? "
                          "AND COALESCE(confirmed_at, '') != ''", (low, high)):
             raise ApiError(404, "There is no confirmation for these two programs")
+        programs = _programs(self.db)
+        if programs[low].reach == programs[high].reach:
+            # It was about a new provider for both. Then the note of it is all that says the user has agreed.
+            self.db.x("DELETE FROM team_links WHERE low_id=? AND high_id=?", (low, high))
         self._note("confirmation.revoke", {"program_ids": [low, high], "slugs": slugs})
+
+    def pass_revoke(self, data: dict) -> None:
+        low, high = _pair_of(data)
+        carrier = self._program(_need_id(data, "carrier_id"))
+        slugs = [self._program(low)["slug"], self._program(high)["slug"]]
+        if not self.db.x("UPDATE team_passes SET given_at=NULL WHERE low_id=? AND high_id=? AND carrier_id=? "
+                         "AND COALESCE(given_at, '') != ''", (low, high, carrier["id"])):
+            raise ApiError(404, "There is no pass for these programs")
+        self._note("pass.revoke", {"carrier": carrier["slug"], "program_ids": [low, high], "slugs": slugs}, action="team.pass")
 
 
 def _check_structure(org: Org) -> None:
@@ -573,7 +693,7 @@ class TeamService:
 
     def __init__(self, ctx) -> None:
         self.ctx = ctx
-        self._access: dict[int, tuple] = {}         # per program: what links depend on, as of the last refresh
+        self._access: dict[int, list] = {}          # per program: what links depend on, as of the last refresh
         self._mark: tuple | None = None             # what open pages know; None: nothing yet
         self.refresh()                              # also tidies up after an older version, like ``reconcile``
 
@@ -583,14 +703,47 @@ class TeamService:
         Cheap while nothing is set up, because every program update comes through here."""
         db = self.ctx.db
         if not db.one("SELECT 1 AS n WHERE EXISTS(SELECT 1 FROM team_units) OR EXISTS(SELECT 1 FROM team_members) "
-                      "OR EXISTS(SELECT 1 FROM team_rules) OR EXISTS(SELECT 1 FROM team_reach)") and stored_limits(db) is not None:
+                      "OR EXISTS(SELECT 1 FROM team_rules) OR EXISTS(SELECT 1 FROM team_reach) OR EXISTS(SELECT 1 FROM team_messages) "
+                      "OR EXISTS(SELECT 1 FROM team_programs WHERE hold IS NOT NULL)") and stored_limits(db) is not None:
             return (revision(db), enabled(db), 0), 0
         org = load(db)
         rules = Policy(org)
         waiting = [(pair, self._is_lapsed(org, pair), self._fingerprint(org, pair)) for pair in rules.waiting()]
         given = [(pair, self._is_confirmed(org, pair)) for pair, (_, at) in sorted(org.confirmed.items()) if at]
-        needs_you = sum(1 for _, lapsed, _ in waiting if lapsed) + bool(org.problems)
-        return (revision(db), org.enabled, needs_you, waiting, given, org.problems), needs_you
+        passes = [(key, at, rules.has_pass(key[2], *key[:2])) for key, (_, at) in sorted(org.passes.items())]
+        held = [(h["program_id"], h["reason"]) for h in self._held()]
+        reached = self._messages.activity()["reached"] if self._messages is not None else []
+        unclear = self._unclear(rules)
+        missing = self._messages.missing_passes(rules) if self._messages is not None else ()
+        problems = self._problems(org)
+        needs_you = (sum(1 for _, lapsed, _ in waiting if lapsed) + bool(problems) + len(held) + len(reached)
+                     + len(unclear) + len(missing))
+        return (revision(db), org.enabled, needs_you, waiting, given, problems, passes, held, reached, unclear), needs_you
+
+    def _problems(self, org: Org) -> str | None:
+        """Why nothing is delivered at all, in words for the user."""
+        found = org.problems[:5]
+        if self._messages is not None and not self._messages.in_order:
+            found = [*found, "The messages between programs could not be put in order, so none are sent or delivered. "
+                             "The server tries it again every 30 seconds; its log says what is wrong."]
+        return " ".join(found) or None
+
+    @property
+    def _messages(self):
+        """The messages themselves (team_messages.py); None in a test that has no need for them."""
+        return getattr(self.ctx, "team_messages", None)
+
+    def _held(self) -> list[dict]:
+        return self.ctx.db.q("SELECT t.program_id, t.hold AS reason FROM team_programs t JOIN programs p ON p.id=t.program_id "
+                             "WHERE t.hold IS NOT NULL ORDER BY t.program_id")
+
+    def _unclear(self, rules: Policy) -> list[dict]:
+        """Programs of which nobody knows what they can get at, because a change to it has failed. Nothing is
+        delivered to or from them, so the user has to hear of it. Only those that have a link."""
+        programs = getattr(self.ctx, "programs", None)
+        unclear = programs.unclear_access() if programs is not None else {}
+        linked = {p for pair in rules.linked_pairs() for p in pair} if unclear else set()
+        return [{"program_id": p, "what": what} for p, what in sorted(unclear.items()) if p in linked]
 
     @staticmethod
     def _fingerprint(org: Org, pair: tuple[int, int]) -> str:
@@ -623,9 +776,10 @@ class TeamService:
         org = load(db)
         rules = Policy(org)
         readable = {rule.id: rule for rule in org.rules}
+        stopped = rules.stopped()
         return {
             "revision": revision(db), "enabled": org.enabled, "available": UI_AVAILABLE,
-            "problem": " ".join(org.problems[:5]) or None, "needs_you": self._current()[1],
+            "problem": self._problems(org), "needs_you": self._current()[1],
             "units": [{
                 "id": u.id, "parent_id": u.parent_id, "name": u.name, "purpose": u.purpose, "manager_id": u.manager_id,
                 "template": u.template, "position": u.position, "member_ids": list(u.members),
@@ -639,11 +793,19 @@ class TeamService:
                 "readable": row["id"] in readable,
             } for row in _rule_rows(db)],
             "confirmations": {
-                "open": [self._open_confirmation(org, pair) for pair in rules.waiting()],
-                "given": [{"program_ids": list(pair), "names": [org.programs[p].name for p in pair if p in org.programs],
-                           "confirmed_at": at, "valid": self._is_confirmed(org, pair)}
-                          for pair, (_, at) in sorted(org.confirmed.items()) if at],
+                "open": [*self._open_confirmations(rules, rules.waiting(), stopped), *self._open_passes(rules, stopped)],
+                "given": [*({"type": "reach", "program_ids": list(pair), "names": [org.programs[p].name for p in pair if p in org.programs],
+                             "confirmed_at": at, "valid": self._is_confirmed(org, pair)}
+                            for pair, (_, at) in sorted(org.confirmed.items()) if at),
+                          *({"type": "pass", "program_ids": list(key[:2]), "carrier_id": key[2],
+                             "names": [org.programs[p].name for p in key[:2] if p in org.programs],
+                             "carrier_name": org.programs[key[2]].name if key[2] in org.programs else "",
+                             "confirmed_at": at, "valid": rules.has_pass(key[2], *key[:2])}
+                            for key, (_, at) in sorted(org.passes.items()) if at)],
             },
+            "paused_unit_ids": [u.id for u in org.units.values() if u.paused], "held": self._held(), "unclear": self._unclear(rules),
+            "exposure": [{"program_id": p, "origin_ids": sorted(origins)} for p, origins in sorted(org.exposure.items())],
+            "activity": self._messages.activity() if self._messages is not None else None,
             "limits": self._limits(), "usage": {
                 "units": len(org.units), "max_units": MAX_UNITS, "max_levels": MAX_LEVELS,
                 "rules": sum(1 for row in _rule_rows(db) if row["kinds"] != ALL_KINDS), "max_rules": MAX_RULES},
@@ -654,32 +816,89 @@ class TeamService:
         return {name: {"value": changed.get(name, default), "default": default, "min": low, "max": high}
                 for name, (default, low, high) in LIMITS.items()}
 
-    def _open_confirmation(self, org: Org, pair: tuple[int, int]) -> dict:
+    def _open_confirmations(self, rules: Policy, pairs: list[tuple[int, int]], stopped: list[policy.Stopped]) -> list[dict]:
+        """``stopped``: ``rules.stopped()``. Looked through once for all pairs, because with many programs
+        there can be thousands of both."""
+        between: dict[tuple[int, int], list[policy.Stopped]] = {}
+        for s in stopped if pairs else ():
+            between.setdefault(policy.pair(s.carrier, s.receiver), []).append(s)
+        return [self._open_confirmation(rules, pair, between.get(pair, [])) for pair in pairs]
+
+    def _open_confirmation(self, rules: Policy, pair: tuple[int, int], stopped: list[policy.Stopped]) -> dict:
+        """``stopped``: what one of the two cannot pass on to the other one."""
+        org = rules.org
         one, two = org.programs[pair[0]], org.programs[pair[1]]
-        return {"type": "reach", "program_ids": list(pair), "names": [one.name, two.name],
+        # Once the two may write to each other, each of them has text of the other one, and of everybody whom that
+        # one has read, and then there may be somebody it can no longer write to. So the user is asked about that
+        # now, too.
+        ahead = rules.stopped({reader: ({writer} | org.exposure.get(writer, set())) - org.exposure.get(reader, set()) - {reader}
+                               for reader, writer in (pair, pair[::-1]) if reader in rules.writes(writer)})
+        return {"type": "reach", "program_ids": list(pair), "names": [one.name, two.name], "models": [one.model, two.model],
                 "differs": policy.differences(one.reach, two.reach), "fingerprint": policy.fingerprint(one, two),
-                "lapsed": self._is_lapsed(org, pair)}
+                "provider_changed": self._provider_changes(rules, pair), "lapsed": self._is_lapsed(org, pair),
+                "passes_needed": self._passes_needed(rules, [*stopped, *ahead])}
+
+    @staticmethod
+    def _provider_changes(rules: Policy, pair: tuple[int, int]) -> list[dict]:
+        """Whose provider is another one than when the user allowed this link. ``from`` is null when
+        nobody noted it, because a version without these notes made the link."""
+        if not rules.provider_changed(*pair):
+            return []
+        was = serialize.loads((rules.org.noted or {}).get(pair), [])
+        out = []
+        for n, program_id in enumerate(pair):
+            now = rules.org.programs[program_id].reach.provider
+            old = was[n] if len(was) == 2 and isinstance(was[n], list) and len(was[n]) == 2 else None
+            if old is None or tuple(old) != now:
+                out.append({"program_id": program_id, "from": policy.provider_dict(old) if old else None, "to": policy.provider_dict(now)})
+        return out
+
+    def _passes_needed(self, rules: Policy, stopped: Iterable[policy.Stopped], shown: Policy | None = None) -> list[dict]:
+        """The passes that would let text through which is stopped. ``shown``: the policy whose fingerprint
+        goes with them; in a preview the one from before the change, which a save then compares."""
+        org, found = rules.org, {}
+        for s in stopped:
+            key = (*policy.pair(s.origin, s.receiver), s.carrier)
+            entry = found.setdefault(key, {
+                "type": "pass", "program_ids": list(key[:2]), "names": [org.programs[p].name for p in key[:2]],
+                "carrier_id": s.carrier, "carrier_name": org.programs[s.carrier].name, "reason": s.reason,
+                "fingerprint": (shown or rules).pass_fingerprint(*key[:2])})
+            if s.reason == "denied":
+                entry["reason"] = "denied"
+        return [found[key] for key in sorted(found)]
+
+    def _open_passes(self, rules: Policy, stopped: list[policy.Stopped]) -> list[dict]:
+        """Passes that somebody waited for, or that ended, and that would still let something through."""
+        return [{**entry, "lapsed": bool(rules.org.passes[key][1])} for entry in self._passes_needed(rules, stopped)
+                for key in ((*entry["program_ids"], entry["carrier_id"]),) if key in rules.org.passes]
 
     def links(self) -> dict:
         """GET /api/teams/links: everything that is open, as if messaging were on."""
         org = load(self.ctx.db)
-        return {"enabled": org.enabled, "problem": " ".join(org.problems[:5]) or None,
-                "links": _link_list(Policy(org).links())}
+        return {"enabled": org.enabled, "problem": self._problems(org),
+                "links": [{**link, "from_model": org.programs[link["from"]].model, "to_model": org.programs[link["to"]].model}
+                          for link in _link_list(Policy(org).links())]}
 
     def check(self, sender: int, receiver: int) -> dict:
-        """GET /api/teams/links?from=&to=: one answer for each kind, with the reason."""
+        """GET /api/teams/links?from=&to=: one answer for each kind, with the reason; what a send would get now."""
         org = load(self.ctx.db)
         if sender not in org.programs or receiver not in org.programs:
             raise ApiError(404, "No such program")
         rules = Policy(org)
         answers = []
         for kind in policy.KINDS:
-            answer = rules.decide(sender, receiver, kind, (), preview=True)
+            answer = rules.decide(sender, receiver, kind, org.exposure.get(sender, ()), preview=True)
             answers.append({"kind": kind, "ok": answer.ok, "reason": answer.reason, "text": answer.text,
-                            "rule_id": answer.rule_id, "unit_id": answer.unit_id})
-        return {"from": sender, "to": receiver, "enabled": org.enabled, "answers": answers}
+                            "rule_id": answer.rule_id, "unit_id": answer.unit_id, "origin_id": answer.origin_id})
+        return {"from": sender, "to": receiver, "enabled": org.enabled, "answers": answers,
+                "from_model": org.programs[sender].model, "to_model": org.programs[receiver].model}
 
     # -- writing ----------------------------------------------------------------------------------
+    def _saving(self):
+        """One transaction. With the messages around it, so that what a change does to them is part of it,
+        and is undone with it in a preview."""
+        return self._messages.change() if self._messages is not None else self.ctx.db.tx()
+
     def _check_revision(self, data: dict) -> None:
         value = data.get("revision")
         if isinstance(value, bool) or not isinstance(value, int):
@@ -687,6 +906,50 @@ class TeamService:
         if value != revision(self.ctx.db):
             raise ApiError(409, "The organisation has changed meanwhile. Load it again and check your change.",
                            code="stale_revision")
+
+    def _note_links(self, org: Org, before: Policy) -> Policy:
+        """Note the providers for the links the user has just made: a link is for the providers of that
+        moment. Returns the policy with these notes."""
+        db, linked, was = self.ctx.db, Policy(org).linked_pairs(), before.linked_pairs()
+        for pair in linked - was:
+            org.noted[pair] = policy.providers(*(org.programs[p] for p in pair))
+            db.x("INSERT OR REPLACE INTO team_links(low_id, high_id, providers, noted_at) VALUES(?,?,?,?)",
+                 (*pair, org.noted[pair], serialize.now_iso()))
+        if not org.problems:                # otherwise it is not certain that they are gone
+            for pair in was - linked:
+                org.noted.pop(pair, None)
+                db.x("DELETE FROM team_links WHERE low_id=? AND high_id=?", pair)
+        return Policy(org)
+
+    def _give(self, before: Policy, after: Policy, item: dict) -> dict | None:
+        """Give a pass: this program may send text of the one to the other, in both directions. The
+        fingerprint is the one from before the change it comes with. None: it is there already."""
+        low, high = _pair_of(item)
+        carrier, shown = _need_id(item, "carrier_id"), item.get("fingerprint")
+        if not isinstance(shown, str):
+            raise ApiError(400, "fingerprint is required: the one that was shown")
+        org = after.org
+        if any(p not in org.programs or p not in before.org.programs for p in (low, high, carrier)):
+            raise ApiError(404, "No such program")
+        names = "%s and %s" % (org.programs[low].name, org.programs[high].name)
+        if shown != before.pass_fingerprint(low, high):
+            raise ApiError(409, f"The access of {names}, or a rule between them, has changed meanwhile. Look at it again "
+                                "before you give a pass.", code="reach_changed")
+        if after.has_pass(carrier, low, high):
+            return None
+        if not after.may_need_pass(carrier, low, high):
+            if before.may_need_pass(carrier, low, high):
+                return None                 # until this request, which has also confirmed the two
+            raise ApiError(409, f"{org.programs[carrier].name} needs no pass for {names}.", code="reach_changed")
+        db = self.ctx.db
+        if db.one("SELECT COUNT(*) AS n FROM team_passes WHERE given_at IS NOT NULL")["n"] >= MAX_PASSES:
+            raise ApiError(409, f"There can be at most {MAX_PASSES} passes", code="limit_reached")
+        fingerprint, now = after.pass_fingerprint(low, high), serialize.now_iso()
+        db.x("INSERT OR REPLACE INTO team_passes(low_id, high_id, carrier_id, fingerprint, given_at) VALUES(?,?,?,?,?)",
+             (low, high, carrier, fingerprint, now))
+        org.passes[(low, high, carrier)] = (fingerprint, now)
+        return {"op": PASS_GIVE, "carrier": org.programs[carrier].slug, "program_ids": [low, high],
+                "slugs": [org.programs[low].slug, org.programs[high].slug]}
 
     def _ask(self, org: Org, rules: Policy, new: Iterable[tuple[int, int]]) -> None:
         """Note the pairs that wait because of a change the user just made, and forget the notes of
@@ -708,32 +971,59 @@ class TeamService:
         if not isinstance(changes, list) or not 1 <= len(changes) <= MAX_CHANGES:
             raise ApiError(400, f"changes must be a list of 1 to {MAX_CHANGES} changes")
         dry_run = as_bool(data, "dry_run")
-        db = self.ctx.db
+        db, messages = self.ctx.db, self._messages
         batch = _Batch(db)
+        passes = [c for c in changes if isinstance(c, dict) and c.get("op") == PASS_GIVE]
+        rest = [c for c in changes if not (isinstance(c, dict) and c.get("op") == PASS_GIVE)]
+        # A cut must never fail because somebody else changed something meanwhile. Passes that come with
+        # it are only given on what the user has seen: otherwise they are left out, and the answer says so.
+        only_cuts = bool(rest) and all(isinstance(c, dict) and c.get("op") == "cut" for c in rest)
+        shown = data.get("revision")
+        left_out = only_cuts and bool(passes) and (isinstance(shown, bool) or shown != revision(db))
         out: dict = {}
+        flags: dict[int, bool] = {}
         try:
-            with db.tx():
-                # A cut must never fail because somebody else changed something meanwhile.
-                if not all(isinstance(c, dict) and c.get("op") == "cut" for c in changes):
+            with self._saving():
+                if not only_cuts:
                     self._check_revision(data)
                 before = Policy(load(db))
-                for change in changes:
+                for change in rest:
                     batch.apply(change)
                 org = load(db)
                 if batch.structure:
                     _check_structure(org)
-                after = Policy(org)
+                    flags = sync_pauses(db, org)
+                after = self._note_links(org, before)
                 new = sorted(set(after.waiting()) - set(before.waiting()))
                 self._ask(org, after, new)
+                for item in passes if not left_out else ():
+                    try:
+                        given = self._give(before, after, item)
+                    except ApiError as exc:
+                        if not only_cuts or exc.status == 400:
+                            raise
+                        left_out = True
+                        continue
+                    if given is not None:
+                        batch.done.append(("team.pass", given))
                 if batch.done:
                     _raise_revision(db)
                 org = load(db)              # with the notes of _ask, which "lapsed" depends on
+                rules = Policy(org)
+                effect = messages.recheck(rules) if messages is not None and batch.done else {"ending": [], "blocked": []}
                 gained, lost = _compare(before.links(), after.links())
+                known, stopped = {(s.carrier, s.origin, s.receiver) for s in before.stopped()}, rules.stopped()
                 out = {"revision": revision(db), "dry_run": dry_run, "changed": bool(batch.done), "enabled": org.enabled,
-                       "problem": " ".join(org.problems[:5]) or None,
+                       "problem": self._problems(org),
                        "created": {"unit_ids": [], "rule_ids": []} if dry_run else batch.created,
                        "links": {"gained": gained, "lost": lost},
-                       "waiting": [self._open_confirmation(org, pair) for pair in new]}
+                       "waiting": self._open_confirmations(rules, new, stopped),
+                       "requests_ending": effect["ending"], "messages_blocked": effect["blocked"],
+                       "pausing": sorted(p for p, paused in flags.items() if paused),
+                       "resuming": sorted(p for p, paused in flags.items() if not paused),
+                       "passes_needed": self._passes_needed(
+                           rules, [s for s in stopped if (s.carrier, s.origin, s.receiver) not in known], shown=before if dry_run else None),
+                       "passes_left_out": left_out}
                 if dry_run:
                     raise _Preview
         except _Preview:
@@ -741,17 +1031,57 @@ class TeamService:
             return out
         for action, detail in batch.done:
             self.ctx.audit.log("user", action, detail)
+        self._apply_pauses(flags)
         self.refresh()
         return out
 
+    def _apply_pauses(self, flags: dict[int, bool]) -> None:
+        """The flags are saved; now the runs must notice, all at once."""
+        if flags:
+            self.ctx.runtime.pauses_changed(flags)
+            for program_id in flags:
+                self.ctx.programs.publish(program_id)
+
+    def pause_unit(self, unit_id: int, paused: bool) -> dict:
+        """POST /api/teams/units/{id}/pause and /resume: the unit, its manager and everything below it."""
+        db = self.ctx.db
+        with db.tx():
+            row = db.one("SELECT id, name, paused FROM team_units WHERE id=?", (unit_id,))
+            if row is None:
+                raise ApiError(404, "No such unit")
+            changed = bool(row["paused"]) != paused
+            db.x("UPDATE team_units SET paused=? WHERE id=?", (int(paused), unit_id))
+            if changed:
+                _raise_revision(db)
+            org = load(db)
+            flags = sync_pauses(db, org)
+            covered = sorted(policy.paused_by(org))
+        if changed:
+            self.ctx.audit.log("user", "team.pause" if paused else "team.resume", {
+                "unit_id": unit_id, "unit": row["name"], "slugs": [org.programs[p].slug for p in flags if p in org.programs]})
+        self._apply_pauses(flags)
+        # Also those whose own flag did not change: what they say about why they are paused did.
+        for program_id in org.programs:
+            if changed and program_id not in flags:
+                self.ctx.programs.publish(program_id)
+        self.refresh()
+        if self._messages is not None:
+            self._messages.poke()
+        return {"revision": revision(db), "changed": changed, "paused_program_ids": covered}
+
     def confirm(self, data: dict) -> dict:
         """POST /api/teams/reach: confirm pairs, each with the fingerprint that was shown. All or none."""
-        pairs = data.get("pairs")
-        if not isinstance(pairs, list) or not 1 <= len(pairs) <= MAX_PAIRS or not all(isinstance(p, dict) for p in pairs):
+        passes = data.get("passes") or []
+        pairs = data.get("pairs") if data.get("pairs") is not None or not passes else []
+        if (not isinstance(pairs, list) or not 1 <= len(pairs) + bool(passes) or len(pairs) > MAX_PAIRS
+                or not all(isinstance(p, dict) for p in pairs)):
             raise ApiError(400, 'pairs must be a list of {"program_ids": [id, id], "fingerprint": text}')
+        if not isinstance(passes, list) or len(passes) > MAX_PASSES or not all(isinstance(p, dict) for p in passes):
+            raise ApiError(400, 'passes must be a list of {"program_ids": [id, id], "carrier_id": id, "fingerprint": text}')
         db = self.ctx.db
-        done: dict[tuple[int, int], None] = {}              # in the order of the request, each pair once
-        with db.tx():
+        done: dict[tuple[int, int], list] = {}              # in the order of the request, each pair once
+        given: list[dict] = []
+        with self._saving():
             org = load(db)
             before = Policy(org)
             waiting = set(before.waiting())
@@ -769,19 +1099,33 @@ class TeamService:
                 if pair in done:
                     continue
                 if pair in waiting:
+                    now, both = serialize.now_iso(), [org.programs[p] for p in pair]
+                    done[pair] = self._provider_changes(before, pair)
+                    db.x("INSERT OR REPLACE INTO team_links(low_id, high_id, providers, noted_at) VALUES(?,?,?,?)",
+                         (*pair, policy.providers(*both), now))
+                    # Also when only the provider has changed, for both: the user can take that back, too.
                     db.x("INSERT OR REPLACE INTO team_reach(low_id, high_id, fingerprint, confirmed_at) VALUES(?,?,?,?)",
-                         (*pair, shown, serialize.now_iso()))
-                    done[pair] = None
-                elif not self._is_confirmed(org, pair):     # confirmed already, from another tab: nothing to do
+                         (*pair, shown, now))
+                # Confirmed already, from another tab: nothing to do.
+                elif not self._is_confirmed(org, pair) and not before.linked(*pair):
                     raise ApiError(409, f"{names} no longer need a confirmation.", code="reach_changed")
             after = Policy(load(db))
+            given += [entry for item in passes for entry in (self._give(before, after, item),) if entry is not None]
+            if given and self._messages is not None:
+                self._messages.recheck(Policy(load(db)))
             gained, _ = _compare(before.links(), after.links())
-        for pair in done:
+        for pair, changed in done.items():
             self.ctx.audit.log("user", "team.reach_confirmed", {
                 "program_ids": list(pair), "slugs": [org.programs[p].slug for p in pair],
-                "differs": [d["what"] for d in policy.differences(*(org.programs[p].reach for p in pair))]})
+                "differs": [d["what"] for d in policy.differences(*(org.programs[p].reach for p in pair))],
+                **({"provider_changed": changed} if changed else {})})
+        for entry in given:
+            self.ctx.audit.log("user", "team.pass", entry)
         self.refresh()
-        return {"revision": revision(db), "confirmed": [list(pair) for pair in done], "links": {"gained": gained}}
+        out = {"revision": revision(db), "confirmed": [list(pair) for pair in done], "links": {"gained": gained}}
+        if passes:
+            out["passes"] = [{"carrier": entry["carrier"], "program_ids": entry["program_ids"]} for entry in given]
+        return out
 
     def settings(self, data: dict) -> dict:
         """PUT /api/teams/settings. Switching off always works; switching on needs the page that is
@@ -821,6 +1165,8 @@ class TeamService:
             return out
         if detail:
             self.ctx.audit.log("user", "team.settings", detail)
+            if self._messages is not None:
+                self._messages.poke()
         self.refresh()
         return out
 
@@ -855,10 +1201,15 @@ class TeamService:
                 with db.tx():
                     org = load(db)
                     self._ask(org, Policy(org), ())
+            if self._messages is not None and db.one("SELECT 1 AS n FROM team_messages WHERE state='waiting' AND via != '[]' LIMIT 1"):
+                with db.tx():
+                    self._messages.missing_passes(Policy(load(db)), ask=True)
             mark, needs_you = self._current()
             known, self._mark = self._mark, mark
             if known is not None and mark != known:
                 self.ctx.events.publish("teams.updated", {"revision": mark[0], "enabled": mark[1], "needs_you": needs_you})
+                if self._messages is not None:
+                    self._messages.poke()       # something that waited may be open now
         except Exception:
             log.exception("could not work out what changed for the teams")
 

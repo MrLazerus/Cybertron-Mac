@@ -11,7 +11,8 @@ from aiohttp import web
 
 from . import __version__, api_speech, serialize
 from .api_util import (
-    ApiError, as_bool, get_ctx, json_response, path_int, query_int, read_json, refuse_while_frozen, runtime_call,
+    ApiError, as_bool, get_ctx, json_response, path_int, query_int, query_text, read_json, refuse_while_frozen,
+    runtime_call,
 )
 
 log = logging.getLogger("cybertron.api")
@@ -44,7 +45,7 @@ def browser_kind() -> str:
 
 def pending_approvals(ctx) -> list[dict]:
     rows = ctx.db.q("SELECT * FROM approvals WHERE status='pending' ORDER BY id")
-    return [serialize.approval(r) for r in rows]
+    return [serialize.approval(r) for r in serialize.attach_origins(ctx.db, rows)]
 
 
 def list_providers(ctx) -> list[dict]:
@@ -117,12 +118,14 @@ async def post_approval(request: web.Request) -> web.Response:
         raise ApiError(409, f"This approval is already {row['status']}")
     await runtime_call(ctx.runtime.resolve_approval(approval_id, decision, always), "approval")
     row = ctx.db.one("SELECT * FROM approvals WHERE id=?", (approval_id,)) or row
-    return json_response({"ok": True, "approval": serialize.approval(row)})
+    return json_response({"ok": True, "approval": serialize.approval(*serialize.attach_origins(ctx.db, [row]))})
 
 
 async def get_audit(request: web.Request) -> web.Response:
     limit = query_int(request, "limit", 200, 1, 2000)
-    return json_response({"entries": get_ctx(request).audit.entries(limit)})
+    before = query_int(request, "before", None, 1, 2**62)
+    return json_response({"entries": get_ctx(request).audit.entries(
+        limit, before, query_text(request, "actor"), query_text(request, "action"))})
 
 
 async def get_events(request: web.Request) -> web.StreamResponse:

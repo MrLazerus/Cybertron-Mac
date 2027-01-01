@@ -1,18 +1,21 @@
-"""The version before program teams on a database that has them, and this version after it (SPEC
+"""Older versions on a database with program teams and messages, and this version after them (SPEC
 Deviations "Program teams").
 
 An upgrade that fails starts the old version again, and somebody can go back by hand. The old code
-comes from the git history and runs in processes of its own, with a simulated grid and the fake model.
-Without that commit (a copy without history, a shallow clone) there is nothing to run: the tests are
-skipped and say so. ``pytest -rP tests/test_team_compat.py`` shows which version they used.
+comes from the git history and runs in processes of its own, with a simulated grid and the fake model:
+once the last version that knows nothing of teams, and once the one that knows the organisation but no
+messages. Without such a commit (a copy without history, a shallow clone) there is nothing to run: its
+tests are skipped and say so. ``pytest -rP tests/test_team_compat.py`` shows which versions they used.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -20,49 +23,58 @@ import check_compat
 from check_compat import call, grid, new_program, run_program
 
 REPO = Path(__file__).resolve().parent.parent
-# The last commit without program teams. Both builds share this file, and each has one of the two.
-PREVIOUS = ("1b43068aacbc1fd2135737c1b745c5366830c493", "c92a5fe9f53ff431e3cffa17da91f55a20a54a68")
+# The last commit without program teams, and the last one without messages between programs. Both builds
+# share this file, and each has one of the two in every pair.
+BEFORE_TEAMS = ("1b43068aacbc1fd2135737c1b745c5366830c493", "c92a5fe9f53ff431e3cffa17da91f55a20a54a68")
+BEFORE_MESSAGES = ("5a4b60d560c89ca14c0bd6bc521b02d63acaa1f3", "86ac549c77825a86f9cab4c63255b6a18d97fea6")
 TABLES = ("team_programs", "team_units", "team_members", "team_rules", "team_reach")
-
-
-def previous() -> str | None:
-    for commit in PREVIOUS:
-        with contextlib.suppress(check_compat.Failed, OSError):
-            return check_compat.commit_of(REPO, commit)
-    return None
+MESSAGE_TABLES = ("team_links", "team_chains", "team_runs", "team_messages", "team_opened", "team_exposure", "team_passes", "team_known")
+# Messages cannot be switched on yet. This is the same server with that one constant changed.
+SWITCHED_ON = ("-c", "import sys; from cybertron import teams; teams.UI_AVAILABLE = True; from cybertron.__main__ import main; sys.exit(main([]))")
 
 
 def program(ref: int) -> dict:
     return {"kind": "program", "id": ref}
 
 
-class CompatCase(unittest.TestCase):
+def words(name: str) -> str:
+    """What this program writes to others, and nobody else says."""
+    return "words-of-%s-zq" % name.lower()
+
+
+class CompatCase:
+    commits: tuple[str, str]
+    knows_teams: bool
+
     @classmethod
     def setUpClass(cls):
-        commit = previous()
-        if commit is None:
-            raise unittest.SkipTest("the version before program teams is not in this clone")
+        super().setUpClass()
+        for commit in cls.commits:
+            with contextlib.suppress(check_compat.Failed, OSError):
+                cls.commit = check_compat.commit_of(REPO, commit)
+                break
+        else:
+            raise unittest.SkipTest("the version to compare with is not in this clone")
         cls.tmp = Path(tempfile.mkdtemp(prefix="ct-teams-")).resolve()
         cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
-        cls.old = check_compat.unpack(REPO, commit, cls.tmp / "old")
-        # It really is a version that knows nothing of teams.
-        assert (cls.old / "server" / "cybertron" / "app.py").is_file()
-        assert not (cls.old / "server" / "cybertron" / "teams.py").exists()
-        cls.commit = commit
+        cls.old = check_compat.unpack(REPO, cls.commit, cls.tmp / "old")
+        # It really is a version that does not know what this test is about.
+        server = cls.old / "server" / "cybertron"
+        assert (server / "app.py").is_file() and not (server / "team_messages.py").exists()
+        assert (server / "teams.py").exists() == cls.knows_teams
 
+    def test_the_check_that_every_release_gets(self):
+        """scripts/check_compat.py, whose data has a unit, a cut and a confirmation: the older version on the
+        data of this one, after a rollback, and on a grid that this one made."""
+        check_compat.compare(self.old, REPO, self.tmp / "grid")
+        print("the previous version was %s" % self.commit)
 
-class InBetweenTests(CompatCase):
-    """Everything the older version can do to the programs while it does not see their teams."""
-
-    def setUp(self):
-        self.data = self.tmp / "data"
-        self.data.mkdir()
-
-    def tables(self) -> dict:
-        """The team tables and settings as they are in the file. Only while no server runs."""
+    # -- everything the older version can do to the programs while it does not see their messages -----
+    def tables(self, names: tuple[str, ...]) -> dict:
+        """These tables and the settings of the teams as they are in the file. Only while no server runs."""
         with contextlib.closing(sqlite3.connect(self.data / "grid.db")) as db:
-            out = {name: db.execute(f"SELECT * FROM {name} ORDER BY 1, 2").fetchall() for name in TABLES}
-            out["settings"] = db.execute("SELECT key, value FROM settings WHERE key LIKE 'team_%' ORDER BY key").fetchall()
+            out = {name: db.execute(f"SELECT * FROM {name} ORDER BY 1, 2").fetchall() for name in names}
+            out["settings"] = db.execute("SELECT key, value FROM settings WHERE key LIKE 'team_%' AND key!='team_revision' ORDER BY key").fetchall()
         return out
 
     @staticmethod
@@ -76,34 +88,131 @@ class InBetweenTests(CompatCase):
             "api_key": check_compat.MODEL_KEY, "is_default": default})
         return made.get("provider", made)["id"]
 
+    @staticmethod
+    def until(check, what: str):
+        end = time.monotonic() + 30
+        while not check():
+            if time.monotonic() > end:
+                raise check_compat.Failed("it never came to this: " + what)
+            time.sleep(0.05)
+
+    @staticmethod
+    def states(port: int) -> list[tuple]:
+        """Every message: (kind, sender, receiver, state), oldest first."""
+        log = call(port, "GET", "/api/teams/messages?limit=100")["messages"]
+        return [(m["kind"], (m["from"] or {}).get("name"), (m["to"] or {}).get("name"), m["state"]) for m in reversed(log)]
+
+    @staticmethod
+    def speech(name: str) -> str:
+        """IDENTITY.md with the script for the runs that other programs start."""
+        return ("# %s\n\n```mock-team\n!tool team_inbox {}\n!tool team_reply {\"message_id\": \"$REQUEST\", \"outcome\": \"answered\", "
+                "\"text\": \"%s\"}\n!say read it\n```\n" % (name, words(name)))
+
+    def sends(self, port: int, sender: int, name: str, *messages: tuple[str, str], before: str = "", refused: bool = False) -> None:
+        """The user tells a program to send these messages: (to, kind)."""
+        known = len(self.states(port)) - (len(messages) if refused else 0)
+        lines = ["!tool team_send " + json.dumps({"to": to, "kind": kind, "subject": "About " + words(name), "text": words(name)})
+                 for to, kind in messages]
+
+        def finished() -> int:
+            return sum(m["content"] == "sent" for m in call(port, "GET", "/api/programs/%d/messages?limit=500" % sender)["messages"])
+        earlier = finished()
+        call(port, "POST", "/api/programs/%d/messages" % sender, {"text": "\n".join([before, *lines, "!say sent"]).strip()})
+        self.until(lambda: finished() > earlier, "%s has finished" % name)
+        self.until(lambda: len(self.states(port)) >= known + len(messages), "%s has sent its messages" % name)
+        self.until(lambda: self.idle(port), "every program is idle")
+
+    @staticmethod
+    def idle(port: int) -> bool:
+        return all(p["status"] in ("idle", "paused") for p in call(port, "GET", "/api/programs")["programs"])
+
+    def sent_to_models(self, *ports: int) -> dict[str, str]:
+        """{program: everything that was sent to a model for it} since the last reset of the fake models."""
+        out: dict[str, str] = {}
+        for port in ports:
+            for entry in call(port, "GET", "/_mock/requests")["requests"]:
+                system = next((m["content"] for m in entry["body"]["messages"] if m["role"] == "system"), "")
+                name = system.split("You are **", 1)[1].split("**", 1)[0] if "You are **" in system else ""
+                out[name] = out.get(name, "") + json.dumps(entry["body"])
+        return out
+
     def test_the_old_version_works_and_the_new_one_tidies_up_after_it(self):
+        self.data = self.tmp / "data"
+        self.data.mkdir()
         with check_compat.model(REPO, self.tmp / "model-1") as one, check_compat.model(REPO, self.tmp / "model-2") as two:
-            # 1. This version: a company.
-            with grid(REPO, self.data) as port:
+            # 1. This version: a company, and messages in every state that lasts.
+            with grid(REPO, self.data, SWITCHED_ON) as port:
                 main, other = self.provider(port, "Main", one, True), self.provider(port, "Other", two, False)
-                nova, iris, atlas, vault, scout, last = [new_program(port, name, None) for name in (
-                    "Nova", "Iris", "Atlas", "Vault", "Scout", "Last")]
+                nova, iris, atlas, vault, scout, mara, lena, otto, last = [new_program(port, name, provider) for name, provider in (
+                    ("Nova", None), ("Iris", None), ("Atlas", None), ("Vault", None), ("Scout", None),
+                    ("Mara", main), ("Lena", main), ("Otto", main), ("Last", None))]
+                for number, name in ((nova, "Nova"), (atlas, "Atlas"), (mara, "Mara"), (lena, "Lena"), (last, "Last")):
+                    call(port, "PUT", "/api/programs/%d/brain/IDENTITY.md" % number, {"content": self.speech(name), "mode": "always"})
                 call(port, "PUT", "/api/programs/%d" % vault, {"allow_internet": False, "provider_id": main})
                 made = call(port, "POST", "/api/teams/changes", {"revision": 0, "changes": [
                     {"op": "unit.add", "name": "Coding", "purpose": "Code", "manager_id": nova, "member_ids": [iris, atlas, scout, last]},
                     {"op": "unit.add", "name": "Sales", "manager_id": last, "member_ids": [vault, iris], "template": "managers"},
+                    {"op": "unit.add", "name": "Design", "member_ids": [mara, lena, otto]},
                     {"op": "rule.add", "effect": "allow", "from": program(nova), "to": program(vault), "kinds": ["task"]},
                     {"op": "rule.add", "effect": "allow", "from": program(last), "to": program(nova), "kinds": ["task"]},
                     {"op": "rule.add", "effect": "deny", "from": program(scout), "to": program(iris)},
                     {"op": "cut", "from": program(atlas), "to": program(iris)}]})
                 call(port, "POST", "/api/teams/reach", {"pairs": [
                     {"program_ids": w["program_ids"], "fingerprint": w["fingerprint"]} for w in made["waiting"]]})
-                before, links = call(port, "GET", "/api/teams"), self.links(port)
-                self.assertEqual([(c["program_ids"], c["valid"]) for c in before["confirmations"]["given"]],
-                                 [([nova, vault], True), ([vault, last], True)])
-                self.assertTrue({(nova, iris), (nova, vault), (last, vault), (scout, atlas), (last, nova)} <= links)
-            stored = self.tables()
+                call(port, "PUT", "/api/teams/settings", {"revision": made["revision"], "enabled": True})
 
-            # 2. The older one: it starts, does not see any of it, and everything it offers works.
+                # Last writes to Nova, Nova reads it and asks Atlas, Atlas answers, Nova reads the answer.
+                self.sends(port, last, "Last", ("nova", "note"))
+                self.sends(port, nova, "Nova", ("atlas", "question"), before="!tool team_inbox {}")
+                self.until(lambda: ("reply", "Atlas", "Nova", "opened") in self.states(port), "Nova has read the answer")
+                self.sends(port, mara, "Mara", ("lena", "question"))
+                self.until(lambda: ("reply", "Lena", "Mara", "opened") in self.states(port), "Mara has read the answer")
+                self.until(lambda: self.idle(port), "every program is idle")
+                # Two passes: for Nova, between two whose access will change, and for Mara, between two whose access stays.
+                design = next(u["id"] for u in call(port, "GET", "/api/teams")["units"] if u["name"] == "Design")
+                revision = call(port, "GET", "/api/teams")["revision"]
+                call(port, "POST", "/api/teams/changes", {"revision": revision, "changes": [{"op": "cut", "from": program(lena), "to": program(otto)}]})
+                self.sends(port, nova, "Nova", ("iris", "note"), refused=True)
+                self.sends(port, mara, "Mara", ("otto", "note"), refused=True)
+                wanted = [p for p in call(port, "GET", "/api/teams")["confirmations"]["open"] if p["type"] == "pass"]
+                self.assertEqual([(p["program_ids"], p["carrier_id"]) for p in wanted], [([iris, atlas], nova), ([lena, otto], mara)])
+                call(port, "POST", "/api/teams/reach", {"passes": [{k: p[k] for k in ("program_ids", "carrier_id", "fingerprint")} for p in wanted]})
+                # Nova and Lena are held, so what they get now waits, and then a whole unit is paused.
+                for held in (nova, lena):
+                    call(port, "POST", "/api/programs/%d/stop" % held)
+                self.sends(port, last, "Last", ("nova", "question"))
+                self.sends(port, mara, "Mara", ("lena", "question"), ("otto", "note"))
+                call(port, "POST", "/api/teams/units/%d/pause" % design)
+                before, links, states = call(port, "GET", "/api/teams"), self.links(port), self.states(port)
+                self.assertEqual([(c["program_ids"], c.get("carrier_id"), c["valid"]) for c in before["confirmations"]["given"]], [
+                    ([nova, vault], None, True), ([vault, last], None, True), ([iris, atlas], nova, True), ([lena, otto], mara, True)])
+                self.assertTrue({(nova, iris), (nova, vault), (last, vault), (scout, atlas), (last, nova), (mara, lena), (lena, mara)} <= links)
+                self.assertEqual(states, [
+                    ("note", "Last", "Nova", "opened"), ("question", "Nova", "Atlas", "answered"), ("reply", "Atlas", "Nova", "opened"),
+                    ("question", "Mara", "Lena", "answered"), ("reply", "Lena", "Mara", "opened"),
+                    ("question", "Last", "Nova", "waiting"), ("question", "Mara", "Lena", "waiting"), ("note", "Mara", "Otto", "waiting")])
+                self.assertEqual({e["program_id"]: e["origin_ids"] for e in before["exposure"]},
+                                 {nova: [atlas, last], atlas: [nova, last], mara: [lena], lena: [mara]})
+                self.assertEqual((before["held"], before["paused_unit_ids"], before["activity"]["runs_last_day"]),
+                                 ([{"program_id": nova, "reason": "stopped"}, {"program_id": lena, "reason": "stopped"}], [design], 4))
+                # The models did get these texts, where they should.
+                models = self.sent_to_models(one, two)
+                for reader, writer in (("Atlas", "Nova"), ("Nova", "Atlas"), ("Nova", "Last"), ("Lena", "Mara"), ("Mara", "Lena")):
+                    self.assertIn(words(writer), models[reader])
+            stored = self.tables((*TABLES, *MESSAGE_TABLES))
+            for model_port in (one, two):
+                call(model_port, "POST", "/_mock/reset")
+
+            # 2. The older one: it starts, and everything it offers works.
             with grid(self.old, self.data) as port:
-                with self.assertRaisesRegex(check_compat.Failed, "GET /api/teams answered 404"):
-                    call(port, "GET", "/api/teams")
-                self.assertNotIn("teams", call(port, "GET", "/api/state"))
+                if self.knows_teams:
+                    # It knows the company, and that messages cannot be switched on.
+                    shown = call(port, "GET", "/api/teams")
+                    self.assertEqual((shown["enabled"], shown["problem"], shown["units"]), (False, None, before["units"]))
+                else:
+                    with self.assertRaisesRegex(check_compat.Failed, "GET /api/teams answered 404"):
+                        call(port, "GET", "/api/teams")
+                    self.assertNotIn("teams", call(port, "GET", "/api/state"))
                 call(port, "DELETE", "/api/programs/%d" % last)             # the newest: its id is free again
                 self.assertEqual(new_program(port, "Replacement", None), last)
                 call(port, "DELETE", "/api/programs/%d" % scout)
@@ -111,6 +220,11 @@ class InBetweenTests(CompatCase):
                 self.assertGreater(newcomer, last)
                 call(port, "POST", "/api/programs/%d/pause" % atlas)
                 call(port, "POST", "/api/programs/%d/resume" % atlas)
+                # The paused unit covers Lena and Otto. This version can do with them what it likes.
+                call(port, "POST", "/api/programs/%d/resume" % lena)
+                call(port, "POST", "/api/programs/%d/pause" % otto)
+                run_program(port, lena, "old-lena")
+                run_program(port, atlas, "old-atlas")
                 run_program(port, iris, "before-reset")
                 call(port, "POST", "/api/programs/%d/reset" % iris)
                 call(port, "POST", "/api/kill", {"on": True})
@@ -118,58 +232,105 @@ class InBetweenTests(CompatCase):
                 call(port, "PUT", "/api/programs/%d" % iris, {"allow_internet": False})
                 call(port, "PUT", "/api/providers/%d" % other, {"is_default": True})
                 run_program(port, nova, "old-run")
+                if self.knows_teams:                                         # it can also make links, without a note of the providers
+                    call(port, "POST", "/api/teams/changes", {"revision": call(port, "GET", "/api/teams")["revision"], "changes": [
+                        {"op": "rule.add", "effect": "allow", "from": program(atlas), "to": program(newcomer), "kinds": ["note"]}]})
             with grid(self.old, self.data) as port:                          # and once more, after a restart
                 run_program(port, last, "old-again")
                 seen = {p["id"]: p["name"] for p in call(port, "GET", "/api/programs")["programs"]}
-                self.assertEqual(seen, {nova: "Nova", iris: "Iris", atlas: "Atlas", vault: "Vault", last: "Replacement",
-                                        newcomer: "Newcomer"})
-            self.assertEqual(self.tables(), stored)                          # it has not touched any of it
+                self.assertEqual(seen, {nova: "Nova", iris: "Iris", atlas: "Atlas", vault: "Vault", mara: "Mara", lena: "Lena", otto: "Otto",
+                                        last: "Replacement", newcomer: "Newcomer"})
+            # It has not touched any of what it does not know.
+            untouched = MESSAGE_TABLES if self.knows_teams else (*TABLES, *MESSAGE_TABLES)
+            self.assertEqual(self.tables(untouched), {name: stored[name] for name in (*untouched, "settings")})
+            # What it sent to the models holds nothing that another program has written.
+            models = self.sent_to_models(one, two)
+            self.assertTrue({"Nova", "Atlas", "Lena", "Iris", "Replacement"} <= set(models))
+            self.assertIn(words("Nova"), models["Nova"])                     # its own words, so this is not an empty check
+            for reader, text in models.items():
+                for writer in ("Nova", "Atlas", "Mara", "Lena", "Last"):
+                    if writer != reader:
+                        self.assertNotIn(words(writer), text, "%s got what %s has written" % (reader, writer))
 
             # 3. This version again: line by line what the design says about its start.
-            with grid(REPO, self.data) as port:
+            with grid(REPO, self.data, SWITCHED_ON) as port:
                 after, now = call(port, "GET", "/api/teams"), self.links(port)
-                self.assertEqual((after["problem"], after["enabled"]), (None, False))
+                self.assertEqual((after["problem"], after["enabled"]), (None, True))
                 # Created a program: it is noted, and has no links.
                 # Deleted one and created another with the same id: nothing of the first is left.
                 self.assertFalse({pair for pair in now if newcomer in pair or last in pair})
                 # Deleted a program: what belonged to it is gone. The rest stays as it was.
                 self.assertEqual([(u["name"], u["purpose"], u["template"], u["manager_id"], u["member_ids"]) for u in after["units"]], [
-                    ("Coding", "Code", "managers_peers", nova, [iris, atlas]), ("Sales", "", "managers", None, [iris, vault])])
+                    ("Coding", "Code", "managers_peers", nova, [iris, atlas]), ("Sales", "", "managers", None, [iris, vault]),
+                    ("Design", "", "managers_peers", None, [mara, lena, otto])])
                 keep = [r for r in before["rules"] if not {scout, last} & {r["from"]["id"], r["to"]["id"]}]
-                self.assertEqual((len(before["rules"]), after["rules"]), (5, keep))
-                self.assertEqual([(r["effect"], r["from"]["id"], r["to"]["id"]) for r in keep],
-                                 [("allow", nova, vault), ("deny", atlas, iris), ("deny", iris, atlas)])
-                self.assertEqual(after["revision"], before["revision"] + 2)
+                rules = [r for r in after["rules"] if r["to"]["id"] != newcomer]
+                self.assertEqual((len(before["rules"]), rules, len(after["rules"])), (7, keep, len(keep) + self.knows_teams))
+                self.assertEqual([(r["effect"], r["from"]["id"], r["to"]["id"]) for r in keep], [
+                    ("allow", nova, vault), ("deny", atlas, iris), ("deny", iris, atlas), ("deny", lena, otto), ("deny", otto, lena)])
+                self.assertEqual(after["revision"], before["revision"] + 2 + self.knows_teams)
                 # Changed a program and the default provider: what was confirmed is not true any more, and what was
-                # open between equals is not open now. The user is told.
-                self.assertEqual([(c["program_ids"], c["valid"]) for c in after["confirmations"]["given"]], [([nova, vault], False)])
-                self.assertEqual([(c["program_ids"], [d["what"] for d in c["differs"]], c["lapsed"]) for c in after["confirmations"]["open"]], [
-                    ([nova, iris], ["internet"], True), ([nova, vault], ["internet", "provider"], True)])
-                self.assertEqual((after["needs_you"], call(port, "GET", "/api/state")["teams"]["needs_you"]), (2, 2))
-                self.assertEqual(now, {(nova, atlas), (atlas, nova)})
-                # Paused and resumed, RESET, kill: nothing to see.
+                # open between equals is not open now, also where both moved to the other provider. The user is told.
+                given, waits = after["confirmations"]["given"], [c for c in after["confirmations"]["open"] if c["type"] == "reach"]
+                self.assertEqual([(c["program_ids"], c.get("carrier_id"), c["valid"]) for c in given], [
+                    ([nova, vault], None, False), ([iris, atlas], nova, False), ([lena, otto], mara, True)])
+                expected = [([nova, iris], ["internet"], True), ([nova, atlas], [], True), ([nova, vault], ["internet", "provider"], True)]
+                self.assertEqual([(c["program_ids"], [d["what"] for d in c["differs"]], c["lapsed"]) for c in waits if newcomer not in c["program_ids"]], expected)
+                moved = {c["program_id"]: (c["from"]["address"], c["to"]["address"]) for c in waits[1]["provider_changed"]}
+                self.assertEqual(moved, dict.fromkeys((nova, atlas), ("http://127.0.0.1:%d/v1" % one, "http://127.0.0.1:%d/v1" % two)))
+                # A link that the older version made waits too: nobody has noted where its text goes.
+                self.assertEqual([(c["program_ids"], [(p["program_id"], p["from"]) for p in c["provider_changed"]]) for c in waits if newcomer in c["program_ids"]],
+                                 [([atlas, newcomer], [(atlas, None), (newcomer, None)])] if self.knows_teams else [])
+                self.assertEqual(now, {(mara, lena), (lena, mara), (mara, otto), (otto, mara)})
+                # RESET, kill: nothing to see. Paused and resumed what a paused unit covers: paused again.
                 shown = {p["id"]: p for p in call(port, "GET", "/api/programs")["programs"]}
                 self.assertFalse(shown[atlas]["paused"] or call(port, "GET", "/api/state")["kill"])
+                self.assertEqual({n: (shown[n]["paused"], shown[n]["own_paused"], shown[n]["paused_by"]) for n in (mara, lena, otto)},
+                                 dict.fromkeys((mara, lena, otto), (True, False, ["Design"])))
+                entries = [e for e in call(port, "GET", "/api/audit?limit=200")["entries"] if e["action"] == "team.pause"]
+                self.assertEqual(json.loads(entries[0]["detail"]), {"slug": "lena", "reason": "the unit is still paused"})
+                # Messages: those of the deleted program have ended and keep its name, the others still wait, and
+                # nothing runs before the user releases it.
+                self.assertEqual(self.states(port), [*states[:5], ("question", "Last", "Nova", "cancelled"), *states[6:]])
+                self.assertEqual(after["held"], [{"program_id": nova, "reason": "stopped"}, {"program_id": lena, "reason": "stopped"}])
+                self.assertEqual({e["program_id"]: e["origin_ids"] for e in after["exposure"]},
+                                 {nova: [atlas], atlas: [nova], mara: [lena], lena: [mara]})
+                self.assertEqual(after["activity"]["runs_last_day"], 4)
+                self.assertEqual(shown[lena]["status"], "paused")
 
-                # And it all still works: confirm, change, run.
-                call(port, "POST", "/api/teams/reach", {"pairs": [
-                    {"program_ids": w["program_ids"], "fingerprint": w["fingerprint"]} for w in after["confirmations"]["open"]]})
-                call(port, "POST", "/api/teams/changes", {"revision": after["revision"], "changes": [
+                # And it all still works: resume and release, and the message arrives; confirm, change, run.
+                call(port, "POST", "/api/teams/units/%d/resume" % design)
+                shown = {p["id"]: p["paused"] for p in call(port, "GET", "/api/programs")["programs"]}
+                self.assertEqual([shown[n] for n in (mara, lena, otto)], [False, False, False])
+                for number in (mara, lena):                                  # a simulated desktop is off after a restart
+                    call(port, "POST", "/api/programs/%d/desktop" % number, {"action": "start"})
+                self.assertEqual(call(port, "POST", "/api/teams/release", {})["released"], [nova, lena])
+                self.until(lambda: self.states(port)[-1] == ("reply", "Lena", "Mara", "opened"), "Mara has read the second answer")
+                self.until(lambda: self.idle(port), "every program is idle")
+                call(port, "POST", "/api/teams/reach", {"pairs": [{"program_ids": w["program_ids"], "fingerprint": w["fingerprint"]} for w in waits]})
+                call(port, "POST", "/api/teams/changes", {"revision": call(port, "GET", "/api/teams")["revision"], "changes": [
                     {"op": "member.add", "unit_id": after["units"][0]["id"], "program_id": newcomer}]})
-                self.assertTrue({(nova, iris), (nova, vault), (nova, newcomer), (newcomer, atlas)} <= self.links(port))
+                self.assertTrue({(nova, iris), (nova, atlas), (nova, vault), (nova, newcomer), (newcomer, atlas)} <= self.links(port))
                 run_program(port, newcomer, "new-run")
-            tables = self.tables()
-            self.assertEqual([row[0] for row in tables["team_programs"]], [nova, iris, atlas, vault, last, newcomer])
-            self.assertEqual({row[1] for row in tables["team_programs"] if row[0] == last}, {"replacement"})
+            # Without the changed constant nothing is on, whatever the database says.
+            with grid(REPO, self.data) as port:
+                self.assertEqual((call(port, "GET", "/api/teams")["enabled"], call(port, "GET", "/api/teams")["available"]), (False, False))
+                run_program(port, nova, "switched-off")
+            tables = self.tables(("team_programs", "team_known"))
+            for rows in (tables["team_programs"], tables["team_known"]):
+                self.assertEqual([row[0] for row in rows], [nova, iris, atlas, vault, mara, lena, otto, last, newcomer])
+                self.assertEqual({row[1] for row in rows if row[0] == last}, {"replacement"})
         print("the previous version was %s" % self.commit)
 
 
-class ReleaseCheckTests(CompatCase):
-    def test_the_check_that_every_release_gets(self):
-        """scripts/check_compat.py, whose data has a unit, a cut and a confirmation: the older version on the
-        data of this one, after a rollback, and on a grid that this one made."""
-        check_compat.compare(self.old, REPO, self.tmp / "grid")
-        print("the previous version was %s" % self.commit)
+class BeforeTeamsTests(CompatCase, unittest.TestCase):
+    """The last version that knows nothing of any of it."""
+    commits, knows_teams = BEFORE_TEAMS, False
+
+
+class BeforeMessagesTests(CompatCase, unittest.TestCase):
+    """The version with units and rules, and without messages."""
+    commits, knows_teams = BEFORE_MESSAGES, True
 
 
 if __name__ == "__main__":

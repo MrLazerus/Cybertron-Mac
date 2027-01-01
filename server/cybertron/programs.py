@@ -38,6 +38,7 @@ POLL_INTERVAL = 5.0
 IDLE_RECHECK = 20.0        # how often the poller re-checks a stopped/failed desktop
 WATCH_SECONDS = 240.0
 FIREWALL_RECHECK = 60.0    # how often a running program's isolation rules are re-checked via gridctl
+ACCESS_TTL = 60.0          # how old the VM's word about a program's access may be when a message is delivered
 
 ALERT_NO_SANDBOX = ("The browser on this desktop is running WITHOUT its sandbox (--no-sandbox). Web pages it "
                     "opens are not contained. Fix the sandbox (re-run provisioning) and restart the desktop.")
@@ -132,6 +133,7 @@ class ProgramService:
         self._changing: list[str] = []      # slugs whose access is being changed right now (_access_changes)
         self._change_count = 0              # goes up at the start and the end of each of those
         self._unsure: set[tuple[str, str]] = set()      # (slug, column) whose last gridctl command did not end well
+        self._access_seen: dict[str, float] = {}        # slug -> when the VM last said what the row says about its access
         self._locks: dict[tuple[str, int], asyncio.Lock] = {}       # (_one_at_a_time)
         self._probes: dict[str, asyncio.Task] = {}
         self._watchers: dict[str, asyncio.Task] = {}
@@ -213,7 +215,15 @@ class ProgramService:
         program["control"] = "user" if live.get("control") == "user" else "program"
         program["alerts"] = [text for _, text in sorted(self._alerts.get(row["slug"], {}).items())]
         program["last_message"] = self._last_message(row["id"])
+        messages = self._messages
+        program.update(messages.program_info(row["id"]) if messages is not None else
+                       {"paused_by": [], "own_paused": None, "team_hold": None, "team_run": None})
         return program
+
+    @property
+    def _messages(self):
+        """Messages between programs (team_messages.py); None in a test that has no need for them."""
+        return getattr(self.ctx, "team_messages", None)
 
     def get(self, program_id: int) -> ProgramDict | None:
         row = self.row(program_id)
@@ -329,6 +339,8 @@ class ProgramService:
                     self._shots.pop(row["id"], None)
                 self.publish(row["id"])
         if state == "running":
+            if previous != "running" and self._messages is not None:
+                self._messages.poke()           # messages wait for the desktop of their receiver
             review = getattr(self.ctx, "review", None)
             if review is not None:
                 row = self.ctx.db.one("SELECT id FROM programs WHERE slug=?", (slug,))
@@ -554,8 +566,7 @@ class ProgramService:
             if not api_resources.program_env_text(ctx, program_id):
                 return
             await api_resources.sync_program_env(ctx, {"id": program_id, "slug": slug})
-        except GridctlError as exc:
-            getattr(ctx, "env_dirty", set()).add(program_id)
+        except GridctlError as exc:             # (it is marked as not written)
             log.warning("could not write the shared resource variables for %s: %s", slug, exc)
             ctx.audit.log("system", "resources.env_failed", {"slug": slug, "error": str(exc)})
         except Exception:
@@ -627,7 +638,10 @@ class ProgramService:
             if network == serialize.local_network(row) and (slug, "local_network") not in self._unsure:
                 network = None
         paused = as_bool(data, "paused") if "paused" in data else None      # before anything is stored
+        if paused is False:
+            self._refuse_resume(program_id)
         changes = {k: v for k, v in changes.items() if row.get(k) != v or (slug, k) in self._unsure}
+        unsure = set(self._unsure)
         try:
             with self._access_changes(slug):
                 await self._store_changes(row, changes, network)
@@ -635,6 +649,8 @@ class ProgramService:
                 await self.set_paused(program_id, paused)
         finally:
             self.publish(program_id)        # also when a step failed: the ones before it are stored
+            if unsure != self._unsure:
+                teams.refresh(self.ctx)     # its messages wait now, or no longer
         program = self.get(program_id)
         if program is None:                 # deleted while this was waiting
             raise ApiError(404, "No such program")
@@ -683,6 +699,7 @@ class ProgramService:
         the program's access can be older or newer than the row."""
         self._changing.append(slug)
         self._change_count += 1
+        self._access_seen.pop(slug, None)
         try:
             yield
         except (ApiError, GridctlError):
@@ -702,7 +719,47 @@ class ProgramService:
             return None, False
         if slug in self._changing or count != self._change_count:
             return st, False
-        return st, self._correct_access(slug, st)
+        corrected = self._correct_access(slug, st)
+        self._access_seen[slug] = time.monotonic()
+        return st, corrected
+
+    async def access_is_known(self, program_id: int, running: bool = False) -> bool:
+        """Before a message is delivered: has the VM said within the last minute what this program can get at,
+        and is that what the row says? Who may write to whom depends on it, and a page that looks at
+        the program need not be open. ``running``: is its desktop up, too?"""
+        row = self.row(program_id)
+        if row is None or (running and await self.refresh(row["slug"]) != "running"):
+            return False
+        slug = row["slug"]
+        if not self._seen_lately(slug):
+            _, corrected = await self._program_status(slug)
+            if corrected:
+                self.publish(program_id)        # which also closes the links that no longer fit
+        return self.access_is_certain(program_id)
+
+    def _seen_lately(self, slug: str) -> bool:
+        # A simulation has no VM to ask.
+        return getattr(self.ctx.gridctl, "fake", False) or time.monotonic() - self._access_seen.get(slug, -ACCESS_TTL) < ACCESS_TTL
+
+    def access_is_certain(self, program_id: int) -> bool:
+        """The same without asking the VM, so that nothing can happen between the answer and what follows."""
+        row = self.row(program_id)
+        return (row is not None and self._seen_lately(row["slug"]) and row["slug"] not in self._changing
+                and program_id not in getattr(self.ctx, "env_writing", ()) and program_id not in self.unclear_access())
+
+    def unclear_access(self) -> dict[int, str]:
+        """``{program: "access" | "environment"}``: a command that changes what it can get at has failed or run
+        into its timeout, and may have taken effect all the same. Until the user has made that change again,
+        nobody can say what the program can get at, and it takes no part in messages. Not while an env file is
+        being written and nothing has failed yet."""
+        writing = getattr(self.ctx, "env_writing", {})
+        out = {p: "environment" for p in getattr(self.ctx, "env_dirty", ()) if p not in writing or writing[p][1]}
+        slugs = {slug for slug, _ in self._unsure}
+        for slug in slugs:
+            row = self.ctx.db.one("SELECT id FROM programs WHERE slug=?", (slug,))
+            if row is not None:
+                out[row["id"]] = "access"
+        return out
 
     def _correct_access(self, slug: str, st: dict) -> bool:
         """A command that ran into its timeout can still finish on the VM. The row then says "no sudo"
@@ -805,16 +862,31 @@ class ProgramService:
         row = self.row(program_id)
         if row is None:
             raise ApiError(404, "No such program")
+        if not paused:
+            self._refuse_resume(program_id)
+        elif teams.covering(ctx.db, program_id):
+            # It is paused already, with its unit. This is about afterwards: it then stays paused.
+            ctx.db.x("UPDATE team_programs SET own_paused=1 WHERE program_id=?", (program_id,))
+            ctx.audit.log("user", "program.pause", {"slug": row["slug"], "also_after_the_unit": True})
+            self.publish(program_id)
+            return
         await runtime_call(ctx.runtime.set_paused(program_id, paused), "pause")
         # The runtime normally records this itself; make sure the row agrees either way.
         ctx.db.x("UPDATE programs SET paused=? WHERE id=? AND paused IS NOT ?", (1 if paused else 0, program_id, 1 if paused else 0))
         ctx.audit.log("user", "program.pause" if paused else "program.resume", {"slug": row["slug"]})
         self.publish(program_id)
 
+    def _refuse_resume(self, program_id: int) -> None:
+        units = teams.covering(self.ctx.db, program_id)
+        if units:
+            raise ApiError(409, "This program is paused together with %s. Resume the unit, or take the program out of it."
+                           % " and ".join('the unit "%s"' % name for name in units), code="covered_by_unit")
+
     def _delete_rows(self, program_id: int) -> None:
         """Everything the database holds about a program, in one transaction."""
         db = self.ctx.db
-        with db.tx():
+        # Whoever waits for an answer from this program is told in the same transaction.
+        with self._messages.change() if self._messages is not None else db.tx():
             for table in ("message_images", "messages", "history", "runs", "approvals", "resources", "routines",
                           "program_avatars"):
                 db.x(f"DELETE FROM {table} WHERE program_id=?", (program_id,))
@@ -848,6 +920,19 @@ class ProgramService:
         review = getattr(ctx, "review", None)
         if review is not None:
             review.forget(program_id)
+        try:
+            await self._take_down(row, review)
+        finally:
+            if self._messages is not None:
+                self._messages.stays(program_id)        # gone, or it lives on and is held
+
+    async def _take_down(self, row: dict, review) -> None:
+        ctx, program_id, slug = self.ctx, row["id"], row["slug"]
+        if self._messages is not None:
+            try:
+                self._messages.leaving(program_id)      # nothing may start it again from here on
+            except Exception:
+                log.exception("the messages of %s could not be ended; the delete goes on", slug)
         try:
             await ctx.runtime.program_deleted(program_id)
         except Exception:
@@ -891,6 +976,7 @@ class ProgramService:
         self._desk.pop(slug, None)
         self._alerts.pop(slug, None)
         self._fw_checked.pop(slug, None)
+        self._access_seen.pop(slug, None)
         self._unsure = {entry for entry in self._unsure if entry[0] != slug}
         self._shots.pop(program_id, None)
         self._shot_locks.pop(program_id, None)
@@ -909,7 +995,18 @@ class ProgramService:
             raise ApiError(404, "No such program")
         if action not in ("start", "stop", "restart"):
             raise ApiError(400, "action must be start, stop or restart")
-        slug = row["slug"]
+        if action == "stop" and self._messages is not None:
+            # So that the run which ends now does not count as stopped by the user: what it was doing for
+            # other programs goes on once the desktop is back.
+            self._messages.desktop_stopping(program_id)
+            try:
+                return await self._desktop_action(row, action)
+            finally:
+                self._messages.desktop_back(program_id)
+        return await self._desktop_action(row, action)
+
+    async def _desktop_action(self, row: dict, action: str) -> ProgramDict:
+        ctx, program_id, slug = self.ctx, row["id"], row["slug"]
         if action == "stop":
             # A run cannot continue without its desktop.
             try:

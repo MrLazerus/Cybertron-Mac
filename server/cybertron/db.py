@@ -65,6 +65,25 @@ CREATE TABLE IF NOT EXISTS team_rules(id INTEGER PRIMARY KEY AUTOINCREMENT, effe
      to_kind TEXT, to_id INTEGER, kinds TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS team_reach(low_id INTEGER, high_id INTEGER, fingerprint TEXT, confirmed_at TEXT,
      PRIMARY KEY(low_id, high_id));
+CREATE TABLE IF NOT EXISTS team_links(low_id INTEGER, high_id INTEGER, providers TEXT, noted_at TEXT,
+     PRIMARY KEY(low_id, high_id));
+CREATE TABLE IF NOT EXISTS team_chains(id INTEGER PRIMARY KEY AUTOINCREMENT, started_by TEXT, program_id INTEGER,
+     program_name TEXT, state TEXT, reason TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS team_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, kind TEXT, started_by TEXT,
+     chain_id INTEGER, program_id INTEGER, program_name TEXT, level TEXT, hop INTEGER, charged_to INTEGER,
+     model_calls INTEGER DEFAULT 0, named TEXT, user_wrote INTEGER DEFAULT 0, outcome TEXT, created_at TEXT,
+     started_at TEXT, ended_at TEXT);
+CREATE TABLE IF NOT EXISTS team_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, chain_id INTEGER, hop INTEGER, level TEXT,
+     reply_level TEXT, kind TEXT, from_id INTEGER, from_slug TEXT, from_name TEXT, from_model TEXT, from_run INTEGER,
+     to_id INTEGER, to_slug TEXT, to_name TEXT, to_model TEXT, reply_to INTEGER, subject TEXT, body TEXT, via TEXT,
+     state TEXT, reason TEXT, quiet INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, failures INTEGER DEFAULT 0,
+     sent_no INTEGER, opened_no INTEGER, created_at TEXT, opened_at TEXT, ended_at TEXT);
+CREATE TABLE IF NOT EXISTS team_opened(team_run_id INTEGER, message_id INTEGER, PRIMARY KEY(team_run_id, message_id));
+CREATE TABLE IF NOT EXISTS team_exposure(program_id INTEGER, origin_id INTEGER, since TEXT,
+     PRIMARY KEY(program_id, origin_id));
+CREATE TABLE IF NOT EXISTS team_passes(low_id INTEGER, high_id INTEGER, carrier_id INTEGER, fingerprint TEXT, given_at TEXT,
+     PRIMARY KEY(low_id, high_id, carrier_id));
+CREATE TABLE IF NOT EXISTS team_known(program_id INTEGER PRIMARY KEY, slug TEXT, created_at TEXT);
 
 CREATE INDEX IF NOT EXISTS idx_messages_program ON messages(program_id, id);
 CREATE INDEX IF NOT EXISTS idx_message_images_msg ON message_images(message_id, id);
@@ -74,6 +93,13 @@ CREATE INDEX IF NOT EXISTS idx_runs_program ON runs(program_id, id);
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, id);
 CREATE INDEX IF NOT EXISTS idx_resources_program ON resources(program_id, id);
 CREATE INDEX IF NOT EXISTS idx_routines_program ON routines(program_id, id);
+CREATE INDEX IF NOT EXISTS idx_team_messages_chain ON team_messages(chain_id, id);
+CREATE INDEX IF NOT EXISTS idx_team_messages_to ON team_messages(to_id, state);
+CREATE INDEX IF NOT EXISTS idx_team_messages_from ON team_messages(from_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_team_messages_state ON team_messages(state, kind);
+CREATE INDEX IF NOT EXISTS idx_team_messages_reply ON team_messages(reply_to);
+CREATE INDEX IF NOT EXISTS idx_team_runs_outcome ON team_runs(outcome, created_at);
+CREATE INDEX IF NOT EXISTS idx_team_chains_state ON team_chains(state, id);
 """
 
 
@@ -164,8 +190,8 @@ class Database:
         # with. No row = every program, so every item of an older database keeps applying to
         # every program; the table itself comes from SCHEMA. Only a repair here.
         self._reconcile_audience()
-        # team_* (teams.py): an older version, which does not know these tables, may have created or
-        # deleted programs on this database. They refer to nothing in the SQL sense, so that it can.
+        # team_* (teams.py, team_messages.py): an older version, which does not know these tables, may have
+        # created or deleted programs on this database. They refer to nothing in the SQL sense, so that it can.
         self._reconcile_teams()
 
     def _number_unplaced_programs(self) -> None:

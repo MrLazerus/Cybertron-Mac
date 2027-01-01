@@ -3,6 +3,7 @@ without a database or a server. What is stored and the routes: test_team_api.py.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 import unittest
@@ -12,8 +13,9 @@ import test_foundation_support  # noqa: E402,F401 - puts server/ and common/ on 
 
 from cybertron import runtime, teams  # noqa: E402
 from cybertron.team_policy import (  # noqa: E402
-    ALLOW, DENY, KINDS, NOTE, PROGRAM, QUESTION, REPLY, SENDABLE, TASK, TEMPLATES, UNIT, Org, Policy, Program, Reach,
-    Rule, Unit, differences, fingerprint, manager_loop, pair, unit_level, unit_loop, unit_reports,
+    ALLOW, DENY, KINDS, NOTE, OUTCOME, PROGRAM, QUESTION, REPLY, SENDABLE, TASK, TEMPLATES, UNIT, Org, Policy, Program,
+    Reach, Rule, Stopped, Unit, differences, fingerprint, manager_loop, pair, paused_by, providers, unit_level, unit_loop,
+    unit_reports, units_below,
 )
 from cybertron_common.toolspecs import TOOL_NAMES  # noqa: E402
 
@@ -195,6 +197,156 @@ class PassingOnTests(Case):
         self.assertEqual(self.reason(organisation, NOVA, IRIS, NOTE, [ATLAS], preview=True), "passed_on")
 
 
+class LastingTests(Case):
+    """Is there any point in waiting? A message that could only be let through by a new rule ends at once."""
+
+    def test_what_a_confirmation_cannot_change(self):
+        ask = [rule(ALLOW, NOVA, IRIS, SENDABLE)]
+        different = {NOVA: Reach(internet=True)}
+        for wanted, organisation, sender, receiver, kind, via in (
+                (False, org(rules=ask, enabled=False), NOVA, IRIS, NOTE, ()),
+                (False, org(rules=ask, problems=["Rule 9 cannot be read."]), NOVA, IRIS, NOTE, ()),
+                (False, org(rules=ask, reach=different), NOVA, IRIS, NOTE, ()),
+                (True, org(rules=ask), NOVA, 99, NOTE, ()),
+                (True, org(rules=ask), NOVA, NOVA, NOTE, ()),
+                (True, org(rules=ask), IRIS, NOVA, NOTE, ()),
+                (True, org(rules=ask), NOVA, IRIS, "order", ()),
+                (True, org(rules=[*ask, rule(DENY, NOVA, IRIS, KINDS, 2)]), NOVA, IRIS, NOTE, ()),
+                (True, org(rules=[*ask, rule(DENY, ATLAS, IRIS, KINDS, 2)]), NOVA, IRIS, NOTE, (ATLAS,)),
+                (False, org(rules=ask, reach={ATLAS: Reach(sudo=True)}), NOVA, IRIS, NOTE, (ATLAS,))):
+            answer = Policy(organisation).decide(sender, receiver, kind, via)
+            self.assertFalse(answer.ok)
+            self.assertEqual(answer.lasting, wanted, answer)
+        self.assertFalse(Policy(org(rules=ask)).decide(NOVA, IRIS, NOTE, ()).lasting)
+
+    def test_a_forbidden_origin_is_named_before_an_unconfirmed_one(self):
+        organisation = org(rules=[rule(ALLOW, NOVA, IRIS, SENDABLE, 1), rule(DENY, ATLAS, IRIS, KINDS, 2)], reach={SCOUT: Reach(sudo=True)})
+        for via in ((SCOUT, ATLAS), (ATLAS, SCOUT)):
+            answer = Policy(organisation).decide(NOVA, IRIS, NOTE, via)
+            self.assertEqual((answer.reason, answer.origin_id, answer.lasting), ("passed_on", ATLAS, True))
+
+    def test_an_outcome_is_not_a_kind_that_a_program_can_send(self):
+        self.assertEqual(self.reason(org(rules=[rule(ALLOW, NOVA, IRIS, [*KINDS, OUTCOME])]), NOVA, IRIS, OUTCOME), "unknown")
+
+    def test_a_reply_belongs_to_the_kind_it_answers(self):
+        """The right to ask questions does not let the answer to a task through, whose right was taken away."""
+        organisation = org(rules=[rule(ALLOW, NOVA, IRIS, [QUESTION])])
+        for request, wanted in ((None, "allowed"), (QUESTION, "allowed"), (TASK, "not_allowed")):
+            self.assertEqual(self.reason(organisation, IRIS, NOVA, REPLY, request=request), wanted)
+
+
+class PassTests(Case):
+    """"Atlas may tell Iris what it has read from Nova", given by the user for one carrier."""
+    CUT = [rule(ALLOW, ATLAS, IRIS, SENDABLE, 1), rule(DENY, NOVA, IRIS, KINDS, 2)]
+
+    def org(self, at="2027-01-01T00:00:00Z", rules=None, mark=None, **options):
+        organisation = org(rules=self.CUT if rules is None else rules, **options)
+        organisation.exposure = {ATLAS: {NOVA}}
+        mark = Policy(org(rules=self.CUT)).pass_fingerprint(NOVA, IRIS) if mark is None else mark
+        organisation.passes = {(NOVA, IRIS, ATLAS): (mark, at)}
+        return organisation
+
+    def test_it_lets_the_text_through_in_both_directions(self):
+        both = [*self.CUT, rule(ALLOW, ATLAS, NOVA, SENDABLE, 3)]
+        organisation = self.org(rules=both, mark=Policy(org(rules=both)).pass_fingerprint(IRIS, NOVA))
+        self.assertEqual(self.reason(organisation, ATLAS, IRIS, NOTE, [NOVA]), "allowed")
+        self.assertEqual(self.reason(organisation, ATLAS, NOVA, NOTE, [IRIS]), "allowed")
+        self.assertEqual(Policy(organisation).stopped(), [])
+        # It opens nothing between the two themselves.
+        self.assertEqual(self.reason(organisation, NOVA, IRIS, NOTE), "denied")
+
+    def test_only_for_its_carrier(self):
+        organisation = self.org(rules=[*self.CUT, rule(ALLOW, SCOUT, IRIS, [NOTE], 3)])
+        self.assertEqual(self.reason(organisation, SCOUT, IRIS, NOTE, [NOVA]), "passed_on")
+        self.assertEqual(self.reason(organisation, ATLAS, IRIS, NOTE, [NOVA, SCOUT]), "allowed")
+
+    def test_asked_for_is_not_given(self):
+        organisation = self.org(at="")
+        self.assertEqual(self.reason(organisation, ATLAS, IRIS, NOTE, [NOVA]), "passed_on")
+        self.assertEqual(Policy(organisation).stopped(), [Stopped(ATLAS, NOVA, IRIS, "denied")])
+
+    def test_it_ends_with_a_change_of_reach_or_of_the_cut(self):
+        for change in ({"reach": {NOVA: Reach(sudo=True)}}, {"reach": {IRIS: Reach(internet=True)}},
+                       {"rules": [self.CUT[0], rule(DENY, NOVA, IRIS, KINDS, 7)]},                   # undone and made again
+                       {"rules": [*self.CUT, rule(DENY, IRIS, NOVA, KINDS, 3)]}):
+            self.assertFalse(Policy(self.org(**change)).has_pass(ATLAS, NOVA, IRIS), change)
+            self.assertFalse(Policy(self.org(**change)).decide(ATLAS, IRIS, NOTE, [NOVA]), change)
+        # What has nothing to do with the two does not end it.
+        for change in ({"reach": {SCOUT: Reach(sudo=True)}}, {"rules": [*self.CUT, rule(DENY, SCOUT, IRIS, KINDS, 3)]}):
+            self.assertEqual(self.reason(self.org(**change), ATLAS, IRIS, NOTE, [NOVA]), "allowed", change)
+
+    def test_nobody_has_one_for_text_of_nobody_known(self):
+        organisation = self.org()
+        organisation.passes[(pair(99, IRIS)[0], pair(99, IRIS)[1], ATLAS)] = ("x", "2027-01-01T00:00:00Z")
+        self.assertEqual(self.reason(organisation, ATLAS, IRIS, NOTE, [99]), "passed_on")
+
+    def test_stopped_lists_every_carrier(self):
+        """Only where the carrier has a link at all; a reply that it may give counts as one."""
+        organisation = org(rules=[rule(DENY, NOVA, IRIS, KINDS, 1), rule(ALLOW, IRIS, ATLAS, [QUESTION], 2)], reach={SCOUT: Reach(sudo=True)})
+        organisation.exposure = {ATLAS: {NOVA, SCOUT}, SCOUT: {NOVA}, 99: {NOVA}}
+        self.assertEqual(Policy(organisation).stopped(), [Stopped(ATLAS, NOVA, IRIS, "denied"), Stopped(ATLAS, SCOUT, IRIS, "confirm")])
+
+
+class WhoCanPassOnTests(Case):
+    """What the user is asked ahead of time: whose text could get where, once what waits is confirmed."""
+    def company(self, *more, reach=None, **options):
+        """Nova and Atlas may both write to Iris, and she to them. Nova and Atlas may not."""
+        organisation = org(rules=[rule(ALLOW, NOVA, IRIS, [NOTE], 1), rule(ALLOW, IRIS, ATLAS, [QUESTION], 2),
+                                  rule(DENY, NOVA, ATLAS, KINDS, 3), *more], reach=reach, **options)
+        return Policy(organisation)
+
+    def test_whom_one_can_write_to(self):
+        rules = self.company()
+        self.assertEqual({who: rules.writes(who) for who in NAMES}, {
+            NOVA: {IRIS: (NOTE,)}, IRIS: {ATLAS: (QUESTION,)}, ATLAS: {IRIS: (REPLY,)}, SCOUT: {}})
+        self.assertEqual(self.company(rule(DENY, ATLAS, IRIS, [REPLY], 4)).writes(ATLAS), {})
+        # Also what still waits for a confirmation, which is asked for in the same moment.
+        self.assertEqual(self.company(reach={NOVA: Reach(sudo=True)}).writes(NOVA), {IRIS: (NOTE,)})
+
+    def test_what_would_be_stopped_if_it_had_read_something(self):
+        rules = self.company()
+        self.assertEqual(rules.stopped(), [])
+        self.assertEqual(rules.stopped({IRIS: {NOVA}}), [Stopped(IRIS, NOVA, ATLAS, "denied")])
+        self.assertEqual(rules.stopped({IRIS: {SCOUT, 99, IRIS, ATLAS}, 99: {NOVA}}), [])
+
+    def test_who_could_need_a_pass(self):
+        rules = self.company()
+        self.assertTrue(rules.may_need_pass(IRIS, NOVA, ATLAS))
+        self.assertTrue(rules.may_need_pass(IRIS, ATLAS, NOVA))
+        for carrier, a, b in ((SCOUT, NOVA, ATLAS), (IRIS, NOVA, SCOUT), (NOVA, IRIS, ATLAS), (IRIS, IRIS, ATLAS), (99, NOVA, ATLAS), (IRIS, NOVA, 99)):
+            self.assertFalse(rules.may_need_pass(carrier, a, b), (carrier, a, b))
+        # Without a link from Nova she cannot have read anything, unless she has already.
+        rules = Policy(org(rules=[rule(ALLOW, IRIS, ATLAS, [QUESTION], 2), rule(DENY, NOVA, ATLAS, KINDS, 3)]))
+        self.assertFalse(rules.may_need_pass(IRIS, NOVA, ATLAS))
+        rules.org.exposure = {IRIS: frozenset({NOVA})}
+        self.assertTrue(rules.may_need_pass(IRIS, NOVA, ATLAS))
+        # Or somebody has who may write to her: Nova's text can then be in what Scout writes.
+        allow = [rule(ALLOW, IRIS, ATLAS, [QUESTION], 2), rule(DENY, NOVA, ATLAS, KINDS, 3), rule(ALLOW, SCOUT, IRIS, [NOTE], 4)]
+        rules = Policy(org(rules=allow))
+        self.assertFalse(rules.may_need_pass(IRIS, NOVA, ATLAS))
+        rules.org.exposure = {SCOUT: frozenset({NOVA})}
+        self.assertTrue(rules.may_need_pass(IRIS, NOVA, ATLAS))
+        rules = Policy(org(rules=allow[:2]))
+        rules.org.exposure = {SCOUT: frozenset({NOVA})}
+        self.assertFalse(rules.may_need_pass(IRIS, NOVA, ATLAS))
+
+
+class PauseTests(Case):
+    def test_everything_below_and_the_managers(self):
+        units = [Unit(1, "Company", manager_id=NOVA, paused=True), Unit(2, "Coding", parent_id=1, manager_id=IRIS, members=(ATLAS,)),
+                 Unit(3, "Design", members=(ATLAS, SCOUT))]
+        organisation = org(units=units)
+        self.assertEqual([u.id for u in units_below(organisation, units[0])], [1, 2])
+        self.assertEqual(paused_by(organisation), {NOVA: ["Company"], IRIS: ["Company"], ATLAS: ["Company"]})
+        organisation = org(units=[*units[:2], dataclasses.replace(units[2], paused=True)])
+        self.assertEqual(paused_by(organisation)[ATLAS], ["Company", "Design"])
+        self.assertEqual(paused_by(org(units=units[1:])), {})
+
+    def test_a_loop_of_units_does_not_hang(self):
+        loop = org(units=[Unit(1, "A", parent_id=2, members=(NOVA,), paused=True), Unit(2, "B", parent_id=1, members=(IRIS,))])
+        self.assertEqual(paused_by(loop), {NOVA: ["A"], IRIS: ["A"]})
+
+
 class UnitTests(Case):
     def test_a_unit_in_a_rule_is_its_manager_and_direct_members(self):
         units = [Unit(1, "Marketing", manager_id=NOVA, members=(IRIS,), template="none"),
@@ -325,6 +477,62 @@ class ReachTests(Case):
             same = {NOVA: base, IRIS: base}
             self.assertEqual(self.reason(org(rules=allow, reach=same, confirmed=yes), NOVA, IRIS, NOTE), "allowed")
         self.assertEqual(differences(base, base), [])
+
+    def test_tools_and_secrets_that_only_one_of_them_has(self):
+        """A program with few rights must not quietly steer one with more: the user looks at it first."""
+        tools, secrets = ((7, "Files", "abc"),), ((9, "GitHub", ("GITHUB_TOKEN",)),)
+        allow = [rule(ALLOW, NOVA, IRIS, [NOTE])]
+        for what, value, shown in (("tools", tools, [{"resource_id": 7, "name": "Files"}]),
+                                   ("credentials", secrets, [{"resource_id": 9, "name": "GitHub", "variables": ["GITHUB_TOKEN"]}])):
+            rich = Reach(**{what: value})
+            self.assertEqual(differences(Reach(), rich), [{"what": what, "values": [[], shown]}])
+            for reach in ({NOVA: rich}, {IRIS: rich}):
+                organisation = org(rules=allow, reach=reach)
+                self.assertEqual(self.reason(organisation, NOVA, IRIS, NOTE), "confirm")
+                self.assertEqual(self.reason(org(rules=allow, reach=reach, confirmed=confirmed(organisation, NOVA, IRIS)), NOVA, IRIS, NOTE), "allowed")
+            self.assertEqual(self.reason(org(rules=allow, reach={NOVA: rich, IRIS: rich}), NOVA, IRIS, NOTE), "allowed")
+        # The same name is not the same thing, and a changed command is another one.
+        for other in ((8, "Files", "abc"), (7, "Files", "abd")):
+            self.assertEqual(self.reason(org(rules=allow, reach={NOVA: Reach(tools=tools), IRIS: Reach(tools=(other,))}), NOVA, IRIS, NOTE), "confirm")
+
+    def test_another_model_is_not_another_reach(self):
+        """The owner decided this. The model is shown with the link, and that is all."""
+        organisation = org(rules=[rule(ALLOW, NOVA, IRIS, [NOTE])])
+        before = fingerprint(organisation.programs[NOVA], organisation.programs[IRIS])
+        organisation.programs[IRIS] = dataclasses.replace(organisation.programs[IRIS], model="another-model")
+        self.assertEqual(self.reason(organisation, NOVA, IRIS, NOTE), "allowed")
+        self.assertEqual(fingerprint(organisation.programs[NOVA], organisation.programs[IRIS]), before)
+
+    def test_a_provider_that_moved(self):
+        """From a local model to one in the cloud: also when both moved, so that they do not differ."""
+        local, cloud = Reach(provider=("openai", "http://127.0.0.1:11434/v1")), Reach(provider=("openai", "https://api.example/v1"))
+        allow = [rule(ALLOW, NOVA, IRIS, [QUESTION])]
+        was = org(rules=allow, reach={NOVA: local, IRIS: local})
+        note = {(NOVA, IRIS): providers(was.programs[NOVA], was.programs[IRIS])}
+
+        def now(one, two, noted, **options):
+            organisation = org(rules=allow, reach={NOVA: one, IRIS: two}, **options)
+            organisation.noted = noted
+            return organisation
+        self.assertEqual(self.reason(now(local, local, note), NOVA, IRIS, QUESTION), "allowed")
+        moved = now(cloud, cloud, note)
+        for sender, receiver, kind in ((NOVA, IRIS, QUESTION), (IRIS, NOVA, REPLY)):
+            self.assertEqual(self.reason(moved, sender, receiver, kind), "confirm")
+        self.assertEqual((Policy(moved).links(), Policy(moved).waiting()), ({}, [(NOVA, IRIS)]))
+        # A confirmation of the difference from before the move does not cover it ...
+        stored = confirmed(now(local, cloud, note), NOVA, IRIS)
+        self.assertEqual(self.reason(now(local, cloud, note, confirmed=stored), NOVA, IRIS, QUESTION), "confirm")
+        # ... a link that nobody noted anything for waits too, and another protocol is a move as well.
+        self.assertEqual(self.reason(now(local, local, {}), NOVA, IRIS, QUESTION), "confirm")
+        other = Reach(provider=("anthropic", local.provider[1]))
+        self.assertEqual(self.reason(now(other, other, note), NOVA, IRIS, QUESTION), "confirm")
+        # Without a link there is nothing to confirm, and text that is passed on follows the same rule.
+        self.assertFalse(Policy(moved).provider_changed(NOVA, ATLAS))
+        moved.rules.append(rule(ALLOW, ATLAS, IRIS, [NOTE], 2))
+        moved.programs[ATLAS] = dataclasses.replace(moved.programs[ATLAS], reach=cloud)
+        moved.noted = {**note, (IRIS, ATLAS): providers(moved.programs[IRIS], moved.programs[ATLAS])}
+        self.assertEqual(self.reason(moved, ATLAS, IRIS, NOTE), "allowed")
+        self.assertEqual(self.reason(moved, ATLAS, IRIS, NOTE, [NOVA]), "passed_on")
 
     def test_a_fingerprint_belongs_to_two_programs_not_to_two_ids(self):
         one, two = Program(1, "nova", "Nova", "T1"), Program(2, "iris", "Iris", "T2", Reach(sudo=True))

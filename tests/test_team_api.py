@@ -118,7 +118,8 @@ class OrganisationTests(TeamCase):
         out = await self.teams()
         self.assertEqual({k: v for k, v in out.items() if k != "limits"}, {
             "revision": 0, "enabled": False, "available": False, "problem": None, "needs_you": 0, "units": [], "rules": [],
-            "confirmations": {"open": [], "given": []},
+            "confirmations": {"open": [], "given": []}, "paused_unit_ids": [], "held": [], "exposure": [], "unclear": [],
+            "activity": {"runs_last_hour": 0, "runs_last_day": 0, "model_calls_last_day": 0, "reached": []},
             "usage": {"units": 0, "max_units": 64, "max_levels": 5, "rules": 0, "max_rules": 500}})
         self.assertEqual(out["limits"]["hops"], {"value": 8, "default": 8, "min": 1, "max": 20})
         self.assertEqual(await self.links(), {})
@@ -637,6 +638,10 @@ class ReachTests(TeamCase):
             ("shared MCP server", lambda: self.call("PUT", "/api/resources/shared", {
                 "resources": [{**server, "mcp": {**server["mcp"], "url": "http://127.0.0.1:9/shared"}}]})),
             ("shared with fewer", lambda: shared_only_with(vault)),
+            # A program that can do less must not steer one that can do more, whatever the "more" is.
+            ("command MCP server", lambda: self.call("PUT", nova + "/resources", {"resources": [command]})),
+            ("credentials", lambda: self.call("PUT", nova + "/resources", {"resources": [
+                {"name": "Shop", "kind": "api", "location": "https://shop.example", "env": {"SHOP_KEY": "12345678"}}]})),
         ]
         events = self.listen()
         for what, change in steps:
@@ -654,7 +659,6 @@ class ReachTests(TeamCase):
         events()
         await self.put(self.nova, name="Nova Prime", role="Lead", max_steps=7, color="green", model="other")
         await self.put(self.nova, allowed_tools=["shell_exec", "file_write"])
-        await self.call("PUT", nova + "/resources", {"resources": [command]})
         await self.call("POST", nova + "/messages", {"text": "hello"})
         self.assertEqual((await self.given(), await self.needs_you(), events()), ([(pair, True)], 0, []))
 
@@ -765,7 +769,9 @@ class ReachTests(TeamCase):
             fail.clear()
             seen = events(None)
             self.assertEqual([d["program"]["allow_sudo"] for kind, d in seen if kind == "program.updated"], [body["allow_sudo"]])
-            self.assertEqual([d["needs_you"] for kind, d in seen if kind == "teams.updated"], [1])
+            # The link that has closed, and Iris, of whom nobody knows what the failed command has done.
+            self.assertEqual([d["needs_you"] for kind, d in seen if kind == "teams.updated"], [2])
+            self.assertEqual((await self.teams())["unclear"], [{"program_id": self.iris, "what": "access"}])
             self.assertEqual((await self.links(), await self.open()), ({}, [(self.pair, True)]))
         # Asked for, then equal through a half change, then different again: reported.
         await self.put(self.nova, allow_sudo=False)
@@ -778,7 +784,9 @@ class ReachTests(TeamCase):
         fail.clear()
         self.assertEqual(len(await self.links()), 2)
         await self.put(self.nova, allow_internet=False)
-        self.assertEqual((await self.open(), await self.needs_you()), ([([self.nova, vault], True)], 1))
+        self.assertEqual((await self.open(), await self.needs_you()), ([([self.nova, vault], True)], 2))
+        await self.put(vault, local_network=[])         # the user sets it again, and it works
+        self.assertEqual(((await self.teams())["unclear"], await self.needs_you()), ([], 1))
 
     async def test_which_provider_counts(self):
         """The one the runtime uses: its own, else the default, else the first."""
@@ -829,6 +837,39 @@ class ReachTests(TeamCase):
             self.assertEqual([d["program"]["id"] for kind, d in events(None) if kind == "program.updated"], ids, what)
         self.assertEqual({p["id"]: (p["provider_id"], p["allowed_tools"]) for p in (await self.call("GET", "/api/programs"))["programs"]},
                          {program_id: (None, []) for program_id in ids})
+
+    async def test_what_else_a_resource_gives_a_program(self):
+        """The variables of every kind are in its environment, also those of an MCP server that is switched off.
+        And an MCP server of which one may use more tools is a difference too."""
+        url = f"/api/programs/{self.iris}/resources"
+        server = {"name": "Pay", "kind": "mcp", "mcp": {"transport": "http", "url": "http://127.0.0.1:9/mcp", "disabled_tools": ["delete_all"]}}
+        pay = (await self.call("PUT", url, {"resources": [{**server, "env": {"PAYROLL_KEY": "abcdefgh12345678"},
+                                                           "mcp": {**server["mcp"], "enabled": False}}]}))["resources"][0]
+        self.assertEqual(await self.links(), {})
+        entry, = (await self.teams())["confirmations"]["open"]
+        self.assertEqual(entry["differs"], [
+            {"what": "credentials", "values": [[], [{"resource_id": pay["id"], "name": "Pay", "variables": ["PAYROLL_KEY"]}]]}])
+        self.assertNotIn("abcdefgh12345678", json.dumps(await self.teams()))
+        server["id"] = pay["id"]
+        await self.call("PUT", url, {"resources": [server]})
+        entry, = (await self.teams())["confirmations"]["open"]
+        self.assertEqual([d for d in entry["differs"] if d["what"] == "mcp"], [{"what": "mcp", "values": [[], ["http://127.0.0.1:9/mcp without delete_all"]]}])
+        await self.confirm(self.pair)
+        self.assertEqual(len(await self.links()), 2)
+        server["mcp"]["disabled_tools"] = []
+        await self.call("PUT", url, {"resources": [server]})
+        self.assertEqual(await self.links(), {})                # the user has confirmed it without that tool
+
+    async def test_a_confirmed_provider_can_be_taken_back(self):
+        """The two do not differ, so there was nothing but the new address to confirm."""
+        provider = self.db.one("SELECT id FROM providers WHERE is_default=1")["id"]
+        self.assertEqual(len(await self.links()), 2)
+        await self.call("PUT", f"/api/providers/{provider}", {"base_url": "https://elsewhere.example/v1"})
+        self.assertEqual(await self.links(), {})
+        await self.confirm(self.pair)
+        self.assertEqual((await self.given(), len(await self.links())), ([(self.pair, True)], 2))
+        await self.change({"op": "confirmation.revoke", "program_ids": self.pair})
+        self.assertEqual((await self.links(), await self.given(), len(await self.open())), ({}, [], 1))
 
     async def test_harmless_always_allow_does_not_count(self):
         await self.put(self.nova, approval_mode="ask")

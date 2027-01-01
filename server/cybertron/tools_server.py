@@ -16,7 +16,7 @@ from __future__ import annotations
 import inspect
 import logging
 import re
-from typing import Any
+from typing import Any, Callable
 
 log = logging.getLogger("cybertron.tools_server")
 
@@ -210,12 +210,13 @@ class ServerTools:
         self.ctx = ctx
         self.brain = BrainAccess(ctx)
 
-    async def execute(self, program: dict, name: str, args: dict) -> dict:
+    async def execute(self, program: dict, name: str, args: dict, hide: Callable[[str], str] | None = None) -> dict:
+        """``hide``: what the text of a brain file goes through first, before anything is looked for in it."""
         try:
             if name == "brain_read":
-                return await self.brain_read(program, args)
+                return await self.brain_read(program, args, hide)
             if name == "brain_search":
-                return await self.brain_search(program, args)
+                return await self.brain_search(program, args, hide)
             if name == "memory_write":
                 return await self.memory_write(program, args)
         except Exception as exc:        # a broken store must not take the run down
@@ -223,7 +224,7 @@ class ServerTools:
             return _result(False, "%s failed: %s" % (name, exc))
         return _result(False, "Unknown server tool: %s" % name)
 
-    async def brain_read(self, program: dict, args: dict) -> dict:
+    async def brain_read(self, program: dict, args: dict, hide: Callable[[str], str] | None = None) -> dict:
         name = args.get("name")
         if not isinstance(name, str) or not name.strip():
             return _result(False, "brain_read needs a 'name' (the file name as listed in your instructions).")
@@ -235,12 +236,13 @@ class ServerTools:
         text = await self.brain.read(program["id"], entry["name"], entry["scope"])
         if text is None:
             return _result(False, "Brain file '%s' could not be read." % entry["name"])
+        text = hide(text) if hide is not None else text
         header = "# %s (%s brain file, %d chars)\n\n" % (entry["name"], entry["scope"], len(text))
         if len(text) > READ_CAP:
             text = text[:READ_CAP] + "\n\n… [file truncated at %d chars; use brain_search to find later parts]" % READ_CAP
         return _result(True, header + text)
 
-    async def brain_search(self, program: dict, args: dict) -> dict:
+    async def brain_search(self, program: dict, args: dict, hide: Callable[[str], str] | None = None) -> dict:
         query = args.get("query")
         if not isinstance(query, str) or not query.strip():
             return _result(False, "brain_search needs a 'query'.")
@@ -255,6 +257,7 @@ class ServerTools:
             text = await self.brain.read(program["id"], entry["name"], entry["scope"])
             if not text:
                 continue
+            text = hide(text) if hide is not None else text
             searched += 1
             name_bonus = 0.5 if any(term in entry["name"].lower() for term in terms) else 0.0
             for number, line in enumerate(text.splitlines(), start=1):
