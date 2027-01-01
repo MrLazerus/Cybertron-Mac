@@ -704,12 +704,20 @@ What it does **not** protect against - read this before giving a program real cr
 ### Program teams (in preparation)
 
 Cybertron can store units with members and a manager, and rules about which program may send what to
-which other one. The server can also deliver notes and questions between programs, but **this version
-cannot switch that on,** because there is no page yet where you could read and stop them. The routes
-are in [`SPEC.md`](SPEC.md), section 4.3. What to expect once it is on:
+which other one. The server can also deliver notes, questions and tasks between programs, and keep a
+list of matters that a manager wants you to decide, but **this version cannot switch that on,** because
+there is no page yet where you could read and stop them. The routes are in [`SPEC.md`](SPEC.md),
+section 4.3. What to expect once it is on:
 
 - **Nothing is allowed until you allow it.** A question from another program starts a run that can look
   things up, but not change anything. No program can approve something for another one, or for you.
+- **A program gives tasks only to those that report to it,** or where a rule of yours says so. Whoever
+  gets a task works with its own tools and access, never with those of the sender, and still asks you
+  for everything it has to ask you for. A manager sees one word about each of its reports, such as
+  "working" or "paused", and not what they do.
+- **A manager can put a matter on your list.** Your answer goes to that program alone, as a new run, and
+  is never taken as the answer to something else it has asked you. If a question from another program
+  led to the matter, the run with your answer can still only look things up, unless you allow it to act.
 - **Two programs with different access need your confirmation** before they can exchange messages, and
   again when the access of one changes or its provider moves, for example from a local model to one in
   the cloud. Another model at the same provider does not count as a difference.

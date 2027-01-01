@@ -66,8 +66,9 @@ LIMITS = {
     "text_chars": (8000, 200, 16000),
 }
 PASS_GIVE = "pass.give"
-# "Always allow" for these does not turn an asking program into one that acts on its own.
-_TALKING_TOOLS = frozenset({"team_send", "team_reply"})
+# "Always allow" for these does not turn an asking program into one that acts on its own. Calling off a task
+# it has sent itself is not acting with what it can get at.
+_TALKING_TOOLS = frozenset({"team_send", "team_reply", "team_cancel"})
 
 
 class _Preview(Exception):
@@ -309,13 +310,21 @@ def _remove_messages(db, program_id: int) -> None:
              f"WHERE state IN ({states}) AND kind IN ({kinds}) AND (from_id=? OR to_id=?)",
              (now, program_id, program_id, program_id))
     db.x("UPDATE team_runs SET outcome='stopped', ended_at=? WHERE program_id=? AND outcome IS NULL", (now, program_id))
+    # What it has put on the user's list: nobody is left to get an answer.
+    db.x("UPDATE team_escalations SET state='closed', reason='deleted', ended_at=? WHERE program_id=? AND state IN ('open','answered')",
+         (now, program_id))
     for table, column in (("team_messages", "from_id"), ("team_messages", "to_id"), ("team_chains", "program_id"),
-                          ("team_runs", "program_id"), ("team_runs", "charged_to")):
+                          ("team_runs", "program_id"), ("team_runs", "charged_to"), ("team_escalations", "program_id")):
         db.x(f"UPDATE {table} SET {column}=NULL WHERE {column}=?", (program_id,))
     for row in db.q("SELECT id, via FROM team_messages WHERE via LIKE ?", (f"%{program_id}%",)):
         via = serialize.loads(row["via"], [])
         if program_id in via:
             db.x("UPDATE team_messages SET via=? WHERE id=?", (serialize.dumps([p for p in via if p != program_id]), row["id"]))
+    for row in db.q("SELECT id, origins FROM team_escalations WHERE origins LIKE ?", (f"%{program_id}%",)):
+        origins = serialize.loads(row["origins"], [])
+        kept = [o for o in origins if not (isinstance(o, list) and o and o[0] == program_id)] if isinstance(origins, list) else []
+        if kept != origins:
+            db.x("UPDATE team_escalations SET origins=? WHERE id=?", (serialize.dumps(kept), row["id"]))
     db.x("DELETE FROM team_exposure WHERE program_id=? OR origin_id=?", (program_id, program_id))
     db.x("DELETE FROM team_passes WHERE low_id=? OR high_id=? OR carrier_id=?", (program_id,) * 3)
     db.x("DELETE FROM team_links WHERE low_id=? OR high_id=?", (program_id, program_id))
@@ -382,10 +391,18 @@ def reconcile(db) -> None:
         "SELECT program_id AS id FROM team_exposure UNION SELECT origin_id FROM team_exposure UNION SELECT low_id FROM team_passes "
         "UNION SELECT high_id FROM team_passes UNION SELECT carrier_id FROM team_passes UNION SELECT low_id FROM team_links "
         "UNION SELECT high_id FROM team_links UNION SELECT from_id FROM team_messages UNION SELECT to_id FROM team_messages "
-        "UNION SELECT program_id FROM team_chains UNION SELECT program_id FROM team_runs UNION SELECT charged_to FROM team_runs")} - {None}
+        "UNION SELECT program_id FROM team_chains UNION SELECT program_id FROM team_runs UNION SELECT charged_to FROM team_runs "
+        "UNION SELECT program_id FROM team_escalations")} - {None}
     for program_id in (used | set(known)) - {p for p, who in known.items() if programs.get(p) == who}:
         _remove_messages(db, program_id)
         same.discard(program_id)
+    # The user's list says itself whose an item is: a version that knows messages but no such items keeps
+    # ``team_known`` right, and can have given the id of a deleted program to the next one.
+    for row in db.q("SELECT id, program_id, program_created FROM team_escalations WHERE program_id IS NOT NULL"):
+        if programs.get(row["program_id"], (None, None))[1] != row["program_created"]:
+            db.x("UPDATE team_escalations SET program_id=NULL, reason=CASE WHEN state IN ('open','answered') THEN 'deleted' ELSE reason END, "
+                 "ended_at=CASE WHEN state IN ('open','answered') THEN ? ELSE ended_at END, "
+                 "state=CASE WHEN state IN ('open','answered') THEN 'closed' ELSE state END WHERE id=?", (serialize.now_iso(), row["id"]))
     for program_id, (slug, created_at) in programs.items():
         if program_id not in same or program_id not in known:
             row = next(iter(db.q("SELECT slug, created_at FROM team_programs WHERE program_id=?", (program_id,))), None)
@@ -704,6 +721,7 @@ class TeamService:
         db = self.ctx.db
         if not db.one("SELECT 1 AS n WHERE EXISTS(SELECT 1 FROM team_units) OR EXISTS(SELECT 1 FROM team_members) "
                       "OR EXISTS(SELECT 1 FROM team_rules) OR EXISTS(SELECT 1 FROM team_reach) OR EXISTS(SELECT 1 FROM team_messages) "
+                      "OR EXISTS(SELECT 1 FROM team_escalations WHERE state IN ('open','answered')) "
                       "OR EXISTS(SELECT 1 FROM team_programs WHERE hold IS NOT NULL)") and stored_limits(db) is not None:
             return (revision(db), enabled(db), 0), 0
         org = load(db)
@@ -716,9 +734,12 @@ class TeamService:
         unclear = self._unclear(rules)
         missing = self._messages.missing_passes(rules) if self._messages is not None else ()
         problems = self._problems(org)
+        # What programs have put on the user's list: an open item waits for the user, an answered one for its program.
+        asked = [(row["id"], row["state"]) for row in db.q(
+            "SELECT id, state FROM team_escalations WHERE state IN ('open','answered') ORDER BY id")]
         needs_you = (sum(1 for _, lapsed, _ in waiting if lapsed) + bool(problems) + len(held) + len(reached)
-                     + len(unclear) + len(missing))
-        return (revision(db), org.enabled, needs_you, waiting, given, problems, passes, held, reached, unclear), needs_you
+                     + len(unclear) + len(missing) + sum(1 for _, state in asked if state == "open"))
+        return (revision(db), org.enabled, needs_you, waiting, given, problems, passes, held, reached, unclear, asked), needs_you
 
     def _problems(self, org: Org) -> str | None:
         """Why nothing is delivered at all, in words for the user."""
@@ -806,6 +827,7 @@ class TeamService:
             "paused_unit_ids": [u.id for u in org.units.values() if u.paused], "held": self._held(), "unclear": self._unclear(rules),
             "exposure": [{"program_id": p, "origin_ids": sorted(origins)} for p, origins in sorted(org.exposure.items())],
             "activity": self._messages.activity() if self._messages is not None else None,
+            "escalations": self._messages.escalations(org) if self._messages is not None else [],
             "limits": self._limits(), "usage": {
                 "units": len(org.units), "max_units": MAX_UNITS, "max_levels": MAX_LEVELS,
                 "rules": sum(1 for row in _rule_rows(db) if row["kinds"] != ALL_KINDS), "max_rules": MAX_RULES},

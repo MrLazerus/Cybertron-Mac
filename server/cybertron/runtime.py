@@ -12,8 +12,9 @@
 Private keys on history messages (never sent to a provider): ``_image_msg`` / ``_image_mime``
 (the UI message whose blob holds a screenshot or an ``image_view`` picture), ``_images`` (the
 pictures the user attached: ``[{"id", "mime", "tokens"}]``, ids of ``message_images`` rows),
-``_tool`` (tool name), ``_summary``, ``_team`` (a result of ``team_inbox``: which messages it holds) and
-``_team_notice`` (written by the server for a run that a message from another program has started).
+``_tool`` (tool name), ``_summary``, ``_team`` (a result of ``team_inbox``: which messages it holds),
+``_team_notice`` (written by the server for a run that a message from another program has started) and
+``_team_answer`` (the user's answer to an item that the program has put on their list: the number of the item).
 """
 
 from __future__ import annotations
@@ -85,7 +86,7 @@ MCP_STOP_WAIT_S = 15
 # Tools that never need approval even though they are "screen" class (SPEC 4.7).
 APPROVAL_EXEMPT = {"browser_snapshot", "browser_wait", "desktop_screenshot", "browser_scroll"}
 # Server tools that ask in "ask" mode, like write tools.
-APPROVAL_SERVER_TOOLS = {"memory_write", *team_tools.SENDING_TOOLS}
+APPROVAL_SERVER_TOOLS = {"memory_write", *team_tools.ASKING_TOOLS}
 
 HUMAN_HAS_CONTROL = (
     "A human has control of the desktop right now, so browser_* and desktop_* tools are unavailable "
@@ -101,6 +102,7 @@ STOP_REASONS = {        # of a run that not the user has stopped (team_messages.
     "chain": "Stopped, because the messages between programs that this run belongs to were stopped.",
     "cancelled": "Stopped, because the request from another program that this run worked on was cancelled.",
     "time": "Stopped, because a run that another program has started may not work for this long. The limit is under Teams.",
+    "closed": "Stopped, because the item on your list that this run was to bring the answer to was closed.",
 }
 NO_MEMORY_RESULT = ("Not saved: this run has to do with messages from other programs, and what they say must not become a "
                     "standing instruction. Tell the user what you would save; they can ask you to in a new message.")
@@ -423,6 +425,7 @@ class _Pending:
     llm_text: str | None = None
     team_run: int | None = None         # the server's notice that starts a run for messages: its row in team_runs
     chat: str = ""                      # ... and what the user reads in the chat at that place
+    answer: int | None = None           # ... or the user's answer to this item on their list starts the run
 
     @property
     def is_routine(self) -> bool:
@@ -911,8 +914,17 @@ class Runtime:
         head of the queue) and otherwise waits for the run the worker starts next.
         """
         items = [item for n, item in enumerate(state.queue) if not item.is_routine or (first and n == 0)]
+        if items and items[0].answer is not None and not self._take_answer(state, run_id, items[0]):
+            # The item was closed while its answer waited here. What the user has written since is not lost: it
+            # stays in the queue and starts the next run.
+            self._dequeue(state, items[:1])
+            if not state.stop_requested:            # a stop that is under way keeps its own reason: it can be the user's
+                state.stop_reason = STOP_REASONS["closed"]
+            raise _Stop()
         self._dequeue(state, items)
         for item in items:
+            if item.answer is not None:
+                continue                        # written above
             if item.team_run is not None:
                 # Written by the server, and not a message of the user: see team_tools.notice.
                 with self.ctx.db.tx():
@@ -927,6 +939,24 @@ class Runtime:
 
     def _team_note(self, program_id: int, run_id: int, text: str) -> None:
         self._hist_add(program_id, run_id, {"role": "user", "content": text, "_team_notice": True})
+
+    def _take_answer(self, state: _ProgramState, run_id: int, item: _Pending) -> bool:
+        """The user's answer to an item on their list (team_messages.py) starts this run. These are the user's
+        words, so they stand in the conversation and in the chat as the user's. But the answer was never in
+        ``pending_inputs`` and did not come through ``submit``: it can start a run, and never be taken for the
+        answer to a question that the program has asked in its chat. One transaction with the item, which says
+        "delivered" exactly when the answer is in the conversation. False: the item was closed meanwhile, and
+        nothing is written."""
+        teams, mid = self._teams, None
+        with self.ctx.db.tx():
+            if teams is not None and teams.answer_taken(state.team, item.answer):
+                self._hist_add(state.program_id, run_id, {"role": "user", "content": item.text, "_team_answer": item.answer})
+                mid = self._store_message(state.program_id, run_id, "user", "text", item.chat, source="user")
+        if mid is None:
+            return False
+        self._publish("message.created", {"message": self._message(mid)})
+        self._tell_teams("answer_delivered")
+        return True
 
     def _drop_queue(self, state: _ProgramState) -> None:
         """Nothing in the queue will be worked on, and nothing of it is kept."""
@@ -1066,14 +1096,16 @@ class Runtime:
         state = self._states.get(program_id)
         return state is None or (state.run_id is None and not state.queue and not state.deleted)
 
-    def start_team_run(self, program_id: int, team_run: int, text: str, chat: str) -> bool:
+    def start_team_run(self, program_id: int, team_run: int, text: str, chat: str, answer: int | None = None) -> bool:
         """Start a run with a notice of the server. ``team_run``: its row, which says what it may do. Nothing
         is written here: if the run does not come about, the notice is made anew. An older version would
-        take a row in ``pending_inputs`` for a message of the user."""
+        take a row in ``pending_inputs`` for a message of the user. ``answer``: it is not a notice but the
+        user's answer to this item on their list (``_take_answer``). Only a program without a run gets it, so it
+        can never meet a question that the program is waiting with."""
         if self._closing or self.routine_blocked(program_id) or not self.is_free(program_id):
             return False
         state = self._state(program_id)
-        state.queue.append(_Pending(text=text, source="team", team_run=team_run, chat=chat))
+        state.queue.append(_Pending(text=text, source="team", team_run=team_run, chat=chat, answer=answer))
         if state.phase == "error":
             state.phase, state.detail = "idle", ""
         self._ensure_worker(state)
@@ -1287,7 +1319,7 @@ class Runtime:
             approval = self._approval(row, "expired")
             self._publish("approval.resolved", {"approval": approval})
             raise RuntimeError("This approval is no longer needed; the run has ended.")
-        if (always and decision == "approve" and row["tool"] not in team_tools.SENDING_TOOLS and self._teams is not None
+        if (always and decision == "approve" and row["tool"] not in team_tools.ALWAYS_TOOLS and self._teams is not None
                 and self._teams.protected(state.team)):
             raise AlwaysRefused(ALWAYS_REFUSED)
         status = "approved" if decision == "approve" else "denied"
@@ -1645,7 +1677,7 @@ class Runtime:
                         mcp_tools = await self._prepare_tools(state, program, run_id)
                         more: dict = {} if mcp_tools is None else {"mcp_tools": mcp_tools}
                         if state.toolset is not None and state.toolset.names & team_tools.TEAM_TOOL_NAMES:
-                            more["team"] = teams.prompt_info(team)
+                            more["team"] = teams.prompt_info(team, state.toolset.names)
                         secrets = self._secrets_to_hide(program_id)
                         if secrets:
                             more["hide"] = functools.partial(team_tools.mask, secrets=secrets)
@@ -1831,7 +1863,7 @@ class Runtime:
         else:
             by_resource = await self._mcp_tools(state, program, run_id)
         if teams is not None and teams.offers(state.team):
-            self._set_tools(state, [*state.toolset.tools, *team_tools.TEAM_TOOLS])
+            self._set_tools(state, [*state.toolset.tools, *teams.tools(state.team)])
         if read_only:
             self._set_tools(state, [t for t in state.toolset.tools if t["function"]["name"] in team_tools.READ_ONLY_TOOLS])
         return by_resource
@@ -2420,7 +2452,7 @@ class Runtime:
             tool["origin"] = origin             # which programs are behind it: for the approval and the chat
         allowed: tuple[int, str] | None = None  # who gets the message that the user is asked about
         if needs_approval(program, name, args):
-            if name in team_tools.SENDING_TOOLS:
+            if name in team_tools.ASKING_TOOLS:
                 refused, args, receiver, allowed = teams.rehearse(team, name, args)
                 if refused:
                     self._quick_result(program_id, run_id, call, source, "error", refused, tool=tool)

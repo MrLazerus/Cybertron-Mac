@@ -701,9 +701,11 @@ class ReadOnlyTests(TeamRunCase):
     async def test_the_list_of_tools(self):
         """Exactly the ones on the list, with MCP servers, with one that fails, and without any."""
         await self.team("Nova", "Atlas")
-        wanted, before = sorted(team_tools.READ_ONLY_TOOLS), []
+        # What only a program that oversees others gets in such a run is in tests/test_team_managers.py.
+        wanted, before = sorted(team_tools.READ_ONLY_TOOLS - {"team_tasks", "team_escalate"}), []
         self.assertEqual(wanted, sorted([
             "file_read", "file_list", "image_view", "brain_read", "brain_search", "ask_user", "team_directory", "team_inbox", "team_send", "team_reply"]))
+        self.assertEqual(team_tools.READ_ONLY_TOOLS & team_tools.TEAM_TOOL_NAMES, {*team_tools.BASIC_TOOLS, "team_tasks", "team_escalate"})
         await self.ask()
         self.assertEqual(sorted(self.offered_to("Atlas", 0)), wanted)
         await self.put(self.res(), self.res("Broken", url="http://127.0.0.1:9/mcp"), url=real.SHARED)
@@ -1782,7 +1784,7 @@ class EndingTests(TeamRunCase):
         self.assertIn("1 message is waiting from Mara (a colleague in Coding). Read it with team_inbox. You still have to answer request 1: finish it with team_reply.", second)
         self.assertEqual(self.exposure("Nova"), ["Atlas", "Iris", "Mara"])
         # The run in which Atlas read the answer could only look things up, like the one that asked.
-        self.assertEqual(sorted(self.offered_to("Atlas")), sorted(team_tools.READ_ONLY_TOOLS))
+        self.assertEqual(sorted(self.offered_to("Atlas")), sorted(team_tools.READ_ONLY_TOOLS - {"team_tasks", "team_escalate"}))
 
     async def test_two_that_wait_for_each_other(self):
         """Atlas asks back instead of answering, and Nova does not answer that: both end."""

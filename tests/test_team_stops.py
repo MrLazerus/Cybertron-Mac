@@ -1099,7 +1099,7 @@ class PageTests(StopCase):
             self.assertEqual(self.states(), [("question", "Nova", "Atlas", "waiting")])
             self.assertNotIn("Atlas", self.seen)
             self.assertEqual(self.db.get_setting("team_enabled"), "1")
-        self.assertEqual(runtime_mod.STOP_REASONS.keys(), {"chain", "cancelled", "time"})
+        self.assertEqual(runtime_mod.STOP_REASONS.keys(), {"chain", "cancelled", "time", "closed"})
 
 
 if __name__ == "__main__":

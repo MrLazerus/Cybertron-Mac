@@ -98,6 +98,23 @@ TEAM_RULES = """\
 TEAM_READ_ONLY = ("**In this run you can look things up, but not change anything.** Another program's question started it, so only "
                   "the tools for reading files and brain files, `ask_user` and the `team_` tools are there. If the answer needs "
                   "more than that, say so in your reply.")
+TEAM_READ_ONLY_ANSWER = ("**In this run you can look things up, but not change anything.** It brings the user's answer to something "
+                         "you put on their list while you worked on another program's question, so only the tools for reading files "
+                         "and brain files, `ask_user` and the `team_` tools are there. If more than that is needed, say so in your "
+                         "reply.")
+
+# Only for a program that has the tool: one line each (``TeamMessages.tools``).
+TEAM_TOOL_RULES = (
+    ("team_task", "- `team_task` gives another program a piece of work, where `team_directory` lists \"task\" for it. The other program "
+                  "does it with its own tools and within its own settings: a task gives nobody more rights, and it asks the user where "
+                  "it would for its own work. It does not wait either: the result starts a later run of yours."),
+    ("team_tasks", "- `team_tasks` shows how the tasks you have sent stand."),
+    ("team_cancel", "- `team_cancel` calls off a task you have sent that is not finished."),
+    ("team_escalate", "- You oversee other programs. `team_directory` says in one word what each of them is doing; you cannot see their "
+                      "desktops, files or conversations, and you cannot approve anything for them. When a matter needs the user's "
+                      "decision, `team_escalate` puts it on their list. It does not wait either, and until the user has answered "
+                      "nothing is decided: the answer starts a later run of yours, as \"[Answer to your escalation N]\"."),
+)
 
 
 @dataclass
@@ -347,9 +364,10 @@ def team_section(team: dict) -> str:
         facts.append("%s waiting from %s: read %s with `team_inbox`." % (
             "1 note is" if notes == 1 else "%d notes are" % notes, team_tools.listed(team.get("note_senders") or []),
             "it" if notes == 1 else "them"))
-    parts = ["## Your team", "", " ".join(facts), "", TEAM_RULES]
+    tools = team.get("tools") or ()
+    parts = ["## Your team", "", " ".join(facts), "", "\n".join([TEAM_RULES, *(line for tool, line in TEAM_TOOL_RULES if tool in tools)])]
     if team.get("read_only"):
-        parts += ["", TEAM_READ_ONLY]
+        parts += ["", TEAM_READ_ONLY_ANSWER if team.get("answer") else TEAM_READ_ONLY]
     return "\n".join(parts)
 
 

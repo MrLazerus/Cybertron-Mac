@@ -287,6 +287,7 @@ API_ROUTES = [
     r"/api/programs/{}/files", r"/api/programs/{}/file", r"/api/host", r"/api/settings", r"/api/transcribe",
     r"/api/teams", r"/api/teams/links(\?from={}&to={})?", r"/api/teams/(changes|settings|reach|release)",
     r"/api/teams/units/{}/(pause|resume)", r"/api/teams/messages(\?.*)?", r"/api/teams/chains/{}(/stop)?",
+    r"/api/teams/escalations/{}/(answer|close)",
     r"/api/update", r"/api/update/(check|apply|cancel|status)",
 ]
 API_ROUTE_RES = [re.compile("^" + r.replace("{}", r"\{\}") + "$") for r in API_ROUTES]

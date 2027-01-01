@@ -3,9 +3,10 @@ Deviations "Program teams").
 
 An upgrade that fails starts the old version again, and somebody can go back by hand. The old code
 comes from the git history and runs in processes of its own, with a simulated grid and the fake model:
-once the last version that knows nothing of teams, and once the one that knows the organisation but no
-messages. Without such a commit (a copy without history, a shallow clone) there is nothing to run: its
-tests are skipped and say so. ``pytest -rP tests/test_team_compat.py`` shows which versions they used.
+the last version that knows nothing of teams, the one that knows the organisation but no messages, and
+the one that knows messages but neither tasks that a program gives nor the user's list. Without such a
+commit (a copy without history, a shallow clone) there is nothing to run: its tests are skipped and say
+so. ``pytest -rP tests/test_team_compat.py`` shows which versions they used.
 """
 
 from __future__ import annotations
@@ -23,12 +24,16 @@ import check_compat
 from check_compat import call, grid, new_program, run_program
 
 REPO = Path(__file__).resolve().parent.parent
-# The last commit without program teams, and the last one without messages between programs. Both builds
-# share this file, and each has one of the two in every pair.
+# The last commit without program teams, the last one without messages between programs, and the last one
+# without tasks and the user's list. Both builds share this file, and each has one of the two in every pair.
 BEFORE_TEAMS = ("1b43068aacbc1fd2135737c1b745c5366830c493", "c92a5fe9f53ff431e3cffa17da91f55a20a54a68")
 BEFORE_MESSAGES = ("5a4b60d560c89ca14c0bd6bc521b02d63acaa1f3", "86ac549c77825a86f9cab4c63255b6a18d97fea6")
+BEFORE_MANAGERS = ("9eeaf86e789854c6d6d522ec1e4aace4d8a8264d", "e16081836a0f2bab3211abdd4c09d08bedc534d7")
 TABLES = ("team_programs", "team_units", "team_members", "team_rules", "team_reach")
 MESSAGE_TABLES = ("team_links", "team_chains", "team_runs", "team_messages", "team_opened", "team_exposure", "team_passes", "team_known")
+MANAGER_TABLES = ("team_escalations",)
+# What the user answers to the items on their list, and nobody else says.
+ANSWERS = {name: "answer-%s-zq" % name for name in ("first", "second", "third")}
 # Messages cannot be switched on yet. This is the same server with that one constant changed.
 SWITCHED_ON = ("-c", "import sys; from cybertron import teams; teams.UI_AVAILABLE = True; from cybertron.__main__ import main; sys.exit(main([]))")
 
@@ -45,6 +50,8 @@ def words(name: str) -> str:
 class CompatCase:
     commits: tuple[str, str]
     knows_teams: bool
+    knows_messages: bool = False
+    maxDiff = None
 
     @classmethod
     def setUpClass(cls):
@@ -60,8 +67,9 @@ class CompatCase:
         cls.old = check_compat.unpack(REPO, cls.commit, cls.tmp / "old")
         # It really is a version that does not know what this test is about.
         server = cls.old / "server" / "cybertron"
-        assert (server / "app.py").is_file() and not (server / "team_messages.py").exists()
+        assert (server / "app.py").is_file() and "team_escalations" not in (server / "db.py").read_text(encoding="utf-8")
         assert (server / "teams.py").exists() == cls.knows_teams
+        assert (server / "team_messages.py").exists() == cls.knows_messages
 
     def test_the_check_that_every_release_gets(self):
         """scripts/check_compat.py, whose data has a unit, a cut and a confirmation: the older version on the
@@ -125,6 +133,25 @@ class CompatCase:
     @staticmethod
     def idle(port: int) -> bool:
         return all(p["status"] in ("idle", "paused") for p in call(port, "GET", "/api/programs")["programs"])
+
+    def does(self, port: int, program: int, name: str, *tools: tuple[str, dict]) -> None:
+        """The user tells a program to use these tools, one after the other."""
+        def finished() -> int:
+            return sum(m["content"] == "sent" for m in call(port, "GET", "/api/programs/%d/messages?limit=500" % program)["messages"])
+        earlier = finished()
+        lines = ["!tool %s %s" % (tool, json.dumps(args)) for tool, args in tools]
+        call(port, "POST", "/api/programs/%d/messages" % program, {"text": "\n".join([*lines, "!say sent"])})
+        self.until(lambda: finished() > earlier, "%s has finished" % name)
+        self.until(lambda: self.idle(port), "every program is idle")
+
+    @staticmethod
+    def item(port: int, entry: dict) -> dict:
+        """An item of the user's list as it is now, also after it has ended."""
+        return next(e for e in call(port, "GET", "/api/teams/chains/%d" % entry["chain_id"])["escalations"] if e["id"] == entry["id"])
+
+    @staticmethod
+    def said_by_the_user(port: int, program: int) -> list[str]:
+        return [m["content"] for m in call(port, "GET", "/api/programs/%d/messages?limit=500" % program)["messages"] if m["role"] == "user"]
 
     def sent_to_models(self, *ports: int) -> dict[str, str]:
         """{program: everything that was sent to a model for it} since the last reset of the fake models."""
@@ -199,7 +226,7 @@ class CompatCase:
                 models = self.sent_to_models(one, two)
                 for reader, writer in (("Atlas", "Nova"), ("Nova", "Atlas"), ("Nova", "Last"), ("Lena", "Mara"), ("Mara", "Lena")):
                     self.assertIn(words(writer), models[reader])
-            stored = self.tables((*TABLES, *MESSAGE_TABLES))
+            stored = self.tables((*TABLES, *MESSAGE_TABLES, *MANAGER_TABLES))
             for model_port in (one, two):
                 call(model_port, "POST", "/_mock/reset")
 
@@ -220,10 +247,15 @@ class CompatCase:
                 self.assertGreater(newcomer, last)
                 call(port, "POST", "/api/programs/%d/pause" % atlas)
                 call(port, "POST", "/api/programs/%d/resume" % atlas)
-                # The paused unit covers Lena and Otto. This version can do with them what it likes.
-                call(port, "POST", "/api/programs/%d/resume" % lena)
-                call(port, "POST", "/api/programs/%d/pause" % otto)
-                run_program(port, lena, "old-lena")
+                # The paused unit covers Lena and Otto. A version that knows no such pause can do with them what it
+                # likes; one that does says why it leaves Lena paused.
+                if self.knows_messages:
+                    with self.assertRaisesRegex(check_compat.Failed, "answered 409: .*covered_by_unit"):
+                        call(port, "POST", "/api/programs/%d/resume" % lena)
+                else:
+                    call(port, "POST", "/api/programs/%d/resume" % lena)
+                    call(port, "POST", "/api/programs/%d/pause" % otto)
+                    run_program(port, lena, "old-lena")
                 run_program(port, atlas, "old-atlas")
                 run_program(port, iris, "before-reset")
                 call(port, "POST", "/api/programs/%d/reset" % iris)
@@ -241,11 +273,14 @@ class CompatCase:
                 self.assertEqual(seen, {nova: "Nova", iris: "Iris", atlas: "Atlas", vault: "Vault", mara: "Mara", lena: "Lena", otto: "Otto",
                                         last: "Replacement", newcomer: "Newcomer"})
             # It has not touched any of what it does not know.
-            untouched = MESSAGE_TABLES if self.knows_teams else (*TABLES, *MESSAGE_TABLES)
-            self.assertEqual(self.tables(untouched), {name: stored[name] for name in (*untouched, "settings")})
+            untouched = () if self.knows_messages else MESSAGE_TABLES if self.knows_teams else (*TABLES, *MESSAGE_TABLES)
+            left = self.tables((*untouched, *MANAGER_TABLES))
+            if self.knows_messages:
+                del left["settings"]                                         # it counts what it ends
+            self.assertEqual(left, {name: stored[name] for name in left})
             # What it sent to the models holds nothing that another program has written.
             models = self.sent_to_models(one, two)
-            self.assertTrue({"Nova", "Atlas", "Lena", "Iris", "Replacement"} <= set(models))
+            self.assertTrue({"Nova", "Atlas", "Iris", "Replacement", *(() if self.knows_messages else ("Lena",))} <= set(models))
             self.assertIn(words("Nova"), models["Nova"])                     # its own words, so this is not an empty check
             for reader, text in models.items():
                 for writer in ("Nova", "Atlas", "Mara", "Lena", "Last"):
@@ -256,9 +291,11 @@ class CompatCase:
             with grid(REPO, self.data, SWITCHED_ON) as port:
                 after, now = call(port, "GET", "/api/teams"), self.links(port)
                 self.assertEqual((after["problem"], after["enabled"]), (None, True))
-                # Created a program: it is noted, and has no links.
+                # Created a program: it is noted, and has no links, but the one that a version which knows messages
+                # has made for it, with a note of the providers.
                 # Deleted one and created another with the same id: nothing of the first is left.
-                self.assertFalse({pair for pair in now if newcomer in pair or last in pair})
+                made_by_old = {(atlas, newcomer)} if self.knows_messages else set()
+                self.assertEqual({pair for pair in now if newcomer in pair or last in pair}, made_by_old)
                 # Deleted a program: what belonged to it is gone. The rest stays as it was.
                 self.assertEqual([(u["name"], u["purpose"], u["template"], u["manager_id"], u["member_ids"]) for u in after["units"]], [
                     ("Coding", "Code", "managers_peers", nova, [iris, atlas]), ("Sales", "", "managers", None, [iris, vault]),
@@ -278,20 +315,28 @@ class CompatCase:
                 self.assertEqual([(c["program_ids"], [d["what"] for d in c["differs"]], c["lapsed"]) for c in waits if newcomer not in c["program_ids"]], expected)
                 moved = {c["program_id"]: (c["from"]["address"], c["to"]["address"]) for c in waits[1]["provider_changed"]}
                 self.assertEqual(moved, dict.fromkeys((nova, atlas), ("http://127.0.0.1:%d/v1" % one, "http://127.0.0.1:%d/v1" % two)))
-                # A link that the older version made waits too: nobody has noted where its text goes.
+                # A link that a version without messages made waits too: nobody has noted where its text goes.
                 self.assertEqual([(c["program_ids"], [(p["program_id"], p["from"]) for p in c["provider_changed"]]) for c in waits if newcomer in c["program_ids"]],
-                                 [([atlas, newcomer], [(atlas, None), (newcomer, None)])] if self.knows_teams else [])
-                self.assertEqual(now, {(mara, lena), (lena, mara), (mara, otto), (otto, mara)})
+                                 [([atlas, newcomer], [(atlas, None), (newcomer, None)])] if self.knows_teams and not self.knows_messages else [])
+                self.assertEqual(now, {(mara, lena), (lena, mara), (mara, otto), (otto, mara)} | made_by_old)
                 # RESET, kill: nothing to see. Paused and resumed what a paused unit covers: paused again.
                 shown = {p["id"]: p for p in call(port, "GET", "/api/programs")["programs"]}
                 self.assertFalse(shown[atlas]["paused"] or call(port, "GET", "/api/state")["kill"])
                 self.assertEqual({n: (shown[n]["paused"], shown[n]["own_paused"], shown[n]["paused_by"]) for n in (mara, lena, otto)},
                                  dict.fromkeys((mara, lena, otto), (True, False, ["Design"])))
-                entries = [e for e in call(port, "GET", "/api/audit?limit=200")["entries"] if e["action"] == "team.pause"]
-                self.assertEqual(json.loads(entries[0]["detail"]), {"slug": "lena", "reason": "the unit is still paused"})
+                entries = [json.loads(e["detail"]) for e in call(port, "GET", "/api/audit?limit=200")["entries"] if e["action"] == "team.pause"]
+                if self.knows_messages:                                      # nobody has resumed Lena: only the unit was paused
+                    self.assertEqual([entry.get("unit") for entry in entries], ["Design"])
+                else:
+                    self.assertEqual(entries[0], {"slug": "lena", "reason": "the unit is still paused"})
                 # Messages: those of the deleted program have ended and keep its name, the others still wait, and
-                # nothing runs before the user releases it.
-                self.assertEqual(self.states(port), [*states[:5], ("question", "Last", "Nova", "cancelled"), *states[6:]])
+                # nothing runs before the user releases it. A version that knows messages has ended them itself, when
+                # the program was deleted and when the kill switch was used, which ends everything that waits.
+                if self.knows_messages:
+                    ended = [("question", "Last", "Nova", "stopped"), ("question", "Mara", "Lena", "stopped"), ("note", "Mara", "Otto", "blocked")]
+                else:
+                    ended = [("question", "Last", "Nova", "cancelled"), *states[6:]]
+                self.assertEqual(self.states(port), [*states[:5], *ended])
                 self.assertEqual(after["held"], [{"program_id": nova, "reason": "stopped"}, {"program_id": lena, "reason": "stopped"}])
                 self.assertEqual({e["program_id"]: e["origin_ids"] for e in after["exposure"]},
                                  {nova: [atlas], atlas: [nova], mara: [lena], lena: [mara]})
@@ -305,6 +350,8 @@ class CompatCase:
                 for number in (mara, lena):                                  # a simulated desktop is off after a restart
                     call(port, "POST", "/api/programs/%d/desktop" % number, {"action": "start"})
                 self.assertEqual(call(port, "POST", "/api/teams/release", {})["released"], [nova, lena])
+                if self.knows_messages:                                      # nothing is left to arrive: a new question, then
+                    self.sends(port, mara, "Mara", ("lena", "question"))
                 self.until(lambda: self.states(port)[-1] == ("reply", "Lena", "Mara", "opened"), "Mara has read the second answer")
                 self.until(lambda: self.idle(port), "every program is idle")
                 call(port, "POST", "/api/teams/reach", {"pairs": [{"program_ids": w["program_ids"], "fingerprint": w["fingerprint"]} for w in waits]})
@@ -323,6 +370,128 @@ class CompatCase:
         print("the previous version was %s" % self.commit)
 
 
+    def test_tasks_and_the_list_of_the_user(self):
+        """What programs that oversee others have set off, and what waits on the user's list. No older version
+        delivers any of it. One that knows no messages leaves it all as it is, and it goes on afterwards. One that
+        knows messages puts them in order by its own rules, in which a chain with nothing but an item is done:
+        what it could not see is closed then, and an answer that waited in it is not delivered any more."""
+        self.data = self.tmp / "managers"
+        self.data.mkdir()
+        late = "answered 409: .*escalation_closed"
+        with check_compat.model(REPO, self.tmp / "model-3") as one:
+            # 1. This version: a task that is done, an item whose answer has arrived, and everything that can wait.
+            with grid(REPO, self.data, SWITCHED_ON) as port:
+                self.provider(port, "Main", one, True)
+                nova, atlas, iris, vault, last = [new_program(port, name, None) for name in ("Nova", "Atlas", "Iris", "Vault", "Last")]
+                for number, name in ((nova, "Nova"), (atlas, "Atlas"), (iris, "Iris")):
+                    call(port, "PUT", "/api/programs/%d/brain/IDENTITY.md" % number, {"content": self.speech(name), "mode": "always"})
+                made = call(port, "POST", "/api/teams/changes", {"revision": 0, "changes": [
+                    {"op": "unit.add", "name": "Coding", "manager_id": nova, "member_ids": [atlas, iris]},
+                    {"op": "unit.add", "name": "Sales", "manager_id": last, "member_ids": [vault]}]})
+                self.assertEqual(made["waiting"], [])
+                call(port, "PUT", "/api/teams/settings", {"revision": made["revision"], "enabled": True})
+
+                def about(name: str, subject: str, **more) -> dict:
+                    return {**more, "subject": subject, "text": words(name)}
+                self.does(port, nova, "Nova", ("team_task", about("Nova", "Count", to="atlas")))
+                done = [("task", "Nova", "Atlas", "answered"), ("reply", "Atlas", "Nova", "opened")]
+                self.until(lambda: self.states(port) == done, "Nova has read the result of the task")
+                self.does(port, nova, "Nova", ("team_escalate", about("Nova", "First")))
+                first = call(port, "GET", "/api/teams")["escalations"][0]
+                call(port, "POST", "/api/teams/escalations/%d/answer" % first["id"], {"text": ANSWERS["first"]})
+                self.until(lambda: self.item(port, first)["state"] == "delivered", "Nova has got the first answer")
+                self.until(lambda: self.idle(port), "every program is idle")
+                self.assertIn(ANSWERS["first"], self.said_by_the_user(port, nova))
+                # Iris is held, so the task for it waits, and the item that Nova writes in the same run is in a chain
+                # that has something open. The next two are alone in theirs, and the fourth is from a program that
+                # the older version will delete. Nova is paused when the answer to the second one comes.
+                call(port, "POST", "/api/programs/%d/stop" % iris)
+                self.does(port, nova, "Nova", ("team_task", about("Nova", "Weigh", to="iris")), ("team_escalate", about("Nova", "Kept")))
+                self.does(port, nova, "Nova", ("team_escalate", about("Nova", "Second")), ("team_escalate", about("Nova", "Third")))
+                self.does(port, last, "Last", ("team_escalate", about("Last", "Fourth")))
+                call(port, "POST", "/api/programs/%d/pause" % nova)
+                listed = {e["subject"]: e for e in call(port, "GET", "/api/teams")["escalations"]}
+                kept, second, third, fourth = (listed[subject] for subject in ("Kept", "Second", "Third", "Fourth"))
+                call(port, "POST", "/api/teams/escalations/%d/answer" % second["id"], {"text": ANSWERS["second"]})
+                before = call(port, "GET", "/api/teams")
+                self.assertEqual([(e["subject"], e["program_name"], e["state"], e["waits_for"]) for e in before["escalations"]], [
+                    ("Kept", "Nova", "open", None), ("Second", "Nova", "answered", "program is paused"), ("Third", "Nova", "open", None),
+                    ("Fourth", "Last", "open", None)])
+                self.assertEqual((second["chain_id"], kept["chain_id"] != second["chain_id"]), (third["chain_id"], True))
+                self.assertEqual((before["held"], self.states(port)), ([{"program_id": iris, "reason": "stopped"}], [*done, ("task", "Nova", "Iris", "waiting")]))
+            stored = self.tables(MANAGER_TABLES)["team_escalations"]
+            call(one, "POST", "/_mock/reset")
+
+            # 2. The older one. Whatever it knows of messages, it cannot switch them on.
+            with grid(self.old, self.data) as port:
+                call(port, "DELETE", "/api/programs/%d" % last)
+                self.assertEqual(new_program(port, "Replacement", None), last)
+                call(port, "POST", "/api/programs/%d/resume" % nova)
+                for number, word in ((nova, "old-nova"), (iris, "old-iris"), (atlas, "old-atlas"), (last, "old-replacement")):
+                    run_program(port, number, word)
+            with grid(self.old, self.data) as port:
+                run_program(port, nova, "old-again")
+            # It has not touched the list, and no model has got from it what waits there or what others wrote.
+            self.assertEqual(self.tables(MANAGER_TABLES)["team_escalations"], stored)
+            models = self.sent_to_models(one)
+            self.assertIn(ANSWERS["first"], models["Nova"])                  # what the user told Nova is in its conversation
+            for reader, text in models.items():
+                self.assertNotIn(ANSWERS["second"], text)
+                for writer in ("Nova", "Atlas", "Last"):
+                    if writer != reader:
+                        self.assertNotIn(words(writer), text, "%s got what %s has written" % (reader, writer))
+
+            # 3. This version again.
+            with grid(REPO, self.data, SWITCHED_ON) as port:
+                after = call(port, "GET", "/api/teams")
+                self.assertEqual((after["problem"], after["enabled"]), (None, True))
+                # The program of the fourth item is gone and another one has its id. The item is closed, belongs
+                # to nobody, and the newcomer has nothing to do with it.
+                gone = self.item(port, fourth)
+                self.assertEqual((gone["state"], gone["reason"], gone["program_id"], gone["program_name"]), ("closed", "deleted", None, "Last"))
+                with self.assertRaisesRegex(check_compat.Failed, late):
+                    call(port, "POST", "/api/teams/escalations/%d/answer" % fourth["id"], {"text": ANSWERS["third"]})
+                self.assertFalse({pair for pair in self.links(port) if last in pair})
+                waiting = [(e["subject"], e["state"], e["waits_for"]) for e in after["escalations"]]
+                if self.knows_messages:
+                    # Done for the older version, so closed for this one; and Nova is not held for an answer to them.
+                    self.assertEqual(waiting, [("Kept", "open", None)])
+                    for entry in (second, third):
+                        now = self.item(port, entry)
+                        self.assertEqual((now["state"], now["reason"], now["answer"]), ("closed", "chain", entry is second and ANSWERS["second"] or None))
+                        with self.assertRaisesRegex(check_compat.Failed, late):
+                            call(port, "POST", "/api/teams/escalations/%d/answer" % entry["id"], {"text": ANSWERS["third"]})
+                    held = [iris]
+                else:
+                    # Nothing has happened to them. As after every restart, nothing starts before the user releases it.
+                    self.assertEqual(waiting, [("Kept", "open", None), ("Second", "answered", "on hold"), ("Third", "open", None)])
+                    held = [nova, iris]
+                self.assertEqual(after["held"], [{"program_id": n, "reason": "restart" if n == nova else "stopped"} for n in held])
+                self.assertEqual(self.states(port), [*done, ("task", "Nova", "Iris", "waiting")])
+                self.assertNotIn(ANSWERS["second"], self.said_by_the_user(port, nova))
+
+                # And it all still works: the task is done, and the answers reach Nova.
+                for number in (nova, iris):                                  # a simulated desktop is off after a restart
+                    call(port, "POST", "/api/programs/%d/desktop" % number, {"action": "start"})
+                self.assertEqual(call(port, "POST", "/api/teams/release", {})["released"], held)
+                self.until(lambda: self.states(port) == [*done, ("task", "Nova", "Iris", "answered"), ("reply", "Iris", "Nova", "opened")],
+                           "Nova has read the result of the second task")
+                call(port, "POST", "/api/teams/escalations/%d/answer" % kept["id"], {"text": ANSWERS["third"]})
+                self.until(lambda: self.item(port, kept)["state"] == "delivered", "Nova has got the answer to the item that was kept")
+                self.until(lambda: self.idle(port), "every program is idle")
+                said = self.said_by_the_user(port, nova)
+                self.assertEqual((ANSWERS["second"] in said, ANSWERS["third"] in said), (not self.knows_messages, True))
+                self.assertEqual(self.item(port, second)["state"], "closed" if self.knows_messages else "delivered")
+                left = [e["subject"] for e in call(port, "GET", "/api/teams")["escalations"]]
+                self.assertEqual(left, [] if self.knows_messages else ["Third"])
+            # Without the changed constant nothing is on, whatever the database says.
+            with grid(REPO, self.data) as port:
+                shown = call(port, "GET", "/api/teams")
+                self.assertEqual((shown["enabled"], shown["available"]), (False, False))
+                run_program(port, nova, "switched-off")
+        print("the previous version was %s" % self.commit)
+
+
 class BeforeTeamsTests(CompatCase, unittest.TestCase):
     """The last version that knows nothing of any of it."""
     commits, knows_teams = BEFORE_TEAMS, False
@@ -331,6 +500,11 @@ class BeforeTeamsTests(CompatCase, unittest.TestCase):
 class BeforeMessagesTests(CompatCase, unittest.TestCase):
     """The version with units and rules, and without messages."""
     commits, knows_teams = BEFORE_MESSAGES, True
+
+
+class BeforeManagersTests(CompatCase, unittest.TestCase):
+    """The version with messages, in which no program gives a task and the user has no list."""
+    commits, knows_teams, knows_messages = BEFORE_MANAGERS, True, True
 
 
 if __name__ == "__main__":

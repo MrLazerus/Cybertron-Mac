@@ -80,6 +80,18 @@ async def post_release(request: web.Request) -> web.Response:
     return json_response(get_ctx(request).team_messages.release(program_id))
 
 
+async def post_escalation_answer(request: web.Request) -> web.Response:
+    """The user answers an item that a program has put on their list. The answer is the user's, so it comes
+    only through this route, which like all of /api needs the session and the CSRF token."""
+    data = await read_json(request)
+    return json_response(get_ctx(request).team_messages.answer_escalation(path_int(request, "id"), data))
+
+
+async def post_escalation_close(request: web.Request) -> web.Response:
+    await read_json(request, allow_empty=True)
+    return json_response(get_ctx(request).team_messages.close_escalation(path_int(request, "id")))
+
+
 def setup_routes(app: web.Application) -> None:
     r = app.router
     r.add_get("/api/teams", get_teams)
@@ -93,3 +105,5 @@ def setup_routes(app: web.Application) -> None:
     r.add_get(r"/api/teams/chains/{id:\d+}", get_chain)
     r.add_post(r"/api/teams/chains/{id:\d+}/stop", post_chain_stop)
     r.add_post("/api/teams/release", post_release)
+    r.add_post(r"/api/teams/escalations/{id:\d+}/answer", post_escalation_answer)
+    r.add_post(r"/api/teams/escalations/{id:\d+}/close", post_escalation_close)

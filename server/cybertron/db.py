@@ -84,6 +84,10 @@ CREATE TABLE IF NOT EXISTS team_exposure(program_id INTEGER, origin_id INTEGER, 
 CREATE TABLE IF NOT EXISTS team_passes(low_id INTEGER, high_id INTEGER, carrier_id INTEGER, fingerprint TEXT, given_at TEXT,
      PRIMARY KEY(low_id, high_id, carrier_id));
 CREATE TABLE IF NOT EXISTS team_known(program_id INTEGER PRIMARY KEY, slug TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS team_escalations(id INTEGER PRIMARY KEY AUTOINCREMENT, program_id INTEGER, program_name TEXT,
+     program_created TEXT, team_run_id INTEGER, chain_id INTEGER, level TEXT, hop INTEGER, requests TEXT, subject TEXT,
+     body TEXT, origins TEXT, state TEXT, reason TEXT, answer TEXT, allow_work INTEGER DEFAULT 0, answer_run INTEGER,
+     told_by INTEGER, sent_no INTEGER, created_at TEXT, answered_at TEXT, ended_at TEXT);
 
 CREATE INDEX IF NOT EXISTS idx_messages_program ON messages(program_id, id);
 CREATE INDEX IF NOT EXISTS idx_message_images_msg ON message_images(message_id, id);
@@ -100,6 +104,7 @@ CREATE INDEX IF NOT EXISTS idx_team_messages_state ON team_messages(state, kind)
 CREATE INDEX IF NOT EXISTS idx_team_messages_reply ON team_messages(reply_to);
 CREATE INDEX IF NOT EXISTS idx_team_runs_outcome ON team_runs(outcome, created_at);
 CREATE INDEX IF NOT EXISTS idx_team_chains_state ON team_chains(state, id);
+CREATE INDEX IF NOT EXISTS idx_team_escalations_state ON team_escalations(state, program_id);
 """
 
 

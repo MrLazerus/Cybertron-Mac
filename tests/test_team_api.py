@@ -119,7 +119,7 @@ class OrganisationTests(TeamCase):
         self.assertEqual({k: v for k, v in out.items() if k != "limits"}, {
             "revision": 0, "enabled": False, "available": False, "problem": None, "needs_you": 0, "units": [], "rules": [],
             "confirmations": {"open": [], "given": []}, "paused_unit_ids": [], "held": [], "exposure": [], "unclear": [],
-            "activity": {"runs_last_hour": 0, "runs_last_day": 0, "model_calls_last_day": 0, "reached": []},
+            "escalations": [], "activity": {"runs_last_hour": 0, "runs_last_day": 0, "model_calls_last_day": 0, "reached": []},
             "usage": {"units": 0, "max_units": 64, "max_levels": 5, "rules": 0, "max_rules": 500}})
         self.assertEqual(out["limits"]["hops"], {"value": 8, "default": 8, "min": 1, "max": 20})
         self.assertEqual(await self.links(), {})
