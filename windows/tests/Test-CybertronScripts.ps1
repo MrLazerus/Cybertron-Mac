@@ -254,7 +254,7 @@ Check 'autostart: -Autostart' (Get-AutostartAction @{ Autostart = $true } $false
 Check 'autostart: -NoAutostart' (Get-AutostartAction @{ NoAutostart = $true } $true) 'remove'
 Check-Throws 'autostart: both' { Get-AutostartAction @{ Autostart = $true; NoAutostart = $true } $false } '*not both*'
 
-Check 'tar excludes' (Get-TarExcludeArguments) '--exclude .git --exclude .venv --exclude node_modules --exclude __pycache__ --exclude .pytest_cache --exclude *.pyc'
+Check 'tar excludes' (Get-TarExcludeArguments) '--exclude .git --exclude .venv --exclude node_modules --exclude __pycache__ --exclude .pytest_cache --exclude *.pyc --exclude .env --exclude .env.* --exclude *.db --exclude *.db-wal --exclude *.db-shm --exclude *.log'
 Check 'port number' @((ConvertTo-PortNumber ' 7800 ' 1), (ConvertTo-PortNumber '' 2), (ConvertTo-PortNumber '0' 3)) @(7800, 2, 3)
 
 # binary-safe redirection through cmd.exe, with a path PowerShell 5.1 could not round-trip through the OEM code page

@@ -307,7 +307,35 @@ class TestVersionOptions(unittest.TestCase):
             self.assertIn(needle, flow)
 
 
+class TestMatchesVariable(unittest.TestCase):
+    """-match and -notmatch both replace $Matches when the pattern is found. A -notmatch between a -match
+    and the use of its groups therefore empties them, but only for some inputs: an NVIDIA card with NVIDIA
+    in its name was read as having 0 GB."""
+
+    def test_groups_are_read_before_the_next_comparison(self):
+        seen = 0
+        for path in sorted(WINDOWS.glob("*.ps1")):
+            last = None
+            for line in strip_comments(path.read_text(encoding="ascii")).splitlines():
+                found = re.findall(r"\s-[ci]?((?:not)?match)\s|\$(Matches)\[", line)
+                for operator, group in found:
+                    if group:
+                        seen += 1
+                        self.assertEqual(last, "match", "%s: %s" % (path.name, line.strip()))
+                    else:
+                        last = operator
+        self.assertGreater(seen, 5)
+
+
 class TestPowerShellTestScripts(unittest.TestCase):
+    def test_expected_tar_excludes_are_those_of_the_installer(self):
+        match = re.search(r"^\$TarExcludes = @\((.*)\)$", read("Install-Cybertron.ps1"), re.M)
+        patterns = re.findall(r"'([^']*)'", match.group(1))
+        self.assertIn(".env", patterns)
+        expected = " ".join("--exclude " + pattern for pattern in patterns)
+        unit = (WINDOWS / "tests" / "Test-CybertronScripts.ps1").read_text(encoding="ascii")
+        self.assertEqual(re.findall(r"^Check 'tar excludes' \(Get-TarExcludeArguments\) '([^']*)'$", unit, re.M), [expected])
+
     def test_present_ascii_and_referenced(self):
         readme = (WINDOWS / "README.md").read_text()
         for name in ("Test-CybertronScripts.ps1", "Test-InstallFlow.ps1"):

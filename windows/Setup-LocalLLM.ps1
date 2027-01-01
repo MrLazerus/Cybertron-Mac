@@ -308,9 +308,11 @@ function ConvertFrom-NvidiaSmi([string[]]$Lines) {
     $found = @()
     foreach ($line in @($Lines)) {
         if ([string]$line -match '^\s*(.+?)\s*,\s*(\d+)\s*$') {
+            # Both values first: the -notmatch below replaces $Matches when the name contains NVIDIA.
             $name = $Matches[1]
+            $memoryMib = [double]$Matches[2]
             if ($name -notmatch 'NVIDIA') { $name = 'NVIDIA ' + $name }
-            $record = New-GpuRecord $name 'NVIDIA' ([double]$Matches[2] / 1024) 'nvidia-smi'
+            $record = New-GpuRecord $name 'NVIDIA' ($memoryMib / 1024) 'nvidia-smi'
             $record.kind = 'discrete'
             $found += $record
         }
