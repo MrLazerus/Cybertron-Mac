@@ -321,8 +321,9 @@ class Scrubber:
         return serialize.loads(self.db.get_setting(SCRUBBED), {})
 
     def _stamp(self) -> str:
-        """Which secrets, in how many tables: a later version can know more of them."""
-        return "%s/%d" % (self.guard.stamp(), len(TABLES))
+        """Which secrets, in how many tables: a later version can know more of them. A copy brings along the note of the
+        database it was made from, where open jobs were left out (_NOT_YET), so it has one of its own."""
+        return "%s/%d%s" % (self.guard.stamp(), len(TABLES), "/copy" if isinstance(self.db, vault.Copy) else "")
 
     def done(self) -> bool:
         at = self._where()

@@ -70,6 +70,8 @@ class Keeper:
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
+            if not self.ctx.updates.frozen() and not maintenance(self.ctx):
+                self._look_at_work()            # the next start begins to count anew
 
     async def _run(self) -> None:
         while True:

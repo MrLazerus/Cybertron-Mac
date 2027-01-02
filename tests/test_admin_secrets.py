@@ -13,7 +13,7 @@ from test_admin_devices import paired
 
 from cybertron import runtime, secret_requests, vault
 from cybertron.admin import ask
-from cybertron.secret_guard import Scrubber, scrub_rows
+from cybertron.secret_guard import SCRUBBED, TABLES, Scrubber, scrub_rows
 from cybertron_common.redact import Redactor
 
 CANARY = "-".join(("canary", "of", "the", "tests", "5801"))
@@ -130,6 +130,16 @@ class SecretTests(RuntimeCase):
             self.assertTrue(scrubber.done())
             self.assertNotIn(CANARY, self.kept("admin_jobs") + self.kept("messages"))
 
+    async def test_work_just_before_a_stop_is_not_forgotten(self):
+        await self.resource()
+        keeper, scrubber = self.ctx.secrets, Scrubber(self.ctx.db, self.ctx.guard)
+        await wait_until(scrubber.done, 10)
+        with mock.patch.object(self.ctx.db.vault, "state", "locked"):
+            keeper._look_at_work()
+            self.ctx.db.x("INSERT INTO messages(program_id, role, kind, content, created_at) VALUES(?, 'user', 'text', 'x', '')", (self.pid,))
+            await keeper.close()
+        self.assertFalse(scrubber.done())
+
     async def test_half_a_secret_does_not_stay_in_a_title(self):
         await self.resource()
         text = "please log in to the machine with the key " + CANARY
@@ -150,7 +160,9 @@ class SecretTests(RuntimeCase):
             raw.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
             raw.execute("CREATE TABLE admin_jobs(id INTEGER PRIMARY KEY, program_id INTEGER, title TEXT, text TEXT, status TEXT)")
             raw.execute("INSERT INTO admin_jobs VALUES(1, 1, 'T', ?, 'queued')", (CANARY,))
+            raw.execute("INSERT INTO settings VALUES(?, ?)", (SCRUBBED, json.dumps({"of": "s/%d" % len(TABLES), "table": None, "id": 0})))
         with contextlib.closing(vault.Copy(path)) as copy:
+            self.assertFalse(Scrubber(copy, mock.Mock(**{"stamp.return_value": "s"})).done(), "the note of the database it was made from")
             scrub_rows(copy, lambda _: Redactor({CANARY: ""}), "admin_jobs", 0)
             self.assertEqual(copy.q("SELECT text FROM admin_jobs")[0]["text"], "[secret hidden]")
 
