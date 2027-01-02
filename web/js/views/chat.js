@@ -17,8 +17,10 @@ import { avatar } from '../avatars.js';
 import { state, getProgram, scope, on } from '../store.js';
 import { timeline, loadLatest, loadOlder, dropTimeline, addLocal } from '../messages.js';
 import { setMarkdown } from '../markdown.js';
-import { openModal, confirmDialog, toast, toastError } from '../modal.js';
-import { approvalActions } from '../approvals.js';
+import { act, openModal, confirmDialog, toast, toastError } from '../modal.js';
+import { approvalActions, originNote } from '../approvals.js';
+import { holdText, teamsHash, unitPauseText, wakeLine } from '../teams-model.js';
+import { kindBadge, setText } from './teams-parts.js';
 import { toolIcon, toolLabel, toolSummary, toolStatusLabel, toolImageNoun, prettyArgs } from '../tools.js';
 import { talkControl, insertIntoPrompt } from '../speech.js';
 import { spliceText } from '../speech-model.js';
@@ -150,6 +152,7 @@ function renderMessage(message, program, prev = null) {
       whoHeader(program, message),
       h('div', { class: 'question-card' },
         h('header', { class: 'card-head' }, icon('question'), h('span', { class: 'label', text: 'Program asks' })),
+        originNote(message.origin),
         body,
         h('p', { class: 'hint', text: 'Answer in the message box below. Your reply resumes the run.' })));
   } else if (kind === 'tool_call') {
@@ -162,8 +165,13 @@ function renderMessage(message, program, prev = null) {
       h('span', { class: 'tool-name', text: toolLabel(tool.name) }),
       h('span', { class: 'tool-args', text: toolSummary(tool.name, tool.args, tool.trimmed?.args) }),
       h('span', { class: 'tool-status' }, h('span', { class: 'dot' }), toolStatusLabel(status))));
+    const inbox = Array.isArray(tool.team) ? tool.team : [];
     const body = h('div', { class: 'tool-body' },
       tool.trimmed ? h('p', { class: 'hint', text: 'Details removed to save space' }) : null,
+      // The result below can be cut; this list comes from the server and is complete.
+      inbox.length ? h('div', { class: 'label', text: 'Messages it read' }) : null,
+      inbox.length ? h('ul', { class: 'inbox-list' }, inbox.map((m) => h('li', null, kindBadge(m.kind), h('span', { text: `${m.message_id} from ${m.name || 'Cybertron'}` }),
+        m.chain_id == null ? null : h('a', { class: 'small', href: teamsHash({ page: 'messages', chainId: m.chain_id }), 'aria-label': `Open the chain of message ${m.message_id}`, text: 'Open chain' })))) : null,
       h('div', { class: 'label', text: 'Arguments' }),
       h('pre', { class: 'tool-pre', text: prettyArgs(tool.args) }));
     if (tool.result) {
@@ -178,7 +186,8 @@ function renderMessage(message, program, prev = null) {
       add(el, h('div', { class: 'approval-card' },
         h('p', { class: 'approval-text' }, icon('shield'),
           h('span', { text: `${program?.name || 'The program'} wants to run ${tool.name}. Allow it?` })),
-        approvalActions(tool.approval_id, tool.name)));
+        originNote(message.origin),
+        approvalActions(tool.approval_id, tool.name, message.origin)));
     }
     if (tool.has_image) {
       const src = `/api/programs/${message.program_id}/messages/${message.id}/image`;
@@ -254,7 +263,7 @@ function statusLine(program) {
     case 'waiting_approval':
       return { cls: 'sl-waiting', text: `${program.name} needs your approval${detail}` };
     case 'paused':
-      return { cls: 'sl-muted', text: `${program.name} is paused. Resume to let it continue.` };
+      return { cls: 'sl-muted', text: unitPauseText(program) ? `${program.name} is paused with its unit.` : `${program.name} is paused. Resume to let it continue.` };
     case 'error':
       return { cls: 'sl-error', text: `Error${detail || ' · see the last message'}` };
     case 'starting':
@@ -286,6 +295,25 @@ export function mountChat(container, programId) {
   const jump = button('New activity', { icon: 'download', cls: 'jump-latest', onClick: () => scrollToBottom(true) });
   jump.hidden = true;
   const status = h('div', { class: 'status-line', hidden: true, 'aria-live': 'polite' });
+
+  // What other programs and the Teams page do to this one. Made once and patched, so nothing jumps while typing.
+  const banner = (cls, iconName, control) => {
+    const text = h('span');
+    const node = h('div', { class: ['team-banner', cls], role: 'status', hidden: true }, icon(iconName), text, control);
+    return { node, show(line) {
+      node.hidden = !line;
+      setText(text, line);
+    } };
+  };
+  const releaseBtn = button('Release messages', { icon: 'play', cls: 'small' });
+  releaseBtn.addEventListener('click', () => act(releaseBtn, async () => {
+    await api.post('/api/teams/release', { program_id: id });
+    input.focus();
+  }, { success: 'Messages are delivered again.', failure: 'Not released' }));
+  const chainLink = h('a', { class: 'small', href: teamsHash({ page: 'messages' }), text: 'Open chain' });
+  const holdBanner = banner('', 'hand', releaseBtn);
+  const pauseBanner = banner('', 'pause', h('a', { class: 'small', href: teamsHash(), text: 'Open Teams' }));
+  const wakeBanner = banner('is-wake', 'team', chainLink);
 
   const input = h('textarea', {
     class: 'composer-input', rows: 1, placeholder: 'Message…', 'aria-label': 'Message',
@@ -329,7 +357,7 @@ export function mountChat(container, programId) {
       h('span', { class: 'hint composer-hint', text: 'Enter sends · Shift+Enter for a new line · hold Ctrl+Space to talk · paste or drop images to attach' }),
       h('span', { class: 'spacer' }), stopBtn, pauseBtn, resetBtn));
   const root = h('section', { class: 'chat' },
-    h('div', { class: 'timeline-wrap' }, scroller, overlay, jump), status, form, dropVeil);
+    h('div', { class: 'timeline-wrap' }, scroller, overlay, jump), holdBanner.node, pauseBanner.node, status, wakeBanner.node, form, dropVeil);
   add(container, root);
 
   // --- scrolling ---
@@ -627,11 +655,20 @@ export function mountChat(container, programId) {
       replace(status, h('span', { class: 'dot' }), h('span', { class: 'status-text', text: line.text }));
     }
     if (!program) return;
+    holdBanner.show(program.team_hold ? holdText(program.team_hold) : '');
+    pauseBanner.show(unitPauseText(program));
+    wakeBanner.show(wakeLine(program.team_run));
+    const chainId = program.team_run?.chain_id;
+    chainLink.hidden = chainId == null;
+    if (chainId != null) chainLink.setAttribute('href', teamsHash({ page: 'messages', chainId }));
     const active = ACTIVE.has(program.status);
     stopBtn.hidden = !active;
     const paused = Boolean(program.paused) || program.status === 'paused';
     replace(pauseBtn, icon(paused ? 'play' : 'pause'), h('span', { class: 'btn-label', text: paused ? 'Resume' : 'Pause' }));
     pauseBtn.classList.toggle('warn', paused);
+    // Paused with its unit: only the unit can be resumed, on the Teams page.
+    const covered = Boolean((program.paused_by || []).length);
+    pauseBtn.hidden = covered;
     input.placeholder = state.kill
       ? 'The grid is halted'
       : program.status === 'waiting_user' && program.control !== 'user'

@@ -1,6 +1,6 @@
 // CYBERTRON single-page app: boot, topbar, routing, live state.
 //
-// Routes (location.hash):  #/grid   |   #/program/<id>/<tab>   |   #/  (last or first program)
+// Routes (location.hash):  #/grid   |   #/teams/<page>/<chain>   |   #/program/<id>/<tab>   |   #/  (last or first program)
 
 import { api, errorText, handleUnauthorized, fetchAuth, authMode } from './api.js';
 import { EventStream } from './events.js';
@@ -10,6 +10,8 @@ import { toast, toastError, confirmDialog } from './modal.js';
 import { initSidebar } from './views/sidebar.js';
 import { mountProgram, isTab } from './views/program.js';
 import { mountGrid } from './views/grid.js';
+import { mountTeams } from './views/teams.js';
+import { parseTeamsRoute, teamsHash } from './teams-model.js';
 import { openSettings, refreshProviders } from './views/settings.js';
 import { openWizard } from './wizard.js';
 import { modelOf } from './provider-presets.js';
@@ -24,9 +26,11 @@ const statusText = $('#grid-status-text');
 const connLight = $('#conn-light');
 const killBtn = $('#btn-kill');
 const gridBtn = $('#btn-grid');
+const teamsBtn = $('#btn-teams');
+const teamsCount = h('span', { class: 'count', hidden: true });
 
 let pane = null;
-let mounted = null; // {kind: 'program'|'grid'|'welcome'|'loading'|'error', programId?, view?}
+let mounted = null; // {kind: 'program'|'grid'|'teams'|'welcome'|'loading'|'error', programId?, view?}
 let currentHash = '';
 let routing = false;
 
@@ -35,6 +39,7 @@ let routing = false;
 function parseHash(hash) {
   const parts = String(hash || '').replace(/^#\/?/, '').split('/').filter(Boolean);
   if (parts[0] === 'grid') return { view: 'grid', programId: null, tab: 'chat' };
+  if (parts[0] === 'teams') return { view: 'teams', programId: null, tab: 'chat', ...parseTeamsRoute(parts.slice(1)) };
   if (parts[0] === 'program' && /^\d+$/.test(parts[1] || '')) {
     return { view: 'program', programId: Number(parts[1]), tab: isTab(parts[2]) ? parts[2] : 'chat' };
   }
@@ -43,6 +48,7 @@ function parseHash(hash) {
 
 function hashFor(route) {
   if (route.view === 'grid') return '#/grid';
+  if (route.view === 'teams') return teamsHash(route);
   if (route.programId == null) return '#/';
   return `#/program/${route.programId}/${route.tab || 'chat'}`;
 }
@@ -106,6 +112,11 @@ function showBootError(err) {
   mounted = { kind: 'error' };
 }
 
+function press(btn, pressed) {
+  btn.classList.toggle('is-on', pressed);
+  btn.setAttribute('aria-pressed', String(pressed));
+}
+
 async function applyRoute() {
   if (routing) return;
   routing = true;
@@ -128,6 +139,19 @@ async function applyRoute() {
       return;
     }
 
+    press(gridBtn, target.view === 'grid');
+    press(teamsBtn, target.view === 'teams');
+    if (target.view === 'teams') {
+      if (!mounted || mounted.kind !== 'teams') {
+        unmount();
+        mounted = { kind: 'teams', view: mountTeams(centre, target, { navigate, openSettings, newProgram }) };
+      } else {
+        mounted.view.setRoute(target);
+      }
+      pane.setProgram(null);
+      setRoute(target);
+      return;
+    }
     if (target.view === 'grid') {
       if (!mounted || mounted.kind !== 'grid') {
         unmount();
@@ -135,12 +159,8 @@ async function applyRoute() {
       }
       pane.setProgram(null);
       setRoute(target);
-      gridBtn.classList.add('is-on');
-      gridBtn.setAttribute('aria-pressed', 'true');
       return;
     }
-    gridBtn.classList.remove('is-on');
-    gridBtn.setAttribute('aria-pressed', 'false');
 
     let programId = target.programId;
     if (programId == null || !getProgram(programId)) {
@@ -210,6 +230,13 @@ function renderKill() {
     : 'Kill switch: stop every program now and refuse new runs';
   killBtn.setAttribute('aria-pressed', String(state.kill));
   renderStatus();
+}
+
+function renderTeams() {
+  const needs = state.teams.needs_you;
+  teamsCount.hidden = !needs;
+  teamsCount.textContent = String(needs);
+  teamsBtn.setAttribute('aria-label', needs ? `Teams, ${needs} waiting for you` : 'Teams');
 }
 
 async function toggleKill() {
@@ -323,12 +350,24 @@ function init() {
     if (state.route.view === 'grid') navigate({ view: 'program', programId: defaultProgramId(), tab: 'chat' });
     else navigate({ view: 'grid' });
   });
-  $('#btn-settings').addEventListener('click', () => openSettings());
+  teamsBtn.addEventListener('click', () => {
+    // Pressed again it goes back, like Grid view, unless something waits on a page that is not open.
+    const waits = state.teams.needs_you && state.route.page !== 'needs';
+    if (state.route.view === 'teams' && !waits) navigate({ view: 'program', programId: defaultProgramId(), tab: 'chat' });
+    else navigate({ view: 'teams', page: state.teams.needs_you ? 'needs' : 'org' });
+  });
+  // On a narrow window only the icons show; the words stay for screen readers.
+  const settingsBtn = $('#btn-settings');
+  replace(teamsBtn, icon('team'), h('span', { class: 'btn-label', text: 'Teams' }), teamsCount);
+  replace(gridBtn, icon('grid'), h('span', { class: 'btn-label', text: 'Grid view' }));
+  replace(settingsBtn, icon('settings'), h('span', { class: 'btn-label', text: 'Settings' }));
+  settingsBtn.addEventListener('click', () => openSettings());
   killBtn.addEventListener('click', toggleKill);
   window.addEventListener('hashchange', applyRoute);
 
   on('kill', renderKill);
   on('conn', renderStatus);
+  on('teams', renderTeams);
   on('programs', () => {
     renderStatus();
     // First program created, or the open program vanished: re-evaluate what to show.

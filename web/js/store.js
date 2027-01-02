@@ -3,6 +3,7 @@
 //
 // Topics: 'programs' (any change to the list, its order included), 'program' (Program), 'program.deleted' (id), 'providers',
 // 'speech' (the grid's speech-to-text choice, state.speech),
+// 'teams' (state.teams, or anything GET /api/teams shows), the events 'team.chain' and 'team.message',
 // 'approvals', 'kill', 'conn', 'route', 'resync', 'brain' ({program_id}), 'resources' ({program_id};
 // null: the shared list),
 // and the raw message events 'message.created' | 'message.delta' | 'message.updated'.
@@ -25,6 +26,7 @@ export const state = {
   programs: new Map(), // id → Program
   providers: [],
   speech: normalizeSpeech(null), // {engine, provider_id, model, language}: Settings > Speech to text
+  teams: { enabled: false, needs_you: 0 }, // messages between programs; the Teams view loads the rest
   approvals: new Map(), // id → pending Approval
   route: { view: 'program', programId: null, tab: 'chat' },
 };
@@ -145,6 +147,7 @@ export function applySnapshot(snap) {
   state.approvals = new Map(
     (snap.pending_approvals || []).filter((a) => a.status === 'pending' || !a.status).map((a) => [a.id, a]),
   );
+  setTeams(snap.teams);
   const first = !state.ready;
   state.ready = true;
 
@@ -201,6 +204,11 @@ export function removeProgram(id) {
   if (touched) emit('approvals');
 }
 
+function setTeams(teams) {
+  state.teams = { enabled: Boolean(teams?.enabled), needs_you: Number(teams?.needs_you) || 0 };
+  emit('teams', state.teams);
+}
+
 /** Apply one SSE event. Unknown types are ignored (forward compatible). */
 export function applyEvent(type, data) {
   switch (type) {
@@ -242,6 +250,13 @@ export function applyEvent(type, data) {
       break;
     case 'storage.updated':
       emit('storage', { programs: data.programs || [] });
+      break;
+    case 'teams.updated':
+      setTeams(data);
+      break;
+    case 'team.chain':
+    case 'team.message':
+      emit(type, data);
       break;
     case 'message.created':
     case 'message.delta':

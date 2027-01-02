@@ -335,7 +335,7 @@ export function mountProgramSettings(container, programId, ctx) {
     if (!now) return;
     const typed = await promptDialog({
       title: 'Derez program',
-      message: `This deletes ${now.name}: its Linux account, home folder, desktop, browser profile, brain, memory and history. It cannot be undone.`,
+      message: `This deletes ${now.name}: its Linux account, home folder, desktop, browser profile, brain, memory and history. It cannot be undone. What other programs have read from it stays with them, and is no longer checked when they pass it on.`,
       label: `Type ${now.name} to confirm`,
       match: now.name,
       confirmLabel: 'Delete forever',

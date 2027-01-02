@@ -3,7 +3,7 @@ team_messages.py, team_tools.py): what a model gets to see, what a run may do, h
 what the user can stop. The numbers of the limits: test_team_limits.py. Who may send what to whom:
 test_team_policy.py.
 
-Messaging cannot be switched on yet, so the tests set the constant ``teams.UI_AVAILABLE``."""
+Messaging is off by default, so the tests switch it on."""
 
 from __future__ import annotations
 
@@ -116,7 +116,7 @@ class TeamRunCase(real.Case):
 
     async def on(self, **limits):
         revision = (await self.call("GET", "/api/teams"))["revision"]
-        body = {"revision": revision, "enabled": True, **({"limits": limits} if limits else {})}
+        body = {"revision": revision, "enabled": True, "accept_open_routes": True, **({"limits": limits} if limits else {})}
         await self.call("PUT", "/api/teams/settings", body)
 
     async def unit(self, *names, manager=None, name="Coding", template="managers_peers"):
@@ -1488,6 +1488,7 @@ class PassedOnTests(TeamRunCase):
         await self.rest()
         entry, = await self.passes()
         self.assertEqual((sorted(entry["names"]), entry["carrier_name"], self.rows()[-1]["state"]), (["Atlas", "Iris"], "Mara", "waiting"))
+        self.assertTrue(entry["blocks"])                # which is why it counts
         self.assertEqual((await self.call("GET", "/api/state"))["teams"]["needs_you"], 1)
         self.plays["Iris"] = [inbox(), answer(), DONE]
         await self.give(entry)
@@ -1566,7 +1567,8 @@ class PassedOnTests(TeamRunCase):
         self.assertEqual(contacts["iris"]["not_possible_now"], ["note", "question"])
         self.assertNotIn("not_possible_now", contacts["lena"])
         entry, = await self.passes()
-        self.assertEqual((entry["names"], entry["carrier_name"], entry["reason"], entry["lapsed"]), (["Atlas", "Iris"], "Mara", "denied", False))
+        self.assertEqual((entry["names"], entry["carrier_name"], entry["reason"], entry["lapsed"], entry["blocks"]),
+                         (["Atlas", "Iris"], "Mara", "denied", False, False))      # nothing that was sent waits for it
         self.assertEqual((await self.call("GET", "/api/teams"))["exposure"][0]["origin_ids"], [self.ids["Atlas"]])
         # RESET, a restart and the end of the message itself do not change it.
         await self.post("/api/programs/%d/reset" % self.ids["Mara"])

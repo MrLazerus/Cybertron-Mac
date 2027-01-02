@@ -1086,7 +1086,7 @@ class PageTests(StopCase):
         await self.call("GET", "/api/audit?before=x", expect=400)
 
     async def test_it_cannot_be_switched_on_without_the_constant(self):
-        """Nothing reaches a user of this version, whatever the database says."""
+        """Nothing reaches a user of a version without the page, whatever the database says."""
         await self.team("Nova", "Atlas")
         self.quiet_server()
         await self.act("Nova", "team_send", to="atlas", kind="question", subject="s", text="t")

@@ -94,6 +94,7 @@ const ICONS = {
   cursor: ['M6 4l12 7-5 1.5L11 18z'],
   brain: ['M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 0V7a3 3 0 0 0-3-3z', 'M15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 0'],
   info: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', 'M12 11v6', 'M12 7.500v.5'],
+  team: ['M12 3.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z', 'M5.5 15.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z', 'M18.5 15.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z', 'M12 8.5V12', 'M5.5 15.5V12h13v3.5'],
   question: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', 'M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7', 'M12 16.5v.5'],
   check: ['M5 12.5l4.5 4.5L19 7.5'],
   chevron: ['M9 6l6 6-6 6'],
@@ -150,6 +151,7 @@ export function button(label, { icon: iconName, cls = '', title, onClick, type =
 /** Run an async action from a button: disables it, marks it busy, always re-enables. */
 export async function busy(btn, fn) {
   if (btn.disabled) return undefined;
+  const focused = document.activeElement === btn;
   btn.disabled = true;
   btn.classList.add('is-busy');
   try {
@@ -157,6 +159,8 @@ export async function busy(btn, fn) {
   } finally {
     btn.disabled = false;
     btn.classList.remove('is-busy');
+    // A disabled button loses the focus; give it back unless it has gone somewhere else.
+    if (focused && document.activeElement === document.body) btn.focus({ preventScroll: true });
   }
 }
 

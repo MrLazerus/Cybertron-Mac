@@ -416,7 +416,8 @@ dialog.modal {
   background: var(--panel-solid);
   box-shadow: 0 0 60px rgba(0, 229, 255, 0.18), 0 20px 80px rgba(0, 0, 0, 0.7);
 }
-dialog.modal[open] { display: flex; flex-direction: column; animation: derez 0.22s var(--ease) both; }
+/* backwards, not both: a clip-path and filter that stay would keep the toasts inside the dialog, over its buttons. */
+dialog.modal[open] { display: flex; flex-direction: column; animation: derez 0.22s var(--ease) backwards; }
 dialog.modal::before { inset: 0; }
 dialog.modal::backdrop { background: rgba(2, 4, 6, 0.78); backdrop-filter: blur(2px); }
 dialog.modal-sm { width: min(440px, 94vw); }

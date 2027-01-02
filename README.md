@@ -702,13 +702,24 @@ What it does **not** protect against - read this before giving a program real cr
   with or without the password. To bind differently: `sudo bash /opt/cybertron/vm/provision.sh
   --skip-packages --bind <address>`.
 
-### Program teams (in preparation)
+### Program teams
 
-Cybertron can store units with members and a manager, and rules about which program may send what to
-which other one. The server can also deliver notes, questions and tasks between programs, and keep a
-list of matters that a manager wants you to decide, but **this version cannot switch that on,** because
-there is no page yet where you could read and stop them. The routes are in [`SPEC.md`](SPEC.md),
-section 4.3. What to expect once it is on:
+Programs can work together: a manager hands out tasks, colleagues ask each other questions, and you
+see and can stop all of it. Press **Teams** at the top of the window.
+
+1. **Organisation:** add units such as Marketing or Support ("Add starter units" makes the usual ones),
+   and put programs in them. Before a change is saved, you see which links it opens and closes.
+2. **Switch on "Messages between programs"** on the same page. It is off until you do. The dialog lists
+   who will be able to write to whom, and the ways in which programs can reach each other whatever the
+   rules say: ports on the machine, shared temporary places, and background jobs that outlive Kill.
+3. **Who can talk** has every open link and your own rules. You can cut a link there, confirm a link
+   between programs with different access, and check what a program may send to another one, and why.
+4. **Messages** shows everything programs have written to each other, as plain text, and "Stop chain"
+   ends a piece of work with everything that belongs to it.
+5. **Needs you** collects what waits for you: questions from managers, programs whose messages are on
+   hold, links that closed because a setting changed, and limits that are reached.
+
+What to expect:
 
 - **Nothing is allowed until you allow it.** A question from another program starts a run that can look
   things up, but not change anything. No program can approve something for another one, or for you.

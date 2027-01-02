@@ -11,21 +11,25 @@
   <link rel="stylesheet" href="/css/app.css">
   <link rel="stylesheet" href="/css/chat.css">
   <link rel="stylesheet" href="/css/views.css">
+  <link rel="stylesheet" href="/css/teams.css">
   <link rel="modulepreload" href="/js/app.js">
 </head>
 <body class="app-loading">
   <a class="skip" href="#centre">Skip to content</a>
   <div class="app pane-closed" id="app">
     <header class="topbar">
-      <a class="brand" href="#/" aria-label="CYBERTRON home"><span class="logo" aria-hidden="true"></span>CYBERTRON</a>
-      <div class="grid-status" role="status">
-        <span class="light" id="conn-light" aria-hidden="true"></span>
-        <span id="grid-status-text">Connecting to the grid…</span>
+      <div class="topbar-main">
+        <a class="brand" href="#/" aria-label="CYBERTRON home"><span class="logo" aria-hidden="true"></span><span class="brand-name">CYBERTRON</span></a>
+        <div class="grid-status" role="status">
+          <span class="light" id="conn-light" aria-hidden="true"></span>
+          <span id="grid-status-text">Connecting to the grid…</span>
+        </div>
+        <span class="spacer"></span>
+        <button type="button" id="btn-approvals" class="approvals-btn" hidden></button>
+        <button type="button" id="btn-teams" class="ghost" aria-pressed="false" title="Who works with whom, and what programs write to each other">Teams</button>
+        <button type="button" id="btn-grid" class="ghost" aria-pressed="false" title="All programs at a glance">Grid view</button>
+        <button type="button" id="btn-settings" class="ghost" title="Providers, shared brain, audit log, account">Settings</button>
       </div>
-      <span class="spacer"></span>
-      <button type="button" id="btn-approvals" class="approvals-btn" hidden></button>
-      <button type="button" id="btn-grid" class="ghost" aria-pressed="false" title="All programs at a glance">Grid view</button>
-      <button type="button" id="btn-settings" class="ghost" title="Providers, shared brain, audit log, account">Settings</button>
       <button type="button" id="btn-kill" class="kill" aria-pressed="false">Kill</button>
     </header>
     <aside class="sidebar" id="sidebar" aria-label="Programs"></aside>

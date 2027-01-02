@@ -3,9 +3,9 @@
 // updates (updates.js), account (change password, logout; with CYBERTRON_AUTH=none neither exists and the tab only says
 // how the grid is reached).
 
-import { api, listOf, unwrap, errorText, setSessionKey, clearSessionKey, fetchHost, authMode } from '../api.js';
+import { api, listOf, unwrap, withQuery, errorText, setSessionKey, clearSessionKey, fetchHost, authMode } from '../api.js';
 import { add, h, button, icon, clear, replace, busy, fullTime, clockTime } from '../dom.js';
-import { state, scope, setProviders, setSpeech } from '../store.js';
+import { state, scope, programList, setProviders, setSpeech } from '../store.js';
 import { openModal, confirmDialog, toast, toastError } from '../modal.js';
 import { handBackAll } from '../desktop.js';
 import { field, parseJsonObject, segmented, nextId, commandLine } from '../forms.js';
@@ -470,9 +470,25 @@ function speechTab(container) {
 
 // --- audit --------------------------------------------------------------------------------
 
-function auditTab(container) {
+const AUDIT_ACTIONS = [
+  ['', 'Everything'], ['team', 'Teams and messages'], ['tool', 'Tool calls'], ['approval', 'Approvals'], ['program', 'Programs'], ['routine', 'Routines'],
+  ['grid', 'Kill switch'], ['brain', 'Brain'], ['resources', 'Resources'], ['provider', 'Providers'], ['settings', 'Settings'], ['update', 'Updates'], ['auth', 'Login'],
+];
+const AUDIT_PAGE = 200;
+
+/** preset: {actor, action} to begin with. */
+function auditTab(container, preset = {}) {
   const filter = h('input', { type: 'search', placeholder: 'Filter by actor, action or detail', 'aria-label': 'Filter audit log' });
+  const who = h('select', { 'aria-label': 'Who' });
+  const what = h('select', { 'aria-label': 'What' }, AUDIT_ACTIONS.map(([value, text]) => h('option', { value, text })));
+  add(who, h('option', { value: '', text: 'Everybody' }), h('option', { value: 'user', text: 'You' }), h('option', { value: 'system', text: 'Cybertron' }),
+    programList().map((p) => h('option', { value: `program:${p.slug}`, text: p.name })));
+  who.value = preset.actor || '';
+  what.value = preset.action || '';
   const body = h('div', { class: 'audit-body' });
+  const olderBtn = button('Load older entries', { cls: 'ghost', onClick: () => load(true) });
+  let asked = 0;
+  let hasMore = false;
   const refreshBtn = button('Refresh', { icon: 'restart', cls: 'ghost', onClick: () => load() });
   let entries = [];
   let dead = false;
@@ -494,7 +510,8 @@ function auditTab(container) {
       .filter((e) => !query || `${e.actor} ${e.action} ${e.text}`.toLowerCase().includes(query));
     if (!rows.length) {
       replace(body, h('div', { class: 'state-block' }, icon('list', 'big'),
-        h('p', { class: 'empty', text: entries.length ? 'No entries match' : 'The audit log is empty' })));
+        h('p', { class: 'empty', text: entries.length || who.value || what.value ? 'No entries match' : 'The audit log is empty' }),
+        hasMore ? olderBtn : null));
       return;
     }
     replace(body, h('table', { class: 'audit-table' },
@@ -503,30 +520,56 @@ function auditTab(container) {
         h('td', { class: 'audit-when', text: clockTime(e.at), title: fullTime(e.at) }),
         h('td', null, h('span', { class: ['badge', String(e.actor).startsWith('program:') ? 'badge-program' : e.actor === 'user' ? 'badge-user' : ''], text: e.actor })),
         h('td', { class: 'mono', text: e.action }),
-        h('td', { class: 'audit-detail mono', text: e.text, title: e.text }))))));
+        h('td', { class: 'audit-detail mono', text: e.text, title: e.text }))))),
+      hasMore ? h('div', { class: 'audit-older' }, olderBtn) : null);
   }
 
-  async function load() {
+  async function load(older = false) {
     if (!entries.length) replace(body, h('div', { class: 'state-block' }, h('div', { class: 'spinner' })));
+    asked += 1;
+    const mine = asked;
+    const before = older && entries.length ? entries[entries.length - 1].id : null;
+    const shown = body.querySelectorAll('tbody tr').length;
+    const hadFocus = document.activeElement === olderBtn;
     refreshBtn.disabled = true;
+    olderBtn.disabled = true;
     try {
-      const res = await api.get('/api/audit?limit=200');
-      if (dead) return;
-      entries = listOf(res, 'entries');
+      const res = await api.get(before === null && !who.value && !what.value ? '/api/audit?limit=200'
+        : withQuery('/api/audit', { limit: AUDIT_PAGE, before, actor: who.value || null, action: what.value || null }));
+      if (dead || mine !== asked) return;
+      const fresh = listOf(res, 'entries');
+      entries = before === null ? fresh : [...entries, ...fresh];
+      hasMore = fresh.length === AUDIT_PAGE;
       render();
+      if (before !== null && hadFocus) {            // the button moves down or goes: read on at the first older entry
+        const row = body.querySelectorAll('tbody tr')[shown];
+        if (row) row.tabIndex = -1;
+        (row || filter).focus();
+      }
     } catch (err) {
-      if (dead) return;
+      if (dead || mine !== asked) return;
+      if (before !== null) {
+        toastError(err, 'Not loaded');
+        return;
+      }
       replace(body, h('div', { class: 'state-block is-error' }, icon('warn', 'big'), h('p', { class: 'error-text', text: errorText(err) }),
-        button('Retry', { icon: 'restart', onClick: load })));
+        button('Retry', { icon: 'restart', onClick: () => load() })));
     } finally {
       refreshBtn.disabled = false;
+      olderBtn.disabled = false;
     }
   }
 
   filter.addEventListener('input', render);
+  for (const select of [who, what]) {
+    select.addEventListener('change', () => {
+      entries = [];
+      load();
+    });
+  }
   add(container, h('div', { class: 'audit' },
-    h('div', { class: 'audit-bar' }, filter, refreshBtn),
-    h('p', { class: 'hint', text: 'The last 200 tool calls, approvals, control changes and configuration changes.' }),
+    h('div', { class: 'audit-bar' }, h('div', { class: 'audit-filters' }, who, what, filter), refreshBtn),
+    h('p', { class: 'hint', text: 'Tool calls, approvals, messages between programs, control changes and configuration changes, newest first.' }),
     body));
   load();
   return { destroy() { dead = true; } };
@@ -692,9 +735,10 @@ const TABS = [
 
 let openInstance = null;
 
-export function openSettings(initial = 'providers') {
+/** preset goes to the tab, such as {action: 'team'} for the audit log. */
+export function openSettings(initial = 'providers', preset = undefined) {
   if (openInstance) {
-    openInstance.show(initial);
+    openInstance.show(initial, preset);
     return;
   }
   let current = null;
@@ -702,7 +746,7 @@ export function openSettings(initial = 'providers') {
   const nav = h('nav', { class: 'tabs settings-tabs', 'aria-label': 'Settings sections' });
   const buttons = new Map();
 
-  async function show(id) {
+  async function show(id, given = undefined) {
     const def = TABS.find((t) => t.id === id) || TABS[0];
     if (current && current.id === def.id) return;
     if (current && current.view.canLeave && !(await current.view.canLeave())) return;
@@ -713,7 +757,7 @@ export function openSettings(initial = 'providers') {
       btn.setAttribute('aria-pressed', String(key === def.id));
     }
     body.className = `settings-body settings-${def.id}`;
-    current = { id: def.id, view: def.mount(body) };
+    current = { id: def.id, view: def.mount(body, given) };
   }
 
   for (const tab of TABS) {
@@ -745,5 +789,5 @@ export function openSettings(initial = 'providers') {
     },
   });
   openInstance = { show };
-  show(initial);
+  show(initial, preset);
 }

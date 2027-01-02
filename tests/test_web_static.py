@@ -141,6 +141,21 @@ class HtmlTests(unittest.TestCase):
                            "login-loading", "loading-text", "login-retry", "login-panel"):
             self.assertIn(f'id="{element_id}"', login, f"login.html lacks #{element_id}")
 
+    def test_kill_cannot_be_pushed_out_of_the_topbar(self):
+        """Everything else in the bar is in a part that gives way; Kill is outside it and never shrinks."""
+        header = re.search(r'<header[^>]*class="topbar.*?</header>', read(WEB / "index.html"), re.S).group(0)
+        main = header.index('class="topbar-main"')
+        self.assertLess(main, header.index('id="btn-teams"'))
+        depth, at = 0, header.rindex("<", 0, main)
+        for tag in re.finditer(r"<(/?)div\b", header[at:]):
+            depth += -1 if tag.group(1) else 1
+            if not depth:
+                break
+        self.assertGreater(header.index('id="btn-kill"'), at + tag.start())
+        self.assertEqual(header.count('id="btn-kill"'), 1)
+        css = read(WEB / "css" / "app.css")
+        self.assertRegex(css, r"\.topbar-main\s*\{[^}]*min-width:\s*0")
+
     def test_ids_used_by_scripts_exist(self):
         index_ids = {a["id"] for _, a in parse_html(WEB / "index.html").tags if "id" in a}
         login_ids = {a["id"] for _, a in parse_html(WEB / "login.html").tags if "id" in a}
@@ -161,7 +176,9 @@ class ModuleTests(unittest.TestCase):
                        "wizard.js", "login.js", "desktop.js", "views/sidebar.js", "views/chat.js",
                        "views/brain.js", "views/resources.js", "views/routines.js", "views/files.js",
                        "views/settings.js", "views/grid.js", "resource-model.js", "speech.js", "speech-model.js",
-                       "update-texts.js", "views/updates.js", "info.js", "storage-texts.js", "views/storage.js"):
+                       "update-texts.js", "views/updates.js", "info.js", "storage-texts.js", "views/storage.js",
+                       "teams-model.js", "views/teams.js", "views/teams-org.js",
+                       "views/teams-links.js", "views/teams-messages.js", "views/teams-needs.js"):
             self.assertIn(wanted, names)
 
     def test_static_imports_resolve(self):
@@ -365,7 +382,8 @@ class ApiContractTests(unittest.TestCase):
         store = strip_js_comments(read(WEB / "js" / "store.js"))
         for event in ("program.updated", "program.deleted", "message.created", "message.delta", "message.updated", "message.deleted",
                       "approval.created", "approval.resolved", "grid.updated", "providers.updated",
-                      "brain.updated", "resources.updated", "settings.updated", "storage.updated"):
+                      "brain.updated", "resources.updated", "settings.updated", "storage.updated",
+                      "teams.updated", "team.chain", "team.message"):
             self.assertIn(f"case '{event}':", store, f"store.js does not handle {event}")
 
     def test_rfb_usage_matches_novnc_13(self):

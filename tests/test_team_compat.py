@@ -34,8 +34,8 @@ MESSAGE_TABLES = ("team_links", "team_chains", "team_runs", "team_messages", "te
 MANAGER_TABLES = ("team_escalations",)
 # What the user answers to the items on their list, and nobody else says.
 ANSWERS = {name: "answer-%s-zq" % name for name in ("first", "second", "third")}
-# Messages cannot be switched on yet. This is the same server with that one constant changed.
-SWITCHED_ON = ("-c", "import sys; from cybertron import teams; teams.UI_AVAILABLE = True; from cybertron.__main__ import main; sys.exit(main([]))")
+# This server with the one constant changed that takes messages away from everybody, as in a build without the pages.
+SWITCHED_OFF = ("-c", "import sys; from cybertron import teams; teams.UI_AVAILABLE = False; from cybertron.__main__ import main; sys.exit(main([]))")
 
 
 def program(ref: int) -> dict:
@@ -168,7 +168,7 @@ class CompatCase:
         self.data.mkdir()
         with check_compat.model(REPO, self.tmp / "model-1") as one, check_compat.model(REPO, self.tmp / "model-2") as two:
             # 1. This version: a company, and messages in every state that lasts.
-            with grid(REPO, self.data, SWITCHED_ON) as port:
+            with grid(REPO, self.data) as port:
                 main, other = self.provider(port, "Main", one, True), self.provider(port, "Other", two, False)
                 nova, iris, atlas, vault, scout, mara, lena, otto, last = [new_program(port, name, provider) for name, provider in (
                     ("Nova", None), ("Iris", None), ("Atlas", None), ("Vault", None), ("Scout", None),
@@ -186,7 +186,7 @@ class CompatCase:
                     {"op": "cut", "from": program(atlas), "to": program(iris)}]})
                 call(port, "POST", "/api/teams/reach", {"pairs": [
                     {"program_ids": w["program_ids"], "fingerprint": w["fingerprint"]} for w in made["waiting"]]})
-                call(port, "PUT", "/api/teams/settings", {"revision": made["revision"], "enabled": True})
+                call(port, "PUT", "/api/teams/settings", {"revision": made["revision"], "enabled": True, "accept_open_routes": True})
 
                 # Last writes to Nova, Nova reads it and asks Atlas, Atlas answers, Nova reads the answer.
                 self.sends(port, last, "Last", ("nova", "note"))
@@ -288,7 +288,7 @@ class CompatCase:
                         self.assertNotIn(words(writer), text, "%s got what %s has written" % (reader, writer))
 
             # 3. This version again: line by line what the design says about its start.
-            with grid(REPO, self.data, SWITCHED_ON) as port:
+            with grid(REPO, self.data) as port:
                 after, now = call(port, "GET", "/api/teams"), self.links(port)
                 self.assertEqual((after["problem"], after["enabled"]), (None, True))
                 # Created a program: it is noted, and has no links, but the one that a version which knows messages
@@ -359,8 +359,8 @@ class CompatCase:
                     {"op": "member.add", "unit_id": after["units"][0]["id"], "program_id": newcomer}]})
                 self.assertTrue({(nova, iris), (nova, atlas), (nova, vault), (nova, newcomer), (newcomer, atlas)} <= self.links(port))
                 run_program(port, newcomer, "new-run")
-            # Without the changed constant nothing is on, whatever the database says.
-            with grid(REPO, self.data) as port:
+            # With that constant changed nothing is on, whatever the database says.
+            with grid(REPO, self.data, SWITCHED_OFF) as port:
                 self.assertEqual((call(port, "GET", "/api/teams")["enabled"], call(port, "GET", "/api/teams")["available"]), (False, False))
                 run_program(port, nova, "switched-off")
             tables = self.tables(("team_programs", "team_known"))
@@ -380,7 +380,7 @@ class CompatCase:
         late = "answered 409: .*escalation_closed"
         with check_compat.model(REPO, self.tmp / "model-3") as one:
             # 1. This version: a task that is done, an item whose answer has arrived, and everything that can wait.
-            with grid(REPO, self.data, SWITCHED_ON) as port:
+            with grid(REPO, self.data) as port:
                 self.provider(port, "Main", one, True)
                 nova, atlas, iris, vault, last = [new_program(port, name, None) for name in ("Nova", "Atlas", "Iris", "Vault", "Last")]
                 for number, name in ((nova, "Nova"), (atlas, "Atlas"), (iris, "Iris")):
@@ -389,7 +389,7 @@ class CompatCase:
                     {"op": "unit.add", "name": "Coding", "manager_id": nova, "member_ids": [atlas, iris]},
                     {"op": "unit.add", "name": "Sales", "manager_id": last, "member_ids": [vault]}]})
                 self.assertEqual(made["waiting"], [])
-                call(port, "PUT", "/api/teams/settings", {"revision": made["revision"], "enabled": True})
+                call(port, "PUT", "/api/teams/settings", {"revision": made["revision"], "enabled": True, "accept_open_routes": True})
 
                 def about(name: str, subject: str, **more) -> dict:
                     return {**more, "subject": subject, "text": words(name)}
@@ -442,7 +442,7 @@ class CompatCase:
                         self.assertNotIn(words(writer), text, "%s got what %s has written" % (reader, writer))
 
             # 3. This version again.
-            with grid(REPO, self.data, SWITCHED_ON) as port:
+            with grid(REPO, self.data) as port:
                 after = call(port, "GET", "/api/teams")
                 self.assertEqual((after["problem"], after["enabled"]), (None, True))
                 # The program of the fourth item is gone and another one has its id. The item is closed, belongs
@@ -484,8 +484,8 @@ class CompatCase:
                 self.assertEqual(self.item(port, second)["state"], "closed" if self.knows_messages else "delivered")
                 left = [e["subject"] for e in call(port, "GET", "/api/teams")["escalations"]]
                 self.assertEqual(left, [] if self.knows_messages else ["Third"])
-            # Without the changed constant nothing is on, whatever the database says.
-            with grid(REPO, self.data) as port:
+            # With that constant changed nothing is on, whatever the database says.
+            with grid(REPO, self.data, SWITCHED_OFF) as port:
                 shown = call(port, "GET", "/api/teams")
                 self.assertEqual((shown["enabled"], shown["available"]), (False, False))
                 run_program(port, nova, "switched-off")

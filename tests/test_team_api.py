@@ -117,7 +117,7 @@ class OrganisationTests(TeamCase):
         a, b = await self.make("Nova", "Iris")
         out = await self.teams()
         self.assertEqual({k: v for k, v in out.items() if k != "limits"}, {
-            "revision": 0, "enabled": False, "available": False, "problem": None, "needs_you": 0, "units": [], "rules": [],
+            "revision": 0, "enabled": False, "available": True, "problem": None, "needs_you": 0, "units": [], "rules": [],
             "confirmations": {"open": [], "given": []}, "paused_unit_ids": [], "held": [], "exposure": [], "unclear": [],
             "escalations": [], "activity": {"runs_last_hour": 0, "runs_last_day": 0, "model_calls_last_day": 0, "reached": []},
             "usage": {"units": 0, "max_units": 64, "max_levels": 5, "rules": 0, "max_rules": 500}})
@@ -909,14 +909,48 @@ class SwitchTests(TeamCase):
     async def settings(self, expect=200, **body):
         return await self.call("PUT", "/api/teams/settings", body, expect=expect)
 
-    async def test_it_cannot_be_switched_on(self):
+    async def test_it_cannot_be_switched_on_without_the_page(self):
+        switch = mock.patch.object(teams, "UI_AVAILABLE", False)
+        switch.start()
+        self.addCleanup(switch.stop)
         revision = await self.revision()
         for extra in ({}, {"revision": revision}, {"revision": revision, "dry_run": True}, {"revision": revision, "accept_open_routes": True},
                       {"revision": revision, "limits": {"hops": 3}}):
             self.refused(await self.settings(enabled=True, expect=409, **extra), "not_available")
         self.assertEqual((self.stored()["settings"], await self.audit()), ([], []))
 
+    async def test_switching_on_shows_the_links_and_needs_the_open_routes_accepted(self):
+        nova, iris = await self.make("Nova", "Iris")
+        await self.unit("Coding", member_ids=[nova, iris])
+        revision = await self.revision()
+        self.assertFalse((await self.teams())["enabled"])           # off until the user says so
+        self.plain(await self.settings(enabled=True, accept_open_routes=True, expect=400))      # the revision is missing
+        self.refused(await self.settings(enabled=True, accept_open_routes=True, revision=revision + 1, expect=409), "stale_revision")
+        shown = await self.settings(enabled=True, revision=revision, dry_run=True)
+        self.assertEqual(shown["links"], (await self.call("GET", "/api/teams/links"))["links"])
+        self.assertEqual({(link["from"], link["to"]) for link in shown["links"]}, {(nova, iris), (iris, nova)})
+        self.assertEqual([r["id"] for r in shown["open_routes"]], ["ports", "shared_memory", "background_jobs"])
+        self.assertTrue(all(r["title"] and r["text"] for r in shown["open_routes"]))
+        self.refused(await self.settings(enabled=True, revision=revision, expect=409), "open_routes")
+        self.refused(await self.settings(enabled=True, revision=revision, accept_open_routes=False, expect=409), "open_routes")
+        self.plain(await self.settings(enabled=True, revision=revision, accept_open_routes="yes", expect=400))
+        self.assertEqual((self.db.get_setting("team_enabled"), await self.revision(), await self.audit("team.settings")), (None, revision, []))
+        out = await self.settings(enabled=True, revision=revision, accept_open_routes=True)
+        self.assertEqual((out["enabled"], out["changed"], "links" in out, "open_routes" in out), (True, True, False, False))
+        self.assertTrue((await self.call("GET", "/api/state"))["teams"]["enabled"])
+        self.assertFalse((await self.settings(enabled=True, revision=out["revision"]))["changed"])      # on already: nothing to accept
+        self.assertFalse((await self.settings(enabled=False))["enabled"])
+        self.assertEqual([e["detail"] for e in await self.audit("team.settings")],
+                         [{"enabled": True, "accepted_open_routes": ["ports", "shared_memory", "background_jobs"]}, {"enabled": False}])
+        with mock.patch.object(teams, "OPEN_ROUTES", ()):           # once they are closed there is nothing to accept
+            revision = await self.revision()
+            self.assertEqual((await self.settings(enabled=True, revision=revision, dry_run=True))["open_routes"], [])
+            self.assertTrue((await self.settings(enabled=True, revision=revision))["enabled"])
+
     async def test_a_stored_on_has_no_effect_and_off_always_works(self):
+        switch = mock.patch.object(teams, "UI_AVAILABLE", False)
+        switch.start()
+        self.addCleanup(switch.stop)
         nova, iris = await self.make("Nova", "Iris")
         await self.unit("Coding", member_ids=[nova, iris])
         self.db.set_setting("team_enabled", "1")
@@ -924,7 +958,7 @@ class SwitchTests(TeamCase):
         self.assertFalse((await self.call("GET", "/api/state"))["teams"]["enabled"])
         self.assertFalse((await self.call("GET", f"/api/teams/links?from={nova}&to={iris}"))["enabled"])
         self.assertEqual(Policy(teams.load(self.db)).decide(nova, iris, "note", ()).reason, "off")
-        with mock.patch.object(teams, "UI_AVAILABLE", True):        # as it will be once there is a page
+        with mock.patch.object(teams, "UI_AVAILABLE", True):        # as in a version with the page
             self.assertTrue(Policy(teams.load(self.db)).decide(nova, iris, "note", ()))
         for dry_run in (True, False, False):                        # without a revision, and also when it is off already
             out = await self.settings(enabled=False, dry_run=dry_run)

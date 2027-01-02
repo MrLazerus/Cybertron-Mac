@@ -6,7 +6,7 @@ A task is a new way for one program to make another one act. So most of this is 
 happen: more rights through a task, a question that turns into a command, an approval that nobody gave,
 a limit that can be walked around, and an answer of the user that lands where it was not meant.
 
-Messaging cannot be switched on yet, so the tests set the constant ``teams.UI_AVAILABLE``."""
+Messaging is off by default, so the tests switch it on."""
 
 from __future__ import annotations
 

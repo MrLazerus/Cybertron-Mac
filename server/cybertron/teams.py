@@ -3,7 +3,7 @@
 what it decides on.
 
 * Only the user changes any of it, through ``/api/teams`` (api_teams.py). The messages themselves are in
-  team_messages.py. ``UI_AVAILABLE`` keeps the switch off until there is a page that shows them.
+  team_messages.py. ``UI_AVAILABLE`` says that there is a page that shows them.
 * ``load(db)`` never fails on a damaged row. It names it in ``Org.problems``, and the policy then says
   no to everything until the user has deleted or changed that row.
 * No table here refers to another one in the SQL sense: an older version, which knows none of them,
@@ -26,9 +26,9 @@ from .team_policy import ALLOW, DENY, PROGRAM, UNIT, Org, Policy, Program, Reach
 
 log = logging.getLogger("cybertron.teams")
 
-# Is there a page where the user can see and stop messages? Until then they cannot be switched on,
-# whatever the database says. There is deliberately no setting and no environment variable for it.
-UI_AVAILABLE = False
+# Is there a page where the user can see and stop messages (Teams)? Without one they cannot be switched on,
+# whatever the database says. They are off all the same until the user switches them on there.
+UI_AVAILABLE = True
 
 MAX_UNITS = 64
 MAX_LEVELS = 5
@@ -66,6 +66,17 @@ LIMITS = {
     "text_chars": (8000, 200, 16000),
 }
 PASS_GIVE = "pass.give"
+# How programs can still reach each other, and work on, whatever the rules for messages say. Shown before messages
+# are switched on, and the user has to accept them. Empty once these ways are closed (design: piece (e)).
+OPEN_ROUTES = (
+    {"id": "ports", "title": "Ports on this machine",
+     "text": "A program can connect to a server that another program has started on the grid machine, also with internet switched off."},
+    {"id": "shared_memory", "title": "Shared temporary places",
+     "text": "Programs can leave files for each other in /var/tmp and /dev/shm, and can use sockets that have no file."},
+    {"id": "background_jobs", "title": "Background jobs after Kill",
+     "text": "Kill stops every run and all messages, but not commands that a program has started in the background. They go on until they "
+             "end or the desktop is stopped."},
+)
 # "Always allow" for these does not turn an asking program into one that acts on its own. Calling off a task
 # it has sent itself is not acting with what it can get at.
 _TALKING_TOOLS = frozenset({"team_send", "team_reply", "team_cancel"})
@@ -890,8 +901,10 @@ class TeamService:
         return [found[key] for key in sorted(found)]
 
     def _open_passes(self, rules: Policy, stopped: list[policy.Stopped]) -> list[dict]:
-        """Passes that somebody waited for, or that ended, and that would still let something through."""
-        return [{**entry, "lapsed": bool(rules.org.passes[key][1])} for entry in self._passes_needed(rules, stopped)
+        """Passes that somebody waited for, or that ended, and that would still let something through.
+        "blocks": a message that was sent already waits for it; only those count in needs_you."""
+        missing = self._messages.missing_passes(rules) if self._messages is not None else ()
+        return [{**entry, "lapsed": bool(rules.org.passes[key][1]), "blocks": key in missing} for entry in self._passes_needed(rules, stopped)
                 for key in ((*entry["program_ids"], entry["carrier_id"]),) if key in rules.org.passes]
 
     def links(self) -> dict:
@@ -1150,11 +1163,11 @@ class TeamService:
         return out
 
     def settings(self, data: dict) -> dict:
-        """PUT /api/teams/settings. Switching off always works; switching on needs the page that is
-        not there yet."""
+        """PUT /api/teams/settings. Switching off always works. Switching on needs the page to see and stop messages,
+        and the user's word that they know the ``OPEN_ROUTES``; its preview has them and the links that will be open."""
         db = self.ctx.db
         dry_run = as_bool(data, "dry_run")
-        as_bool(data, "accept_open_routes")             # belongs to switching on; only its type is checked
+        accepted = as_bool(data, "accept_open_routes")
         on = as_bool(data, "enabled") if data.get("enabled") is not None else None
         limits = data.get("limits")
         if on is None and limits is None:
@@ -1168,8 +1181,13 @@ class TeamService:
                 if on or limits is not None:
                     self._check_revision(data)
                 if on is not None and (db.get_setting(KEY_ENABLED) == "1") != on:
+                    if on and OPEN_ROUTES and not accepted and not dry_run:
+                        raise ApiError(409, "Programs can still reach each other in other ways. Confirm that you know them "
+                                            "before you switch messages on.", code="open_routes")
                     db.set_setting(KEY_ENABLED, "1" if on else None)
                     detail["enabled"] = on
+                    if on and OPEN_ROUTES:
+                        detail["accepted_open_routes"] = [route["id"] for route in OPEN_ROUTES]
                 if limits is not None:
                     stored = stored_limits(db)
                     wanted = self._clean_limits(limits, stored or {})
@@ -1180,6 +1198,8 @@ class TeamService:
                     _raise_revision(db)
                 out = {"revision": revision(db), "dry_run": dry_run, "changed": bool(detail), "enabled": enabled(db),
                        "available": UI_AVAILABLE, "limits": self._limits()}
+                if dry_run and on:
+                    out.update(links=self.links()["links"], open_routes=[dict(route) for route in OPEN_ROUTES])
                 if dry_run:
                     raise _Preview
         except _Preview:

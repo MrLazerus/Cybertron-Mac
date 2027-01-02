@@ -1,6 +1,7 @@
 // Presentation helpers for program tool calls (names from SPEC §3 and §4.7).
 
 import { truncate } from './dom.js';
+import { kindLabel } from './teams-model.js';
 
 const str = (value) => (value == null ? '' : String(value));
 
@@ -16,6 +17,7 @@ export function mcpTool(name) {
 export function toolIcon(name) {
   const tool = str(name);
   if (tool.startsWith('mcp__')) return 'plug';
+  if (tool.startsWith('team_')) return 'team';
   if (tool.startsWith('shell_')) return 'terminal';
   if (tool.startsWith('file_')) return 'file';
   if (tool === 'image_view') return 'image';
@@ -104,6 +106,28 @@ export function toolSummary(name, args, lengths = null) {
       break;
     case 'request_human':
       text = str(a.reason);
+      break;
+    case 'team_send':
+    case 'team_task':
+      text = `${name === 'team_task' ? 'Task' : kindLabel(a.kind)} to ${str(a.to)}: ${str(a.subject)}`;
+      break;
+    case 'team_reply':
+      text = `to ${str(a.message_id)}: ${str(a.outcome)}${a.text ? `, ${str(a.text)}` : ''}`;
+      break;
+    case 'team_inbox':
+      text = a.message_id != null ? `message ${str(a.message_id)}${a.part != null ? `, part ${str(a.part)}` : ''}` : 'new messages';
+      break;
+    case 'team_tasks':
+      text = a.message_id != null ? `task ${str(a.message_id)}` : 'tasks it has sent';
+      break;
+    case 'team_cancel':
+      text = `task ${str(a.message_id)}`;
+      break;
+    case 'team_escalate':
+      text = str(a.subject);
+      break;
+    case 'team_directory':
+      text = 'whom it can write to';
       break;
     default: {
       // Unknown tools and every MCP tool: the arguments as key=value.

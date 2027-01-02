@@ -18,9 +18,13 @@ body.app-loading .sidebar { opacity: 0.6; }
   border-bottom: 1px solid var(--line);
   background: rgba(2, 8, 12, 0.92);
   box-shadow: 0 1px 18px rgba(0, 229, 255, 0.16);
-  overflow: hidden; z-index: 10;
+  z-index: 10;
 }
-.topbar > * { flex-shrink: 0; white-space: nowrap; }
+/* Kill stays visible at every width: everything else is in a box of its own, which gives way. */
+.topbar > .kill { flex: none; white-space: nowrap; }
+.topbar-main { flex: 1 1 0; min-width: 0; height: 100%; display: flex; align-items: center; gap: var(--s3); overflow: hidden; }
+.topbar-main > * { flex-shrink: 0; white-space: nowrap; }
+.topbar-main > button:focus-visible, .topbar-main > a:focus-visible { outline-offset: -2px; }
 .brand {
   font-family: var(--display); font-weight: 700; font-size: 15px; letter-spacing: 0.32em; color: var(--cyan);
   text-shadow: var(--glow); text-decoration: none; display: inline-flex; align-items: center; margin-right: var(--s3);
@@ -277,6 +281,16 @@ body.desktop-full .has-control .screen-frame, body.desktop-full .computer.has-co
   .pane-handle { display: none; }
   .pane-backdrop { display: block; position: fixed; inset: 52px 0 0 0; z-index: 39; background: rgba(2, 4, 6, 0.6); }
   .brand { letter-spacing: 0.2em; }
+  .topbar-main > button { padding: 7px 9px; }
+  .topbar-main > button > .btn-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@media (max-width: 560px) {
+  .topbar { padding: 0 var(--s3); gap: var(--s2); }
+  .topbar-main { gap: var(--s1); }
+  .topbar .kill { padding: 7px 12px; }
+  .brand-name { display: none; }
+  .brand { margin-right: 0; padding: var(--s2); }
+  .brand .logo { margin-right: 0; }
 }
 @media (max-width: 820px) {
   .app, .app.pane-closed { grid-template-columns: 64px minmax(0, 1fr); }

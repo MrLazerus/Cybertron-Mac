@@ -5,6 +5,7 @@ import { add, h, button, icon, replace, relTime } from './dom.js';
 import { avatar } from './avatars.js';
 import { state, on, emit, getProgram, pendingApprovals } from './store.js';
 import { toast, toastError } from './modal.js';
+import { alwaysOffered, originLine } from './teams-model.js';
 import { toolIcon, toolLabel, toolSummary, prettyArgs } from './tools.js';
 
 /** decision: 'approve' | 'deny'. always adds the tool to the program's allow-list. */
@@ -26,23 +27,29 @@ export async function resolveApproval(id, decision, always = false) {
   }
 }
 
-/** APPROVE / DENY / ALWAYS ALLOW buttons for one approval id. */
-export function approvalActions(approvalId, toolName) {
+/** The line that says whose messages are behind a call or a question; null when there is nothing to say. */
+export function originNote(origin) {
+  const text = originLine(origin);
+  return text ? h('p', { class: 'origin-line', text }) : null;
+}
+
+/** APPROVE / DENY / ALWAYS ALLOW buttons for one approval id. origin: of the approval or its message. */
+export function approvalActions(approvalId, toolName, origin = null) {
   const row = h('div', { class: 'approval-actions' });
   const decide = async (decision, always) => {
     for (const b of row.querySelectorAll('button')) b.disabled = true;
     const ok = await resolveApproval(approvalId, decision, always);
     if (!ok) for (const b of row.querySelectorAll('button')) b.disabled = false;
   };
-  add(row, 
+  add(row,
     button('Approve', { icon: 'check', cls: 'approve', onClick: () => decide('approve', false) }),
     button('Deny', { icon: 'close', cls: 'danger', onClick: () => decide('deny', false) }),
-    button('Always allow', {
+    alwaysOffered(origin) ? button('Always allow', {
       icon: 'shield',
       cls: 'ghost',
       title: `Approve and stop asking for ${toolName || 'this tool'} on this program`,
       onClick: () => decide('approve', true),
-    }),
+    }) : null,
   );
   return row;
 }
@@ -90,9 +97,10 @@ export function initApprovalsIndicator(btn, { openProgram }) {
           h('div', { class: 'approval-tool' }, icon(toolIcon(approval.tool)),
             h('span', { class: 'label', text: toolLabel(approval.tool) }),
             h('span', { class: 'approval-args', text: toolSummary(approval.tool, approval.args) })),
+          originNote(approval.origin),
           h('details', { class: 'approval-detail' }, h('summary', { text: 'Arguments' }),
             h('pre', { text: prettyArgs(approval.args) })),
-          approvalActions(approval.id, approval.tool));
+          approvalActions(approval.id, approval.tool, approval.origin));
       })));
   }
 
