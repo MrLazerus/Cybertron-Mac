@@ -425,6 +425,7 @@ class CompatCase:
 
             # 2. The older one. Whatever it knows of messages, it cannot switch them on.
             with grid(self.old, self.data) as port:
+                check_compat.enter_key_again(port, self.old)
                 call(port, "DELETE", "/api/programs/%d" % last)
                 self.assertEqual(new_program(port, "Replacement", None), last)
                 call(port, "POST", "/api/programs/%d/resume" % nova)
