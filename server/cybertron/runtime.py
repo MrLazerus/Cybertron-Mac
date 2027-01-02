@@ -1792,6 +1792,8 @@ class Runtime:
                         if secrets:
                             more["hide"] = functools.partial(team_tools.mask, secrets=secrets)
                         system_prompt = await prompt.build_system_prompt(self.ctx, program, control=state.control, **more)
+                        if self._admin is not None:
+                            system_prompt += self._admin.rules.prompt(program_id)
                     if calls_left is not None:
                         self._keep_calls_for_reply(state, run_id, calls_left[0])
                     await self._model_allowed(state, program, provider, model, run_id, source, system_prompt)

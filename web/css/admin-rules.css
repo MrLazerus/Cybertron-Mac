@@ -1,1 +1,24 @@
-/* Settings > Rules */
+/* Rules (SPEC section 13.4). */
+.rule-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s3); min-width: 0; }
+.rule-item { display: grid; gap: var(--s2); padding: var(--s3) var(--s4); border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--inset); min-width: 0; }
+.rule-item.is-off .rule-text, .rule-item.is-off .rule-lines { opacity: 0.55; }
+.rule-head, .rule-built { display: flex; gap: var(--s3); align-items: flex-start; }
+.rule-built > .icon { color: var(--cyan); flex: none; margin-top: 2px; }
+.rule-words { display: grid; gap: var(--s1); min-width: 0; }
+.rule-text { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.rule-tags { margin: 0; display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap; }
+.rule-lines, .rule-preview ul { margin: 0; padding-left: 18px; display: grid; gap: 2px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.rule-lines > li:first-child, .rule-preview li:first-child { color: var(--text); }
+.rule-preview { display: grid; gap: var(--s2); padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--inset); }
+.rule-preview.is-soft { border-color: rgba(255, 216, 74, 0.5); }
+.rule-preview-head { margin: 0; display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap; }
+.rule-hint { margin: 0; color: var(--yellow); font-size: 12.5px; }
+.rule-examples { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); }
+.rule-examples > button { text-align: left; }
+.rule-check { display: inline-flex; gap: var(--s2); align-items: center; cursor: pointer; font-size: 13px; }
+.rule-unsure { display: flex; align-items: center; gap: var(--s2); }
+.rule-who { gap: var(--s2); }
+.rule-picks { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4); padding-left: 24px; }
+.rule-picks[hidden] { display: none; }
+.rule-test { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: var(--s3); padding-top: var(--s2); }
+.rule-grow { margin: 0 auto 0 0; }

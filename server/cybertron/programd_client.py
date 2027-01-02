@@ -413,6 +413,18 @@ class _RealBackend:
         data = await self._json(slug, "GET", "/v1/files", timeout=30, max_bytes=CAP_LISTING, params={"path": path})
         return _normalize_listing(data)
 
+    async def resolve_paths(self, slug, paths) -> list[dict]:
+        data = await self._json(slug, "POST", "/v1/paths", timeout=15, max_bytes=CAP_LISTING, json={"paths": paths})
+        found = data.get("paths") if isinstance(data, dict) else None
+        if not isinstance(found, list) or len(found) != len(paths):
+            raise ProgramdError(502, "programd returned a malformed answer")
+        out = []
+        for item in found:
+            if not isinstance(item, dict) or any(not isinstance(item.get(k), str) or not item[k].startswith("/") for k in ("location", "real")):
+                raise ProgramdError(502, "programd returned a malformed answer")
+            out.append({"location": posixpath.normpath(item["location"]), "real": posixpath.normpath(item["real"]), "exists": item.get("exists") is not False})
+        return out
+
     @contextlib.asynccontextmanager
     async def open_file(self, slug, path):
         try:
@@ -549,6 +561,7 @@ class FakeBackend:
     def __init__(self) -> None:
         self.files: dict[str, dict[str, tuple[bytes, float]]] = {}
         self.dirs: dict[str, set[str]] = {}
+        self.links: dict[str, dict[str, str]] = dict()     # slug -> link -> target, for tests
         self.calls: list[tuple] = []          # (slug, name, args) for tests
         self.clipboard: dict[str, tuple[str, bytes]] = {}     # slug -> (mime, data) set last
         self.cancelled: list[tuple] = []      # (slug, call_id)
@@ -794,6 +807,18 @@ class FakeBackend:
         self._check_up(slug)
         return self.listing(slug, self.resolve(slug, path))
 
+    async def resolve_paths(self, slug, paths) -> list[dict]:
+        self._check_up(slug)
+        files, dirs = self._tree(slug)
+        out = []
+        for path in paths:
+            full = self.resolve(slug, path)
+            links = self.links.get(slug, {})
+            real = next((target + full[len(link):] for link, target in links.items() if full == link or full.startswith(link + "/")), full)
+            parent = real if full not in links else full
+            out.append({"location": parent, "real": real, "exists": full in files or full in dirs or full in links})
+        return out
+
     @contextlib.asynccontextmanager
     async def open_file(self, slug, path):
         self._check_up(slug)
@@ -937,6 +962,12 @@ class ProgramdClient:
 
     async def list_files(self, slug: str, path: str = "") -> dict:
         return await self.backend.list_files(slug, path)
+
+    async def resolve_paths(self, slug: str, paths: list[str]) -> list[dict]:
+        """``[{"location", "real", "exists"}]``, absolute: the entry itself, and where it leads to when links are
+        followed. Relative paths count from where the program's shell is. Raises ProgramdError. Like everything from
+        programd this is what the program's own user says."""
+        return await self.backend.resolve_paths(slug, paths)
 
     def open_file(self, slug: str, path: str):
         return self.backend.open_file(slug, path)

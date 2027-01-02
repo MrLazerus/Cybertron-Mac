@@ -54,6 +54,29 @@ class Base(unittest.IsolatedAsyncioTestCase):
         return await self.runner.run("c-" + name, name, args)
 
 
+class WhereTests(Base):
+    """POST /v1/paths: what the rules of the user are held against."""
+
+    async def test_links_and_the_working_directory(self):
+        from cybertron_programd.server import _where
+        (self.home / "Projects").mkdir()
+        (self.home / "Documents").mkdir()
+        (self.home / "Documents" / "b").write_text("x")
+        (self.home / "Projects" / "link").symlink_to(self.home / "Documents")
+        home, projects = str(self.home), self.home / "Projects"
+
+        def where(raw, cwd=projects):
+            found = _where(self.home, cwd, raw)
+            return found["location"].removeprefix(home), found["real"].removeprefix(home), found["exists"]
+        self.assertEqual(where("link"), ("/Projects/link", "/Documents", True))
+        self.assertEqual(where("link/"), ("/Projects/link", "/Documents", True))
+        self.assertEqual(where("link/b"), ("/Documents/b", "/Documents/b", True))
+        self.assertEqual(where("link/../x"), ("/x", "/x", False))         # as the system sees it, not as it is written
+        self.assertEqual(where("../Documents/."), ("/Documents", "/Documents", True))
+        self.assertEqual(where("~/new/deep"), ("/new/deep", "/new/deep", False))
+        self.assertEqual(where("/")[:2], ("/", "/"))
+
+
 class ShellTests(Base):
     async def test_basic_and_exit_code(self):
         r = await self.tool("shell_exec", command="echo hello; echo err >&2")
@@ -334,6 +357,14 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         async with self.http.post("http://programd/v1/tool", json={"call_id": call_id, "name": name, "args": args}) as r:
             self.assertEqual(r.status, 200)
             return await r.json()
+
+    async def test_where_paths_lead(self):
+        async with self.http.post("http://programd/v1/paths", json={"paths": ["a", "~"]}) as r:
+            data = await r.json()
+        self.assertEqual([p["real"] for p in data["paths"]], [str(self.cfg.home / "a"), str(self.cfg.home)])
+        for bad in ({}, {"paths": "a"}, {"paths": [1]}, {"paths": [""]}, {"paths": ["a\x00"]}, {"paths": ["a"] * 201}):
+            async with self.http.post("http://programd/v1/paths", json=bad) as r:
+                self.assertEqual(r.status, 400, bad)
 
     async def test_health_and_socket_mode(self):
         async with self.http.get("http://programd/v1/health") as r:

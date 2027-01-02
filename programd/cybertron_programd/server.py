@@ -158,6 +158,31 @@ async def handle_files(request: web.Request) -> web.Response:
                               "entries": entries})
 
 
+MAX_RESOLVE = 200
+
+
+def _where(home: Path, cwd: Path, raw: str) -> dict:
+    """location: the entry itself, with every link on the way to it followed. real: where it leads to. Nothing is changed."""
+    path = home / raw[2:] if raw == "~" or raw.startswith("~/") else Path(raw)
+    text = str(path if path.is_absolute() else cwd / path)
+    last = text.rstrip("/").rpartition("/")[2]
+    real = os.path.realpath(text)
+    location = real if last in ("", ".", "..") else os.path.join(os.path.realpath(os.path.dirname(text.rstrip("/"))), last)
+    return {"location": location, "real": real, "exists": os.path.lexists(text)}
+
+
+async def handle_paths(request: web.Request) -> web.Response:
+    """Where paths lead, for the rules of the user: the control server cannot look into this home itself."""
+    cfg: Config = request.app[CONFIG_KEY]
+    paths = (await _json_body(request)).get("paths")
+    if not isinstance(paths, list) or len(paths) > MAX_RESOLVE or any(
+            not isinstance(p, str) or not p or len(p) > 4096 or "\x00" in p for p in paths):
+        return _err(400, "paths must be a list of at most %d paths" % MAX_RESOLVE)
+    cwd = request.app[RUNNER_KEY].shell.cwd
+    found = await asyncio.to_thread(lambda: [_where(cfg.home, cwd, p) for p in paths])
+    return web.json_response({"home": os.path.realpath(cfg.home), "cwd": str(cwd), "paths": found})
+
+
 async def handle_file_get(request: web.Request) -> web.StreamResponse:
     path = _resolve(request)
     if request.query.get("path") in (None, ""):
@@ -342,6 +367,7 @@ def create_app(cfg: Config) -> web.Application:
     app.router.add_post("/v1/cancel", handle_cancel)
     app.router.add_get("/v1/screenshot", handle_screenshot)
     app.router.add_get("/v1/files", handle_files)
+    app.router.add_post("/v1/paths", handle_paths)
     app.router.add_get("/v1/file", handle_file_get)
     app.router.add_put("/v1/file", handle_file_put)
     app.router.add_post("/v1/clipboard", handle_clipboard)
