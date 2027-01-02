@@ -330,7 +330,33 @@ def change(port: int) -> None:
     call(port, "POST", "/api/teams/reach", {"pairs": [
         {"program_ids": pair["program_ids"], "fingerprint": pair["fingerprint"]} for pair in made["waiting"]]})
     call(port, "PUT", "/api/teams/settings", {"revision": made["revision"], "limits": {"hops": 5}})
+    tidy(port)
     call(port, "POST", "/api/kill", {"on": True})
+
+
+def tidy(port: int) -> None:
+    """Settings > Storage, when this version has it: a clean-up of everything that can go, and then the empty space.
+    What the older version makes of a shortened tool card and of a converted file is part of the check."""
+    try:
+        plan = call(port, "POST", "/api/storage/preview", {"days": {"details": 0, "pictures": 0, "attached": 0}})
+    except Failed as exc:
+        if " answered 404" in str(exc) or " answered 405" in str(exc):
+            return
+        raise
+    call(port, "POST", "/api/storage/cleanup", {"plan": plan["plan"]})
+    for what in ("clean-up", "compaction"):
+        end = time.monotonic() + RUN_SECONDS
+        while True:
+            shown = call(port, "GET", "/api/storage")
+            if not shown["job"] and not shown["owed"]:
+                break
+            if time.monotonic() > end:
+                raise Failed("the %s does not end" % what)
+            time.sleep(0.1)
+        if what == "clean-up":
+            call(port, "POST", "/api/storage/compact")
+        elif shown["results"][-1]["outcome"] != "done" or not shown["database"]["converted"]:
+            raise Failed("the empty space was not given back: %s" % json.dumps(shown["results"])[:500])
 
 
 def view(port: int) -> dict[str, object]:

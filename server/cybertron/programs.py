@@ -24,7 +24,7 @@ from cybertron_common import images as imagelib
 from cybertron_common import localnet
 
 from . import audience, serialize, teams
-from .api_util import ApiError, as_bool, as_int, as_str, refuse_while_frozen, runtime_call
+from .api_util import ApiError, as_bool, as_int, as_str, maintenance, refuse_while_frozen, runtime_call
 from .programd_client import ProgramdError, image_mime
 from .gridctl import GridctlBusy, GridctlError
 
@@ -766,7 +766,7 @@ class ProgramService:
         about a program that has it, and nobody can switch it off, because nothing would change. What
         the VM says counts: for the page, and for who may send messages to whom."""
         row = self.ctx.db.one("SELECT id, allow_sudo, allow_internet, local_network FROM programs WHERE slug=?", (slug,))
-        if row is None:
+        if row is None or maintenance(self.ctx):        # not now: the next look at the program corrects it
             return False
         # A program with sudo is root on the VM and could have made this up, to be linked with others as
         # one that can do less. So about such a one only "more" is believed. Nothing is lost by it:

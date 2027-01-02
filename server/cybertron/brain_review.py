@@ -103,6 +103,9 @@ class BrainReviewer:
         names from a snapshot of the scope and rolls back by name."""
         return self._import_locks.setdefault(int(program_id or 0), asyncio.Lock())
 
+    def imports_running(self) -> bool:
+        return any(lock.locked() for lock in self._import_locks.values())
+
     # -- state ---------------------------------------------------------------------------------
     def _row(self, program_id: int) -> dict | None:
         return self.ctx.db.one("SELECT * FROM programs WHERE id=?", (int(program_id),))

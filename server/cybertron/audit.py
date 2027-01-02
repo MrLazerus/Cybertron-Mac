@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from typing import Any
 
 from . import serialize
@@ -13,12 +14,39 @@ log = logging.getLogger("cybertron.audit")
 MAX_DETAIL = 4000
 KEEP_ROWS = 50000
 _PRUNE_EVERY = 500
+MAX_HELD = 500
 
 
 class Audit:
     def __init__(self, db) -> None:
         self.db = db
         self._since_prune = 0
+        self._held: list[tuple] | None = None       # a list while storage.py copies the database
+        self._lock = threading.Lock()
+
+    def hold(self) -> None:
+        """Keep new entries in memory until ``release``, so that a failed login or a warning about a program does
+        not end the copying of the database. Each one goes to the server's log at once."""
+        with self._lock:
+            if self._held is None:
+                self._held = []
+
+    def release(self) -> None:
+        with self._lock:
+            held, self._held = self._held or [], None
+        for entry in held:
+            self._write(entry)
+
+    def _keep(self, entry: tuple) -> bool:
+        with self._lock:
+            if self._held is None:
+                return False
+            if len(self._held) < MAX_HELD:
+                self._held.append(entry)
+                log.info("audit (stored later): %s %s %s %s", *entry)
+                return True
+        self.release()                  # too many: now they are written, and the copying gives way
+        return False
 
     def log(self, actor: str, action: str, detail: Any = "") -> None:
         """Record one entry. ``actor`` is "user", "program:<slug>" or "system". Never raises."""
@@ -27,18 +55,24 @@ class Audit:
                 detail = json.dumps(detail, ensure_ascii=False, default=str, separators=(",", ":"))
             if len(detail) > MAX_DETAIL:
                 detail = detail[:MAX_DETAIL] + "…"
-            self.db.x(
-                "INSERT INTO audit(at, actor, action, detail) VALUES(?,?,?,?)",
-                (serialize.now_iso(), str(actor), str(action), detail),
-            )
+            entry = (serialize.now_iso(), str(actor), str(action), detail)
+        except Exception:  # auditing must never break the action being audited
+            log.exception("audit entry failed (%s %s)", actor, action)
+            return
+        if not self._keep(entry):
+            self._write(entry)
+
+    def _write(self, entry: tuple) -> None:
+        try:
+            self.db.x("INSERT INTO audit(at, actor, action, detail) VALUES(?,?,?,?)", entry)
             self._since_prune += 1
             if self._since_prune >= _PRUNE_EVERY:
                 self._since_prune = 0
                 self.db.x(
                     "DELETE FROM audit WHERE id <= (SELECT MAX(id) FROM audit) - ?", (KEEP_ROWS,)
                 )
-        except Exception:  # auditing must never break the action being audited
-            log.exception("audit write failed (%s %s)", actor, action)
+        except Exception:
+            log.exception("audit write failed (%s %s)", entry[1], entry[2])
 
     def entries(self, limit: int = 200, before: int | None = None, actor: str = "", action: str = "") -> list[dict]:
         """Newest first. ``before``: only older ones than this id. ``action``: this one and everything below

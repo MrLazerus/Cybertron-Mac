@@ -38,7 +38,8 @@ import aiohttp
 from cybertron_common import images as imagelib
 from cybertron_common.toolspecs import PROGRAM_TOOLS, SCREEN_TOOLS, TOOL_CLASS
 
-from . import attachments, compact, llm, prompt, team_messages, team_tools
+from . import attachments, compact, llm, prompt, storage_data, team_messages, team_tools
+from .api_util import maintenance
 from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig
 from .scheduler import Scheduler, to_iso, utc_now
 from .tools_server import SERVER_TOOL_NAMES, SERVER_TOOLS, ServerTools
@@ -1012,10 +1013,10 @@ class Runtime:
         return out
 
     def held(self) -> str:
-        """Why no new work may start because of an upgrade; "" when it may. Apart from the kill switch: a
-        run that is going on goes on, and can be given the answer it waits for."""
+        """Why no new work may start because of an upgrade, or because storage.py copies the database; "" when it
+        may. Apart from the kill switch: a run that is going on goes on, and can be given the answer it waits for."""
         updates = getattr(self.ctx, "updates", None)
-        return updates.hold() if updates is not None else ""
+        return (updates.hold() if updates is not None else "") or maintenance(self.ctx)
 
     def message_held(self, program_id: int, source: str = "user") -> str:
         """``held`` for a message: what a program waits for always gets through, so that its run can finish."""
@@ -1033,6 +1034,26 @@ class Runtime:
                 out.append({"id": state.program_id, "name": program.get("name") or str(state.program_id),
                             "status": self.status(state.program_id)["status"], "queued": len(state.queue)})
         return sorted(out, key=lambda item: item["id"])
+
+    def queued_programs(self) -> list[dict]:
+        """The programs that are about to start: a message is there, and the run is not yet."""
+        out = []
+        for state in self._states.values():
+            if state.queue and state.run_id is None and not state.paused and not state.deleted and not self.kill:
+                program = self._program(state.program_id) or {}
+                out.append({"id": state.program_id, "name": program.get("name") or str(state.program_id)})
+        return sorted(out, key=lambda item: item["id"])
+
+    def pictures_changed(self, program_id: int) -> None:
+        """A clean-up has emptied some: count them again before the next one is stored."""
+        state = self._states.get(program_id)
+        if state is not None:
+            state.image_bytes = None
+
+    def _forget_details(self, program_id: int) -> None:
+        storage = getattr(self.ctx, "storage", None)
+        if storage is not None:
+            storage.limit.forget(program_id)
 
     def start_queued(self) -> None:
         """After a hold. Otherwise what was queued would wait until somebody sends the next message."""
@@ -1363,6 +1384,7 @@ class Runtime:
             db.x("DELETE FROM approvals WHERE program_id=?", (program_id,))
         state.images_ok.clear()         # row ids start over: nothing known about the next pictures
         state.image_bytes = None
+        self._forget_details(program_id)
         state.phase, state.detail = "idle", ""
         await self._publish_program(program_id)
 
@@ -1425,6 +1447,7 @@ class Runtime:
         with db.tx():
             for table in ("history", "message_images", "messages", "approvals", "runs", "pending_inputs"):
                 db.x("DELETE FROM %s WHERE program_id=?" % table, (program_id,))
+        self._forget_details(program_id)
 
     async def test_provider(self, provider_row: dict) -> dict:
         return await llm.test_provider(provider_row, session=self._http(), backoff_base=self.llm_backoff)
@@ -2563,6 +2586,9 @@ class Runtime:
             self._prune_tool_images(state, len(image))
         self._tool_result(program_id, run_id, call, text, image_mid=mid if image is not None else None, image_mime=mime,
                           found=result.get("found"))
+        storage = getattr(self.ctx, "storage", None)
+        if storage is not None:
+            storage.limit.step_done(program_id, run_id, mid)
 
     def _refused_here(self, state: _ProgramState, name: str, args: dict) -> str:
         """Why this run may not do what the program may do otherwise: because of what it has read from other
@@ -2606,7 +2632,7 @@ class Runtime:
                 for row in rows:
                     if state.image_bytes <= TOOL_IMAGE_BUDGET_BYTES:
                         break
-                    db.x("UPDATE messages SET image=NULL WHERE id=?", (row["id"],))
+                    storage_data.change(db, "pictures", row["id"], "", "")
                     state.image_bytes -= int(row["n"] or 0)
                     dropped.append(row["id"])
         for mid in dropped:

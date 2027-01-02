@@ -31,7 +31,7 @@ from typing import Any, Iterable, Iterator
 
 from . import serialize, team_tools, teams
 from . import team_policy as policy
-from .api_util import ApiError
+from .api_util import ApiError, maintenance
 from .team_policy import NOTE, OUTCOME, QUESTION, REPLY, REQUESTS, TASK, Org, Policy
 from .team_tools import FULL, READ, TeamError
 
@@ -1863,6 +1863,8 @@ class TeamMessages:
                 log.exception("looking after the messages failed")
 
     def tick(self) -> None:
+        if maintenance(self.ctx):
+            return
         now = time.monotonic()
         passed, self._ticked = min(now - self._ticked, 2 * TICK_SECONDS), now
         self._refused = {k: v for k, v in self._refused.items() if now - v[0] < 2 * REFUSAL_SECONDS}

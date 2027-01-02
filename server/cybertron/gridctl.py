@@ -37,13 +37,14 @@ _TAG_RE = re.compile(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")
 _TAG_COMMANDS = frozenset({"update-wait", "update-apply"})
 
 # Read-only commands may run concurrently; everything else is serialized.
-_READ_COMMANDS = frozenset({"program-status", "list", "update-policy"})
-_TIMEOUTS = {"program-create": 300.0, "program-delete": 180.0, "program-status": 20.0, "list": 30.0, "update-policy": 20.0}
+_READ_COMMANDS = frozenset({"program-status", "list", "update-policy", "storage-usage"})
+_TIMEOUTS = {"program-create": 300.0, "program-delete": 180.0, "program-status": 20.0, "list": 30.0, "update-policy": 20.0,
+             "storage-usage": 150.0}      # it stops by itself after 120
 _DEFAULT_TIMEOUT = 120.0
 
 COMMANDS = frozenset({
     "program-create", "program-delete", "desktop-start", "desktop-stop", "desktop-restart", "program-status",
-    "program-env", "program-sudo", "program-internet", "program-localnet", "firewall-sync", "list",
+    "program-env", "program-sudo", "program-internet", "program-localnet", "firewall-sync", "list", "storage-usage",
     "update-policy", "update-wait", "update-cancel", "update-apply",
 })
 # gridctl refuses these itself while an upgrade runs; here they get a clearer answer (SPEC section 12).
@@ -167,6 +168,10 @@ class FakeBackend:
                 {"slug": s, "display": b["display"], "desktop": b["desktop"], "programd": b["programd"]}
                 for s, b in sorted(self.programs.items())
             ]}
+        if cmd == "storage-usage":      # made up, and the same each time
+            return {"programs": {slug: {
+                "home": 812_000_000 + 1_000_000 * len(slug), "browser": 423_000_000, "inbox": 38_000_000, "temp": 2_000_000,
+                "more": False} for slug in sorted(self.programs)}}
         if cmd == "firewall-sync":
             self.firewall_syncs += 1
             return {"ok": True}

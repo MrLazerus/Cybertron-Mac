@@ -14,10 +14,10 @@ from typing import Any, Callable
 from aiohttp import web
 
 from . import (
-    access, api_programs, api_brain, api_core, api_providers, api_resources, api_speech, api_teams, api_update, auth,
-    hostcheck, hostinfo, vnc,
+    access, api_programs, api_brain, api_core, api_providers, api_resources, api_speech, api_storage, api_teams, api_update,
+    auth, hostcheck, hostinfo, vnc,
 )
-from .api_util import ApiError, error_response
+from .api_util import ApiError, error_response, maintenance
 from .audit import Audit
 from .programd_client import ProgramdClient
 from .programs import ProgramService
@@ -27,6 +27,7 @@ from .db import Database
 from .events import EventBus
 from .gridctl import Gridctl, fake_mode
 from .mcp import McpManager
+from .storage import Storage
 from .team_messages import TeamMessages
 from .teams import TeamService
 
@@ -114,6 +115,7 @@ class Ctx:
     web_dir: Path
     novnc_dir: Path
     hostinfo: hostinfo.HostInfo      # GET /api/host (hostinfo.py)
+    storage: Storage                 # sizes, cleaning up, giving empty space back (storage.py)
     updates: api_update.Updates      # upgrades from the web: hold, freeze, /api/update (api_update.py)
 
     def __init__(self) -> None:
@@ -252,6 +254,7 @@ async def _on_startup(app: web.Application) -> None:
     await ctx.runtime.start()
     ctx.programs.start()
     ctx.team_messages.start()
+    ctx.storage.start()
     ctx.audit.log("system", "server.start", {"fake": ctx.fake})
     if ctx.env_dirty:
         # Env files that could not be written before the restart (kept in the database).
@@ -270,7 +273,7 @@ async def _on_startup(app: web.Application) -> None:
 
 async def _retry_env(ctx: Ctx) -> None:
     try:
-        while ctx.updates.frozen():     # gridctl would refuse until the upgrade has finished
+        while ctx.updates.frozen() or maintenance(ctx):     # gridctl would refuse until the upgrade has finished
             await asyncio.sleep(api_update.LOOK_SECONDS)
         await api_resources.retry_dirty_env(ctx)
     except asyncio.CancelledError:
@@ -290,6 +293,10 @@ async def _on_shutdown(app: web.Application) -> None:
 async def _on_cleanup(app: web.Application) -> None:
     ctx: Ctx = app["ctx"]
     await ctx.updates.close()       # first: runs that end now must not look like the idle grid an upgrade waits for
+    try:
+        await ctx.storage.close()   # its connections to the database end before the one of the server
+    except Exception:
+        log.exception("storage.close() failed")
     retry = getattr(ctx, "env_retry", None)
     if retry is not None and not retry.done():
         retry.cancel()
@@ -391,6 +398,7 @@ def create_app(
     ctx.team_messages = TeamMessages(ctx)
     ctx.teams = TeamService(ctx)
     ctx.hostinfo = hostinfo.HostInfo(ctx.data_dir)
+    ctx.storage = Storage(ctx)
     ctx.updates = api_update.Updates(ctx)
     ctx.gridctl.frozen = ctx.updates.frozen
 
@@ -427,6 +435,7 @@ def create_app(
     api_brain.setup_routes(app)
     api_resources.setup_routes(app)
     api_speech.setup_routes(app)
+    api_storage.setup_routes(app)
     api_teams.setup_routes(app)
     api_update.setup_routes(app)
     vnc.setup_routes(app)

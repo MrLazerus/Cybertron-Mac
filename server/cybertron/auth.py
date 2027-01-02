@@ -76,8 +76,9 @@ SCRYPT_MAX_WAITING = 8
 NO_CSRF_HEADER = frozenset({"/api/setup", "/api/login"})
 # While an upgrade copies the database or works on it, every other request that changes something is refused
 # (api_update.py). Login and logout do not get that far, a ticket is only in memory, and the kill switch must
-# always work: api_core.post_kill refuses to switch it off. First setup is refused in post_setup.
-WHILE_FROZEN = frozenset({"/api/ticket", "/api/kill"})
+# always work: api_core.post_kill refuses to switch it off. First setup is refused in post_setup. The last one
+# ends what storage.py does, which refuses changes in the same way.
+WHILE_FROZEN = frozenset({"/api/ticket", "/api/kill", "/api/storage/stop"})
 
 
 # -- password hashing ------------------------------------------------------------------------
@@ -313,7 +314,8 @@ class Auth:
         return bool(row and row["key_hash"])
 
     def drop_session(self, token: str | None) -> None:
-        if token:
+        # It looks first: anybody can ask for a logout, and a write ends what storage.py may be doing.
+        if token and self.db.one("SELECT 1 AS n FROM sessions WHERE token_hash=?", (_token_hash(token),)):
             self.db.x("DELETE FROM sessions WHERE token_hash=?", (_token_hash(token),))
 
     def drop_all_sessions(self) -> None:

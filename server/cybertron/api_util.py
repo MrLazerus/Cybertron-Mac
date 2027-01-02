@@ -39,11 +39,21 @@ def get_ctx(request: web.Request):
     return request.app["ctx"]
 
 
+def maintenance(ctx: Any) -> str:
+    """Why nothing may be written for some minutes, because storage.py copies the database; "" when it may."""
+    storage = getattr(ctx, "storage", None)
+    return storage.maintenance() if storage is not None else ""
+
+
 def refuse_while_frozen(ctx: Any) -> None:
-    """While an upgrade copies the database or works on it, nothing is changed (api_update.py)."""
+    """While an upgrade copies the database or works on it, nothing is changed (api_update.py). Nor while its
+    empty space is given back in one go (storage.py)."""
     updates = getattr(ctx, "updates", None)
     if updates is not None and updates.frozen():
         raise ApiError(409, UPGRADE_RUNNING)
+    reason = maintenance(ctx)
+    if reason:
+        raise ApiError(409, reason)
 
 
 def body_is_read(request: web.Request) -> None:

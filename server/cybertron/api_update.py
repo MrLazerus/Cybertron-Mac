@@ -30,8 +30,9 @@ from aiohttp import web
 from cybertron_common import paths, release
 
 from . import __version__, hostinfo
-from .api_util import ApiError, get_ctx, json_response, read_json
+from .api_util import ApiError, get_ctx, json_response, maintenance, read_json
 from .gridctl import UPGRADE_RUNNING, GridctlError
+from .storage import STILL_TIDYING
 
 log = logging.getLogger("cybertron.update")
 
@@ -44,6 +45,7 @@ CHECK_PAUSE = 10.0              # seconds between two checks for a release
 RESUME_DELAY = 60.0             # a wait that outlived a restart of the server starts nothing earlier than this
 START_SECONDS = 60.0            # the updater shows a sign of life within this time
 SILENT_SECONDS = 600.0          # without a heartbeat for this long, and without a unit at work: interrupted
+PREPARE_LEFT = timedelta(minutes=10)    # with less of a wait left than this, empty space is not given back first
 LOOK_SECONDS, IDLE_SECONDS = 2.0, 10.0      # between two looks at the files
 CANCEL_PAUSE = 60.0             # before a cancellation that failed is tried again
 POLICY_SECONDS = 5.0            # what root allows is asked for at most this often, however many pages are open
@@ -54,8 +56,7 @@ RECOVER_COMMAND = "sudo systemctl start cybertron-update-recover.service"
 LOG_COMMAND = "sudo journalctl --no-pager -n 50 -u cybertron-update"
 SWITCH_ON_COMMAND = "sudo bash /opt/cybertron/vm/provision.sh --skip-packages --web-updates on"
 
-UPGRADE_WAITING = ("An upgrade is waiting for the running programs, so no new work starts. It can be cancelled in "
-                   "Settings > Updates.")
+UPGRADE_WAITING = "An upgrade is about to start, so no new work starts. It can be cancelled in Settings > Updates."
 NOT_OFFERED = "This is not the release that was checked last. Check for updates again."
 
 _TAG_RE = re.compile(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")
@@ -170,6 +171,9 @@ class Updates:
         self._wait: Wait | None = None
         self._asking = False                    # apply() is between its first look at the programs and its end
         self._started: tuple[float, str, tuple] | None = None   # (until, tag, result before) after update-apply
+        # Giving empty space back before the backup (storage.py): "" | "due" | "running". One attempt for each
+        # wait, and only for one that was asked for on the page of this server.
+        self._preparing = ""
         self._dropped: dict[tuple, float] = {}  # waits that go no further -> when to try to cancel them again
         # After an upgrade that never began: what is shown instead of the file, and the result that is in the file.
         self._not_started: tuple[dict, tuple] | None = None
@@ -214,6 +218,22 @@ class Updates:
 
     def frozen(self) -> bool:
         return self.look().frozen
+
+    def active(self) -> bool:
+        """The updater was started, or is at work. Not while an upgrade only waits."""
+        return self._started is not None or self.look().active
+
+    def poke(self) -> None:
+        """Look again now: what an upgrade may be waiting for has ended."""
+        self._wake.set()
+
+    @property
+    def _storage(self) -> Any:
+        return getattr(self.ctx, "storage", None)       # None in tests that have no need for it
+
+    def _tidying(self) -> bool:
+        """The write-ahead file of the database is as large as the database. A rollback would read all of it."""
+        return self._storage is not None and self._storage.owed()
 
     def hold(self) -> str:
         """Why no new work may start; "" when it may."""
@@ -415,8 +435,12 @@ class Updates:
             self._refuse_while_busy()           # the answer took a moment, and root may have asked for one meanwhile
             if self._offer is None or self._offer.tag != tag:
                 raise ApiError(409, NOT_OFFERED)
+            if self._tidying():
+                raise ApiError(409, STILL_TIDYING)
             # From here on no work starts, so what is counted now cannot grow.
             self._asking = self._held = True
+            if self._storage is not None:
+                self._storage.upgrade_begins()
             before = self._result_key(self.look())
             try:
                 programs = self.ctx.runtime.busy_programs()
@@ -433,10 +457,12 @@ class Updates:
                                          return_exceptions=True)
                     programs = self.ctx.runtime.busy_programs()     # those that take longer are waited for
                 self._not_started = None
-                if programs:
+                prepare = self._storage is not None and self._storage.due_before_upgrade()
+                if programs or prepare:
                     await self.ctx.gridctl.run("update-wait", tag)
                     if not self._adopt(self.look()):
                         raise GridctlError("There is no record of the waiting upgrade")
+                    self._preparing = "due" if prepare else ""
                 else:
                     await self._start(tag)
             except GridctlError as exc:
@@ -475,7 +501,13 @@ class Updates:
             except GridctlError as exc:
                 raise ApiError(409 if self.look().active else 502, "The upgrade could not be cancelled. " + _reason(exc))
             self._wait = None
+            self._end_preparing()
             self._let_go()
+
+    def _end_preparing(self) -> None:
+        if self._preparing == "running":
+            self._storage.upgrade_begins()
+        self._preparing = ""
 
     def _let_go(self) -> None:
         """When the hold is over: start what was queued in the meantime. Only a new message and un-pausing a
@@ -506,7 +538,8 @@ class Updates:
         if deadline is None or _time(status.get("requested_at")) is None or not _TAG_RE.fullmatch(str(status.get("tag"))):
             return "Its record is damaged."
         if deadline <= self.now():
-            return "The programs did not finish in time."
+            own_work = (self._preparing or self._tidying()) and not self.ctx.runtime.busy_programs()
+            return "Cybertron did not get ready in time." if own_work else "The programs did not finish in time."
         mark = "" if own else self.boot_mark()
         if not own and (status.get("boot") != mark or mark == "unknown"):
             return "The machine was restarted in the meantime."
@@ -520,6 +553,7 @@ class Updates:
             return False
         tag, requested_at = self._wait_key(found.status)
         self._wait = Wait(tag, requested_at, self.monotonic() + (RESUME_DELAY if resumed else 0), resumed)
+        self._preparing = ""
         return True
 
     def start(self) -> None:
@@ -555,6 +589,7 @@ class Updates:
             self.ctx.db.set_setting("update_wait_end", json.dumps({"wait": key, "reason": reason}))
             self.ctx.audit.log("system", "update.wait_cancelled", {"tag": key[0], "reason": reason})
         self._wait = None
+        self._end_preparing()
 
     def _drop_reason(self, status: dict) -> str:
         try:
@@ -589,6 +624,7 @@ class Updates:
                 await self._look_at_wait(found)
             else:
                 self._wait = None                   # somebody ended it, or it started, without this server
+                self._end_preparing()
                 self._dropped.clear()
             if self._started is not None:
                 await self._look_at_start(found)
@@ -597,7 +633,8 @@ class Updates:
             self._interrupted = found.active and self._silent(found.status) and not await self.units_active()
             self.hold()
             self._let_go()
-            self._note_result(found)                # last: it writes, and what comes before must not depend on that
+            if not maintenance(self.ctx):
+                self._note_result(found)            # last: it writes, and what comes before must not depend on that
 
     async def _look_at_wait(self, found: Found) -> None:
         key = self._wait_key(found.status)
@@ -618,11 +655,23 @@ class Updates:
         if reason:
             self._drop(found.status, reason)
         elif self.monotonic() >= self._wait.not_before and not self.ctx.runtime.busy_programs():
+            if self._prepare(found.status) or self._tidying():
+                return                              # storage.py calls poke() when that has ended
             try:
                 await self._start(self._wait.tag)
             except GridctlError as exc:
                 self._drop(found.status, _reason(exc))
             self._wait = None
+
+    def _prepare(self, status: dict) -> bool:
+        """Is empty space being given back, so that the backup gets smaller? However that ends, the upgrade goes on."""
+        if self._preparing == "due":
+            deadline = _time(status.get("deadline"))
+            enough = deadline is not None and deadline - self.now() >= PREPARE_LEFT
+            self._preparing = "running" if enough and self._storage.begin_before_upgrade() else ""
+        elif self._preparing == "running" and not (self._storage.job is not None and self._storage.job.before_upgrade):
+            self._preparing = ""
+        return self._preparing == "running"
 
     async def _look_at_start(self, found: Found) -> None:
         """Between update-apply and the first sign of the updater."""
@@ -676,6 +725,14 @@ class Updates:
             if found.status.get(name)})
 
     # -- for the browser -------------------------------------------------------------------------
+    def storage_note(self) -> dict:
+        """For the dialog that asks for the upgrade: how much of the backup would be empty space, and whether that
+        is given back first."""
+        if self._storage is None:
+            return {"empty_bytes": 0, "first": False}
+        database = self._storage.status_of_database()
+        return {"empty_bytes": database["free_bytes"] if database["worth_it"] else 0, "first": self._storage.due_before_upgrade()}
+
     def status(self) -> dict:
         """The status file, and what this server knows about it."""
         found = self.look()
@@ -700,6 +757,8 @@ class Updates:
                 out["resumed"] = wait is not None and wait.resumed
                 out["starts_in"] = max(0, round(wait.not_before - self.monotonic())) if wait else 0
                 out["running"] = self.ctx.runtime.busy_programs()
+                # What it waits for when no program works: "space" (given back first) or "tidying" (being finished).
+                out["preparing"] = "space" if self._preparing else "tidying" if self._tidying() else ""
             else:
                 state = "cancelled"
         if state == "cancelled":
@@ -728,6 +787,7 @@ async def get_update(request: web.Request) -> web.Response:
         "last_check": updates.last_check,
         "launcher": updates.launcher_note(installed),
         "running": ctx.runtime.busy_programs(),
+        "storage": updates.storage_note(),
         "status": updates.status(),
     })
 

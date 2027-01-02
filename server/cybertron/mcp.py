@@ -40,6 +40,7 @@ from urllib.parse import urljoin, urlsplit
 import aiohttp
 
 from . import __version__, audience, serialize
+from .api_util import maintenance
 from .programd_client import ProgramdError
 
 log = logging.getLogger("cybertron.mcp")
@@ -1023,6 +1024,7 @@ class McpManager:
         self.cache_ttl = CACHE_TTL_S
         self.discovery_timeout = DISCOVERY_TIMEOUT_S
         self._sessions: dict[tuple[int, int], McpSession] = {}
+        self._later: list[tuple[int, int, dict]] = []      # what save_later writes
         self._calls: dict[int, set[asyncio.Task]] = {}
         self._discovering: dict[tuple[int, int], asyncio.Task] = {}
         self._gave_up: set[tuple[int, int]] = set()     # a run already waited in vain for this discovery
@@ -1079,6 +1081,9 @@ class McpManager:
         row = self._row(resource_id)
         if row is None:
             return {}
+        if maintenance(self.ctx):           # a server can say at any time that its tools have changed
+            self._later.append((resource_id, program_id, changes))
+            return {**load_state(row, program_id), **changes}
         if load_config(row).get("transport") != "stdio":
             state = load_state(row)
             before = serialize.dumps(state)
@@ -1105,6 +1110,12 @@ class McpManager:
             self.ctx.db.x("UPDATE resources SET mcp_state=? WHERE id=?", (serialize.dumps(raw), resource_id))
             self._publish(row)
         return state
+
+    def save_later(self) -> None:
+        """What could not be written while storage.py copied the database."""
+        later, self._later = self._later, []
+        for resource_id, program_id, changes in later:
+            self._save_state(resource_id, program_id, **changes)
 
     def invalidate(self, resource_id: int, program_id: int = 0) -> None:
         """The server said its tool list changed: list again before the next run."""

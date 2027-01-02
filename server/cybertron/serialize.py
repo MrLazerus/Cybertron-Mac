@@ -18,7 +18,7 @@ MESSAGE_COLUMNS = (
     "(SELECT COUNT(*) FROM message_images WHERE message_images.message_id = messages.id) AS image_count"
 )
 # Columns of ``message_images`` without the blob; feeds message_image().
-MESSAGE_IMAGE_COLUMNS = "id, message_id, position, mime, name, path, size, width, height"
+MESSAGE_IMAGE_COLUMNS = "id, message_id, position, mime, name, path, size, width, height, (data IS NULL) AS removed"
 
 
 def now_iso() -> str:
@@ -148,6 +148,7 @@ def message_image(row: dict) -> dict:
         "width": row.get("width"),
         "height": row.get("height"),
         "saved_path": row.get("path") or None,
+        **({"removed": True} if row.get("removed") else {}),        # by a clean-up (Settings > Storage)
     }
 
 

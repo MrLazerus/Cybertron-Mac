@@ -20,9 +20,15 @@ import os
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 SCHEMA_VERSION = 1
+
+# The write-ahead file (grid.db-wal). When it is larger than WAL_LARGE, copying it back is work for a process of
+# its own (storage.py), not for a write of the server, nor for its stop. vm/gridctl uses the same number.
+WAL_LARGE = 64 * 1024 * 1024
+WAL_LIMIT = 32 * 1024 * 1024        # the next write cuts it to this, once all of it has been copied back
+AUTOCHECKPOINT = 1000               # SQLite's own default, in pages
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
@@ -128,15 +134,25 @@ class Database:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._depth = 0
+        # Called before every write while storage.py copies the database: the copying gives way, not the write.
+        self.before_write: Callable[[], None] | None = None
+        large = self.wal_large()            # before the first statement, which reads all of it
         # isolation_level=None -> autocommit; transactions are explicit via tx().
         self._conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
         # One damaged byte in a text must not stop the start, or every answer that shows its row. SQLite's
         # own error also quotes the whole text, which can be a secret header, and it would end up in the log.
         self._conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
+        if large:
+            self.autocheckpoint(0)          # before the first write below, which would copy all of it back
+        if self.path != ":memory:" and not self._conn.execute("PRAGMA page_count").fetchone()[0]:
+            # A new file: empty space in it can be given back in small steps from the start. This has no effect
+            # after the next line. An existing file gets there when the user asks for it (storage.py).
+            self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=30000")
+        self._conn.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)
         self._conn.executescript(SCHEMA)
         self._migrate()
         self._conn.execute(
@@ -265,6 +281,7 @@ class Database:
             return dict(row) if row is not None else None
 
     def x(self, sql: str, params: Sequence[Any] = ()) -> int:
+        self._announce_write()
         with self._lock:
             cur = self._conn.execute(sql, tuple(params))
             verb = sql.lstrip()[:7].upper()
@@ -275,6 +292,7 @@ class Database:
     @contextlib.contextmanager
     def tx(self) -> Iterator["Database"]:
         """Atomic block. Nested blocks join the outer transaction."""
+        self._announce_write()
         with self._lock:
             outer = self._depth == 0
             if outer:
@@ -311,10 +329,48 @@ class Database:
         """A set of integer ids kept in ``settings[key]`` (survives a restart)."""
         return PersistedIdSet(self, key)
 
+    # -- the write-ahead file, and room for storage.py -----------------------------------------
+    def _announce_write(self) -> None:
+        give_way = self.before_write
+        if give_way is not None:
+            give_way()
+
+    def wal_bytes(self) -> int:
+        try:
+            return os.stat(self.path + "-wal").st_size
+        except OSError:
+            return 0
+
+    def wal_large(self) -> bool:
+        return self.wal_bytes() > WAL_LARGE
+
+    def autocheckpoint(self, pages: int = AUTOCHECKPOINT) -> None:
+        """0: this connection never copies the write-ahead file back by itself."""
+        with self._lock:
+            self._conn.execute("PRAGMA wal_autocheckpoint=%d" % pages)
+
+    def space(self) -> dict:
+        """What the file holds, in bytes. ``converted``: empty space can be given back in small steps."""
+        with self._lock:
+            # in this order: auto_vacuum can answer from memory until another statement has read the file
+            free, pages, size, mode = (int(self._conn.execute("PRAGMA " + name).fetchone()[0])
+                                       for name in ("freelist_count", "page_count", "page_size", "auto_vacuum"))
+        return {"bytes": pages * size, "free_bytes": free * size, "wal_bytes": self.wal_bytes(), "converted": mode == 2}
+
+    def small_write(self) -> None:
+        """Changes nothing. After everything was copied back, a write is what makes the write-ahead file small."""
+        self.x("UPDATE settings SET value=value WHERE key='schema_version'")
+
     def close(self) -> None:
         with self._lock:
-            with contextlib.suppress(sqlite3.Error):
-                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if self.wal_large() and hasattr(self._conn, "setconfig"):
+                # Closing the last connection copies the whole file back, and systemd waits for 20 seconds only.
+                # The next start finds the file and has it copied in the background (storage.py).
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            else:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._conn.close()
 
 

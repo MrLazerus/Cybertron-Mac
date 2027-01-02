@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .api_util import maintenance
+
 log = logging.getLogger("cybertron.scheduler")
 
 POLL_SECONDS = 20
@@ -341,6 +343,8 @@ class Scheduler:
 
     async def tick(self, now: datetime | None = None) -> list[int]:
         """Plan and fire. Returns the ids of the routines fired in this tick."""
+        if maintenance(self.ctx):
+            return []                   # nothing may be written now: what comes due runs a little later
         now = now or utc_now()
         db = self.ctx.db
         fired: list[int] = []

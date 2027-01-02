@@ -21,6 +21,7 @@ import aiohttp  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
 from cybertron import serialize  # noqa: E402
+from cybertron.api_util import maintenance  # noqa: E402
 from cybertron.app import create_app  # noqa: E402
 
 H = {"X-Cybertron": "1"}
@@ -43,6 +44,7 @@ class FakeRuntime:
         self.kill = False
         self.live: dict[int, dict] = {}
         self.busy: list[dict] = []      # what busy_programs answers
+        self.queued: list[dict] = []    # what queued_programs answers
         self.asking: set[int] = set()   # the programs that wait for an answer
         self.fail: dict[str, Exception] = {}
         self.llm_texts: list = []
@@ -64,12 +66,18 @@ class FakeRuntime:
     def busy_programs(self):
         return [dict(item) for item in self.busy]
 
+    def queued_programs(self):
+        return [dict(item) for item in self.queued]
+
+    def pictures_changed(self, program_id):
+        self._note("pictures_changed", program_id)
+
     def start_queued(self):
         self._note("start_queued")
 
     def held(self):
         updates = getattr(self.ctx, "updates", None)
-        return updates.hold() if updates is not None else ""
+        return (updates.hold() if updates is not None else "") or maintenance(self.ctx)
 
     def message_held(self, program_id, source="user"):
         return "" if program_id in self.asking else self.held()
