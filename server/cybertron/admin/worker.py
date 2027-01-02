@@ -253,7 +253,7 @@ class Worker:
                 or any(not isinstance(name, str) or not FILE_NAME.fullmatch(name) for name in files):
             log.warning("the other Cybertron sent something that is not a job")
             return
-        title = " ".join(str(job.get("title") or "A job").split())[:120]
+        title = self.admin.redactor.text(" ".join(str(job.get("title") or "A job").split()))[:120]
         row_id = self.db.x("INSERT INTO admin_work(remote_id, title, program_id, status, reported, created_at) VALUES(?,?,?,'running',0,?)",
                            (number, title, cfg["program_id"], serialize.now_iso()))
         self.db.x("DELETE FROM admin_work WHERE reported=1 AND id <= (SELECT id FROM admin_work ORDER BY id DESC LIMIT 1 OFFSET 200)")

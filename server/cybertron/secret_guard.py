@@ -278,7 +278,8 @@ def scrub_rows(db: Any, red_of: Callable[[int | None], Redactor], table: str, af
     if not columns or not {key, owner or key} <= there:
         return None
     names = ", ".join([key, *([_PROGRAM[owner] + " AS its_program"] if owner else []), *columns])
-    rows = db.q("SELECT %s FROM %s WHERE %s>? AND COALESCE(%s, 0)=0 ORDER BY %s LIMIT ?" % (names, table, key, _NOT_YET.get(table, "0"), key), (after, SCRUB_ROWS))
+    wait = "0" if isinstance(db, vault.Copy) else _NOT_YET.get(table, "0")         # in a copy nothing ever ends
+    rows = db.q("SELECT %s FROM %s WHERE %s>? AND COALESCE(%s, 0)=0 ORDER BY %s LIMIT ?" % (names, table, key, wait, key), (after, SCRUB_ROWS))
     changes = []
     for row in rows:
         red = red_of(row["its_program"] if owner else None)
@@ -300,6 +301,18 @@ def scrub_rows(db: Any, red_of: Callable[[int | None], Redactor], table: str, af
     return rows[-1][key] if len(rows) == SCRUB_ROWS else None
 
 
+# A run, a job or a review adds to one of these. Not the recorder and the audit log: every start of the server does that.
+_WORK = ("messages", "code_messages", "admin_jobs", "admin_work", "admin_trigger_runs", "admin_reviews")
+
+
+def work_marks(db: Any) -> list[int]:
+    """Other numbers when something has worked, so that texts may have been stored."""
+    there = {row["name"] for row in db.q("SELECT name FROM sqlite_master WHERE type='table'")}
+    marks = [db.one("SELECT COALESCE(MAX(id), 0) AS n FROM " + table)["n"] if table in there else 0 for table in _WORK]
+    open_jobs = db.one("SELECT COUNT(*) AS n FROM admin_jobs WHERE " + _NOT_YET["admin_jobs"])["n"] if "admin_jobs" in there else 0
+    return [*marks, open_jobs]
+
+
 class Scrubber:
     def __init__(self, db: Any, guard: Guard):
         self.db, self.guard = db, guard
@@ -314,6 +327,10 @@ class Scrubber:
     def done(self) -> bool:
         at = self._where()
         return at.get("of") == self._stamp() and at.get("table") is None
+
+    def again(self) -> None:
+        """From the beginning, as if a secret had changed."""
+        self.db.set_setting(SCRUBBED, "{}")
 
     async def run(self, stop: Callable[[], bool]) -> bool:
         """Until it is finished, or ``stop`` says that somebody else needs the database. True when nothing is left."""

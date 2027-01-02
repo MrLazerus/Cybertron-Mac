@@ -58,10 +58,12 @@ class Keeper:
         self._clean_at = 0.0                    # not before this moment (time.monotonic)
         self._copies_at = 0.0                   # the same for the copies
         self._busy_since: float | None = None
+        self._marks: list[int] | None = None    # secret_guard.work_marks when the secrets were found locked
         self._note_dropped = False              # see _drop_old_note
         self._adopted: str | None = None        # the key of the keystore of which is known that root has written it down
 
     def start(self) -> None:
+        self._look_at_work()
         self._task = asyncio.get_running_loop().create_task(self._run())
 
     async def close(self) -> None:
@@ -102,6 +104,8 @@ class Keeper:
         frozen = ctx.updates.frozen()
         if box.unlock(may_change_store=not frozen):
             self.changed()
+        if not frozen:
+            self._look_at_work()
         if frozen or box.state != "ready":
             if not frozen:
                 await self._drop_old_note()
@@ -125,6 +129,18 @@ class Keeper:
         """An upgrade works or waits, or storage.py works, or a large write-ahead file is still to be copied back."""
         storage = getattr(self.ctx, "storage", None)
         return bool(self.ctx.updates.hold() or maintenance(self.ctx)) or (storage is not None and (storage.job is not None or storage.owed()))
+
+    def _look_at_work(self) -> None:
+        """While the secrets are locked nobody can recognise them in a text. Once something has worked meanwhile, what is
+        stored is gone through again when they can be read. Noted at once, because the server can be restarted before that."""
+        db = self.ctx.db
+        locked = db.vault.state == "locked"
+        if self._marks is None and not locked:
+            return
+        marks = secret_guard.work_marks(db)
+        if self._marks is not None and marks != self._marks:
+            secret_guard.Scrubber(db, self.ctx.guard).again()
+        self._marks = marks if locked else None
 
     async def _drop_old_note(self) -> None:
         """Root has noted a key that was handed over and then never used here. If that key is lost, no other one would be

@@ -197,12 +197,12 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
         if not self._room(number):
             self._add_run(number, what, "", "skipped", "Too many were waiting.")
             return False
-        self._add_run(number, what, sources.cut(data), "waiting")
+        self._add_run(number, what, sources.cut(self.admin.redactor.text(data)), "waiting")
         return True
 
     def _add_run(self, number: int, what: str, data: str, status: str, error: str = "") -> None:
         self.db.x("INSERT INTO admin_trigger_runs(trigger_id, at, what, data, status, error) VALUES(?,?,?,?,?,?)",
-                  (number, serialize.now_iso(), line(what), data, status, error))
+                  (number, serialize.now_iso(), line(self.admin.redactor.text(what)), data, status, error))
         self.db.x("DELETE FROM admin_trigger_runs WHERE trigger_id=? AND status NOT IN ('waiting','submitted','running') AND started_at IS NULL AND id <= "
                   "(SELECT id FROM admin_trigger_runs WHERE trigger_id=? ORDER BY id DESC LIMIT 1 OFFSET ?)", (number, number, KEEP_RUNS))
         self._tell()

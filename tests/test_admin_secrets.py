@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import sqlite3
 from unittest import mock
 
 from admin_runtime_support import RuntimeCase, tool_call, wait_until
 from test_admin_devices import paired
 
-from cybertron import runtime, secret_requests
+from cybertron import runtime, secret_requests, vault
 from cybertron.admin import ask
-from cybertron.secret_guard import Scrubber
+from cybertron.secret_guard import Scrubber, scrub_rows
+from cybertron_common.redact import Redactor
 
 CANARY = "-".join(("canary", "of", "the", "tests", "5801"))
 PASSWORD = "-".join(("Pa55", "of", "the", "tests"))
@@ -104,6 +107,52 @@ class SecretTests(RuntimeCase):
             self.assertFalse(got["ok"])
             self.assertIn("THING_TOKEN", got["text"])
         self.assertEqual(self.ctx.db.q("SELECT * FROM admin_jobs"), [])
+
+    async def test_what_was_stored_while_the_secrets_were_locked_is_cleaned_afterwards(self):
+        await self.resource()
+        keeper, scrubber = self.ctx.secrets, Scrubber(self.ctx.db, self.ctx.guard)
+        await wait_until(scrubber.done, 10)
+        job = self.ctx.db.x("INSERT INTO admin_jobs(program_id, title, text, status) VALUES(?, 'T', 'x', 'sent')", (self.pid,))
+        box = self.ctx.db.vault
+        with mock.patch.object(box, "state", "locked"):
+            keeper._look_at_work()
+            keeper._look_at_work()
+        self.assertTrue(scrubber.done(), "nothing has worked")
+        for work in (lambda: self.ctx.db.x("UPDATE admin_jobs SET status='done', text=? WHERE id=?", (CANARY, job)),
+                     lambda: self.ctx.db.x("INSERT INTO messages(program_id, role, kind, content, created_at) VALUES(?, 'user', 'text', ?, '')", (self.pid, CANARY))):
+            with mock.patch.object(box, "state", "locked"):
+                keeper._look_at_work()
+                work()
+            keeper._look_at_work()
+            self.assertIsNone(keeper._marks)
+            self.assertFalse(scrubber.done())
+            await scrubber.run(lambda: False)
+            self.assertTrue(scrubber.done())
+            self.assertNotIn(CANARY, self.kept("admin_jobs") + self.kept("messages"))
+
+    async def test_half_a_secret_does_not_stay_in_a_title(self):
+        await self.resource()
+        text = "please log in to the machine with the key " + CANARY
+        self.assertNotIn(CANARY[:12], self.admin.machines._clean({"text": text}, "text")["title"])
+        with mock.patch.object(self.ctx.db.vault, "state", "locked"):
+            self.assertEqual(self.admin.machines._clean({"text": text}, "text")["title"], "A job")
+
+    async def test_what_a_trigger_has_found_is_stored_without_secrets(self):
+        await self.resource()
+        self.admin.triggers._event({"id": 77}, "mail: " + CANARY, "body " + CANARY)
+        row = self.ctx.db.one("SELECT what, data FROM admin_trigger_runs")
+        self.assertNotIn(CANARY, json.dumps(row))
+        self.assertTrue(row["what"].startswith("mail: ") and row["data"].startswith("body "), row)
+
+    def test_an_open_job_in_a_copy_of_the_database_is_cleaned(self):
+        path = self.tmp / "previous.db"
+        with contextlib.closing(sqlite3.connect(path)) as raw, raw:
+            raw.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
+            raw.execute("CREATE TABLE admin_jobs(id INTEGER PRIMARY KEY, program_id INTEGER, title TEXT, text TEXT, status TEXT)")
+            raw.execute("INSERT INTO admin_jobs VALUES(1, 1, 'T', ?, 'queued')", (CANARY,))
+        with contextlib.closing(vault.Copy(path)) as copy:
+            scrub_rows(copy, lambda _: Redactor({CANARY: ""}), "admin_jobs", 0)
+            self.assertEqual(copy.q("SELECT text FROM admin_jobs")[0]["text"], "[secret hidden]")
 
     async def test_a_marker_in_a_path_is_refused(self):
         """The value would take its place after the rules and the user have judged the path."""

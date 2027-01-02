@@ -275,8 +275,14 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
         if any(not FILE_NAME.fullmatch(n) for n in names) or len({n.lower() for n in names}) != len(names):
             raise ApiError(400, "The files need different, simple names: letters, digits, spaces, dots and dashes.")
         text = as_str(body, text_key, max_len=MAX_TEXT, required=True)
-        title = " ".join(as_str(body, "title", max_len=MAX_TITLE, default="").split()) or " ".join(text.split())[:60]
+        title = " ".join(as_str(body, "title", max_len=MAX_TITLE, default="").split()) or self._title_from(text)
         return {"title": title, "text": text, "files": files, "needs_gpu": as_bool(body, "needs_gpu", default=False)}
+
+    def _title_from(self, text: str) -> str:
+        """Without secrets before it is cut: nothing would recognise half of one afterwards."""
+        if self.db.vault.state == "locked":
+            return "A job"
+        return " ".join(self.admin.redactor.text(text).split())[:60]
 
     async def _tool_result(self, program: dict, args: dict) -> dict:
         number, wait = args.get("job"), args.get("wait_seconds")
