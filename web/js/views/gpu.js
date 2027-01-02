@@ -1,4 +1,4 @@
-// Settings > GPU (SPEC section 14): the switch "Use GPU", its setup, and what runs on the GPU. What is said about it
+// Settings > Use GPU (SPEC section 14): the switch "Use GPU", its setup, and what runs on the GPU. What is said about it
 // comes from ../gpu-texts.js.
 //
 // The page shows what GET /api/gpu says, and each POST answers the same document. Switches, the buttons of the status
@@ -12,9 +12,9 @@ import { featureToggle } from '../feature-toggle.js';
 import { SWITCH_INFO } from '../switch-texts.js';
 import { field, nextId } from '../forms.js';
 import {
-  addModelQuestion, amount, clearHaltQuestion, converterQuestion, deviceText, facts, forOllama, GUIDE_HEAD, GUIDE_TEXT, guideRows,
-  isBusy, isOn, jobEnded, jobLine, jobState, jobTitle, metricRows, modelLine, ollamaNameProblem, onQuestion, outcome, phaseText, place,
-  PREVIEW, readHours, removeInstallQuestion, removeModelQuestion, resultKind, resultSize, setupSteps, sortJobs, stateOf, testResult, unitLine,
+  addModelQuestion, amount, cancelled, clearHaltQuestion, converterQuestion, deviceText, facts, forOllama, GUIDE_HEAD, GUIDE_TEXT, guideRows,
+  isBusy, isOn, jobEnded, jobLine, jobState, jobTitle, lastTest, metricRows, modelLine, ollamaNameProblem, onQuestion, outcome, phaseText, place,
+  PREVIEW, readHours, removeInstallQuestion, removeModelQuestion, requestOf, resultKind, resultSize, setupSteps, sortJobs, stateOf, testResult, unitLine,
 } from '../gpu-texts.js';
 
 const ACTIVE_MS = 2000;
@@ -121,9 +121,10 @@ export function mountGpu(container) {
   let doc = null; // GET /api/gpu
   let turn = 0; // counts the changes this page makes, so that an older answer never covers a newer one
   let agreed = ''; // digest of the list that was shown with the question
-  let said = null; // {text, state}: said instead of the state, until that changes
+  let said = null; // what was just cancelled here, until something else happens
   let workspace = null; // {models, results}
   let units = null;
+  let unitTurn = 0; // as turn, for the hours
   let extrasFor = null; // what the workspace and the units were loaded for
   const drawn = new WeakMap(); // element → what it shows: a part is only built again when that changes
   const jobRows = new Map(); // program/job → its row
@@ -170,17 +171,19 @@ export function mountGpu(container) {
       return doc.state === 'paused';
     },
   });
-  // Under a lock there is no switch, but what is on can always be turned off.
+  // Under a lock or without an answer there is no switch, but what is on can always be turned off.
   const offBtn = button('Turn off', { icon: 'power', onClick: () => act(offBtn, '/api/gpu/off') });
   const cancelBtn = button('Cancel the setup', { icon: 'close', cls: 'warn', onClick: () => cancelSetup() });
+  const cancelLabel = cancelBtn.lastChild;
+  const offHint = h('p', { class: 'hint', text: 'Turning it off ends running and waiting jobs. The last save of a running job is kept as a result.' });
   const stopBtn = button('Stop all jobs now', { icon: 'stop', cls: 'danger', onClick: () => act(stopBtn, '/api/gpu/stop') });
   const allowBtn = button('Allow Use GPU again', { icon: 'check', cls: 'primary', onClick: () => act(allowBtn, '/api/gpu/clear-halt', clearHaltQuestion) });
-  const stopHint = h('span', { class: 'hint', text: 'Ends every job for good and keeps the GPU free until you allow it again.' });
+  const stopHint = h('span', { class: 'hint', text: 'Ends all jobs and turns Use GPU off. It stays off until you turn it on again.' });
   const stopRow = h('div', { class: 'update-check' }, stopBtn, stopHint);
-  const setupHint = h('p', { class: 'hint', text: 'You can close this page. The setup goes on without it.' });
+  const setupHint = h('p', { class: 'hint' });
   const mainCard = h('div', { class: 'card stack' }, heading,
     h('p', { text: 'Your programs can teach AI models something new on the graphics chip (GPU) of this computer. Nothing is trained without your yes.' }),
-    status, steps, barRow, result, setupHint, cancelBtn, mainSwitch.node, pauseSwitch.node, stopRow, offBtn, allowBtn, ended);
+    status, steps, barRow, result, setupHint, cancelBtn, mainSwitch.node, pauseSwitch.node, stopRow, offBtn, offHint, allowBtn, ended);
 
   const testBtn = button('Test again', { icon: 'restart', onClick: () => act(testBtn, '/api/gpu/test') });
   const testText = h('div');
@@ -244,6 +247,7 @@ export function mountGpu(container) {
   /** POST, and show the answer. Rejects when it did not work. */
   async function send(path, body = {}) {
     turn += 1;
+    said = null;
     let next;
     try {
       next = await api.post(path, body, within(ACT_MS));
@@ -275,8 +279,9 @@ export function mountGpu(container) {
   }
 
   async function cancelSetup() {
+    const request = requestOf(doc);
     if (!(await act(cancelBtn, '/api/gpu/off')) || dead) return;
-    said = { text: 'The setup was cancelled. What was downloaded is kept.', state: doc.state };
+    said = cancelled(request);
     render();
     if (usable(mainSwitch.input)) mainSwitch.input.focus();
   }
@@ -299,10 +304,12 @@ export function mountGpu(container) {
     const working = isBusy(doc);
     const can = doc.can_switch && !doc.locked && ['off', 'on', 'running', 'paused'].includes(doc.state);
     show(preview, doc.preview);
-    draw(status, [stateOf(doc), doc.help, deviceText(doc), facts(doc), doc.preview], () => [
-      notice({ ...stateOf(doc), detail: doc.help }),
+    const now = stateOf(doc, state.version);
+    const untried = doc.preview && doc.state !== 'unavailable'; // there it cannot be tried at all
+    draw(status, [now, doc.help, deviceText(doc), facts(doc), untried], () => [
+      notice({ ...now, detail: doc.help }),
       paragraph(deviceText(doc)),
-      doc.preview ? paragraph(PREVIEW) : null,
+      untried ? paragraph(PREVIEW) : null,
       facts(doc).length && doc.state !== 'unavailable' ? factList(facts(doc)) : null]);
     draw(steps, [working, setupSteps(doc), phaseText(doc)], () => {
       if (!working) return null;
@@ -318,19 +325,26 @@ export function mountGpu(container) {
       bar.setAttribute('aria-label', phaseText(doc));
       barText.textContent = count.text;
     }
-    draw(result, [outcome(doc)], () => (outcome(doc) ? notice(outcome(doc)) : null));
+    draw(result, [ending()], () => (ending() ? notice(ending()) : null));
+    const request = requestOf(doc);
+    setupHint.textContent = `You can close this page. ${request === 'on' ? 'The setup' : 'This'} goes on without it.`;
+    cancelLabel.textContent = request === 'on' ? 'Cancel the setup' : request ? 'Cancel' : 'Turn off';
     show(setupHint, setup);
     show(cancelBtn, setup);
     show(mainSwitch.node, can);
     show(pauseSwitch.node, isOn(doc));
     show(stopRow, isOn(doc));
-    show(offBtn, isOn(doc) && !can);
+    show(offBtn, (isOn(doc) || doc.connected) && !setup && !(can && isOn(doc)));
+    show(offHint, isOn(doc));
     show(allowBtn, doc.state === 'halted' && !doc.locked && (!doc.offer || offers('clear-halt')));
     if (mainSwitch.input.getAttribute('aria-busy') !== 'true') mainSwitch.set(isOn(doc));
     if (pauseSwitch.input.getAttribute('aria-busy') !== 'true') pauseSwitch.set(doc.state === 'paused');
     draw(ended, [doc.locked && isOn(doc)], () => (doc.locked && isOn(doc)
       ? paragraph(`Use GPU is locked on ${place(doc)}. You can turn it off here, but not on again.`) : null));
   }
+
+  /** How the last thing ended, or what was cancelled here: then the computer itself only says that it is off. */
+  const ending = () => outcome(doc) || (said && !isBusy(doc) ? said : null);
 
   /** The host names what it understands; for anything else there is no button. */
   const offers = (verb) => !doc.locked && Boolean(doc.offer) && listOf(doc.offer.verbs).includes(verb);
@@ -397,8 +411,9 @@ export function mountGpu(container) {
   function renderResults() {
     const results = listOf(workspace?.results);
     show(resultCard, results.length);
-    draw(resultList, [results, isOn(doc), doc.locked], () => h('ul', { class: 'gpu-list' }, results.map((item) => {
-      const add = forOllama(item) && isOn(doc) ? button('Add to Ollama', {
+    const mayAdd = listOf(doc.tools).includes('gpu_ollama_add');
+    draw(resultList, [results, mayAdd], () => h('ul', { class: 'gpu-list' }, results.map((item) => {
+      const add = forOllama(item) && mayAdd ? button('Add to Ollama', {
         cls: 'small',
         onClick: async () => {
           const sent = await askForOllama(item, doc, (name) => send('/api/gpu/ollama', { program: item.program, model: item.id, name, confirm: true }));
@@ -443,8 +458,9 @@ export function mountGpu(container) {
 
   function renderTools() {
     const offer = doc.offer || {};
-    show(testCard, doc.checked || offer.installed);
-    draw(testText, [testResult(doc, fullTime(doc.checked?.at))], () => notice(testResult(doc, fullTime(doc.checked?.at))));
+    const test = lastTest(doc);
+    show(testCard, test || offer.installed);
+    draw(testText, [testResult(doc, fullTime(test?.at))], () => notice(testResult(doc, fullTime(test?.at))));
     show(testBtn, ready() && offer.installed && offers('test'));
     const has = Boolean(offer.converter_installed);
     show(converterCard, doc.state !== 'unavailable' && offer.installed && (has || (offers('converter-add') && listOf(offer.converter).length)));
@@ -487,6 +503,7 @@ export function mountGpu(container) {
       }
       try {
         await busy(save, () => api.put(`/api/gpu/units/${encodeURIComponent(unit.id)}`, { hours: wanted.hours }, within(ACT_MS)));
+        unitTurn += 1;
         if (dead) return;
         stored = wanted.hours == null ? '' : String(wanted.hours);
         input.value = stored;
@@ -516,7 +533,7 @@ export function mountGpu(container) {
 
   function renderUnits() {
     const list = units || [];
-    show(unitCard, list.length);
+    show(unitCard, list.length && (doc.state !== 'unavailable' || doc.connected));
     for (const id of Array.from(unitRows.keys())) if (!list.some((unit) => unit.id === id)) unitRows.delete(id);
     const rows = list.map(unitRow);
     rows.forEach((row, n) => row.update(list[n]));
@@ -526,12 +543,17 @@ export function mountGpu(container) {
   // --- what is loaded besides ---
 
   async function loadUnits() {
+    unitTurn += 1;
+    const mine = unitTurn;
+    let next = units;
     try {
-      units = listOf(await api.get('/api/gpu/units', within(ANSWER_MS)), 'units');
+      next = listOf(await api.get('/api/gpu/units', within(ANSWER_MS)), 'units');
     } catch (err) {
-      if (err.status === 404) units = null; // a server without units
+      if (err.status === 404) next = null; // a server without units
     }
-    if (!dead) renderUnits();
+    if (dead || mine !== unitTurn) return;
+    units = next;
+    keepingFocus(renderUnits);
   }
 
   async function loadWorkspace() {
@@ -556,13 +578,12 @@ export function mountGpu(container) {
     }
   }
 
-  /** Results, hours and the log only change with these. */
+  /** Results and the log only change with these. */
   function loadExtras() {
-    const key = JSON.stringify([doc.state, doc.progress?.phase, doc.checked?.at, listOf(doc.jobs).map((job) => [job.id, job.state])]);
+    const key = JSON.stringify([doc.state, doc.progress?.phase, lastTest(doc)?.at, listOf(doc.jobs).map((job) => [job.id, job.state])]);
     if (key === extrasFor) return;
     extrasFor = key;
     if (doc.state !== 'unavailable') loadWorkspace();
-    loadUnits();
     loadLog();
   }
 
@@ -587,9 +608,8 @@ export function mountGpu(container) {
       renderGuide();
       renderUnits();
     });
-    if (said && said.state !== doc.state) said = null;
-    const failed = outcome(doc);
-    const text = said?.text || phaseText(doc) || (failed ? `${failed.title}. ${failed.text}` : stateOf(doc).title);
+    const end = ending();
+    const text = phaseText(doc) || (end ? `${end.title}. ${end.text}`.trim() : stateOf(doc).title);
     if (spoken.textContent !== text) spoken.textContent = text;
   }
 
@@ -597,6 +617,7 @@ export function mountGpu(container) {
     const before = doc;
     const wasHere = before?.state === 'setting_up' && [heading, cancelBtn].includes(document.activeElement);
     doc = next;
+    if (!['off', 'setting_up'].includes(doc.state)) said = null;
     render();
     if (wasHere && doc.state !== 'setting_up') { // the setup has ended while somebody waited for it
       const target = isOn(doc) ? mainSwitch.input : result;
@@ -604,6 +625,7 @@ export function mountGpu(container) {
     }
     if (!before || isBusy(before) !== isBusy(doc)) schedule();
     loadExtras();
+    loadUnits(); // the time of a job that runs, and units that were renamed or deleted elsewhere
   }
 
   function schedule() {

@@ -150,14 +150,25 @@ class ApprovalTests(G.GpuCase):
 
     async def test_what_would_fail_is_not_asked(self):
         await self.with_dataset()
+        self.sim.datasets["scout/few"] = {"data": G.EXAMPLES[:22], "size": 22}
+        self.sim.results["scout"] = [{"id": name, "kind": kind, "model": "sim-1b-4bit", "bits": bits, "fused": fused, "files": []} for name, kind, bits, fused in (
+            ("taken", "adapter", 0, False), ("file", "gguf", 0, True), ("small", "model", 4, True), ("raw", "model", 16, False))]
+        self.ctx.programd.backend.put("scout", self.home + "blank.jsonl", b'{"text": "a"}\n\n{"text": "b"}\n')
         for tool, args, word in (
                 ("gpu_lora_train", {**G.TRAIN, "model": "unknown"}, "no such model"),
                 ("gpu_lora_train", {**G.TRAIN, "dataset": "unknown"}, "no dataset"),
                 ("gpu_lora_train", {**G.TRAIN, "iters": 999999}, "between"),
-                ("gpu_lora_train", {**G.TRAIN, "unit": "1"}, "units are not available"),
+                ("gpu_lora_train", {**G.TRAIN, "unit": "1"}, "do not manage a unit"),
                 ("gpu_lora_train", {**G.TRAIN, "command": "x"}, "does not take"),
                 ("gpu_fuse", {"model": "sim-1b-4bit", "adapter": "unknown", "name": "x"}, "no adapter"),
                 ("gpu_ollama_add", {"model": "sim-1b-4bit", "name": "x"}, "finished model of your own"),
+                ("gpu_ollama_add", {"model": "raw", "name": "x"}, "finished model of your own"),
+                ("gpu_ollama_add", {"model": "small", "name": "x"}, "gpu_convert_gguf first"),
+                ("gpu_quantize", {"model": "sim-1b-4bit", "bits": 4, "name": "x"}, "smaller already"),
+                ("gpu_lora_train", {**G.TRAIN, "model": "file"}, "GGUF"),
+                ("gpu_lora_train", {**G.TRAIN, "name": "taken"}, "already something called"),
+                ("gpu_lora_train", {**G.TRAIN, "dataset": "few", "batch_size": 4}, "too few examples"),
+                ("gpu_dataset_upload", {"path": "blank.jsonl", "name": "x"}, "Line 2"),
                 ("gpu_artifact_fetch", {"artifact": "unknown", "file": "x", "path": "x"}, "no such result"),
                 ("gpu_dataset_upload", {"path": "../../etc/passwd", "name": "x"}, "inside your home folder"),
                 ("gpu_dataset_upload", {"path": "missing.jsonl", "name": "x"}, "could not be read")):
@@ -174,9 +185,18 @@ class ApprovalTests(G.GpuCase):
         with self.assertRaisesRegex(GpuError, "GB of memory"):
             await self.gpu.tools.prepare(program, "gpu_lora_train", G.TRAIN)
         self.sim.offer["models"][0]["billions"] = 1
-        self.gpu.jobs = [{"state": "queued"}] * 3
-        with self.assertRaisesRegex(GpuError, "Too many jobs"):
-            self.gpu.tools._job_facts("gpu_lora_train", G.TRAIN, {"models": [], "datasets": []}, {})
+        self.gpu._task.cancel()                     # it would put back what follows
+        nothing = ("gpu_lora_train", G.TRAIN, {"models": [], "datasets": [], "results": []}, {}, "scout")
+        job = {"state": "queued", "program": "scout", "name": "tuned", "tool": "gpu_lora_train"}
+        for jobs, usage, free, word in (
+                ([job] * 3, {}, 200, "Too many jobs"), ([job], {}, 200, "makes a result called"), ([], {"jobs_today": 999}, 200, "last 24 hours"),
+                ([], {"gpu_seconds_today": 10 ** 6}, 200, "last 24 hours"), ([], {"workspace_bytes": 10 ** 15}, 200, "is full"), ([], {}, 2, "free space"),
+                ([{**job, "program": "other"}], {}, 200, "no such model")):
+            with self.subTest(word):
+                self.gpu.jobs, self.gpu.usage = jobs, usage
+                self.gpu.seen.beside["free_gb"] = free
+                with self.assertRaisesRegex(GpuError, word):
+                    self.gpu.tools._job_facts(*nothing)
         self.gpu.jobs = []
 
 

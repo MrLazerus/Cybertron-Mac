@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 PROGRAM_COLORS = ("cyan", "orange", "green", "magenta", "yellow", "red")
@@ -23,6 +23,11 @@ MESSAGE_IMAGE_COLUMNS = "id, message_id, position, mime, name, path, size, width
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def now_iso_ago(seconds: float) -> str:
+    """The time some seconds ago, in the form of now_iso()."""
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def loads(value: Any, default: Any) -> Any:

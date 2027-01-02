@@ -4,6 +4,7 @@ import { api, errorText } from '../api.js';
 import { h, button, busy, replace } from '../dom.js';
 import { field, nextId } from '../forms.js';
 import { programList } from '../store.js';
+import { readHours, unitLine } from '../gpu-texts.js';
 import { openModal, confirmDialog, toast, toastError } from '../modal.js';
 import { LIMIT_GROUPS, LIMIT_LABELS, TEMPLATES, flatTree, linkSentences, readLimit, unitAndBelow, unitPath, unitTree } from '../teams-model.js';
 import { changeDialog, infoIcon, saveChange, switchRow } from './teams-parts.js';
@@ -86,6 +87,54 @@ export function renameUnitDialog(ctx, id) {
   ok.addEventListener('click', save);
   cancel.addEventListener('click', () => modal.close());
   name.focus();
+}
+
+/** How long the manager of the unit may plan to use the GPU. Needs Use GPU on this computer. */
+export async function gpuHoursDialog(ctx, id) {
+  const { name } = ctx.unit(id);
+  let gpu;
+  let unit;
+  try {
+    const [doc, list] = await Promise.all([api.get('/api/gpu'), api.get('/api/gpu/units')]);
+    gpu = doc;
+    unit = list.units.find((u) => String(u.id) === String(id));
+  } catch (err) {
+    toastError(err, 'Not loaded');
+    return;
+  }
+  const close = button('Cancel', { cls: 'ghost' });
+  if (!unit || (gpu.state === 'unavailable' && !gpu.connected)) {
+    const modal = openModal({ title: `GPU hours of ${name}`, cls: 'modal-sm', body: h('p', { class: 'modal-text', text: gpu.reason || 'Not available on this device.' }), actions: [close] });
+    close.addEventListener('click', () => modal.close());
+    return;
+  }
+  const input = h('input', { type: 'text', inputMode: 'decimal', autocomplete: 'off', placeholder: 'none', value: unit.hours == null ? '' : String(unit.hours) });
+  const error = h('p', { class: 'field-error', role: 'alert' });
+  const ok = button('Save', { cls: 'primary', type: 'submit' });
+  const form = h('form', { class: 'stack', novalidate: true },
+    field('Hours in 7 days', input, { hint: 'How long the manager of this unit can plan to use the GPU. Empty: not at all. You still approve each job.' }),
+    h('p', { class: 'hint', text: unitLine(unit) }), error);
+  const modal = openModal({ title: `GPU hours of ${name}`, cls: 'modal-sm', body: form, actions: [close, ok] });
+  const save = async (e) => {
+    e.preventDefault();
+    const wanted = readHours(input.value);
+    error.textContent = wanted.problem || '';
+    if (wanted.problem) {
+      input.focus();
+      return;
+    }
+    try {
+      await busy(ok, () => api.put(`/api/gpu/units/${id}`, { hours: wanted.hours }));
+      toast(`GPU hours of ${name} saved.`, { kind: 'ok' });
+      modal.close();
+    } catch (err) {
+      error.textContent = errorText(err);
+    }
+  };
+  form.addEventListener('submit', save);
+  ok.addEventListener('click', save);
+  close.addEventListener('click', () => modal.close());
+  input.focus();
 }
 
 export function managerDialog(ctx, id) {

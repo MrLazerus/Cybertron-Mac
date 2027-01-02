@@ -1,4 +1,4 @@
-"""Settings > GPU (SPEC section 14): web/js/gpu-texts.js, web/js/views/gpu.js, the approval cards of GPU jobs and the
+"""Settings > Use GPU (SPEC section 14): web/js/gpu-texts.js, web/js/views/gpu.js, the approval cards of GPU jobs and the
 switch of a program.
 
 The modules run under Node >= 22 (skipped otherwise) with the small fake DOM of test_web_updates.py, a fake server and
@@ -16,6 +16,7 @@ from test_web_updates import VIEW, WEB, _Harness
 DOM = VIEW[:VIEW.index("// --- a server ---")] + r"""
 El.prototype.querySelectorAll = function (what) { return this.all().filter((n) => (what === '[data-key]' ? n.dataset.key : n.tagName === what.toUpperCase())); };
 El.prototype.replaceWith = function () {};
+Object.defineProperty(El.prototype, 'lastChild', { get() { return this.childNodes.at(-1) || null; } });
 globalThis.addEventListener = () => {};
 globalThis.removeEventListener = () => {};
 const results = {};
@@ -36,18 +37,24 @@ const offer = {
 };
 const off = {
   state: 'off', reason: '', help: '', platform: 'mac', locked: false, can_switch: true, preview: false,
-  device: { name: 'Apple M1 Max', memory_gb: 64, gpu_cores: 32 }, largest_billions: 14, offer, offer_digest: 'd1', free_gb: 200,
-  memory_in_use_gb: 20, progress: null, checked: null, jobs: [], usage: {}, limits: { memory_gb: 24, train_hours: 6 },
+  device: { name: 'Apple M2 Pro', memory_gb: 32, gpu_cores: 19 }, largest_billions: 24, offer, offer_digest: 'd1', free_gb: 200,
+  memory_in_use_gb: 20, progress: null, checked: null, jobs: [], usage: {}, limits: { memory_gb: 19, train_hours: 6 },
   guide: { text: 't', sizing: [{ billions: 3, bits: 4, batch_size: 2, max_seq_length: 1024, num_layers: 16, rank: 8, memory_gb: 7.5, minutes_per_100_steps: 9 }] },
-  sudo_programs: [], was_on: false, host_update: false,
+  sudo_programs: [], was_on: false, comes_back: false, tools: [], last_test: null, host_update: false, connected: false,
 };
 """
 
 TEXTS = DOM + r"""
 const m = await mod('gpu-texts.js');
-check('device', m.deviceText(off) === 'This Mac has an Apple M1 Max with 64 GB of memory. It can fine-tune models up to about 14 billion parameters.', m.deviceText(off));
+check('device', m.deviceText(off) === 'This Mac has an Apple M2 Pro with 32 GB of memory. It can fine-tune models up to about 24 billion parameters.', m.deviceText(off));
 check('device_elsewhere', m.deviceText({ ...off, platform: 'windows', device: { name: 'NVIDIA X', memory_gb: 8 }, largest_billions: 0 }) === 'This computer has an NVIDIA X with 8 GB of memory. That is too little to train models.');
 check('device_unknown', m.deviceText({ ...off, device: null }) === '');
+const pc = (name, more = {}) => ({ ...off, platform: 'windows', state: 'unavailable', device: { name, memory_gb: 0, gpu_cores: 0 }, largest_billions: 0, offer: { ...offer, backend: 'none', situation: 'wrong-gpu', ...more } });
+check('device_unavailable', m.deviceText({ ...off, state: 'unavailable' }) === 'This Mac has an Apple M2 Pro with 32 GB of memory.', m.deviceText({ ...off, state: 'unavailable' }));
+check('device_without_memory', m.deviceText({ ...off, device: { name: 'Intel HD', memory_gb: 0 }, largest_billions: 0 }) === 'This Mac has an Intel HD.');
+check('device_amd', m.deviceText(pc('AMD Radeon RX 7900 XTX', { backend: 'windows-rocm', situation: 'not-yet' })) === 'This computer has an AMD Radeon RX 7900 XTX. Preview: Cybertron sees this AMD card, but it cannot train on it yet.');
+check('device_arc', m.deviceText(pc('Intel(R) Arc(TM) A770 Graphics')) === 'This computer has an Intel(R) Arc(TM) A770 Graphics. Experimental: Cybertron sees this Intel card, but it cannot train on it yet.');
+check('device_other', m.deviceText(pc('Intel(R) UHD Graphics 770')).endsWith("Can't train on this GPU."));
 check('size', m.size(620) === '620 MB' && m.size(3174) === '3.1 GB' && m.size(0) === '0 MB');
 check('duration', m.duration(1) === '1 minute' && m.duration(40) === '40 minutes' && m.duration(150) === '2.5 hours' && m.duration(0) === '1 minute');
 
@@ -61,21 +68,37 @@ check('question_installed', q.items.length === 0 && q.installs === 'Nothing need
 
 for (const state of ['off', 'setting_up', 'on', 'running', 'paused', 'halted', 'unavailable', 'zzz']) check(`state_${state}`, m.stateOf({ ...off, state }).title);
 check('state_reason', m.stateOf({ ...off, state: 'paused', reason: 'You paused GPU jobs.' }).texts.join(' ') === 'You paused GPU jobs. Switch "Pause GPU jobs" off to go on.');
-check('state_comes_back', m.stateOf({ ...off, was_on: true }).texts.join().includes('comes back on by itself') && m.stateOf({ ...off, host_update: true }).texts.join().includes('last upgrade'));
+check('state_comes_back', m.stateOf({ ...off, comes_back: true }).texts.join().includes('comes back on by itself') && !m.stateOf({ ...off, was_on: true }).texts.join().includes('comes back') && m.stateOf({ ...off, host_update: true }).texts.join().includes('last upgrade'));
 
-const at = (phase, more = {}) => ({ ...off, state: 'setting_up', progress: { phase, done: 0, total: 0, failure: '', message: '', detail: '', ...more } });
+const win = (host_version, version, more = {}) => m.stateOf({ ...off, platform: 'windows', offer: { ...offer, host_version }, ...more }, version).texts.join(' ');
+check('windows_needs_the_installer', win('1.9.2', '1.10.0').includes('run the Windows installer') && !win('1.10.0', '1.10.0').includes('installer') && !win('2.0.0', '1.10.0').includes('installer')
+  && !win('', '1.10.0').includes('installer') && !win('1.9.2', '1.10.0', { platform: 'mac' }).includes('installer'), win('1.9.2', '1.10.0'));
+const unheard = m.stateOf({ ...off, platform: 'windows', state: 'unavailable', offer: null, reason: 'Open the Cybertron app there once, then look here again.' }, '1.0.0').texts;
+check('windows_not_heard', unheard[0] === 'Open the Cybertron app there once, then look here again.' && unheard[1].includes('Windows installer'), unheard);
+const at = (phase, more = {}) => ({ ...off, state: 'setting_up', progress: { phase, done: 0, total: 0, failure: '', message: '', detail: '', request: 'on', ...more } });
 ['downloading', 'checking', 'installing', 'testing', 'starting'].forEach((phase, n) => {
   const rows = m.setupSteps(at(phase));
   check(`step_${phase}`, rows.length === 5 && rows.every((r, i) => r.state === (i < n ? 'done' : i === n ? 'now' : 'next')), rows);
 });
-check('step_waiting', m.setupSteps(at('waiting'))[0].label === 'Wait for this Mac' && m.setupSteps({ ...off, state: 'setting_up' }).length === 6);
+check('step_waiting', m.setupSteps(at('waiting'))[0].label === 'Wait for this Mac' && m.setupSteps(at('waiting')).length === 6 && m.setupSteps({ ...off, state: 'setting_up' }).length === 0);
 check('no_steps_for_a_model', m.setupSteps({ ...at('downloading'), state: 'on' }).length === 0 && m.phaseText({ ...at('downloading'), state: 'on' }) === 'Downloading');
-check('no_steps_for_removing', m.setupSteps(at('removing')).length === 0);
+for (const [request, title] of Object.entries({ 'model-add': 'Downloading a model', 'converter-add': 'Adding the converter', test: 'Testing', 'remove-install': 'Removing the training tools', '': 'This takes a moment' })) {
+  const doc = at('downloading', { request });
+  check(`one_thing_${request}`, m.setupSteps(doc).length === 0 && m.stateOf(doc).title === title && m.phaseText(doc) === 'Downloading', m.stateOf(doc));
+}
+check('setup_title', m.stateOf(at('downloading')).title === 'Setting up');
 check('amount', m.amount(at('downloading', { done: 310, total: 620 }).progress).text === '310 MB of 620 MB' && m.amount(at('testing', { done: 4, total: 10 }).progress).text === '4 of 10 checks done');
 check('no_amount', m.amount(null) === null && m.amount(at('installing').progress) === null && m.amount(at('failed', { done: 1, total: 2 }).progress) === null);
 const failed = { ...at('failed', { message: 'The download did not work.', detail: 'x' }), state: 'off' };
 check('outcome', m.outcome(failed).text === 'The download did not work.' && m.outcome(off) === null && m.outcome(at('downloading')) === null && m.outcome({ ...at('stopped'), state: 'off' }).text.includes('kept'));
+const stopped = (more) => m.outcome({ ...at('stopped', more), state: 'off' });
+check('an_ordinary_off_is_no_cancelled_setup', stopped({ request: 'off' }) === null && stopped({ request: '' }) === null);
+check('a_cancelled_model', stopped({ request: 'model-add' }).title === 'Cancelled' && m.outcome({ ...failed, progress: { ...failed.progress, request: 'model-add' } }).title === 'That did not work');
+check('ended_by_sudo', stopped({ request: '', failure: 'sudo', message: 'A program with sudo is running.' }).title === 'Use GPU was turned off' && stopped({ request: '', failure: 'halted', message: 'x' }) === null);
 check('test_result', m.testResult(off, '').kind === 'info' && m.testResult({ ...off, checked: { passed: true } }, 'now').kind === 'ok' && m.testResult({ ...off, checked: { passed: false } }, 'now').text.includes('Run the test again'));
+const last_test = { ok: false, at: '2027-01-02T10:00:00Z', message: 'It needed too much memory.' };
+check('last_test', m.testResult({ ...off, last_test }, 'now').text.startsWith('It needed too much memory. No training') && m.testResult({ ...off, last_test: { ...last_test, ok: true } }, '').kind === 'ok'
+  && m.testResult({ ...off, last_test, checked: { passed: true, at: '2027-01-03T10:00:00Z' } }, '').kind === 'ok' && m.testResult({ ...off, last_test, checked: { passed: true, at: '2027-01-01T10:00:00Z' } }, '').kind === 'error');
 
 const job = { id: 'j1', program: 'p1', tool: 'gpu_lora_train', state: 'running', model: 'small', name: 'mails', step: 120, steps: 600, minutes_left: 25 };
 check('job', m.jobTitle(job) === 'Train small, result mails' && m.jobLine(job) === 'Step 120 of 600, about 25 minutes left.', m.jobLine(job));
@@ -112,9 +135,9 @@ const workspace = { models: [], results: [
   { id: 'mails', kind: 'adapter', model: 'small', program: 'p1', program_name: 'Ada', files: [{ name: 'a', bytes: 1048576 }] },
   { id: 'mails-full', kind: 'model', model: 'small', program: 'p1', program_name: 'Ada', files: [{ name: 'a', bytes: 1073741824 }] }] };
 const after = { // what the server says after each POST
-  '/api/gpu/on': () => ({ ...doc, state: 'setting_up', progress: { phase: 'downloading', done: 310, total: 1024, failure: '', message: '', detail: '' } }),
+  '/api/gpu/on': () => ({ ...doc, state: 'setting_up', progress: { phase: 'downloading', done: 310, total: 1024, failure: '', message: '', detail: '', request: 'on' } }),
   '/api/gpu/off': () => ({ ...doc, state: 'off', progress: null }), '/api/gpu/pause': () => ({ ...doc, state: 'paused', reason: 'You paused GPU jobs.' }),
-  '/api/gpu/resume': () => ({ ...doc, state: 'on', reason: '' }), '/api/gpu/stop': () => ({ ...doc, state: 'halted', jobs: [] }),
+  '/api/gpu/resume': () => ({ ...doc, state: 'on', reason: '' }), '/api/gpu/stop': () => ({ ...doc, state: 'off', jobs: [], progress: { phase: 'stopped', done: 0, total: 0, failure: '', message: '', detail: '', request: 'off' } }),
   '/api/gpu/clear-halt': () => ({ ...doc, state: 'off' }),
 };
 globalThis.fetch = async (url, init = {}) => {
@@ -149,7 +172,7 @@ const view = mountGpu(page);
 await flush();
 const main = switchOf(page, 'Use GPU');
 const pause = switchOf(page, 'Pause GPU jobs');
-check('off', visible(main) && !main.checked && !visible(pause) && text().includes('Use GPU is off') && text().includes('Apple M1 Max with 64 GB'), text());
+check('off', visible(main) && !main.checked && !visible(pause) && text().includes('Use GPU is off') && text().includes('Apple M2 Pro with 32 GB'), text());
 check('off_no_stop', !buttonOf(page, 'Stop all jobs') && !buttonOf(page, 'Turn off') && !buttonOf(page, 'Cancel the setup') && !buttonOf(page, 'Test again'));
 check('nothing_changed_by_itself', changes().length === 0 && polls()[0].ms === 10000);
 check('guide_table', page.all().some((n) => n.tagName === 'TD' && n.textContent === 'about 7.5 GB'));
@@ -192,15 +215,19 @@ await set({ ...doc, progress: { ...doc.progress, done: 900 } });
 check('a_poll_keeps_the_focus', active() === cancel && text().includes('900 MB of 1 GB') && spoken() === 'Downloading');
 check('one_current_step', page.all().filter((n) => n.attrs['aria-current'] === 'step').length === 1);
 await click(cancel);
-check('cancelled', last() === '/api/gpu/off {}' && spoken() === 'The setup was cancelled. What was downloaded is kept.' && active() === main, [last(), spoken()]);
-await set({ ...doc, state: 'off', progress: { phase: 'failed', done: 0, total: 0, failure: 'sandbox', message: 'The safety check did not pass.', detail: '<u>line</u>' } });
+check('cancelled', last() === '/api/gpu/off {}' && spoken() === 'The setup was cancelled. What was downloaded is kept.' && active() === main && text().includes('The setup was cancelled'), [last(), spoken()]);
+await set({ ...doc, state: 'setting_up', progress: { phase: 'downloading', done: 1, total: 2, failure: '', message: '', detail: '', request: 'model-add' } });
+check('a_model_while_off', text().includes('Downloading a model') && !text().includes('Turn on') && !text().includes('The setup') && Boolean(buttonOf(page, 'Cancel')), text());
+await click(buttonOf(page, 'Cancel'));
+check('a_model_is_cancelled', text().includes('Cancelled') && !text().includes('The setup was cancelled'), text());
+await set({ ...doc, state: 'off', progress: { phase: 'failed', done: 0, total: 0, failure: 'sandbox', message: 'The safety check did not pass.', detail: '<u>line</u>', request: 'on' } });
 check('failure', text().includes('Use GPU could not be turned on') && text().includes('The safety check did not pass.') && text().includes('<u>line</u>') && polls()[0].ms === 10000, text());
 doc = off;
 await poll();
 await click(main);
 await click(buttonOf(dialog(), 'Install and turn on'));
 const installed = { ...offer, installed: true };
-const ready = { ...off, state: 'on', offer: installed, checked: { passed: true, at: '2027-01-01T10:00:00Z' } };
+const ready = { ...off, state: 'on', tools: ['gpu_lora_train', 'gpu_ollama_add'], offer: installed, checked: { passed: true, at: '2027-01-01T10:00:00Z' } };
 await set(ready);
 check('on', main.checked && visible(main) && visible(pause) && !pause.checked && text().includes('Ready') && active() === main, active().tagName);
 
@@ -209,8 +236,12 @@ await click(pause);
 check('pause', last() === '/api/gpu/pause {}' && pause.checked && main.checked && text().includes('You paused GPU jobs.') && !dialog());
 await click(pause);
 check('resume', last() === '/api/gpu/resume {}' && !pause.checked);
+check('off_says_what_ends', text().includes('ends running and waiting jobs. The last save of a running job is kept'), text());
+check('stop_says_what_it_does', text().includes('Ends all jobs and turns Use GPU off. It stays off until you turn it on again.'));
 await click(buttonOf(page, 'Stop all jobs now'));
-check('stop_at_once', last() === '/api/gpu/stop {}' && !dialog() && text().includes('Stopped for safety') && !visible(main) && active().tagName === 'H2', text());
+check('stop_at_once', last() === '/api/gpu/stop {}' && !dialog() && text().includes('Use GPU is off') && visible(main) && !main.checked && !text().includes('cancelled'), text());
+await set({ ...ready, state: 'halted' });
+check('halted', text().includes('Stopped for safety') && !visible(main));
 await click(buttonOf(page, 'Allow Use GPU again'));
 check('allow_asks', dialog() && last() === '/api/gpu/stop {}');
 await click(buttonOf(dialog(), 'Allow again'));
@@ -242,6 +273,9 @@ await set({ ...ready, jobs: [{ ...job, state: 'done', finished_at: '2027-01-01T1
 check('job_done', !visible(stopJob) && text().includes('Done') && active().tagName === 'H2', active().tagName);
 
 // --- results and Ollama -------------------------------------------------------------------------------
+await set({ ...doc, tools: ['gpu_lora_train'] });
+check('ollama_only_when_it_works', !buttonOf(page, 'Add to Ollama'));
+await set({ ...doc, tools: ready.tools });
 check('only_finished_models', page.all().filter((n) => n.tagName === 'BUTTON' && shown(n).includes('Add to Ollama')).length === 1 && text().includes('from small'));
 await click(buttonOf(page, 'Add to Ollama'));
 const name = dialog().all().find((n) => n.tagName === 'INPUT');
@@ -300,6 +334,20 @@ hours.value = '12';
 form.fire('submit'); await flush();
 check('hours_saved', last() === '/api/gpu/units/u1 {"hours":12}' && hours.value === '12', last());
 
+let slow;
+const real = globalThis.fetch;
+const held = new Promise((r) => { slow = r; });
+globalThis.fetch = async (url, init = {}) => { const a = await real(url, init); if (url === '/api/gpu/units' && !init.method) await held; return a; };
+await poll(); // this answer still has the old hours
+globalThis.fetch = real;
+hours.value = '20';
+form.fire('submit'); await flush();
+slow(); await flush();
+check('an_old_answer_does_not_bring_old_hours_back', hours.value === '20', hours.value);
+units.pop();
+await poll();
+check('a_deleted_unit_goes', !text().includes('Art'), text());
+
 // --- the log -------------------------------------------------------------------------------------------
 check('log_only_when_open', !sent.some((s) => s.url === '/api/gpu/log'));
 const log = page.all().find((n) => n.tagName === 'DETAILS' && shown(n).startsWith('What happened'));
@@ -325,10 +373,26 @@ check('locked_but_on', !visible(main) && visible(pause) && Boolean(buttonOf(page
 await click(buttonOf(page, 'Turn off'));
 check('locked_turn_off', last() === '/api/gpu/off {}');
 await set({ ...off, platform: 'linux', state: 'unavailable', can_switch: false, device: null, offer: null, guide: {}, reason: 'This computer has no GPU that can train.', help: 'why' });
-check('unavailable', !visible(main) && !visible(pause) && text().includes('Not available on this device') && text().includes('no GPU that can train') && text().includes('Technical details')
+check('unavailable', !visible(main) && !visible(pause) && !text().includes('GPU hours per unit') && text().includes('Not available on this device') && text().includes('no GPU that can train') && text().includes('Technical details')
   && page.all().filter((n) => n.tagName === 'BUTTON' && visible(n) && n.className !== 'small').length === 0, text());
+await set({ ...off, state: 'unavailable', connected: true, can_switch: false, was_on: true, reason: 'The GPU part of this Mac does not answer at the moment.' });
+check('silent_says_so', text().includes('Use GPU does not answer') && !text().includes('Not available on this device') && !visible(main), text());
+check('silent_can_be_turned_off', Boolean(buttonOf(page, 'Turn off')));
+await click(buttonOf(page, 'Turn off'));
+check('silent_turned_off', last() === '/api/gpu/off {}' && changes().at(-1).method === 'POST');
+await set({ ...off, state: 'halted', connected: true, can_switch: false });
+check('halted_can_be_turned_off', Boolean(buttonOf(page, 'Turn off')) && Boolean(buttonOf(page, 'Allow Use GPU again')));
+await set({ ...off, state: 'setting_up', connected: true, can_switch: false });
+const ways = () => page.all().filter((n) => n.tagName === 'BUTTON' && visible(n) && /^\s*(Turn off|Cancel)/.test(shown(n))).map((n) => shown(n).trim());
+check('connecting_has_one_way_out', ways().join() === 'Turn off', ways());
+await set({ ...off, state: 'setting_up', can_switch: false, progress: { phase: 'testing', done: 0, total: 0, failure: '', message: '', detail: '', request: 'on' } });
+check('setup_has_one_way_out', ways().join() === 'Cancel the setup', ways());
+await set({ ...ready, connected: true });
+check('the_switch_is_enough', visible(main) && main.checked && !buttonOf(page, 'Turn off'));
 await set({ ...off, platform: 'windows', preview: true });
 check('preview', text().includes('Preview') && text().includes('not been tried on real hardware'));
+await set({ ...off, offer: installed, last_test: { ok: false, at: '2027-01-01T10:00:00Z', message: 'It needed too much memory.' } });
+check('last_test_while_off', text().includes('The test did not pass') && text().includes('It needed too much memory.'), text());
 
 check('switches_are_built_once', page.all().filter((n) => n.attrs.role === 'switch').length === 2 && page.contains(main) && page.contains(pause));
 const ids = page.all().map((n) => n.id).filter(Boolean);
@@ -356,6 +420,26 @@ down = false;
 await click(buttonOf(page3, 'Try again'));
 check('load_again', shown(page3).includes('Ready'), shown(page3));
 view3.destroy();
+
+// --- the same hours in the unit's own settings (Teams) ------------------------------------------------
+globalThis.fetch = real;
+[noUnits, down, refuse, gate] = [false, false, null, null];
+const { gpuHoursDialog } = await mod('views/teams-org-dialogs.js');
+const ctx = { unit: () => ({ name: 'Coding' }) };
+doc = ready;
+units[0].hours = 10;
+await gpuHoursDialog(ctx, 'u1');
+const field = dialog().all().find((n) => n.tagName === 'INPUT');
+check('unit_dialog', field.value === '10' && shown(dialog()).includes('3 hours used in the last 7 days') && active() === field, shown(dialog()));
+field.value = 'many';
+dialog().all().find((n) => n.tagName === 'FORM').fire('submit'); await flush();
+check('unit_dialog_checks', shown(dialog()).includes('Enter a number of hours'));
+field.value = '';
+dialog().all().find((n) => n.tagName === 'FORM').fire('submit'); await flush();
+check('unit_dialog_saves', last() === '/api/gpu/units/u1 {"hours":null}', last());
+doc = { ...off, state: 'unavailable', reason: 'Not available on this device.', connected: false };
+await gpuHoursDialog(ctx, 'u1');
+check('unit_dialog_without_a_gpu', shown(dialog()).includes('Not available on this device.') && !dialog().all().some((n) => n.tagName === 'INPUT'));
 console.log(JSON.stringify(results));
 """
 
@@ -414,7 +498,7 @@ await flush();
 const toggle = switchOf(page, 'Use GPU');
 const event = async () => { store.applyEvent('gpu.updated', {}); for (const [id, t] of [...timers]) if (t.ms === 300) { timers.delete(id); t.fn(); } await flush(); };
 check('program_switch', visible(toggle) && !toggle.checked && shown(page).includes('Use GPU is off in Settings'), shown(page));
-check('program_switch_has_info', page.all().some((n) => n.attrs['aria-label'] === 'About Use GPU'));
+check('program_switch_has_info', page.all().some((n) => n.attrs['aria-label'] === 'About: Use GPU'));
 await click(toggle);
 check('program_switch_on', JSON.stringify(sent.at(-1).data) === '{"host_gpu_tools":true}' && toggle.checked, sent.at(-1));
 doc = { ...off, state: 'on' };
@@ -423,6 +507,9 @@ check('program_switch_no_note', visible(toggle) && !shown(page).includes('Use GP
 doc = { ...off, state: 'unavailable', reason: 'No GPU here.' };
 await event();
 check('program_switch_unavailable', !visible(toggle) && shown(page).includes('No GPU here.'));
+doc = { ...off, state: 'unavailable', connected: true, reason: 'No answer.' };
+await event();
+check('program_switch_without_an_answer', visible(toggle) && shown(page).includes('Use GPU: No answer.'), shown(page));
 doc = { ...off, locked: true, reason: 'It is locked.' };
 await event();
 check('program_switch_locked', !visible(toggle) && shown(page).includes('It is locked.'));
@@ -445,7 +532,7 @@ class GpuPageTests(_Harness):
     SOURCE = PAGE
 
     def test_all(self):
-        self.check_all(60)
+        self.check_all(64)
 
 
 class GpuCardTests(_Harness):
@@ -459,9 +546,10 @@ class GpuStaticTests(unittest.TestCase):
     def source(self, name):
         return strip_js_comments((WEB / "js" / name).read_text(encoding="utf-8"))
 
-    def test_the_tab_is_between_speech_and_audit_log(self):
+    def test_the_tab_is_between_storage_and_audit_log(self):
         ids = re.findall(r"\{ id: '([\w-]+)', label:", self.source("views/settings.js"))
-        self.assertEqual(ids[ids.index("speech"):ids.index("audit") + 1], ["speech", "gpu", "audit"])
+        self.assertEqual(ids[ids.index("storage"):ids.index("audit") + 1], ["storage", "gpu", "audit"])
+        self.assertIn("{ id: 'gpu', label: 'Use GPU'", self.source("views/settings.js"))
 
     def test_it_is_turned_on_only_through_the_question(self):
         view = self.source("views/gpu.js")
@@ -475,6 +563,18 @@ class GpuStaticTests(unittest.TestCase):
             for word in (r"\bbridge\b", r"\bgrid\b", r"\bVM\b", r"\bLima\b", r"\bsocket", r"\bterminal\b", r"gridctl",
                          r"https?://", r"commandLine", r"/Users"):
                 self.assertNotRegex(text, word, name)
+
+    def test_the_tab_has_one_name(self):
+        for name in ("switch-texts.js", "gpu-texts.js", "views/gpu.js", "views/resources.js"):
+            self.assertNotRegex(self.source(name), r"under GPU|Settings > GPU", name)
+        info = self.source("switch-texts.js")
+        self.assertIn("Running and waiting jobs end; the last save is kept as a result.", info)
+
+    def test_the_cards_are_told_in_the_words_of_the_helper(self):
+        helper = (WEB.parent / "windows" / "Cybertron-Gpu.ps1").read_text(encoding="utf-8")
+        for key in ("amd-preview", "intel-experimental", "cannot"):
+            text = re.search(r"^    '%s' += ['\"](.*)['\"]$" % key, helper, re.M).group(1)
+            self.assertIn(text, self.source("gpu-texts.js"), key)
 
     def test_chat_uses_the_same_card(self):
         chat = self.source("views/chat.js")

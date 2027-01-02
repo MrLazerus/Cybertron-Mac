@@ -39,7 +39,7 @@ from cybertron_common import hostgpu
 from cybertron_common import images as imagelib
 from cybertron_common.toolspecs import PROGRAM_TOOLS, SCREEN_TOOLS, TOOL_CLASS
 
-from . import attachments, compact, gpu_tools, llm, prompt, storage_data, team_messages, team_tools
+from . import attachments, compact, gpu_tools, gpu_units, llm, prompt, storage_data, team_messages, team_tools
 from .api_util import ApiError, maintenance
 from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig
 from .scheduler import Scheduler, to_iso, utc_now
@@ -1411,6 +1411,9 @@ class Runtime:
         state.image_bytes = None
         self._forget_details(program_id)
         state.phase, state.detail = "idle", ""
+        program = self._program(program_id)
+        if self._gpu is not None and program is not None:
+            await self._gpu.forget_jobs(program["slug"])
         await self._publish_program(program_id)
 
     async def set_kill(self, on: bool) -> None:
@@ -2488,7 +2491,7 @@ class Runtime:
             self._quick_result(program_id, run_id, call, source, "error",
                                "Unknown tool '%s'. Available tools: %s." % (name, ", ".join(sorted(offered.names))))
             return
-        refused = self._refused_here(state, name, args) or self._gpu_refused(state, name, source)
+        refused = self._refused_here(state, name, args) or self._gpu_refused(state, name, source, args)
         if refused:
             self._quick_result(program_id, run_id, call, source, "error", refused)
             return
@@ -2534,6 +2537,10 @@ class Runtime:
                     tool["gpu"] = (await self._interruptible(state, gpu.tools.prepare(program, name, args))).card
                 except ApiError as exc:
                     self._quick_result(program_id, run_id, call, source, "error", exc.message, tool=tool)
+                    return
+                # What ends open questions may have done so just before this one is there.
+                if refused := gpu.tools.refused(self._program(program_id) or {}, name):
+                    self._quick_result(program_id, run_id, call, source, "error", refused, tool=tool)
                     return
             tool["status"] = "awaiting_approval"
             mid = self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)["id"]
@@ -2649,15 +2656,17 @@ class Runtime:
         if storage is not None:
             storage.limit.step_done(program_id, run_id, mid)
 
-    def _gpu_refused(self, state: _ProgramState, name: str, source: str) -> str:
+    def _gpu_refused(self, state: _ProgramState, name: str, source: str, args: dict | None = None) -> str:
         """A question about the user's computer has to come from something the user has started: with many programs and
-        routines, questions at any time would be answered without reading."""
+        routines, questions at any time would be answered without reading. A manager can also ask for a job for its unit in
+        work that came from another program, as long as the user is at the beginning of it."""
         gpu = self._gpu if name in hostgpu.TOOLS else None
         if gpu is None:
             return ""
         teams = self._teams
-        if name in hostgpu.ASKING_TOOLS and (source != "user" or state.run_routines or (
-                teams is not None and teams.protected(state.team))):
+        own = source == "user" and not (teams is not None and teams.protected(state.team))
+        for_unit = name in hostgpu.QUEUED_TOOLS and bool((args or {}).get("unit")) and source in ("user", "team")
+        if name in hostgpu.ASKING_TOOLS and (state.run_routines or not (own or for_unit and gpu_units.from_the_user(teams, state.team))):
             return gpu_tools.NOT_BY_ITSELF
         return gpu.tools.refused(self._program(state.program_id) or {}, name)
 

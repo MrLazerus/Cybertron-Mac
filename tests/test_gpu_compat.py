@@ -17,9 +17,10 @@ import check_compat
 from check_compat import call, grid, new_program, run_program
 
 from cybertron.db import Database
+from cybertron.serialize import now_iso
 
 REPO = Path(__file__).resolve().parent.parent
-BEFORE_GPU = ("91a185bc58d921e32563e4dd889d48c44d8dfa56", "5060bd644352e6808161ff3f4690cae64332f1e8")
+BEFORE_GPU = ("d612dfe9c59e0e9f764c2f5c32533b76a0768cbf", "90f4a360e335e261520dcae1d113d603e5b17420")
 
 
 class CompatTests(unittest.TestCase):
@@ -61,6 +62,10 @@ class CompatTests(unittest.TestCase):
             for slug in ("stays", "goes"):
                 db.x("INSERT INTO gpu_jobs(job, program_slug, program_created, program_name, tool, state) "
                      "SELECT 'j-' || slug, slug, created_at, name, 'gpu_fuse', 'done' FROM programs WHERE slug=?", (slug,))
+            unit = db.x("INSERT INTO team_units(name) VALUES('Coding')")
+            db.x("INSERT INTO gpu_unit_budgets(unit_id, hours_per_week, updated_at) VALUES(?, 2.5, ?)", (unit, now_iso()))
+            db.x("INSERT INTO gpu_unit_hours(approval, unit_id, tool, state, estimate, used, unsure, ended_at) VALUES('a1', ?, 'gpu_fuse', 'done', 0, 3600, 0, ?)",
+                 (unit, now_iso()))
             db.set_setting("gpu_was_on", "1")
             db.close()
             before = self.rows("SELECT * FROM gpu_jobs ORDER BY job")
@@ -81,6 +86,8 @@ class CompatTests(unittest.TestCase):
                 self.assertEqual({slug: p["host_gpu_tools"] for slug, p in programs.items()}, {"stays": True, "goes": False})
                 self.assertEqual(programs["stays"]["role"], "changed by the old version")
                 self.assertTrue(call(port, "GET", "/api/gpu")["was_on"])
+                self.assertEqual(call(port, "GET", "/api/gpu/units")["units"],
+                                 [{"id": str(unit), "name": "Coding", "hours": 2.5, "used_hours": 1, "queued_hours": 0}])
                 run_program(port, again, "new-run")
             self.assertEqual(self.rows("SELECT job FROM gpu_jobs JOIN programs ON slug=program_slug AND programs.created_at=program_created"), [("j-stays",)])
 
@@ -93,7 +100,8 @@ class CompatTests(unittest.TestCase):
         for _ in range(2):
             db = Database(folder / "grid.db")
             self.assertEqual(db.one("SELECT host_gpu_tools FROM programs")["host_gpu_tools"], None)
-            self.assertEqual(db.q("SELECT * FROM gpu_jobs"), [])
+            for table in ("gpu_jobs", "gpu_unit_budgets", "gpu_unit_hours"):
+                self.assertEqual(db.q("SELECT * FROM " + table), [])
             db.close()
 
 

@@ -7,7 +7,6 @@ in production. Nothing is installed and no GPU is used. It is never started on a
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import os
@@ -41,9 +40,10 @@ class Simulation:
         self.helper = True              # False: the helper has stopped
         self.deaf = False               # True: questions are not answered
         self.state, self.halted = "on", False
+        self.ended = ""                 # why it is off, as the helper tells it: "owner", "failed"
         self.checked = now_iso()
         self.offer = {
-            "format": 1, "host_version": "sim", "verbs": list(hostgpu.REQUESTS), "backend": "mac-mlx", "released": True,
+            "format": 1, "host_version": "0.0.1", "verbs": list(hostgpu.REQUESTS), "backend": "mac-mlx", "released": True,
             "device": {"name": "Simulated chip", "memory_gb": 32, "gpu_cores": 16}, "install": _ITEMS,
             "converter": [{"name": "converter", "title": "Simulated converter", "version": "0", "size_mb": 50}],
             "models": [dict(model) for model in _MODELS], "installed": False, "converter_installed": False, "situation": "ready"}
@@ -52,6 +52,7 @@ class Simulation:
         self.datasets: dict[str, dict] = {}         # "<program>/<name>" -> {"data", "size", "sha256"}
         self.results: dict[str, list[dict]] = {}
         self.files: dict[str, bytes] = {}           # "<program>/<result>/<file>"
+        self.created: dict[str, str] = {}           # program -> when the one was made that these belong to
         self.verbs: list[dict] = []                 # what arrived, for tests
         self._server: asyncio.Server | None = None
         self._tasks: list[asyncio.Task] = []
@@ -87,7 +88,7 @@ class Simulation:
         self.beat()
 
     def beat(self) -> None:
-        self.write("beside.json", {"nonce": self.nonce, "free_gb": 200, "memory_in_use_gb": 12, "helper": True})
+        self.write("beside.json", {"nonce": self.nonce, "free_gb": 200, "memory_in_use_gb": 12, "helper": True, "ended": self.ended})
 
     def progress(self, request: str, phase: str, done: int = 0, total: int = 0, failure: str = "") -> None:
         self.write("progress.json", {"phase": phase, "done": done, "total": total, "failure": failure, "detail": "", "request": request})
@@ -107,11 +108,11 @@ class Simulation:
         verb, words = hostgpu.parse_request(line)
         if verb == "off":
             self.cut()
-            return
+            return self.spend()
         request = words[0]
         if words[1] != self.nonce:
             return self.progress(request, "failed", failure="changed")
-        self.nonce = secrets.token_hex(16)
+        self.spend()
         self._stop_setup = False
         if verb == "on":
             if words[2] != hostgpu.sha256((self.folder / "offer.json").read_bytes()):
@@ -147,6 +148,11 @@ class Simulation:
         self.publish()
         return self.progress(request, "done")
 
+    def spend(self) -> None:
+        """Each nonce works once, also for "off"."""
+        self.nonce = secrets.token_hex(16)
+        self.beat()
+
     async def _stage(self, request: str, phase: str, done: int = 0, total: int = 0) -> bool:
         """False: the owner has turned it off meanwhile."""
         self.progress(request, phase, done, total)
@@ -159,7 +165,7 @@ class Simulation:
     # -- connection -------------------------------------------------------------------------------
     async def connect(self, key: bytes | None = None) -> None:
         self.cut()
-        self.key, self.state = key or secrets.token_bytes(32), "on"
+        self.key, self.state, self.ended = key or secrets.token_bytes(32), "on", ""
         path = self.folder / "link" / "link.sock"
         self._server = await asyncio.start_unix_server(self._serve, str(path), limit=hostgpu.HEAD_BYTES + 1)
         self.write("key", self.key.hex() + "\n")
@@ -175,8 +181,8 @@ class Simulation:
         for writer in list(self._writers):
             writer.close()
         for job in self.jobs:
-            if job["state"] == "running":
-                job.update(state="paused", paused_reason="Use GPU was turned off.")
+            if job["state"] not in hostgpu.JOB_ENDED:
+                job.update(state="cancelled", error="Use GPU was turned off.", finished_at=now_iso())
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._writers.add(writer)
@@ -230,8 +236,13 @@ class Simulation:
             return {"jobs": self.jobs}, b""
         if verb == "workspace":
             prefix = f["program"] + "/"
-            return {"models": [{"id": m["name"], "title": m["title"], "billions": m["billions"], "bits": m["bits"], "fused": True}
-                               for m in self.offer["models"] if m["installed"]],
+            models = [{"id": m["name"], "title": m["title"], "billions": m["billions"], "bits": m["bits"], "fused": False}
+                      for m in self.offer["models"] if m["installed"]]
+            if self.created.get(f["program"], f["created"]) != f["created"]:
+                return {"models": models, "datasets": [], "results": []}, b""
+            return {"models": models + [{"id": r["id"], "title": r["id"], "billions": r.get("billions", 1), "bits": r.get("bits", 16),
+                                         "fused": r.get("fused", True)}
+                                        for r in self.results.get(f["program"], ()) if r["kind"] == "model"],
                     "datasets": [{"id": key[len(prefix):], "lines": d["data"].count(b"\n"), "bytes": d["size"]}
                                  for key, d in self.datasets.items() if key.startswith(prefix) and len(d["data"]) == d["size"]],
                     "results": self.results.get(f["program"], [])}, b""
@@ -268,8 +279,18 @@ class Simulation:
         if f["digest"] != hostgpu.params_digest(tool, arguments, f["program"], f["created"], self.offer["backend"], self.offer["device"]["name"]):
             raise HostGpuError("This is not what was approved.")
 
+    def _own(self, f: dict) -> None:
+        """What a deleted program of this name has left does not belong to the new one."""
+        if self.created.get(f["program"], f["created"]) != f["created"]:
+            self.results.pop(f["program"], None)
+            for store in (self.datasets, self.files):
+                for key in [key for key in store if key.startswith(f["program"] + "/")]:
+                    del store[key]
+        self.created[f["program"]] = f["created"]
+
     def _dataset(self, f: dict, body: bytes) -> dict:
         self._check_digest("gpu_dataset_upload", {key: f[key] for key in ("name", "size", "sha256")}, f)
+        self._own(f)
         entry = self.datasets.setdefault("%s/%s" % (f["program"], f["name"]), {"data": b"", "size": f["size"]})
         entry["data"] = entry["data"][:f["offset"]] + body
         if len(entry["data"]) < f["size"]:
@@ -281,13 +302,18 @@ class Simulation:
     def _submit(self, f: dict) -> dict:
         arguments = hostgpu.check_arguments(f["tool"], f["arguments"])
         self._check_digest(f["tool"], arguments, f)
-        if any(job["approval"] == f["approval"] for job in self.jobs):
-            raise HostGpuError("This approval was used before.")
+        known = next((job for job in self.jobs if job["approval"] == f["approval"]), None)
+        if known is not None:               # as the real service: the same message again gets the same answer
+            if known["digest"] != f["digest"]:
+                raise HostGpuError("This approval was used before.")
+            return known
+        self._own(f)
         waiting = [job for job in self.jobs if job["state"] == "queued"]
         job = {"id": "j-" + secrets.token_hex(4), "program": f["program"], "tool": f["tool"], "state": "queued", "place": len(waiting) + 1,
                "step": 0, "steps": arguments.get("iters", 20), "minutes_left": 3, "created_at": now_iso(), "started_at": "", "finished_at": "",
-               "model": arguments["model"], "name": arguments.get("name", ""), "unit": "", "approval": f["approval"], "digest": f["digest"],
-               "metrics": {}, "error": "", "paused_reason": "", "resumed_from": ""}
+               "model": arguments["model"], "name": arguments.get("name", ""), "unit": arguments.get("unit", ""), "approval": f["approval"], "digest": f["digest"],
+               "metrics": {}, "error": "", "paused_reason": "", "resumed_from": "",
+               "bits": arguments.get("bits", 16)}
         self.jobs.append(job)
         return job
 
@@ -302,7 +328,7 @@ class Simulation:
                 continue
             job.update(state="running", place=0, started_at=job["started_at"] or now_iso())
             job["step"] = min(job["steps"], job["step"] + max(1, job["steps"] // 20))
-            job["metrics"] = {"train_loss": round(3.0 - 2.0 * job["step"] / job["steps"], 3), "memory_gb": 4.5}
+            job["metrics"] = {"train_loss": round(3.0 - 2.0 * job["step"] / job["steps"], 3), "peak_memory_gb": 4.5}
             if job["step"] >= job["steps"]:
                 self._finish(job)
 
@@ -315,6 +341,8 @@ class Simulation:
         name = job["name"] or job["id"]
         data = b"simulated result\n"
         self.files["%s/%s/result.bin" % (job["program"], name)] = data
-        with contextlib.suppress(KeyError):
-            self.results.setdefault(job["program"], []).append(
-                {"id": name, "kind": kind, "model": job["model"], "files": [{"name": "result.bin", "bytes": len(data)}]})
+        own = self.results.setdefault(job["program"], [])
+        base = next((m for m in (*self.offer["models"], *own) if job["model"] in (m.get("name"), m.get("id"))), {})
+        own.append({"id": name, "kind": kind, "model": job["model"], "files": [{"name": "result.bin", "bytes": len(data)}],
+                    "billions": base.get("billions", 1), "bits": job["bits"] if job["tool"] == "gpu_quantize" else 16,
+                    "fused": job["tool"] == "gpu_fuse" or base.get("fused", False)})

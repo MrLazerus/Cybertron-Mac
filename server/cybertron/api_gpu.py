@@ -12,6 +12,8 @@ from cybertron_common.hostgpu import HostGpuError
 from .api_update import require_switch_host
 from .api_util import ApiError, as_bool, as_str, get_ctx, json_response, read_json, refuse_while_frozen
 from .gpu import GpuError
+from .gpu_tools import check_model
+from .gpu_units import MAX_HOURS
 
 
 async def _confirmed(request: web.Request) -> dict:
@@ -63,27 +65,26 @@ async def post_resume(request: web.Request) -> web.Response:
 async def post_test(request: web.Request) -> web.Response:
     require_switch_host(request)
     await read_json(request, allow_empty=True)
-    await get_ctx(request).gpu.request("test", action="gpu.test_requested")
+    await get_ctx(request).gpu.request("test")
     return await _document(request)
 
 
 async def post_clear_halt(request: web.Request) -> web.Response:
     await _confirmed(request)
-    await get_ctx(request).gpu.request("clear-halt", action="gpu.halt_cleared")
+    await get_ctx(request).gpu.request("clear-halt")
     return await _document(request)
 
 
 async def post_converter(request: web.Request) -> web.Response:
     data = await _confirmed(request)
-    await get_ctx(request).gpu.request("converter-add", action="gpu.converter_added", digest=data.get("offer_digest"))
+    await get_ctx(request).gpu.request("converter-add", digest=data.get("offer_digest"))
     return await _document(request)
 
 
 async def post_models(request: web.Request) -> web.Response:
     data = await _confirmed(request)
     name, add = as_str(data, "name", max_len=40, required=True), as_bool(data, "add")
-    await get_ctx(request).gpu.request("model-add" if add else "model-remove", name,
-                                       action="gpu.model_added" if add else "gpu.model_removed", detail={"name": name})
+    await get_ctx(request).gpu.request("model-add" if add else "model-remove", name, detail={"name": name})
     return await _document(request)
 
 
@@ -115,9 +116,10 @@ async def post_ollama(request: web.Request) -> web.Response:
     gpu.require()
     if "gpu_ollama_add" not in hostgpu.usable_tools(gpu.shake):
         raise GpuError("This computer cannot do that at the moment.", "not_available")
-    results = (await gpu.workspace(row["slug"]))["results"]
-    if not any(result["id"] == arguments["model"] and result.get("kind") in ("model", "gguf") for result in results):
+    works = await gpu.workspace(row)
+    if not any(result["id"] == arguments["model"] and result.get("kind") in ("model", "gguf") for result in works["results"]):
         raise GpuError("There is no such finished model.", "not_available", 404)
+    check_model("gpu_ollama_add", arguments["model"], works)
     refuse_while_frozen(ctx)
     gpu.require()
     digest = gpu.digest(row, "gpu_ollama_add", arguments)
@@ -134,11 +136,33 @@ async def get_log(request: web.Request) -> web.Response:
     return json_response({"entries": await get_ctx(request).gpu.log_entries()})
 
 
+async def get_units(request: web.Request) -> web.Response:
+    return json_response({"units": get_ctx(request).gpu.units.listing()})
+
+
+async def put_unit(request: web.Request) -> web.Response:
+    """The GPU hours of a unit in 7 days; null or 0 takes them away, which works from every address."""
+    data, ctx, number = await read_json(request), get_ctx(request), request.match_info["id"]
+    hours = data.get("hours")
+    if "hours" not in data or (hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 <= hours <= MAX_HOURS)):
+        raise ApiError(400, "hours must be a number from 0 to %d, or null" % MAX_HOURS, code="invalid")
+    hours = round(hours, 2) if hours else None
+    if hours:
+        require_switch_host(request)
+    unit_id = int(number) if number.isascii() and number.isdigit() and len(number) < 19 else 0
+    name = ctx.gpu.units.set_hours(unit_id, hours)
+    ctx.audit.log("user", "gpu.budget_set", {"unit_id": unit_id, "unit": name, "hours": hours})
+    ctx.events.publish("gpu.updated", {})
+    return await get_units(request)
+
+
 def setup_routes(app: web.Application) -> None:
     router = app.router
     router.add_get("/api/gpu", get_gpu)
     router.add_get("/api/gpu/workspace", get_workspace)
     router.add_get("/api/gpu/log", get_log)
+    router.add_get("/api/gpu/units", get_units)
+    router.add_put("/api/gpu/units/{id}", put_unit)
     for name, handler in (("on", post_on), ("off", post_off), ("pause", post_pause), ("resume", post_resume), ("stop", post_stop),
                           ("test", post_test), ("clear-halt", post_clear_halt), ("converter", post_converter), ("models", post_models),
                           ("remove-install", post_remove_install), ("ollama", post_ollama)):

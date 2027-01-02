@@ -787,11 +787,12 @@ export function mountResources(container, programId, ctx = null) {
     refreshAccess();
   }
   function renderGpu(program) {
-    const possible = Boolean(gpu) && gpu.state !== 'unavailable' && !(gpu.locked && !isOn(gpu));
+    const silent = Boolean(gpu) && gpu.state === 'unavailable' && Boolean(gpu.connected); // on, but without an answer right now
+    const possible = Boolean(gpu) && (gpu.state !== 'unavailable' || silent) && !(gpu.locked && !isOn(gpu));
     gpuSwitch.node.hidden = !possible;
     if (gpuSwitch.input.getAttribute('aria-busy') !== 'true') gpuSwitch.set(program.host_gpu_tools);
     gpuNote.hidden = !gpu || (possible && isOn(gpu));
-    gpuNote.textContent = !gpu ? '' : possible ? 'Use GPU is off in Settings, so this has no effect yet.'
+    gpuNote.textContent = !gpu ? '' : possible && !silent ? 'Use GPU is off in Settings, so this has no effect yet.'
       : `Use GPU: ${gpu.reason || (gpu.locked ? 'It is locked on this computer.' : 'Not available on this device.')}`;
   }
   subs.on('gpu', debounce(loadGpu, 300));
@@ -879,7 +880,7 @@ export function mountResources(container, programId, ctx = null) {
         title: 'Grant sudo',
         message: `Give ${program?.name || 'this program'} root on the grid VM?`,
         detail: 'With sudo a program can read and change everything in the VM, including other programs\' files and the firewall. Only grant it for tasks that need to install or administer software.'
-          + (gpu && isOn(gpu) ? ' Use GPU is turned off while a program has sudo, and a running training job stops.' : ''),
+          + (gpu && isOn(gpu) ? ' Use GPU is turned off while a program has sudo, and running and waiting jobs end.' : ''),
         confirmLabel: 'Grant sudo',
         danger: true,
       });

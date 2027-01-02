@@ -26,11 +26,14 @@ from cybertron_common.hostgpu import HostGpuError
 
 from . import serialize, team_tools
 from .gpu import Gpu, GpuError, clean_job
+from .gpu_units import hours_text
 from .programd_client import ProgramdError
 
 CHUNK_SECONDS = 120.0
+FREE_GB = 5                     # as in hostgpu/cybertron_hostgpu/service.py
 NOT_BY_ITSELF = ("This tool uses the GPU of the user's computer, so only a run that the user started in the chat can ask for it. Tell the "
-                 "user what you would like to do and let them start it.")
+                 "user what you would like to do and let them start it. Only when other programs gave you the work and the user started all "
+                 "of it, the manager of a unit can also ask for a job for that unit, with \"unit\".")
 SPECS = [{"type": "function", "function": {"name": name, "description": entry["text"], "parameters": hostgpu.tool_schema(name)}}
          for name, entry in hostgpu.TOOLS.items()]
 _TITLES = {
@@ -95,8 +98,11 @@ class GpuTools:
         if problem := self.refused(program, tool):
             raise GpuError(problem)
         args = self._arguments(tool, arguments)
+        if args.get("unit"):
+            self.gpu.units.room(program, args["unit"], 0)
         self.discard(program["id"])
-        works = await self.gpu.workspace(program["slug"])
+        works = await self.gpu.workspace(program)
+        self.gpu.require()                      # it can have been turned off while the service answered
         ask = Ask(tool, args, None, "", "", {}, created=program["created_at"])
         self._asks[program["id"]] = ask
         facts, warnings, minutes, memory = await self._facts(program, ask, works)
@@ -105,7 +111,15 @@ class GpuTools:
             raise GpuError("Use GPU was turned off.", "gpu_off")
         sent = hostgpu.host_arguments(tool, args, ask.content)
         ask.digest, ask.session = self.gpu.digest(program, tool, sent), shake["session"]
-        ask.card = {"title": _TITLES[tool] % self.gpu.here(), "facts": facts, "warnings": warnings, "minutes": minutes,
+        title = _TITLES[tool] % self.gpu.here()
+        if args.get("unit"):
+            unit = self.gpu.units.room(program, args["unit"], minutes or 0)
+            title += " for the unit %s" % unit["name"]
+            facts += [["For the unit", "%s, managed by %s" % (unit["name"], program["name"])],
+                      ["GPU hours of the unit", "%s of %s used or planned in 7 days, this job about %s more" % tuple(
+                          hours_text(unit[key]) for key in ("taken", "hours", "needs"))],
+                      ["The result", "belongs to %s" % program["name"]]]
+        ask.card = {"title": title, "facts": facts, "warnings": warnings, "minutes": minutes,
                     "memory_gb": memory, "details": {**sent, "fingerprint": ask.digest}}
         self._audit(program, "gpu.tool_requested", ask)
         return ask
@@ -115,14 +129,13 @@ class GpuTools:
             args = hostgpu.check_arguments(tool, arguments)
         except HostGpuError as exc:
             raise GpuError(str(exc), "invalid", 400) from None
-        if args.get("unit"):
-            raise GpuError("GPU hours for units are not available yet. Leave \"unit\" out; the user is asked for every job.", "not_available")
         return args
 
     async def _facts(self, program: dict, ask: Ask, works: dict) -> tuple[list, list, int | None, float | None]:
         tool, args = ask.tool, ask.args
         if tool == "gpu_dataset_upload":
             await self._copy(program, ask)
+            self._check_disk(ask.content["size"])
             return [["File", args["path"]], ["Name there", args["name"]], ["Size", size_text(ask.content["size"])],
                     ["Examples", str(ask.extra["lines"])]], [], None, None
         results = {result["id"]: result for result in works["results"]}
@@ -134,23 +147,51 @@ class GpuTools:
             if ask.size > hostgpu.LIMITS["fetch_gb"] * hostgpu.GB:
                 raise GpuError("The file is too big to copy (at most %d GB)." % hostgpu.LIMITS["fetch_gb"], "gpu_limit")
             return [["Result", args["artifact"]], ["File", args["file"]], ["Size", size_text(ask.size)], ["Goes to", args["path"]]], [], None, None
-        return self._job_facts(tool, args, works, results)
+        return self._job_facts(tool, args, works, results, program["slug"])
 
-    def _job_facts(self, tool: str, args: dict, works: dict, results: dict) -> tuple[list, list, int, float]:
-        limits = self.gpu.shake["limits"] if self.gpu.shake else hostgpu.LIMITS
-        if sum(job["state"] == "queued" for job in self.gpu.jobs) >= limits.get("jobs_queued", hostgpu.LIMITS["jobs_queued"]):
+    def _limits(self) -> dict:
+        return {**hostgpu.LIMITS, **(self.gpu.shake["limits"] if self.gpu.shake else {})}
+
+    def _check_disk(self, more: int = 0) -> None:
+        limits, free = self._limits(), (self.gpu.seen.beside or {}).get("free_gb", 0)
+        if self.gpu.usage.get("workspace_bytes", 0) + more > limits["workspace_gb"] * hostgpu.GB:
+            raise GpuError("The folder for GPU jobs is full (%g GB). The user has to remove results or models first." % limits["workspace_gb"], "gpu_limit")
+        if 0 < free < FREE_GB:              # 0: the computer could not say
+            raise GpuError(hostgpu.FAILURES["disk"], "gpu_limit")
+
+    def _check_room(self, tool: str, slug: str, name: str) -> None:
+        """What the service would refuse because of the other jobs of now and of today."""
+        limits, active = self._limits(), [job for job in self.gpu.jobs if job["state"] not in hostgpu.JOB_ENDED]
+        if sum(job["state"] == "queued" for job in active) >= limits["jobs_queued"] or len(active) >= limits["jobs_running"] + limits["jobs_queued"]:
             raise GpuError("Too many jobs are waiting already. Try again when one has finished.", "gpu_limit")
+        if self.gpu.usage.get("jobs_today", 0) >= limits["jobs_per_day"]:
+            raise GpuError("There were %d GPU jobs in the last 24 hours. Try again later." % limits["jobs_per_day"], "gpu_limit")
+        if self.gpu.usage.get("gpu_seconds_today", 0) >= limits["gpu_hours_per_day"] * 3600:
+            raise GpuError("The GPU worked %g hours in the last 24 hours, which is the limit. Try again later." % limits["gpu_hours_per_day"], "gpu_limit")
+        self._check_disk()
+        ollama = tool == "gpu_ollama_add"       # names there are for all programs
+        if name and any(job["name"] == name and (job["tool"] == "gpu_ollama_add") == ollama and (ollama or job["program"] == slug) for job in active):
+            raise GpuError("A job that waits or runs already makes a result called \"%s\". Choose another name." % name, "not_available")
+
+    def _job_facts(self, tool: str, args: dict, works: dict, results: dict, slug: str = "") -> tuple[list, list, int, float]:
+        """The service checks all of this again. What it would refuse is refused here, before the owner is asked."""
+        limits, name = self._limits(), args.get("name", "")
+        self._check_room(tool, slug, name)
         models = {model["id"]: model for model in works["models"]}
         own = results.get(args["model"])
         base = models.get(args["model"]) or (models.get(own.get("model"), {"billions": 0, "bits": 16}) if own else None)
         if base is None or (own is not None and args["model"] not in models and own.get("kind") not in ("model", "gguf")):
             raise GpuError("There is no such model. gpu_workspace_list names those you can use.", "not_available")
-        if tool in ("gpu_ollama_add", "gpu_convert_gguf") and own is None:
-            raise GpuError("This works only with a finished model of your own. Merge your adapter with gpu_fuse first.", "not_available")
+        check_model(tool, args["model"], works)
+        if tool != "gpu_ollama_add" and name and (name in models or name in results):
+            raise GpuError("There is already something called \"%s\". Choose another name." % name, "not_available")
         datasets = {dataset["id"]: dataset for dataset in works["datasets"]}
         for key in ("dataset", "test_dataset"):
             if key in args and args[key] not in datasets:
                 raise GpuError("There is no dataset \"%s\". Copy it with gpu_dataset_upload first." % args[key], "not_available")
+            examples = datasets[args[key]].get("lines") if key in args else None
+            if isinstance(examples, int) and examples < args["batch_size"]:
+                raise GpuError("The dataset \"%s\" has too few examples. It needs at least as many as batch_size." % args[key], "not_available")
         if "adapter" in args:
             adapter = results.get(args["adapter"])
             if adapter is None or adapter.get("kind") != "adapter":
@@ -158,10 +199,13 @@ class GpuTools:
             if adapter.get("model") != args["model"]:
                 raise GpuError("This adapter belongs to another model (%s)." % hostgpu.clean_text(adapter.get("model") or "", 60), "not_available")
         lines = datasets[args["dataset"]].get("lines") if "dataset" in args else 0
-        need = hostgpu.estimate(tool, billions=base["billions"], bits=int(base.get("bits") or 4), examples=lines if isinstance(lines, int) else 0,
-                                gpu_cores=self.gpu.shake["device"].get("gpu_cores") or 0, measured=self.gpu.measured(tool, args["model"]),
-                                **{key: args[key] for key in ("batch_size", "max_seq_length", "num_layers", "iters") if key in args})
-        limit = limits.get("memory_gb") or 0
+        sizes = dict(billions=base["billions"], bits=int(base.get("bits") or 4), examples=lines if isinstance(lines, int) else 0,
+                     gpu_cores=self.gpu.shake["device"].get("gpu_cores") or 0,
+                     **{key: args[key] for key in ("batch_size", "max_seq_length", "num_layers", "iters") if key in args})
+        need, limit = hostgpu.estimate(tool, **sizes, measured=self.gpu.measured(tool, args["model"])), limits.get("memory_gb") or 0
+        unmeasured = hostgpu.estimate(tool, **sizes)["memory_gb"]
+        if unmeasured > limit and tool != "gpu_ollama_add":     # the service does not look at what was measured
+            need["memory_gb"] = max(unmeasured, need["memory_gb"])
         if need["memory_gb"] > limit:
             raise GpuError("This needs about %g GB of memory, and a job may use %g GB here. Lower batch_size first, then max_seq_length, then "
                            "num_layers, or take a smaller model." % (need["memory_gb"], limit), "gpu_limit")
@@ -180,7 +224,7 @@ class GpuTools:
         names = {"model": "Model", "adapter": "Adapter", "dataset": "Dataset", "test_dataset": "Test dataset", "name": "Name of the result",
                  "iters": "Steps", "bits": "Bits"}
         facts = [[label, str(args[key])] for key, label in names.items() if key in args]
-        return [*facts, ["Takes", "about %d minutes" % need["minutes"]], ["Memory", "about %g GB" % need["memory_gb"]]], warnings, need["minutes"], need["memory_gb"]
+        return facts, warnings, need["minutes"], need["memory_gb"]     # the page shows these two beside the facts
 
     # -- upload ------------------------------------------------------------------------------------
     async def _copy(self, program: dict, ask: Ask) -> None:
@@ -188,7 +232,7 @@ class GpuTools:
         limit = hostgpu.LIMITS["dataset_mb"] * hostgpu.MB
         name = "%s-%s.jsonl" % (program["slug"], secrets.token_hex(8))
         ask.spool, digest, size = self.spool / name, hashlib.sha256(), 0
-        handle = await asyncio.to_thread(self._open_spool, ask.spool)
+        handle = self._open_spool(ask.spool)        # not in a thread: one that is left behind would make the file after the end
         try:
             async with self.ctx.programd.open_file(program["slug"], "~/" + ask.args["path"]) as stream:
                 async for piece in stream.chunks():
@@ -201,7 +245,7 @@ class GpuTools:
         finally:
             await asyncio.to_thread(handle.close)
         known = team_tools.secrets_of(self.ctx.db, program["id"])
-        ask.extra["lines"] = await asyncio.to_thread(check_dataset, ask.spool, known)
+        ask.extra["lines"] = await asyncio.to_thread(check_dataset, ask.spool, size, known)
         ask.content = {"size": size, "sha256": digest.hexdigest()}
 
     def _open_spool(self, path: Path) -> Any:
@@ -236,8 +280,8 @@ class GpuTools:
                 return {"ok": True, "text": await self._upload(program, ask, approval)}
             if tool == "gpu_artifact_fetch":
                 return {"ok": True, "text": await self._fetch(program, ask, approval)}
-            job = await self.gpu.submit(program, tool, hostgpu.host_arguments(tool, args), approval, ask.digest)
-            self._audit(program, "gpu.job_started", ask, job=job["id"])
+            job = await self.gpu.submit(program, tool, hostgpu.host_arguments(tool, args), approval, ask.digest, minutes=ask.card["minutes"],
+                                        started=lambda job: self._audit(program, "gpu.job_started", ask, job=job["id"]))
             return {"ok": True, "text": "The job %s was accepted%s. It takes about %d minutes. Look at it with gpu_job_status after a while, not in "
                                         "a loop." % (job["id"], " as number %d in the queue" % job["place"] if job.get("place") else "", ask.card["minutes"])}
         except GpuError as exc:
@@ -254,12 +298,11 @@ class GpuTools:
 
     async def _upload(self, program: dict, ask: Ask, approval: str) -> str:
         size, offset, answer = ask.content["size"], 0, {}
-        handle = await asyncio.to_thread(open, ask.spool, "rb")
+        handle = open(ask.spool, "rb")
         try:
             while offset < size:
                 piece = await asyncio.to_thread(handle.read, hostgpu.CHUNK)
-                self.gpu.require()
-                answer, _ = await self.gpu.ask("put_dataset", piece, timeout=CHUNK_SECONDS, program=program["slug"], created=program["created_at"],
+                answer, _ = await self.gpu.ask("put_dataset", piece, timeout=CHUNK_SECONDS, check=self.gpu.require, program=program["slug"], created=program["created_at"],
                                                name=ask.args["name"], size=size, sha256=ask.content["sha256"], offset=offset,
                                                approval=approval, digest=ask.digest)
                 offset += len(piece)
@@ -273,23 +316,33 @@ class GpuTools:
         return "The dataset \"%s\" is ready: %d examples, %s." % (ask.args["name"], ask.extra["lines"], size_text(size))
 
     async def _fetch(self, program: dict, ask: Ask, approval: str) -> str:
-        pieces = self._pieces(program, ask, approval)
+        problem: list[GpuError] = []
+        pieces = self._pieces(program, ask, approval, problem)
         try:
             await self.ctx.programd.write_file(program["slug"], "/home/program-%s/%s" % (program["slug"], ask.args["path"]), pieces)
-        except ProgramdError as exc:
-            raise GpuError("The file could not be written: %s" % exc, "not_available") from None
+        except ProgramdError as exc:        # also when the pieces ended: then that is the reason
+            raise problem[0] if problem else GpuError("The file could not be written: %s" % exc, "not_available") from None
         finally:
-            await pieces.aclose()
+            with contextlib.suppress(RuntimeError):     # whoever sends them has not noticed the end yet, and closes them itself
+                await pieces.aclose()
         self._audit(program, "gpu.result_fetched", ask)
         return "%s was copied to ~/%s (%s)." % (ask.args["file"], ask.args["path"], size_text(ask.size))
 
-    async def _pieces(self, program: dict, ask: Ask, approval: str) -> AsyncIterator[bytes]:
+    async def _pieces(self, program: dict, ask: Ask, approval: str, problem: list[GpuError]) -> AsyncIterator[bytes]:
+        """``problem`` gets the reason when they end too early: on the way through the connection to the program it is lost."""
+        try:
+            async for piece in self._checked_pieces(program, ask, approval):
+                yield piece
+        except GpuError as exc:
+            problem.append(exc)
+            raise
+
+    async def _checked_pieces(self, program: dict, ask: Ask, approval: str) -> AsyncIterator[bytes]:
         """The last piece is given only when the whole file is what the service said, so that a broken one never
         takes its place."""
         digest, offset, held = hashlib.sha256(), 0, b""
         while True:
-            self.gpu.require()
-            answer, piece = await self.gpu.ask("get_artifact", timeout=CHUNK_SECONDS, program=program["slug"], created=program["created_at"],
+            answer, piece = await self.gpu.ask("get_artifact", timeout=CHUNK_SECONDS, check=self.gpu.require, program=program["slug"], created=program["created_at"],
                                                artifact=ask.args["artifact"], file=ask.args["file"], offset=offset, approval=approval, digest=ask.digest)
             await asyncio.to_thread(digest.update, piece)
             offset += len(piece)
@@ -310,14 +363,15 @@ class GpuTools:
         if not gpu.linked:
             return _json({"state": state, "reason": reason or "Use GPU is %s. The user can turn it on in Settings." % (
                 "off" if state == "off" else "not ready yet")})
-        shake = gpu.shake
+        shake, units = gpu.shake, gpu.units.managed(program)
         return _json({
+            **({"units_you_manage": units} if units else {}),
             "state": state, "reason": reason, "device": shake["device"], "can": [name for name, good in shake["capabilities"].items() if good is True],
             "tools": hostgpu.usable_tools(shake), "limits": shake["limits"], "used_today": gpu.usage, "guide": hostgpu.guide(shake["device"]),
             "approval": "The user is asked for every job, upload and copy of a result, also when you work without approvals otherwise."})
 
     async def _workspace_list(self, program: dict, args: dict) -> str:
-        works = await self.gpu.workspace(program["slug"])
+        works = await self.gpu.workspace(program)
         return _json({**works, "jobs": [_short(job) for job in self.gpu.jobs if self.gpu.owns(program, job["id"])]})
 
     async def _job_status(self, program: dict, args: dict) -> str:
@@ -327,7 +381,7 @@ class GpuTools:
         job = clean_job(answer.get("job"))
         if job is None:
             raise GpuError("The GPU part of this computer gave an answer that Cybertron does not understand.")
-        works = await self.gpu.workspace(program["slug"]) if job["state"] == "done" else {"results": []}
+        works = await self.gpu.workspace(program) if job["state"] == "done" else {"results": []}
         return _json({**_short(job), "results": [result for result in works["results"] if result["id"] in (job["name"], job["id"])]})
 
     async def _job_cancel(self, program: dict, args: dict) -> str:
@@ -344,7 +398,7 @@ class GpuTools:
 
     def _audit(self, program: dict, action: str, ask: Ask, **more: Any) -> None:
         """Ids and the fingerprint. Never a path, a content or an example."""
-        ids = {key: ask.args[key] for key in ("model", "dataset", "adapter", "artifact", "name") if key in ask.args}
+        ids = {key: ask.args[key] for key in ("model", "dataset", "adapter", "artifact", "name", "unit") if key in ask.args}
         self.ctx.audit.log("program:" + program["slug"], action, {"tool": ask.tool, **ids, "digest": ask.digest, **more})
 
 
@@ -361,48 +415,31 @@ def _json(value: Any) -> str:
     return serialize.dumps(value)
 
 
-def check_dataset(path: Path, known: dict) -> int:
-    """How many examples. Reads line by line, so that the size of the file does not matter. ``known``: the secrets this
-    program can use; they would end up in the model."""
-    longest, count, kind = hostgpu.LIMITS["dataset_line_kb"] * 1024, 0, None
-    with open(path, "rb") as handle:
-        for number in range(1, hostgpu.LIMITS["dataset_lines"] + 2):
-            line = handle.readline(longest + 1)
-            if not line:
-                break
-            if number > hostgpu.LIMITS["dataset_lines"]:
-                raise GpuError("The file has too many lines (at most %d)." % hostgpu.LIMITS["dataset_lines"], "gpu_limit")
-            if len(line) > longest:
-                raise GpuError("Line %d is too long (at most %d KB)." % (number, hostgpu.LIMITS["dataset_line_kb"]), "gpu_limit")
-            if not line.strip():
-                continue
-            try:
-                text = line.decode("utf-8")
-                found = _example(json.loads(text))
-            except (ValueError, RecursionError):
-                found = ""
-            if not found:
-                raise GpuError("Line %d is not an example. Each line has to be a JSON object with \"messages\", with \"prompt\" and \"completion\", or "
-                               "with \"text\"." % number, "invalid")
-            if kind not in (None, found):
-                raise GpuError("Line %d has another form than the lines before. All examples need the same one." % number, "invalid")
-            # As it is written, and as it reads: a letter can be written as an escape sequence.
-            name = team_tools.secret_in(text, known) or team_tools.secret_in(json.dumps(json.loads(text), ensure_ascii=False), known) if known else None
-            if name:
-                raise GpuError("Line %d contains the secret %s. Take it out first: a model would learn it." % (number, name), "invalid")
-            kind, count = found, count + 1
-    if not count:
-        raise GpuError("There is no example in this file.", "invalid")
-    return count
+def check_model(tool: str, name: str, works: dict) -> None:
+    """Can this tool work with this model at all? ``works``: what gpu.workspace() gave. The same rules as in the backends."""
+    own = next((result for result in works["results"] if result["id"] == name), None)
+    about = next((model for model in works["models"] if model["id"] == name), {})
+    gguf, bits = own is not None and own.get("kind") == "gguf", about.get("bits") or 16
+    if gguf and tool != "gpu_ollama_add":
+        raise GpuError("A GGUF file can only be added to Ollama or copied. Take the model it was made from.", "not_available")
+    if tool in ("gpu_ollama_add", "gpu_convert_gguf") and not gguf and (own is None or about.get("fused") is False):
+        raise GpuError("This works only with a finished model of your own. Merge your adapter with gpu_fuse first.", "not_available")
+    if tool == "gpu_ollama_add" and not gguf and bits < 16:
+        raise GpuError("Ollama cannot read this model as it is. Convert it with gpu_convert_gguf first.", "not_available")
+    if tool == "gpu_quantize" and bits < 16:
+        raise GpuError("This model was made smaller already. Use the full model.", "not_available")
 
 
-def _example(data: object) -> str:
-    if not isinstance(data, dict):
-        return ""
-    if isinstance(data.get("messages"), list):
-        good = data["messages"] and all(isinstance(m, dict) and isinstance(m.get("role"), str) and isinstance(m.get("content"), str)
-                                        for m in data["messages"])
-        return "messages" if good else ""
-    if isinstance(data.get("prompt"), str) and isinstance(data.get("completion"), str):
-        return "completion"
-    return "text" if isinstance(data.get("text"), str) else ""
+def check_dataset(path: Path, size: int, known: dict) -> int:
+    """How many examples. ``known``: the secrets this program can use; they would end up in the model."""
+    def look(number: int, text: str, row: dict) -> None:
+        # As it is written, and as it reads: a letter can be written as an escape sequence.
+        name = team_tools.secret_in(text, known) or team_tools.secret_in(json.dumps(row, ensure_ascii=False), known)
+        if name:
+            raise GpuError("Line %d contains the secret %s. Take it out first: a model would learn it." % (number, name), "invalid")
+
+    try:
+        with open(path, "rb") as handle:
+            return hostgpu.check_dataset(handle, size, look if known else None)["lines"]
+    except HostGpuError as exc:
+        raise GpuError(str(exc), "invalid") from None

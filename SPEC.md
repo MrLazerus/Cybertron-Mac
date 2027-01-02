@@ -783,6 +783,12 @@ team_escalations(id INTEGER PRIMARY KEY AUTOINCREMENT, program_id INTEGER, progr
           -- bring the answer; told_by = the outcome in team_messages that tells the program of an item without an answer
 gpu_jobs(job TEXT PRIMARY KEY, program_slug TEXT, program_created TEXT, program_name TEXT, tool TEXT, name TEXT, model TEXT,
          state TEXT, approval TEXT, digest TEXT, detail TEXT, created_at TEXT, updated_at TEXT);    -- which job is whose (§14)
+         -- state `sending`, with the approval's id in `job`: the service's answer is not known yet
+gpu_unit_budgets(unit_id INTEGER PRIMARY KEY, hours_per_week REAL, updated_at TEXT);   -- GPU hours of a unit in 7 days; no row = none
+gpu_unit_hours(approval TEXT PRIMARY KEY, unit_id INTEGER, tool TEXT, state TEXT, estimate REAL, used REAL, unsure REAL, looked_at TEXT,
+         created_at TEXT, ended_at TEXT);
+          -- one row per job that was approved for a unit, in seconds. ended_at NULL = it waits or runs, and the estimate counts;
+          -- afterwards `used` counts, for 7 days. Rows go 30 days after the end
 ```
 
 JSON columns: `headers`, `extra_body`, `allowed_tools`, `tool`, `msg`, `args`, `env`.
@@ -1563,7 +1569,7 @@ saying so: the upgrade then starts. Cancel on the page does not have this gap.
 Programs can have models trained on the GPU of the computer that Cybertron runs on. The VM has no access to the GPU. A service on
 the computer (`hostgpu/`, started by the launcher) does the work, and the control server asks it. What both sides have to agree
 on (tools, arguments, limits, digests, the signed messages) is in `common/cybertron_common/hostgpu.py` and nowhere else.
-Here: the server's half (`gpu.py`, `gpu_tools.py`, `api_gpu.py`) and `gridctl`.
+Here: the server's half (`gpu.py`, `gpu_tools.py`, `gpu_units.py`, `api_gpu.py`) and `gridctl`.
 
 **Who decides.** Installing, turning on, and allowing it again after a halt are decided on the computer. The server can only leave
 one line of a closed list (`gridctl gpu-request put`), which names no path, address, package or command and carries the nonce
@@ -1593,8 +1599,13 @@ connection before it asks for either, and when it finds sudo that it did not kno
 **Tools.** They are offered only to programs with `host_gpu_tools`, which is off by default. `gpu_capabilities`,
 `gpu_workspace_list`, `gpu_job_status` and `gpu_job_cancel` do not ask, and the last two work only for the program's own jobs.
 All others ask the owner **every time**, in every approval mode; they cannot be in `allowed_tools` and there is no "always
-allow". Only a run that the user started in the chat can ask: not a routine, and not a run that has to do with a message from
-another program.
+allow".
+
+Only a run that the user started in the chat can ask: not a routine, and not a run that has to do with a message from another
+program. One exception: the manager of a unit can ask for a job **for that unit** (argument `unit`) in such a run too, when the
+user is at the beginning of the chain, the run is not read-only and no routine has a part in it. Uploads and copies of results
+take no `unit` and have no exception.
+
 
 - The approval has a card (`Approval.gpu`): `{"title","facts":[[label,value]],"warnings":[str],"minutes","memory_gb","details"}`.
 - After the yes everything is checked again, and the digest is computed again from what is about to be sent. The service computes
@@ -1605,6 +1616,20 @@ another program.
 - A dataset is copied first (`<data dir>/gpu-spool`), then checked: form, size, and whether it contains a secret that the program can
   use. The owner approves the copy. Its content is never in arguments, messages or the audit log.
 
+- A job is written down before it is sent. When the answer gets lost, the job is found at the next contact by its approval and
+  belongs to the program that asked; when the service does not have it after two minutes, it is forgotten and costs nothing. What
+  still waits to be sent when Use GPU, Stop all or the kill switch ends everything is not sent.
+
+**GPU hours of a unit.** The owner sets how many hours a unit has in 7 days (0 to 168, none by default) under Settings > GPU. They
+limit what is asked and permit nothing: the owner still approves every job. A job with `unit` is refused, without a question to the
+owner, when the program is not the unit's manager at that moment, when the unit or one above it is paused, when the unit has no
+hours, or when what was used in the last 7 days, plus what is planned for jobs that wait or run, plus the estimate of this job is
+more than the hours. All of it is checked again after the yes, in the same step that takes the hours. A job that waits or runs counts
+with its estimate, or with its time so far when that is longer; once it has ended, the time it really ran counts, without pauses.
+A job that never began costs nothing. Hours belong to the unit's id: a new name or another manager changes nothing, and a deleted
+unit's hours go with it. A clock that is set back gives no new hours. Pausing a unit stops new jobs, not those already accepted.
+The result belongs to the program that asked.
+
 **Routes.** Every POST answers what `GET /api/gpu` answers. Those marked * need `{"confirm":true}`, and together with `test` they work
 only from the addresses from which upgrades can be switched on (§12).
 
@@ -1612,7 +1637,7 @@ only from the addresses from which upgrades can be switched on (§12).
 GET  /api/gpu             → {"state":"unavailable|off|setting_up|on|running|paused|halted","reason","help","platform":"mac|windows|linux",
                              "locked","can_switch","preview","device","largest_billions","offer","offer_digest","free_gb","memory_in_use_gb",
                              "progress":{"phase","done","total","failure","message","detail"}|null,"checked","jobs":[Job],"usage","limits",
-                             "guide","sudo_programs":[name],"was_on","host_update"}
+                             "guide","sudo_programs":[name],"was_on","connected","host_update"}
 POST /api/gpu/on *        {"offer_digest"}: 409 gpu_offer_changed when the list is another one now
 POST /api/gpu/off         unfinished jobs are kept, paused        POST /api/gpu/stop    ends them
 POST /api/gpu/pause | /resume                                     POST /api/gpu/test
@@ -1622,16 +1647,22 @@ POST /api/gpu/ollama *    {"program","model","name"}: a finished model; this cli
 POST /api/gpu/jobs/{program}/{job}/cancel
 GET  /api/gpu/workspace   models, and datasets and results of every program
 GET  /api/gpu/log         → {"entries":[{"at","text","who"}]}, newest first, from both sides
+GET  /api/gpu/units       → {"units":[{"id","name","hours":number|null,"used_hours","queued_hours"}]}, ids as text
+PUT  /api/gpu/units/{id}  {"hours":0..168|null}: 0 and null = none. Giving hours works only from the addresses from which upgrades
+                          can be switched on; taking them away works from everywhere. Answers as GET; 404 for an unknown unit
 ```
 
+`connected`: there is a key, whatever `state` says. The page then always offers Turn off.
+
 `/api/state` has `"gpu":{"available","state"}`. `off`, `stop` and `pause` read no body and work during an upgrade too. Error codes:
-`gpu_unavailable`, `gpu_off`, `gpu_not_linked`, `gpu_halted`, `gpu_busy`, `gpu_sudo_block`, `gpu_bridge_on`, `gpu_offer_changed`, `gpu_limit`,
+`gpu_unavailable`, `gpu_off`, `gpu_not_linked`, `gpu_halted`, `gpu_busy`, `gpu_sudo_block`, `gpu_bridge_on`, `gpu_offer_changed`, `gpu_limit`, `gpu_budget`,
 `gpu_job_unknown`, `not_available`, `locked`, `confirm`, `invalid`, and those of the service.
 
-**Ending things.** The kill switch ends all GPU jobs. So does deleting a program for its own. What has to be ended is written down
+**Ending things.** The kill switch ends all GPU jobs. So does deleting a program, or starting its chat over (reset), for its own. What has to be ended is written down
 before it is said (`gpu_cancel_owed`), is said again at the next contact, also after a restart of the server, and until then no
 job can start. Without an answer for some time the server ends the connection. `feature-lock gpu on` ends it too, and then only
-`off`, `model-remove`, `remove-install` and `host-update` can be left as a request.
+`off`, `model-remove`, `remove-install` and `host-update` can be left as a request (a Mac that is locked and off fetches none).
+An Off that comes while Use GPU is being turned on, by the owner or by itself after a restart, wins.
 
 **After a restart or an upgrade.** `gpu_was_on` is the owner's wish and ends only with their own Off or Stop. Once per start of the
 server, after the computer was heard, it leaves `on` by itself when nothing is in the way and all that the list names is installed
@@ -1639,9 +1670,10 @@ already; something new to install is a new question. The audit log says so. If t
 computer (`/opt/cybertron/hostgpu/host-bundle.tar` and `.sig`), it asks with `host-update` first. The computer fetches them with
 `gpu-host-bundle` and checks the signature against its own list of keys.
 
-**Older versions** ignore the column `host_gpu_tools` and the table `gpu_jobs` and keep both (`tests/test_gpu_compat.py`).
+**Older versions** ignore the column `host_gpu_tools` and the tables `gpu_jobs`, `gpu_unit_budgets` and `gpu_unit_hours`, and keep them
+(`tests/test_gpu_compat.py`). Hours of units that an older version deleted are removed at the next start.
 
-**Limits.** GPU hours for a unit of a team do not exist yet: the argument `unit` is refused. On Linux without such a computer
+**Limits.** On Linux without such a computer
 around it, and wherever no launcher has been heard, the state is `unavailable` with a reason.
 
 ## Deviations

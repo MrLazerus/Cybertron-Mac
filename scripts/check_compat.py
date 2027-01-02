@@ -330,6 +330,9 @@ def change(port: int) -> None:
     call(port, "POST", "/api/teams/reach", {"pairs": [
         {"program_ids": pair["program_ids"], "fingerprint": pair["fingerprint"]} for pair in made["waiting"]]})
     call(port, "PUT", "/api/teams/settings", {"revision": made["revision"], "limits": {"hops": 5}})
+    # Use GPU: a program that may ask for it, and GPU hours for the unit.
+    call(port, "PUT", "/api/programs/%d" % third, {"host_gpu_tools": True})
+    call(port, "PUT", "/api/gpu/units/%d" % made["created"]["unit_ids"][0], {"hours": 2.5})
     tidy(port)
     call(port, "POST", "/api/kill", {"on": True})
 

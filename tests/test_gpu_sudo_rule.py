@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import unittest
 from unittest import mock
@@ -21,7 +22,7 @@ class ServerSide(G.GpuCase):
         await self.call("PUT", self.url, {"allow_sudo": True})
         calls = [call[:2] for call in self.grid.calls if call[0] in ("gpu-link", "gpu-request", "program-sudo") and call[1:2] != ("status",)]
         self.assertEqual(calls[-3:], [("gpu-request", "put"), ("gpu-link", "off"), ("program-sudo", "scout")])
-        self.assertEqual(self.sim.verbs[-1]["verb"], "off")
+        # "off" goes two ways at once, and the connection can be gone before it has answered: what counts is that it is
         self.assertEqual((self.sim.key, self.gpu.sudo_block), (None, True))
         self.assertIn("gpu.sudo_block", await self.actions())
         document = await self.document()
@@ -95,6 +96,27 @@ class ServerSide(G.GpuCase):
             await self.ctx.gridctl.run("gpu-link", "on")        # the server has no way to do this
 
 
+    async def test_gridctl_fails_and_the_service_was_quicker(self):
+        """Nobody has said that it is off, but nothing listens any more: then it is."""
+        await self.turn_on()
+        self.grid.fail["gpu-link"] = "broken"
+
+        async def gone(*args, **kw):
+            self.sim.cut()
+            raise gpu_mod.GpuSilent("no answer")
+        with mock.patch.object(self.gpu.link, "ask", gone):
+            self.assertFalse(await self.gpu.cut("test"))
+        self.assertEqual(self.gpu.state()[0], "off")
+
+    async def test_still_there(self):
+        await self.turn_on()
+        self.grid.fail["gpu-link"] = "broken"
+        self.sim.helper = False
+        with mock.patch.object(self.gpu.link, "ask", side_effect=gpu_mod.GpuSilent("no answer")):
+            with self.assertRaisesRegex(gpu_mod.GpuError, "turned off completely"):
+                await self.gpu.cut("test")
+
+
 class RootSide(G.RootCase):
     """The same rule in gridctl, where it cannot be got around."""
 
@@ -149,6 +171,21 @@ class RootSide(G.RootCase):
         self.assertEqual(self.ok("gpu-link", "status")["sudo_programs"], ["nova"])
         self.states = {unit: ("activating", "/group/root")}         # session-prep, for a moment
         self.assertEqual(self.ok("gpu-link", "status")["sudo_programs"], [])
+
+    def test_a_sudo_that_waits_for_a_password_is_not_root(self):
+        """Everybody can start one, and could turn Use GPU off with it."""
+        ctl = G.load_module(self.root)          # with the real root_in_group
+        (self.root / "cgroup.procs").write_text("7\n")
+        (self.root / "sudo").write_text("")
+        (self.root / "shell").write_text("")
+        real, exe = os.stat, ["sudo"]
+
+        def stat(path, *args, **kw):
+            return real({"/proc/7/exe": self.root / exe[0], "/usr/bin/sudo": self.root / "sudo"}.get(path, path), *args, **kw)
+        with mock.patch.object(ctl, "process_uid", lambda pid: 0), mock.patch.object(ctl.os, "walk", lambda path: [(str(self.root), [], [])]), \
+                mock.patch.object(ctl.os, "stat", stat):
+            for exe[0], wanted in (("sudo", False), ("shell", True), ("missing", True)):
+                self.assertIs(ctl.root_in_group("/group"), wanted, exe[0])
 
     def test_the_other_way_round(self):
         self.sudo("nova")

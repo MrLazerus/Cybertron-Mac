@@ -96,6 +96,9 @@ CREATE TABLE IF NOT EXISTS team_escalations(id INTEGER PRIMARY KEY AUTOINCREMENT
      told_by INTEGER, sent_no INTEGER, created_at TEXT, answered_at TEXT, ended_at TEXT);
 CREATE TABLE IF NOT EXISTS gpu_jobs(job TEXT PRIMARY KEY, program_slug TEXT, program_created TEXT, program_name TEXT, tool TEXT,
      name TEXT, model TEXT, state TEXT, approval TEXT, digest TEXT, detail TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS gpu_unit_budgets(unit_id INTEGER PRIMARY KEY, hours_per_week REAL, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS gpu_unit_hours(approval TEXT PRIMARY KEY, unit_id INTEGER, tool TEXT, state TEXT, estimate REAL,
+     used REAL, unsure REAL, looked_at TEXT, created_at TEXT, ended_at TEXT);
 
 CREATE INDEX IF NOT EXISTS idx_messages_program ON messages(program_id, id);
 CREATE INDEX IF NOT EXISTS idx_message_images_msg ON message_images(message_id, id);

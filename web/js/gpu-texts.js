@@ -39,13 +39,53 @@ const STATES = {
   unavailable: { title: 'Not available on this device', kind: 'info', text: '' },
 };
 
+// What was asked for, while it is not the setup itself. Use GPU can be off meanwhile.
+const TASKS = {
+  test: 'Testing', 'model-add': 'Downloading a model', 'model-remove': 'Removing a model', 'converter-add': 'Adding the converter',
+  'remove-install': 'Removing the training tools', 'clear-halt': 'Allowing Use GPU again', 'host-update': 'Putting the newer GPU part in place',
+};
+/** What the progress belongs to: 'on' is the setup, '' is not known. */
+export const requestOf = (doc) => doc.progress?.request || '';
+
+/** '1.9.2' is older than '1.10.0'. False when one of them is not a version. */
+function older(version, than) {
+  const [a, b] = [version, than].map((text) => (/^\d+(\.\d+)*$/.test(text || '') ? text.split('.').map(Number) : null));
+  if (!a || !b) return false;
+  for (let n = 0; n < Math.max(a.length, b.length); n += 1) {
+    if ((a[n] || 0) !== (b[n] || 0)) return (a[n] || 0) < (b[n] || 0);
+  }
+  return false;
+}
+
+/** On Windows an upgrade from Settings does not reach the part outside. version: of the Cybertron that answers. */
+function installerText(doc, version) {
+  if (doc.platform !== 'windows') return '';
+  if (doc.offer && older(doc.offer.host_version, version)) {
+    return 'The Windows part of Cybertron is older than the rest. An upgrade in Settings does not replace it: run the Windows installer of the new version once.';
+  }
+  return !doc.offer && doc.state === 'unavailable'
+    ? 'If that does not help, run the Windows installer of this version once. An upgrade in Settings does not replace the Windows part.' : '';
+}
+
 /** {title, kind: 'ok' | 'info' | 'warn' | 'error', texts: [...]} */
-export function stateOf(doc) {
-  const known = STATES[doc.state] || STATES.unavailable;
+export function stateOf(doc, version = '') {
+  let known = STATES[doc.state] || STATES.unavailable;
+  if (doc.state === 'setting_up' && requestOf(doc) !== 'on') known = { ...known, title: TASKS[requestOf(doc)] || 'This takes a moment' };
   const texts = [doc.reason, known.text].filter((text, n, all) => text && all.indexOf(text) === n);
-  if (doc.was_on && doc.state === 'off') texts.push('It was on before, and comes back on by itself when the test passes.');
+  if (doc.comes_back && doc.state === 'off') texts.push('It was on before, and comes back on by itself when the test passes.');
   if (doc.host_update) texts.push(`A newer GPU part for ${place(doc)} came with the last upgrade. It is put in place by itself.`);
-  return { title: known.title, kind: known.kind, texts };
+  texts.push(...[installerText(doc, version)].filter(Boolean));
+  const silent = doc.state === 'unavailable' && doc.connected; // it is on, but nobody answers
+  return { title: silent ? 'Use GPU does not answer' : known.title, kind: silent ? 'warn' : known.kind, texts };
+}
+
+/** Why this card cannot train, when it is one that Cybertron knows: the same sentences as in the Windows helper. */
+function cardText(doc) {
+  const offer = doc.offer;
+  if (!offer || doc.platform !== 'windows') return '';
+  if (offer.backend === 'windows-rocm') return 'Preview: Cybertron sees this AMD card, but it cannot train on it yet.';
+  if (offer.situation !== 'wrong-gpu') return '';
+  return /intel.*\barc\b/i.test(doc.device.name) ? 'Experimental: Cybertron sees this Intel card, but it cannot train on it yet.' : "Can't train on this GPU.";
 }
 
 /** What this computer has and what it can do with it; '' when that is not known. */
@@ -54,10 +94,11 @@ export function deviceText(doc) {
   if (!device || !device.name) return '';
   const article = /^([aeiou]|nvidia)/i.test(device.name) ? 'an' : 'a';
   const memory = device.memory_gb ? ` with ${device.memory_gb} GB of memory` : '';
-  const can = doc.largest_billions > 0
-    ? `It can fine-tune models up to about ${doc.largest_billions} billion parameters.`
-    : 'That is too little to train models.';
-  return `${capital(place(doc))} has ${article} ${device.name}${memory}. ${can}`;
+  let can = '';
+  if (doc.state === 'unavailable') can = cardText(doc); // never that it can: the state says it cannot
+  else if (doc.largest_billions > 0) can = `It can fine-tune models up to about ${doc.largest_billions} billion parameters.`;
+  else if (memory) can = 'That is too little to train models.';
+  return [`${capital(place(doc))} has ${article} ${device.name}${memory}.`, can].filter(Boolean).join(' ');
 }
 
 /** Short facts for the status area: [[label, value], ...] */
@@ -116,11 +157,11 @@ const ALONE = {
   starting: 'Starting', removing: 'Removing', updating: 'Putting the newer GPU part in place',
 };
 
-/** One line for each step: {label, state: 'done' | 'now' | 'next'}. Empty when this is not the setup. */
+/** One line for each step: {label, state: 'done' | 'now' | 'next'}. Empty when this is not the setup: then there is one thing to say. */
 export function setupSteps(doc) {
   const progress = doc.progress;
-  if (doc.state !== 'setting_up' || (progress && ['removing', 'updating'].includes(progress.phase))) return [];
-  const at = STEPS.findIndex(([phase]) => progress && phase === progress.phase);
+  if (doc.state !== 'setting_up' || requestOf(doc) !== 'on') return [];
+  const at = STEPS.findIndex(([phase]) => phase === progress.phase);
   const rows = STEPS.map(([, label], n) => ({ label, state: n < at ? 'done' : n === at ? 'now' : 'next' }));
   if (at < 0) rows.unshift({ label: `Wait for ${place(doc)}`, state: 'now' });
   return rows;
@@ -139,28 +180,46 @@ export function amount(progress) {
   return { value: done, max: progress.total, text };
 }
 
+/** For somebody who has just cancelled it: {kind, title, text, detail}. */
+export const cancelled = (request) => (request === 'on'
+  ? { kind: 'info', title: 'The setup was cancelled', text: 'What was downloaded is kept.', detail: '' }
+  : { kind: 'info', title: TASKS[request] ? 'Cancelled' : 'Use GPU was turned off', text: '', detail: '' });
+
 /** How the last step ended, when that needs saying: {kind, title, text, detail}, or null. */
 export function outcome(doc) {
   const progress = doc.progress;
   if (!progress || isBusy(doc)) return null;
+  const request = requestOf(doc);
   if (progress.phase === 'failed') {
     return {
-      kind: 'error', title: isOn(doc) ? 'That did not work' : 'Use GPU could not be turned on',
+      kind: 'error', title: isOn(doc) || TASKS[request] ? 'That did not work' : 'Use GPU could not be turned on',
       text: progress.message || 'Something went wrong.', detail: progress.detail || '',
     };
   }
-  if (progress.phase === 'stopped') return { kind: 'info', title: 'The setup was cancelled', text: 'What was downloaded is kept.', detail: '' };
-  return null;
+  if (progress.phase !== 'stopped') return null;
+  if (progress.failure) { // it was on, and something ended it; a halt and a lock are in the state already
+    return doc.state === 'off' && !doc.locked && progress.failure !== 'halted'
+      ? { kind: 'warn', title: 'Use GPU was turned off', text: progress.message || '', detail: progress.detail || '' } : null;
+  }
+  return request === 'on' || TASKS[request] ? cancelled(request) : null; // an ordinary Off ends with "stopped" too
+}
+
+/** The newest test: {passed, at, message}, or null. While Use GPU is off only last_test knows. */
+export function lastTest(doc) {
+  const { checked, last_test: last } = doc;
+  if (last && (!checked || String(last.at || '') > String(checked.at || ''))) return { passed: Boolean(last.ok), at: last.at, message: last.message || '' };
+  return checked ? { passed: checked.passed, at: checked.at, message: '' } : null;
 }
 
 /** The last test: {kind, title, text}. when: the time as it is shown. */
 export function testResult(doc, when) {
   const on = capital(place(doc));
-  if (!doc.checked) return { kind: 'info', title: 'Not tested yet', text: 'The test runs by itself when you turn on Use GPU.' };
+  const test = lastTest(doc);
+  if (!test) return { kind: 'info', title: 'Not tested yet', text: 'The test runs by itself when you turn on Use GPU.' };
   const at = when ? ` Last test: ${when}.` : '';
-  return doc.checked.passed
+  return test.passed
     ? { kind: 'ok', title: `${on} can train models`, text: `A training job had no internet, stayed in its own folder, and was stopped when it took too much. A short practice run worked.${at}` }
-    : { kind: 'error', title: 'The test did not pass', text: `No training runs on ${place(doc)} until it passes. Run the test again.${at}` };
+    : { kind: 'error', title: 'The test did not pass', text: `${test.message ? `${test.message} ` : ''}No training runs on ${place(doc)} until it passes. Run the test again.${at}` };
 }
 
 // --- jobs ------------------------------------------------------------------------------------------

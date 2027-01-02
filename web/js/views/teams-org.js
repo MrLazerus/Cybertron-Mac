@@ -9,7 +9,7 @@ import { LIMIT_LABELS, flatTree, neighbour, templateOf, unitTree, usageRows } fr
 import { emptyNote, infoIcon, patchList, saveChange, section, setText, switchRow } from './teams-parts.js';
 import {
   addProgramDialog, addUnitDialog, deleteUnitDialog, limitsDialog, managerDialog, moveMemberDialog, moveUnitDialog, removeMemberDialog,
-  renameUnitDialog, switchOffDialog, switchOnDialog, templateDialog,
+  gpuHoursDialog, renameUnitDialog, switchOffDialog, switchOnDialog, templateDialog,
 } from './teams-org-dialogs.js';
 import { openTeamGallery } from './teams-gallery.js';
 
@@ -144,6 +144,7 @@ export function mountTeamOrg(container, ctx) {
       button('Name and purpose', { icon: 'edit', cls: 'ghost small', onClick: () => renameUnitDialog(ctx, id) }),
       button('Set manager', { icon: 'key', cls: 'ghost small', onClick: () => managerDialog(ctx, id) }),
       button('Who writes to whom', { icon: 'link', cls: 'ghost small', onClick: () => templateDialog(ctx, id) }),
+      button('GPU hours', { icon: 'clock', cls: 'ghost small', onClick: () => gpuHoursDialog(ctx, id) }),
       button('Move to…', { icon: 'chevron', cls: 'ghost small', onClick: () => moveUnitDialog(ctx, id, () => focusUnit(id)) }),
       button('Add unit below', { icon: 'plus', cls: 'ghost small', onClick: () => addUnitDialog(ctx, id, focusUnit) }),
       button('Delete', { icon: 'trash', cls: 'ghost small danger', onClick: () => {

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
 import time
+import traceback
 import unittest
 from unittest import mock
 
@@ -27,6 +29,11 @@ class JobCase(G.GpuCase):
         await self.run_tool("gpu_lora_train", {**G.TRAIN, "iters": 5000})
         await S.wait_until(lambda: self.sim.jobs[0]["state"] == "running" and self.gpu.state()[0] == "running")
         return self.sim.jobs[0]
+
+    def went_away(self, why):
+        self.sim.cut()
+        self.sim.ended = why
+        self.sim.beat()
 
 
 class KillTests(JobCase):
@@ -87,11 +94,12 @@ class SwitchTests(JobCase):
         self.assertIn((await self.call("POST", "/api/gpu/resume", {}))["state"], ("on", "running"))
         await S.wait_until(lambda: job["state"] == "running")
 
-    async def test_off_keeps_and_stop_ends(self):
+    async def test_off_and_stop_end_the_jobs(self):
         job = await self.running_job()
         document = await self.call("POST", "/api/gpu/off", {})
-        self.assertEqual((document["state"], document["was_on"], job["state"]), ("off", False, "paused"))
+        self.assertEqual((document["state"], document["was_on"], job["state"]), ("off", False, "cancelled"))
         await self.turn_on()
+        self.assertEqual(job["state"], "cancelled")             # and it does not go on
         document = await self.call("POST", "/api/gpu/stop", {})
         self.assertEqual((document["state"], job["state"]), ("off", "cancelled"))
 
@@ -140,24 +148,24 @@ class SwitchTests(JobCase):
         await self.call("POST", "/api/gpu/jobs/scout/A%20B/cancel", {}, expect=404)
 
 
-class AfterStartTests(G.GpuCase):
+class AfterStartTests(JobCase):
     """Once after a start of the server, the wish of the owner is carried out again."""
 
-    def restarted(self, version="v-before"):
+    def restarted(self, version="v-before", installed=True):
         self.gpu._resumed = self.gpu._update_asked = False
         self.ctx.db.set_setting("gpu_was_on", "1")
         self.ctx.db.set_setting("gpu_was_version", version)
-        self.sim.offer["installed"] = True
+        self.sim.offer["installed"] = installed
         self.sim.publish()
 
     async def test_it_comes_back_after_an_upgrade(self):
         self.restarted()
         await self.state_is("on")
         entry = next(entry for entry in await self.audit() if entry["action"] == "gpu.on_requested")
-        self.assertIn("turned on again after the upgrade", entry["detail"])
+        self.assertIn("again after the upgrade", entry["detail"])
         self.assertEqual(entry["actor"], "system")
         log = await self.call("GET", "/api/gpu/log")
-        self.assertIn("Use GPU was turned on again after the upgrade", [one["text"] for one in log["entries"]])
+        self.assertIn("Turning on Use GPU was asked for, again after the upgrade", [one["text"] for one in log["entries"]])
 
     async def test_only_once(self):
         self.restarted()
@@ -167,17 +175,41 @@ class AfterStartTests(G.GpuCase):
         await asyncio.sleep(0.3)
         self.assertEqual(self.gpu.state()[0], "off")
 
+    async def test_turned_off_at_the_computer_itself(self):
+        await self.turn_on()
+        self.went_away("owner")
+        await S.wait_until(lambda: self.ctx.db.get_setting("gpu_was_on") is None)
+        self.gpu._resumed = False                                   # also not after a restart of the server
+        await asyncio.sleep(0.3)
+        document = await self.document()
+        self.assertEqual((document["state"], document["was_on"], document["comes_back"]), ("off", False, False))
+
+    async def test_it_comes_back_when_it_ended_by_itself_but_not_for_ever(self):
+        await self.turn_on()
+        for _ in range(gpu_mod.AGAIN_PER_HOUR):
+            session = self.sim.key
+            await S.wait_until(lambda: not self.gpu._setting_up())
+            self.went_away("failed")
+            await S.wait_until(lambda: self.sim.key not in (None, session) and self.gpu.linked, 10)
+        await S.wait_until(lambda: not self.gpu._setting_up())
+        with mock.patch.object(self.gpu, "_after_start", mock.AsyncMock()):
+            self.went_away("failed")
+            self.assertTrue((await self.document())["comes_back"])
+        await S.wait_until(lambda: self.gpu._gave_up)
+        document = await self.document()
+        self.assertEqual((document["state"], document["comes_back"], document["was_on"], document["can_switch"]), ("off", False, True, True))
+        self.assertIn("several times", document["reason"])
+        self.assertEqual((await self.actions()).count("gpu.gave_up"), 1)
+        self.assertEqual((await self.turn_on())["reason"], "")       # the owner can, and then it counts from the beginning
+
     async def test_not_when_something_is_in_the_way(self):
         for change in ("sudo", "kill", "install", "wish", "old"):
             with self.subTest(change):
-                self.restarted()
+                self.restarted(installed=change != "install")       # at once: a look can come at any moment
                 if change == "sudo":
                     self.grid.programs["scout"]["sudo"] = True
                 elif change == "kill":
                     await self.call("POST", "/api/kill", {"on": True})
-                elif change == "install":
-                    self.sim.offer["installed"] = False
-                    self.sim.publish()
                 elif change == "wish":
                     self.ctx.db.set_setting("gpu_was_on", None)
                 else:
@@ -199,6 +231,93 @@ class AfterStartTests(G.GpuCase):
         lines = [call.args[0].split() for call in take.call_args_list]
         self.assertEqual([line[0] for line in lines], ["host-update", "on"])
         self.assertEqual(lines[0][3], hostgpu.sha256(b"{}"))
+
+    @contextlib.contextmanager
+    def new_files(self):
+        files = self.tmp / "files.json"
+        files.write_text("{}")
+        with mock.patch.object(gpu_mod, "HOST_FILES", files), mock.patch.object(self.sim, "take", wraps=self.sim.take) as take:
+            self.asked = lambda: [call.args[0].split()[0] for call in take.call_args_list].count("host-update")
+            yield
+
+    async def test_the_files_also_when_it_stayed_on_but_not_during_a_job(self):
+        job = await self.running_job()
+        with self.new_files():
+            self.restarted()
+            await asyncio.sleep(0.5)
+            self.assertEqual(self.asked(), 0)
+            await self.call("POST", "/api/gpu/jobs/scout/%s/cancel" % job["id"], {})
+            await S.wait_until(lambda: self.asked() == 1)
+            await asyncio.sleep(0.5)
+            self.assertEqual(self.asked(), 1)
+
+    async def test_no_older_files_after_a_rollback(self):
+        self.sim.offer["host_version"] = "99.0.0"
+        self.sim.publish()
+        await S.wait_until(lambda: self.gpu.seen.offer and self.gpu.seen.offer["host_version"] == "99.0.0")
+        with self.new_files():
+            self.restarted()
+            await self.state_is("on")
+            self.assertFalse((await self.document())["host_update"])
+            self.assertEqual(self.asked(), 0)
+
+    async def test_the_files_wait_until_the_computer_takes_them(self):
+        verbs = self.sim.offer["verbs"]
+        self.sim.offer["verbs"] = [verb for verb in verbs if verb != "host-update"]      # locked there
+        self.sim.publish()
+        await S.wait_until(lambda: self.gpu.seen.offer and "host-update" not in self.gpu.seen.offer["verbs"])
+        with self.new_files():
+            self.restarted()
+            await self.state_is("on")
+            self.assertEqual(self.asked(), 0)
+            self.sim.offer["verbs"] = verbs
+            self.sim.publish()
+            await S.wait_until(lambda: self.asked() == 1)
+
+
+class MaintenanceTests(JobCase):
+    """While the data file is copied nothing is written, and the service still hears from the server."""
+
+    @contextlib.contextmanager
+    def copying(self):
+        writes, db = [], self.ctx.db
+        self.ctx.audit.hold()
+        db.before_write = lambda: writes.append("".join(traceback.format_stack()[-6:-2]))
+        try:
+            with mock.patch.object(self.ctx.storage, "_copying", True):
+                yield writes
+        finally:
+            db.before_write = None
+            self.ctx.audit.release()
+
+    async def test_nothing_is_written(self):
+        job = await self.running_job()
+        with self.copying() as writes:
+            asked = len(self.asked_host("state"))
+            self.sim._finish(job)
+            self.assertEqual((await self.call("POST", "/api/gpu/pause", {}))["state"], "paused")
+            await S.wait_until(lambda: len(self.asked_host("state")) > asked + 3)
+            self.sim.session = "s-another"
+            await asyncio.sleep(0.2)
+            self.assertEqual(writes, [])
+            self.assertEqual(self.ctx.db.one("SELECT state FROM gpu_jobs")["state"], "running")
+        await S.wait_until(lambda: self.ctx.db.one("SELECT state FROM gpu_jobs")["state"] == "done")
+        await S.wait_until(lambda: self.ctx.db.get_setting("gpu_session") == "s-another")
+
+    async def test_it_goes_away_and_comes_back_afterwards(self):
+        await self.turn_on()
+        await S.wait_until(lambda: not self.gpu._setting_up())
+        with self.copying() as writes:
+            self.went_away("failed")
+            await asyncio.sleep(0.3)
+            self.assertEqual((writes, self.sim.key, self.gpu.state()[0]), ([], None, "off"))
+        await self.state_is("on")
+
+    async def test_off_works(self):
+        await self.running_job()
+        with self.copying():
+            self.assertEqual((await self.call("POST", "/api/gpu/off", {}))["state"], "off")
+        self.assertEqual((self.sim.key, self.sim.jobs[0]["state"], self.ctx.db.get_setting("gpu_was_on")), (None, "cancelled", None))
 
 
 class LinkTests(G.GpuCase):
@@ -305,7 +424,7 @@ class RealServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((answer["size"], answer["sha256"]), (len(body), hashlib.sha256(body).hexdigest()))
 
     async def test_pause_cancel_and_off(self):
-        for verb, fields in (("pause", {}), ("resume", {}), ("cancel_all", {"program": ""}), ("workspace", {"program": PROGRAM}),
+        for verb, fields in (("pause", {}), ("resume", {}), ("cancel_all", {"program": ""}), ("workspace", {"program": PROGRAM, "created": CREATED}),
                              ("audit_tail", {}), ("off", {})):
             self.assertIs((await self.ask(verb, **fields))[0]["ok"], True, verb)
         with self.assertRaises(GpuSilent):

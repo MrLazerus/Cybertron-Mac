@@ -767,6 +767,9 @@ programs may ask. What to know:
 
 - **You are asked every time.** Every job, every dataset and every result that is copied needs your yes, also for a program
   that works without approvals otherwise. "Always allow" does not exist here, and routines cannot ask.
+- **Hours for a unit.** Under **Settings**, in the GPU part, you can give a unit of your teams GPU hours for 7 days. Its manager can then
+  ask for jobs for the unit, also when the work reached it as a task from another program that you had started. A unit has no hours
+  until you give it some, and you are still asked about every job.
 - **Not together with sudo.** A program with `allow sudo` could use the connection without asking. So Use GPU goes off before such a
   program starts, and cannot be turned on while one runs.
 - **Off and Stop all work at any time,** and the kill switch ends GPU jobs as well. If the GPU part of your computer does not answer
