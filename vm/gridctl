@@ -124,7 +124,7 @@ ROOT = os.environ.get("GRIDCTL_ROOT", "").rstrip("/") if DRY else ""
 MUTATING = frozenset(
     "program-create program-delete desktop-start desktop-stop desktop-restart program-env "
     "program-sudo program-internet program-localnet firewall-sync firewall-check "
-    "update-wait update-cancel update-apply update-web feature-lock gpu-link devices-check".split()
+    "update-wait update-cancel update-apply update-web feature-lock gpu-link devices-check snapshot-restore".split()
 )
 
 USAGE = """usage: gridctl <command> [args]
@@ -160,6 +160,11 @@ USAGE = """usage: gridctl <command> [args]
   gpu-request wait <1-50>   (internal: this computer takes the request out)
   gpu-host-state offer|beside|progress    (internal: what this computer says about its GPU, on stdin)
   gpu-host-bundle           (internal: the signed files of an upgrade for this computer, as a tar file)
+  snapshot-create <slug> auto|manual <max_mb>    (keep the program's files as they are now; why, as JSON, on stdin)
+  snapshot-list <slug>      (read-only)
+  snapshot-compare <slug> <id>                   (what going back would change; read-only)
+  snapshot-restore <slug> <id> <max_mb>          (stops the program, keeps its files as they are, goes back, starts it)
+  snapshot-delete <slug> <id>
   list
   storage-usage             how much the home folders of the programs take up (read-only, numbers only)
   session-prep <slug>       (internal: ExecStartPre of the desktop unit)
@@ -1998,6 +2003,10 @@ def cmd_program_delete(slug: str) -> dict:
         note("remove %s" % program_dev_dir(slug))
         if files_are_real():
             remove_tree(program_dev_dir(slug))
+    if os.path.lexists(P(SNAPSHOT_DIR + "/" + slug)):       # a new program of this name must not find them
+        note("remove the snapshots of %s" % slug)
+        if files_are_real():
+            remove_tree(P(SNAPSHOT_DIR + "/" + slug))
     firewall = firewall_soft()
     return {"ok": True, "slug": slug, "removed_user": removed_user, "firewall": firewall}
 
@@ -2255,7 +2264,8 @@ TAG_RE = re.compile(r"v(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}")
 # could be missing in the copy.
 UPDATE_EARLY = frozenset(("preflight", "downloading", "verifying"))
 NOT_DURING_UPDATE = frozenset(
-    "program-create program-delete program-env program-sudo program-internet program-localnet".split())
+    "program-create program-delete program-env program-sudo program-internet program-localnet "
+    "snapshot-create snapshot-restore".split())
 
 
 def check_tag(value: str) -> str:
@@ -2503,6 +2513,83 @@ def cmd_update_apply(tag: str) -> dict:
         remove_file(P(UPDATE_DIR + "/request.json"))
         raise
     return {"ok": True, "tag": tag}
+
+
+# --------------------------------------------------------------------------
+# snapshots of a program's home (SPEC section 13.3); the work is done by cybertron-snapshot
+# --------------------------------------------------------------------------
+SNAPSHOT_DIR = "/var/lib/cybertron-snapshots"
+SNAPSHOT_ID_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}")
+MAX_SNAPSHOT_NOTE = 4096
+
+
+def snapshot_module():
+    import importlib.machinery
+    import importlib.util
+    sys.dont_write_bytecode = True
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "cybertron-snapshot")
+    loader = importlib.machinery.SourceFileLoader("cybertron_snapshot", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("cybertron_snapshot", loader))
+    loader.exec_module(module)
+    return module
+
+
+def check_snapshot_id(value: str) -> str:
+    if not SNAPSHOT_ID_RE.fullmatch(value):
+        raise UsageError("invalid name of a snapshot")
+    return value
+
+
+def check_snapshot_mb(value: str) -> int:
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", value) or int(value) > 100000:
+        raise UsageError("invalid size (1 to 100000 MB)")
+    return int(value)
+
+
+def with_snapshots(slug: str, job):
+    """Run job(store) while nobody else works on the snapshots of this program."""
+    require_conf(slug)
+    module = snapshot_module()
+    who = None
+    if not DRY:
+        entry = user_entry(program_user(slug))
+        if not entry or entry.pw_uid == 0 or entry.pw_gid == 0 or not user_in_program_group(program_user(slug)):
+            raise GridError("the account of this program is missing")
+        who = (entry.pw_uid, entry.pw_gid)
+    elif not ROOT:
+        return {"ok": True}
+    try:
+        with module.Store(P(SNAPSHOT_DIR), slug, P(home_dir(slug)), who) as store:
+            return job(store)
+    except module.SnapshotError as exc:
+        raise GridError(str(exc))
+    except OSError as exc:
+        raise GridError("the snapshots could not be worked on: %s" % exc.strerror)
+
+
+def cmd_snapshot_create(slug: str, kind: str, max_mb: int) -> dict:
+    if kind not in ("auto", "manual"):
+        raise UsageError("expected auto|manual")
+    try:
+        head = json.loads(sys.stdin.read(MAX_SNAPSHOT_NOTE) or "{}")
+    except ValueError:
+        raise UsageError("the note on stdin is not JSON")
+    return with_snapshots(slug, lambda store: store.create(kind, max_mb, head if isinstance(head, dict) else {}))
+
+
+def cmd_snapshot_restore(slug: str, number: str, max_mb: int) -> dict:
+    def job(store) -> dict:
+        store.entries(number)               # fails before the program is stopped
+        running = unit_state(unit_desktop(slug)) not in ("inactive", "failed")
+        try:
+            stop_units(slug)
+            return store.restore(number, max_mb)
+        finally:
+            if running:
+                firewall_ensure(slug)
+                ensure_program_tmp(slug)
+                start_units(slug)
+    return with_snapshots(slug, job)
 
 
 def cmd_list() -> dict:
@@ -3343,6 +3430,23 @@ def dispatch(command: str, args: list) -> dict:
         return cmd_feature_lock(check_feature(args[0]), check_onoff(args[1]))
     if command in ("gpu-link", "gpu-request", "gpu-host-state", "gpu-host-bundle"):
         return dispatch_gpu(command, args)
+    if command == "snapshot-create":
+        need(args, 3)
+        return cmd_snapshot_create(check_slug(args[0]), args[1], check_snapshot_mb(args[2]))
+    if command == "snapshot-list":
+        need(args, 1)
+        return with_snapshots(check_slug(args[0]), lambda store: store.list())
+    if command == "snapshot-compare":
+        need(args, 2)
+        number = check_snapshot_id(args[1])
+        return with_snapshots(check_slug(args[0]), lambda store: store.compare(number))
+    if command == "snapshot-restore":
+        need(args, 3)
+        return cmd_snapshot_restore(check_slug(args[0]), check_snapshot_id(args[1]), check_snapshot_mb(args[2]))
+    if command == "snapshot-delete":
+        need(args, 2)
+        number = check_snapshot_id(args[1])
+        return with_snapshots(check_slug(args[0]), lambda store: store.delete(number))
     if command == "list":
         need(args, 0)
         return cmd_list()

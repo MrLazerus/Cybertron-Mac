@@ -1,0 +1,777 @@
+#!/usr/bin/python3
+"""Snapshots of a program's home (SPEC section 13.3). Loaded by gridctl, which runs as root.
+
+The store belongs to root and no program can look into it. The home belongs to the program, which can put a link or
+a pipe anywhere in it at any moment. So root never opens a file there: a child process does, after it has become the
+program's user for good, and hands the contents over through a pipe. Whatever that user may not read or write, the
+child cannot either. What comes out of the pipe is checked like any other input.
+
+    <store>/<slug>/objects/ab/cdef...    contents, compressed, by the SHA-256 of what is in them; each only once
+    <store>/<slug>/snaps/<id>.json       what the list shows
+    <store>/<slug>/snaps/<id>.files      every entry of the home
+    <store>/<slug>/restore.json          a restore that has begun to change files and has not finished
+
+Python 3.9+ compatible, standard library only.
+"""
+from __future__ import annotations
+
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import struct
+import sys
+import time
+import zlib
+
+ID_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}")
+KINDS = ("auto", "manual", "safety")
+MAX_FILES = 100_000
+MAX_FILE_BYTES = 1024 * 1024 * 1024     # a larger file is left out, and a restore does not touch it
+MAX_STORE_MB = 100_000
+KEEP = {"auto": 30, "safety": 5, "manual": 50}      # the oldest go first; of the manual ones none goes by itself
+MIN_FREE = 2 * 1024 * 1024 * 1024
+LOCK_SECONDS = 60
+CHUNK = 256 * 1024
+MAX_MESSAGE = 64 * 1024 * 1024
+STAGING = ".cybertron-restore"
+# Left out, and left alone by a restore. Caches come back by themselves. The profile of the browser changes all the
+# time, holds its logins, and breaks when only a part of it is put back.
+SKIP = frozenset((".cache", ".local/share/Trash", ".cybertron/chrome-profile", ".cybertron/terminal.log", ".cybertron/terminal.log.1", ".Xauthority",
+                  ".ICEauthority", ".dbus", STAGING))
+
+
+class SnapshotError(Exception):
+    """A text for the user."""
+
+
+# -- between the two processes -----------------------------------------------------------------------
+class Pipe:
+    def __init__(self, reader, writer):
+        self.reader, self.writer = reader, writer
+
+    def send(self, data) -> None:
+        self.blob(json.dumps(data).encode("ascii"))
+
+    def blob(self, chunk: bytes) -> None:
+        try:
+            self.writer.write(struct.pack(">I", len(chunk)) + chunk)
+        except OSError:
+            raise SnapshotError("the program's files could not be worked on to the end") from None
+
+    def flush(self) -> None:
+        try:
+            self.writer.flush()
+        except OSError:
+            raise SnapshotError("the program's files could not be worked on to the end") from None
+
+    def raw(self, limit: int) -> bytes:
+        head = self._exactly(4)
+        size = struct.unpack(">I", head)[0]
+        if size > limit:
+            raise SnapshotError("the program's files could not be read (a message is too long)")
+        return self._exactly(size)
+
+    def take(self):
+        data = json.loads(self.raw(MAX_MESSAGE))
+        if not isinstance(data, dict):
+            raise SnapshotError("the program's files could not be read (a message is damaged)")
+        return data
+
+    def _exactly(self, size: int) -> bytes:
+        data = self.reader.read(size)
+        if data is None or len(data) != size:
+            raise SnapshotError("the program's files could not be read to the end")
+        return data
+
+
+class Child:
+    """Runs ``job(pipe)`` as another user. ``who``: (uid, gid), or None in tests."""
+
+    def __init__(self, who, job):
+        up_r, up_w = os.pipe()
+        down_r, down_w = os.pipe()
+        sys.stdout.flush()
+        self.pid = os.fork()
+        if self.pid == 0:
+            code = 1
+            try:
+                os.close(up_r)
+                os.close(down_w)
+                if who is not None:
+                    if who[0] <= 0 or who[1] <= 0:
+                        raise PermissionError("not a program")
+                    os.setgroups([])
+                    os.setgid(who[1])
+                    os.setuid(who[0])
+                os.umask(0o077)
+                os.chdir("/")
+                pipe = Pipe(os.fdopen(down_r, "rb"), os.fdopen(up_w, "wb"))
+                job(pipe)
+                pipe.flush()
+                code = 0
+            except BaseException as exc:
+                try:
+                    os.write(2, ("snapshot child: %s\n" % exc).encode("utf-8", "replace"))
+                except OSError:
+                    pass
+            finally:
+                os._exit(code)
+        os.close(up_w)
+        os.close(down_r)
+        self.pipe = Pipe(os.fdopen(up_r, "rb"), os.fdopen(down_w, "wb"))
+
+    def __enter__(self):
+        return self.pipe
+
+    def __exit__(self, kind, value, trace):
+        for end in (self.pipe.writer, self.pipe.reader):
+            try:
+                end.close()
+            except OSError:
+                pass
+        # It notices that nobody is there any more, and tidies up. Not for ever: a read can hang.
+        deadline = time.time() + 10
+        done, status = os.waitpid(self.pid, os.WNOHANG)
+        while not done and time.time() < deadline:
+            time.sleep(0.01)
+            done, status = os.waitpid(self.pid, os.WNOHANG)
+        if not done:
+            os.kill(self.pid, 9)
+            _, status = os.waitpid(self.pid, 0)
+        if kind is None and status != 0:
+            raise SnapshotError("the program's files could not be worked on to the end")
+        return False
+
+
+def safe_path(value) -> str:
+    """A path below the home. Raises for everything else."""
+    if not isinstance(value, str) or not value or len(value) > 4096 or "\0" in value or value.startswith("/") or any(
+            part in ("", ".", "..") for part in value.split("/")):
+        raise SnapshotError("a file of the program has a name that cannot be kept")
+    return value
+
+
+def skipped(path: str) -> bool:
+    return path in SKIP
+
+
+# -- in the child: reading ---------------------------------------------------------------------------
+def walk(home: str):
+    """(path, lstat) of everything in the home, folders before what is in them. Other file systems are not entered."""
+    device = os.lstat(home).st_dev
+    todo = [""]
+    while todo:
+        folder = todo.pop()
+        try:
+            with os.scandir(os.path.join(home, folder)) as found:
+                names = sorted(entry.name for entry in found)
+        except OSError:
+            yield folder, None
+            continue
+        for name in names:
+            path = folder + "/" + name if folder else name
+            if skipped(path):
+                continue
+            try:
+                st = os.lstat(os.path.join(home, path))
+            except OSError:
+                continue
+            if st.st_dev != device:
+                yield path, None
+                continue
+            yield path, st
+            if stat.S_ISDIR(st.st_mode):
+                todo.append(path)
+
+
+def mark(st) -> list:
+    """Changes whenever the contents do: a program can set the mtime back, but not the ctime."""
+    return [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
+
+
+def read_home(home: str, pipe: Pipe, contents: bool) -> None:
+    """Send every entry. ``known``: path -> mark of the files the store has already."""
+    known = pipe.take()["known"]
+    for path, st in walk(home):
+        if st is None:
+            pipe.send({"t": "x", "p": path})
+            continue
+        full = os.path.join(home, path)
+        mode = stat.S_IMODE(st.st_mode) & 0o777
+        if stat.S_ISDIR(st.st_mode):
+            pipe.send({"t": "d", "p": path, "m": mode})
+        elif stat.S_ISLNK(st.st_mode):
+            try:
+                pipe.send({"t": "l", "p": path, "to": os.readlink(full)})
+            except OSError:
+                pipe.send({"t": "x", "p": path})
+        elif not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
+            pipe.send({"t": "x", "p": path})
+        elif known.get(path) == mark(st):
+            pipe.send({"t": "s", "p": path, "m": mode})
+        else:
+            _read_file(full, path, pipe, contents)
+    pipe.send({"t": "end"})
+
+
+def _read_file(full: str, path: str, pipe: Pipe, contents: bool) -> None:
+    try:
+        fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        pipe.send({"t": "x", "p": path})
+        return
+    with os.fdopen(fd, "rb", buffering=0) as handle:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
+            pipe.send({"t": "x", "p": path})
+            return
+        pipe.send({"t": "f", "p": path, "m": stat.S_IMODE(st.st_mode) & 0o777, "k": mark(st)})
+        digest, left = hashlib.sha256(), MAX_FILE_BYTES
+        while left > 0:
+            try:
+                chunk = handle.read(min(CHUNK, left))
+            except OSError:
+                break
+            if not chunk:
+                break
+            digest.update(chunk)
+            left -= len(chunk)
+            if contents:
+                pipe.blob(chunk)
+        pipe.blob(b"")
+        # A file that is being written right now: kept as it was read, but read again the next time.
+        pipe.send({"sha": digest.hexdigest(), "calm": mark(os.fstat(fd)) == mark(st)})
+
+
+# -- in the child: writing ---------------------------------------------------------------------------
+def write_home(home: str, pipe: Pipe) -> None:
+    """First everything new into a folder of its own. Only when all of it is there are the files moved into place, one
+    rename each. Nothing of the program runs meanwhile (gridctl has stopped it)."""
+    staging = os.path.join(home, STAGING)
+    _remove(staging)
+    os.mkdir(staging, 0o700)
+    try:
+        plan = _stage(staging, pipe)
+    except BaseException:
+        _remove(staging)
+        raise
+    if plan is not None:
+        _apply(home, staging, plan)
+    _remove(staging)
+    os.sync()
+    if plan is not None:
+        pipe.send({"failed": len(plan["failed"])})
+
+
+def _stage(staging: str, pipe: Pipe):
+    """The plan, when everything is there and the other side says so."""
+    plan = pipe.take()
+    count = 0
+    while True:
+        item = pipe.take()
+        if item["t"] == "end":
+            break
+        fd = os.open(os.path.join(staging, str(item["n"])), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = pipe.raw(CHUNK)
+                if not chunk:
+                    break
+                out.write(chunk)
+            out.flush()
+            os.fchmod(out.fileno(), item["m"])
+            os.utime(out.fileno(), ns=(item["time"], item["time"]))
+        count += 1
+    os.sync()
+    pipe.send({"staged": count})
+    pipe.flush()
+    return plan if pipe.take().get("go") is True else None          # it has written down that it begins
+
+
+def _apply(home: str, staging: str, plan: dict) -> None:
+    failed = plan["failed"] = []
+
+    def attempt(path, job) -> None:
+        try:
+            job()
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise
+            failed.append(path)
+    full = lambda path: os.path.join(home, path)                 # noqa: E731
+    for path in plan["open"]:                                    # folders nothing may be changed in, for the moment
+        attempt(path, lambda: None if os.path.islink(full(path)) else os.chmod(full(path), 0o700))
+    for path in plan["delete"]:                                  # the deepest first
+        attempt(path, lambda: _remove(full(path)))
+    for path, mode in plan["dirs"]:
+        attempt(path, lambda: _folder(full(path), 0o700 | mode))
+    for number, path in enumerate(plan["files"]):
+        attempt(path, lambda: _place(os.path.join(staging, str(number)), full(path)))
+    for path, target in plan["links"]:
+        def link() -> None:
+            _remove(full(path))
+            os.symlink(target, full(path))
+        attempt(path, link)
+    for path, mode in plan["modes"] + plan["dirs"][::-1]:
+        attempt(path, lambda: None if os.path.islink(full(path)) else os.chmod(full(path), mode))
+
+
+def _folder(path: str, mode: int) -> None:
+    try:
+        st = os.lstat(path)
+        if stat.S_ISDIR(st.st_mode):
+            os.chmod(path, mode)
+            return
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    os.mkdir(path, mode)
+
+
+def _place(source: str, path: str) -> None:
+    if os.path.isdir(path) and not os.path.islink(path):
+        _remove(path)
+    os.rename(source, path)
+
+
+def _remove(path: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(path)
+        return
+    try:
+        os.rmdir(path)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+        if os.path.basename(path) != STAGING and not path.endswith("/" + STAGING):
+            return              # something is in it that is no part of the snapshots: the folder stays
+        shutil.rmtree(path)
+
+
+# -- the store ---------------------------------------------------------------------------------------
+class Store:
+    def __init__(self, base: str, slug: str, home: str, who=None, min_free: int = MIN_FREE):
+        self.folder = os.path.join(base, slug)
+        self.home, self.who, self.min_free = home, who, min_free
+        self._lock = None
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        os.chmod(base, 0o700)
+
+    def __enter__(self):
+        for name in ("", "objects", "snaps"):
+            os.makedirs(os.path.join(self.folder, name), mode=0o700, exist_ok=True)
+        self._lock = open(os.path.join(self.folder, "lock"), "w")
+        deadline = time.time() + LOCK_SECONDS
+        while True:
+            try:
+                fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.time() > deadline:
+                    raise SnapshotError("another snapshot of this program is still being made")
+                time.sleep(0.1)
+
+    def __exit__(self, *_):
+        self._lock.close()
+        return False
+
+    def _snap(self, number: str, kind: str) -> str:
+        if not ID_RE.fullmatch(number):
+            raise SnapshotError("this is not the name of a snapshot")
+        return os.path.join(self.folder, "snaps", number + kind)
+
+    def _object(self, sha: str) -> str:
+        return os.path.join(self.folder, "objects", sha[:2], sha[2:])
+
+    def _write(self, path: str, raw: bytes) -> None:
+        temp = path + ".tmp"
+        with open(temp, "wb") as out:
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, path)
+
+    # -- what is there ---------------------------------------------------------------------------
+    def heads(self) -> list:
+        """Newest first. One that cannot be read is left out; its objects go with the next cleaning."""
+        found = []
+        try:
+            names = os.listdir(os.path.join(self.folder, "snaps"))
+        except OSError:
+            return []
+        for name in sorted(names, reverse=True):
+            if name.endswith(".json") and ID_RE.fullmatch(name[:-5]):
+                try:
+                    with open(os.path.join(self.folder, "snaps", name), "rb") as handle:
+                        head = json.loads(handle.read(65536))
+                    if isinstance(head, dict) and os.path.exists(self._snap(name[:-5], ".files")):
+                        found.append({**head, "id": name[:-5]})
+                except (OSError, ValueError):
+                    pass
+        return found
+
+    def entries(self, number: str) -> dict:
+        try:
+            with open(self._snap(number, ".files"), "rb") as handle:
+                data = json.loads(zlib.decompress(handle.read()))
+        except (OSError, ValueError, zlib.error):
+            raise SnapshotError("this snapshot no longer exists, or cannot be read") from None
+        return data
+
+    def unfinished(self) -> dict:
+        try:
+            with open(os.path.join(self.folder, "restore.json"), "rb") as handle:
+                data = json.loads(handle.read(4096))
+            return data if isinstance(data, dict) and ID_RE.fullmatch(str(data.get("id"))) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def used(self) -> int:
+        total = 0
+        for folder, _, names in os.walk(os.path.join(self.folder, "objects")):
+            for name in names:
+                try:
+                    total += os.lstat(os.path.join(folder, name)).st_blocks * 512
+                except OSError:
+                    pass
+        return total
+
+    def list(self) -> dict:
+        return {"snapshots": self.heads(), "bytes": self.used(), "unfinished": self.unfinished().get("id")}
+
+    # -- making ----------------------------------------------------------------------------------
+    def _scan(self, previous: dict, contents: bool, room: int) -> tuple:
+        """(entries, left out, new bytes in the store)."""
+        known = {path: item["k"] for path, item in previous.items() if item["t"] == "f" and item.get("k")}
+        entries: dict = {}
+        left_out: list = []
+        added = 0
+        with Child(self.who, lambda pipe: read_home(self.home, pipe, contents)) as pipe:
+            pipe.send({"known": known})
+            pipe.flush()
+            while True:
+                item = pipe.take()
+                kind = item.get("t")
+                if kind == "end":
+                    break
+                if kind == "x":
+                    if item.get("p") == "":
+                        raise SnapshotError("the program's home folder cannot be read")
+                    left_out.append(safe_path(item.get("p")))
+                    continue
+                path = safe_path(item.get("p"))
+                mode = int(item.get("m") or 0) & 0o777
+                if len(entries) >= MAX_FILES:
+                    raise SnapshotError("there are more than %d files in the program's home folder" % MAX_FILES)
+                if kind == "d":
+                    entries[path] = {"t": "d", "m": mode}
+                elif kind == "l":
+                    entries[path] = {"t": "l", "to": str(item.get("to"))[:4096]}
+                elif kind == "s" and path in known:
+                    entries[path] = {**previous[path], "m": mode}
+                elif kind == "f":
+                    marks = [int(n) for n in item["k"]][:4]
+                    sha, size, new = self._take(pipe, contents, room - added)
+                    added += new
+                    entries[path] = {"t": "f", "m": mode, "sha": sha, "size": size if contents else marks[0], "time": marks[1]}
+                    if pipe_calm(self._last):
+                        entries[path]["k"] = marks
+                else:
+                    raise SnapshotError("the program's files could not be read (a message is damaged)")
+        return entries, left_out, added
+
+    def _take(self, pipe: Pipe, contents: bool, room: int) -> tuple:
+        """One file out of the pipe, into the store."""
+        digest, size, packed = hashlib.sha256(), 0, 0
+        temp = os.path.join(self.folder, "objects", "new.tmp")
+        out = open(temp, "wb") if contents else None
+        try:
+            pack = zlib.compressobj(1)
+            while True:
+                chunk = pipe.raw(CHUNK)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_FILE_BYTES:
+                    raise SnapshotError("a file grew while it was read")
+                digest.update(chunk)
+                if out is not None:
+                    raw = pack.compress(chunk)
+                    packed += len(raw)
+                    out.write(raw)
+                    if packed > room:
+                        raise SnapshotError("the files of this program need more space than snapshots may use")
+                    self._space(len(raw))
+            self._last = pipe.take()
+            if out is None:
+                sha = str(self._last.get("sha"))
+                if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                    raise SnapshotError("the program's files could not be read (a message is damaged)")
+                return sha, size, 0
+            out.write(pack.flush())
+            out.flush()
+            os.fsync(out.fileno())
+            sha = digest.hexdigest()
+            path = self._object(sha)
+            if os.path.exists(path):
+                return sha, size, 0
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            os.replace(temp, path)
+            return sha, size, packed
+        finally:
+            if out is not None:
+                out.close()
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+
+    _checked = 1 << 60
+    _last: dict = {}
+
+    def _space(self, written: int) -> None:
+        """Looked at every 64 MB: the disk of the grid must not run full because of snapshots."""
+        self._checked += written
+        if self._checked > 64 * 1024 * 1024:
+            self._checked = 0
+            room = os.statvfs(self.folder)
+            if room.f_bavail * room.f_frsize < self.min_free:
+                raise SnapshotError("the disk of the grid is almost full")
+
+    def create(self, kind: str, max_mb: int, head: dict, keep: str = "") -> dict:
+        if kind not in KINDS or not 1 <= max_mb <= MAX_STORE_MB:
+            raise SnapshotError("wrong kind of snapshot")
+        if self.unfinished() and kind != "safety":
+            raise SnapshotError("a restore of this program was interrupted and has to be finished first")
+        heads = self.heads()
+        if kind == "manual" and sum(h.get("kind") == "manual" for h in heads) >= KEEP["manual"]:
+            raise SnapshotError("there are %d snapshots that you have made yourself; delete one first" % KEEP["manual"])
+        previous = {}
+        for old in heads[:3]:
+            try:
+                previous = self.entries(old["id"])["entries"]
+                break
+            except SnapshotError:
+                continue
+        limit = max_mb * 1024 * 1024
+        self._checked = 1 << 60
+        try:
+            self._space(0)
+            entries, left_out, added = self._scan(previous, True, limit)
+        except BaseException:
+            self.clean()
+            raise
+        if kind == "auto" and heads and _contents(previous) == _contents(entries):
+            return {"ok": True, "id": heads[0]["id"], "unchanged": True}
+        number = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2)
+        while heads and number <= heads[0]["id"]:           # the clock was set back: the order must stay right
+            stamp = heads[0]["id"][:15]
+            number = "%s-%04x" % (stamp, int(heads[0]["id"][16:], 16) + 1) if heads[0]["id"][16:] != "ffff" else "%s-0000" % time.strftime(
+                "%Y%m%d-%H%M%S", time.gmtime(_seconds(stamp) + 1))
+        files = [e for e in entries.values() if e["t"] == "f"]
+        info = {"kind": kind, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "files": len(files), "size": sum(e["size"] for e in files),
+                "added": added, "left_out": len(left_out), "why": str(head.get("why") or "")[:300],
+                "run_id": head.get("run_id") if isinstance(head.get("run_id"), int) else None}
+        self._write(self._snap(number, ".files"), zlib.compress(json.dumps({"entries": entries, "left_out": left_out}).encode("ascii"), 6))
+        self._write(self._snap(number, ".json"), json.dumps(info).encode("ascii"))
+        if kind != "safety":
+            # What goes by itself may make room. When that is not enough, the new one goes, and nothing else does.
+            safety = next((h["id"] for h in heads if h.get("kind") == "safety"), number)
+            if self._size([number, safety] + [h["id"] for h in heads if h.get("kind") == "manual"]) > limit:
+                self._drop(number)
+                self.clean()
+                raise SnapshotError("the snapshots you have made yourself take up the space snapshots may use; delete one, or allow more space")
+        removed = self.prune(limit, {number, keep})
+        return {"ok": True, "id": number, "removed": removed, **info}
+
+    def prune(self, limit: int, keep: set) -> int:
+        """Oldest first. Never the new one, never one the user has made, never the last way back from a restore."""
+        gone = 0
+        heads = self.heads()
+        for kind in ("auto", "safety"):
+            for old in [h for h in heads if h.get("kind") == kind][KEEP[kind]:]:
+                gone += self._drop(old["id"]) if old["id"] not in keep else 0
+        if gone:
+            self.clean()
+        while self.used() > limit:
+            heads = self.heads()
+            safety = next((h["id"] for h in heads if h.get("kind") == "safety"), None)
+            old = [h["id"] for h in heads if h.get("kind") != "manual" and h["id"] not in keep | {safety}]
+            if not old:
+                break
+            for number in old[-max(1, len(old) // 4):]:
+                gone += self._drop(number)
+            self.clean()
+        return gone
+
+    def _size(self, numbers: list) -> int:
+        """The space the contents of these take up together."""
+        needed = set()
+        for number in numbers:
+            try:
+                needed |= {e["sha"] for e in self.entries(number)["entries"].values() if e["t"] == "f"}
+            except SnapshotError:
+                pass
+        total = 0
+        for sha in needed:
+            try:
+                total += os.lstat(self._object(sha)).st_blocks * 512
+            except OSError:
+                pass
+        return total
+
+    def _drop(self, number: str) -> int:
+        for kind in (".json", ".files"):
+            try:
+                os.unlink(self._snap(number, kind))
+            except FileNotFoundError:
+                pass
+        return 1
+
+    def clean(self) -> None:
+        """Remove every object no snapshot needs."""
+        needed = set()
+        complete = True
+        for head in self.heads():
+            try:
+                needed |= {e["sha"] for e in self.entries(head["id"])["entries"].values() if e["t"] == "f"}
+            except (SnapshotError, KeyError, TypeError):
+                complete = False            # then nothing is thrown away: it could belong to this one
+        base = os.path.join(self.folder, "objects")
+        for folder in os.listdir(base):
+            path = os.path.join(base, folder)
+            if folder.endswith(".tmp"):
+                os.unlink(path)
+            elif complete and os.path.isdir(path):
+                for name in os.listdir(path):
+                    if folder + name not in needed:
+                        os.unlink(os.path.join(path, name))
+
+    def delete(self, number: str) -> dict:
+        if self.unfinished().get("id") == number or self.unfinished().get("safety") == number:
+            raise SnapshotError("this snapshot is needed for a restore that is not finished")
+        if not any(h["id"] == number for h in self.heads()):
+            raise SnapshotError("this snapshot no longer exists")
+        self._drop(number)
+        self.clean()
+        return {"ok": True}
+
+    # -- going back ------------------------------------------------------------------------------
+    def plan(self, now: dict, then: dict) -> dict:
+        """What has to happen so that ``now`` becomes ``then``. What was left out of either is not touched."""
+        new, old = then["entries"], now["entries"]
+        left = set(then["left_out"]) | set(now["left_out"])
+        shielded = set(left)
+        for path in left:
+            while "/" in path:
+                path = path.rpartition("/")[0]
+                shielded.add(path)                  # a folder with something in it that is not in the snapshot stays
+        same = lambda a, b: a is not None and a["t"] == b["t"] and (a["t"] == "d" or a.get("sha") == b.get("sha") and a.get("to") == b.get("to"))  # noqa: E731
+        delete = [p for p, e in old.items() if p not in shielded and (p not in new or new[p]["t"] != e["t"])]
+        write = [p for p, e in new.items() if p not in left and not same(old.get(p), e)]
+        touched = {p.rpartition("/")[0] for p in delete + write}
+        shut = sorted(p for p in touched if p in old and old[p]["t"] == "d" and old[p]["m"] & 0o300 != 0o300 and p not in left)
+        return {"open": shut, "delete": sorted(delete, key=lambda p: (-p.count("/"), p)),
+                "dirs": sorted([p, new[p]["m"]] for p in new if new[p]["t"] == "d" and p not in left and (p in write or p in shut or old[p]["m"] != new[p]["m"])),
+                "files": sorted(p for p in write if new[p]["t"] == "f"),
+                "links": sorted([p, new[p]["to"]] for p in write if new[p]["t"] == "l"),
+                "modes": sorted([p, new[p]["m"]] for p, e in new.items() if e["t"] == "f" and p not in left and p not in write and old[p]["m"] != e["m"])}
+
+    def compare(self, number: str) -> dict:
+        """What a restore would do now. Changes nothing."""
+        then = self.entries(number)
+        entries, left_out, _ = self._scan(then["entries"], False, 0)
+        plan = self.plan({"entries": entries, "left_out": left_out}, then)
+        back = [p for p in plan["files"] + [p for p, _ in plan["links"]] if p not in entries]
+        changed = [p for p in plan["files"] + [p for p, _ in plan["links"]] if p in entries]
+        gone = [p for p in plan["delete"] if entries[p]["t"] != "d" and p not in then["entries"]]
+        show = lambda paths: [p.encode("utf-8", "replace").decode("utf-8") for p in paths[:100]]        # noqa: E731
+        return {"ok": True, "back": len(back), "changed": len(changed), "gone": len(gone), "back_files": show(back), "changed_files": show(changed),
+                "gone_files": show(gone)}
+
+    def restore(self, number: str, max_mb: int) -> dict:
+        """The caller has stopped the program. Repeats safely: what is right already is not touched again."""
+        then = self.entries(number)
+        pending = self.unfinished()
+        if pending and pending["id"] != number:
+            raise SnapshotError("another restore of this program was interrupted and has to be finished first")
+        wanted = {e["sha"] for e in then["entries"].values() if e["t"] == "f"}
+        if any(not os.path.exists(self._object(sha)) for sha in wanted):
+            raise SnapshotError("a part of this snapshot is missing; nothing was changed")
+        if pending:
+            safety = pending.get("safety")
+            entries, left_out, _ = self._scan(then["entries"], False, 0)
+            now = {"entries": entries, "left_out": left_out}
+        else:
+            head = next((h for h in self.heads() if h["id"] == number), {})
+            made = self.create("safety", max_mb, {"why": "Before going back to the snapshot of %s" % head.get("at", "")}, keep=number)
+            safety = made["id"]
+            now = self.entries(safety)
+            then = self.entries(number)             # still there?
+        plan = self.plan(now, then)
+        journal = os.path.join(self.folder, "restore.json")
+        with Child(self.who, lambda pipe: write_home(self.home, pipe)) as pipe:
+            pipe.send(plan)
+            for at, path in enumerate(plan["files"]):
+                entry = then["entries"][path]
+                pipe.send({"t": "f", "n": at, "m": entry["m"], "time": entry["time"]})
+                self._give(pipe, entry["sha"])
+            pipe.send({"t": "end"})
+            pipe.flush()
+            if pipe.take().get("staged") != len(plan["files"]):
+                raise SnapshotError("the files could not be prepared; nothing was changed")
+            self._write(journal, json.dumps({"id": number, "safety": safety, "at": time.time()}).encode("ascii"))
+            pipe.send({"go": True})
+            pipe.flush()
+            result = pipe.take()
+        os.unlink(journal)
+        return {"ok": True, "id": number, "safety": safety, "written": len(plan["files"]) + len(plan["links"]), "deleted": len(plan["delete"]),
+                "failed": int(result.get("failed") or 0)}
+
+    def _give(self, pipe: Pipe, sha: str) -> None:
+        digest, unpack = hashlib.sha256(), zlib.decompressobj()
+        with open(self._object(sha), "rb") as handle:
+            while True:
+                raw = handle.read(CHUNK // 4)
+                data = unpack.decompress(raw, CHUNK) if raw else unpack.flush()
+                while data:
+                    digest.update(data)
+                    for start in range(0, len(data), CHUNK):
+                        pipe.blob(data[start:start + CHUNK])
+                    data = unpack.decompress(unpack.unconsumed_tail, CHUNK) if unpack.unconsumed_tail else b""
+                if not raw:
+                    break
+        if digest.hexdigest() != sha:
+            raise SnapshotError("a part of this snapshot is damaged; nothing was changed")
+        pipe.blob(b"")
+
+
+def _contents(entries: dict) -> dict:
+    return {path: (e["t"], e.get("m"), e.get("sha"), e.get("to")) for path, e in entries.items()}
+
+
+def pipe_calm(last: dict) -> bool:
+    return last.get("calm") is True
+
+
+def _seconds(stamp: str) -> float:
+    import calendar
+    return calendar.timegm(time.strptime(stamp, "%Y%m%d-%H%M%S"))
+
+
+def remove_store(base: str, slug: str) -> None:
+    shutil.rmtree(os.path.join(base, slug), ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit("gridctl runs this; see gridctl snapshot-create")

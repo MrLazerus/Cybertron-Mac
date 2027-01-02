@@ -1236,6 +1236,17 @@ class Runtime:
         task.add_done_callback(self._bg.discard)
         return task
 
+    def is_working(self, program_id: int) -> bool:
+        """A run is going on, also one that is paused or waits for an answer."""
+        state = self._states.get(program_id)
+        return state is not None and state.run_id is not None
+
+    def tell(self, program_id: int, notice: str, for_model: str) -> None:
+        """Something happened to a program while it was not working. It reads about it in its next run; none is started."""
+        self._close_dangling(program_id, None, INTERRUPTED_RESULT)
+        self._hist_add(program_id, None, {"role": "user", "content": for_model})
+        self._add_message(program_id, None, "system", "notice", source="system", content=notice)
+
     async def stop(self, program_id: int) -> None:
         """STOP. Messages from other programs then wait until the user releases them; otherwise the next one
         would start the program again at once."""
@@ -1746,6 +1757,8 @@ class Runtime:
                 if state.stop_requested or self.kill:
                     raise _Stop()
                 await self._gate(state)
+                if self._admin is not None:     # its files are being put back to a snapshot
+                    await self._interruptible(state, self._admin.snapshots.wait(program_id))
                 for item in self._take_for_run(state, run_id, first):
                     if item.routine_id is not None:
                         routine_ids.append(item.routine_id)

@@ -389,6 +389,7 @@ def create_app(
     if is_fake:
         fake_grid = ctx.gridctl.backend
         ctx.programd.backend.desktop_up = lambda slug: fake_grid.programs.get(slug, {}).get("desktop", "active") == "active"
+        fake_grid.disk = ctx.programd.backend
     # In fake mode the provisioned file is only used when CYBERTRON_ETC points at a dev tree
     # (`make run-fake` pre-creates the token there); otherwise one is generated under the data dir.
     # No setup token is read or generated without a login.

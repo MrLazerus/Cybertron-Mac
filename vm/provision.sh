@@ -688,7 +688,7 @@ except OSError: pass' "$link" >/dev/null 2>&1 || true
     if [ -L /etc/binfmt.d/WSLInterop.conf ] && [ "$(readlink /etc/binfmt.d/WSLInterop.conf)" = /dev/null ]; then
         rm -f /etc/binfmt.d/WSLInterop.conf
     fi
-    rm -rf "$ETC_DIR" "$DATA_DIR" /var/lib/cybertron-tmp /var/lib/cybertron-dev /run/cybertron /run/cybertron-hostgpu "$INSTALL_DIR"
+    rm -rf "$ETC_DIR" "$DATA_DIR" /var/lib/cybertron-tmp /var/lib/cybertron-dev /var/lib/cybertron-snapshots /run/cybertron /run/cybertron-hostgpu "$INSTALL_DIR"
     # what an upgrade leaves: the version before, and the trust root
     rm -rf "$INSTALL_DIR.prev" "$INSTALL_DIR.prev.tmp" "$INSTALL_DIR.failed" "$INSTALL_DIR.reserve" "$TRUST_DIR"
     # and what a run of this script that was stopped leaves
@@ -1452,13 +1452,13 @@ fi
 
 # Checkouts that passed through Windows may carry CRLF line endings.
 find "$INSTALL_DIR" -type f \
-    \( -name '*.sh' -o -name '*.py' -o -name 'gridctl' -o -name 'cybertron-update' -o -name '*.service' \
+    \( -name '*.sh' -o -name '*.py' -o -name 'gridctl' -o -name 'cybertron-update' -o -name 'cybertron-snapshot' -o -name '*.service' \
        -o -name '*.timer' -o -name '*.nft' -o -name '*.svg' \) \
     -exec sed -i 's/\r$//' {} +
 
 chown -R root:root "$INSTALL_DIR"
 chmod -R u+rwX,go+rX,go-w "$INSTALL_DIR"
-chmod 0755 "$INSTALL_DIR/vm/gridctl" "$INSTALL_DIR/vm/cybertron-update" "$INSTALL_DIR/vm/provision.sh" "$INSTALL_DIR"/vm/session/*.sh
+chmod 0755 "$INSTALL_DIR/vm/gridctl" "$INSTALL_DIR/vm/cybertron-update" "$INSTALL_DIR/vm/cybertron-snapshot" "$INSTALL_DIR/vm/provision.sh" "$INSTALL_DIR"/vm/session/*.sh
 find "$INSTALL_DIR/scripts" -maxdepth 1 -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0755 {} + 2>/dev/null || true
 
 # Services cannot write __pycache__ into a root-owned tree: precompile once.

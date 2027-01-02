@@ -1,0 +1,380 @@
+"""Snapshots of a program's home: vm/cybertron-snapshot through gridctl (SPEC section 13.3). Runs without root, in a temporary folder."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import stat
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_vm_gridctl import GRIDCTL, GridctlCase
+
+
+def load():
+    before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        loader = importlib.machinery.SourceFileLoader("cybertron_snapshot", str(Path(GRIDCTL).parent / "cybertron-snapshot"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("cybertron_snapshot", loader))
+        loader.exec_module(module)
+        return module
+    finally:
+        sys.dont_write_bytecode = before
+
+
+snap = load()
+
+
+def look(home: Path) -> dict:
+    """Everything in a folder: kind, mode, and contents."""
+    out = {}
+    for folder, dirs, files in os.walk(home):
+        for name in dirs + files:
+            path = Path(folder, name)
+            st = path.lstat()
+            key = str(path.relative_to(home))
+            if stat.S_ISLNK(st.st_mode):
+                out[key] = ("link", os.readlink(path))
+            elif stat.S_ISDIR(st.st_mode):
+                out[key] = ("dir", stat.S_IMODE(st.st_mode))
+            elif stat.S_ISREG(st.st_mode):
+                out[key] = ("file", stat.S_IMODE(st.st_mode), path.read_bytes() if os.access(path, os.R_OK) else None)
+            else:
+                out[key] = ("other",)
+    return out
+
+
+class SnapshotCase(GridctlCase):
+    def setUp(self):
+        super().setUp()
+        self.ok("program-create", "scout", "10")
+        self.home = self.root / "home/program-scout"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.store = self.root / "var/lib/cybertron-snapshots/scout"
+        self.addCleanup(self.open_up)
+        self.put("Projects/one.txt", "one")
+        self.put("Projects/deep/two.sh", "echo two", 0o755)
+        (self.home / "Empty").mkdir()
+        (self.home / "link").symlink_to("Projects/one.txt")
+
+    def open_up(self):
+        for folder, _, _ in os.walk(self.root):
+            os.chmod(folder, 0o700)
+
+    def put(self, name, data, mode=0o644):
+        path = self.home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data.encode() if isinstance(data, str) else data)
+        path.chmod(mode)
+        return path
+
+    def create(self, kind="manual", mb=100, **head):
+        return self.ok("snapshot-create", "scout", kind, str(mb), stdin=json.dumps(head))
+
+    def restore(self, number, mb=100):
+        return self.ok("snapshot-restore", "scout", number, str(mb))
+
+    def listed(self):
+        return self.ok("snapshot-list", "scout")["snapshots"]
+
+    def objects(self):
+        return sorted(p for p in (self.store / "objects").rglob("*") if p.is_file())
+
+
+class RoundTripTests(SnapshotCase):
+    def test_everything_goes_back_and_the_going_back_can_be_undone(self):
+        before = look(self.home)
+        number = self.create(why="test", run_id=7)["id"]
+        self.put("Projects/one.txt", "changed")
+        shutil.rmtree(self.home / "Projects/deep")
+        (self.home / "Empty").rmdir()
+        (self.home / "link").unlink()
+        (self.home / "link").symlink_to("elsewhere")
+        self.put("New/thing.txt", "new")
+        after = look(self.home)
+        diff = self.ok("snapshot-compare", "scout", number)
+        self.assertEqual((diff["back_files"], diff["changed_files"], diff["gone_files"]),
+                         (["Projects/deep/two.sh"], ["Projects/one.txt", "link"], ["New/thing.txt"]))
+        self.assertEqual(look(self.home), after, "comparing changes nothing")
+        done = self.restore(number)
+        self.assertEqual(done["failed"], 0)
+        self.assertEqual(look(self.home), before)
+        heads = self.listed()
+        self.assertEqual([h["kind"] for h in heads], ["safety", "manual"])
+        self.assertEqual((heads[1]["why"], heads[1]["run_id"], heads[1]["files"]), ("test", 7, 2))
+        self.restore(done["safety"])
+        self.assertEqual(look(self.home), after)
+
+    def test_time_of_a_file_comes_back(self):
+        path = self.put("old.txt", "x")
+        os.utime(path, ns=(10**18, 10**18))
+        number = self.create()["id"]
+        path.write_text("y")
+        self.restore(number)
+        self.assertEqual(path.stat().st_mtime_ns, 10**18)
+
+    def test_a_file_and_a_folder_that_changed_places(self):
+        self.put("a", "file")
+        self.put("b/inner", "in a folder")
+        before = look(self.home)
+        number = self.create()["id"]
+        (self.home / "a").unlink()
+        self.put("a/x", "x")
+        shutil.rmtree(self.home / "b")
+        self.put("b", "now a file")
+        self.assertEqual(self.restore(number)["failed"], 0)
+        self.assertEqual(look(self.home), before)
+
+    def test_read_only_folders(self):
+        self.put("mod/pkg/a.go", "package a", 0o444)
+        (self.home / "mod/pkg").chmod(0o555)
+        before = look(self.home)
+        number = self.create()["id"]
+        (self.home / "mod/pkg").chmod(0o755)
+        (self.home / "mod/pkg/a.go").unlink()
+        self.put("mod/pkg/b.go", "package b")
+        (self.home / "mod/pkg").chmod(0o555)
+        self.assertEqual(self.restore(number)["failed"], 0)
+        self.assertEqual(look(self.home), before)
+
+    def test_large_and_empty_files(self):
+        data = os.urandom(3 * snap.CHUNK + 17)
+        self.put("big.bin", data)
+        self.put("zeros.bin", b"\0" * (5 * snap.CHUNK))
+        self.put("nothing", "")
+        number = self.create()["id"]
+        for name in ("big.bin", "zeros.bin", "nothing"):
+            (self.home / name).unlink()
+        self.restore(number)
+        self.assertEqual((self.home / "big.bin").read_bytes(), data)
+        self.assertEqual((self.home / "zeros.bin").read_bytes(), b"\0" * (5 * snap.CHUNK))
+        self.assertEqual((self.home / "nothing").read_bytes(), b"")
+
+    def test_odd_names(self):
+        for name in ("with space", "new\nline", "-rf", "quote'\"", "umlaut \u00e4"):
+            self.put(name, name)
+        before = look(self.home)
+        number = self.create()["id"]
+        for path in list(self.home.iterdir()):
+            shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+        self.restore(number)
+        self.assertEqual(look(self.home), before)
+
+
+class WhatIsLeftAloneTests(SnapshotCase):
+    def test_caches_and_the_browser(self):
+        self.put(".cache/x", "c")
+        self.put(".cybertron/chrome-profile/Cookies", "cookie one")
+        self.put(".cybertron/inbox/mail.txt", "mail")
+        number = self.create()["id"]
+        self.put(".cache/x", "c2")
+        self.put(".cybertron/chrome-profile/Cookies", "cookie two")
+        (self.home / ".cybertron/inbox/mail.txt").unlink()
+        self.restore(number)
+        self.assertEqual((self.home / ".cache/x").read_text(), "c2")
+        self.assertEqual((self.home / ".cybertron/chrome-profile/Cookies").read_text(), "cookie two")
+        self.assertEqual((self.home / ".cybertron/inbox/mail.txt").read_text(), "mail")
+
+    def test_what_cannot_be_read_stays(self):
+        number = self.create()["id"]
+        os.mkfifo(self.home / "pipe")
+        self.put("New/secret", "mine", 0o000)
+        self.put("New/plain", "goes")
+        made = self.create("auto")
+        self.assertEqual(made["left_out"], 2)
+        self.restore(number)
+        self.assertTrue(stat.S_ISFIFO((self.home / "pipe").lstat().st_mode))
+        self.assertTrue((self.home / "New/secret").exists())
+        self.assertFalse((self.home / "New/plain").exists())
+
+    def test_a_link_is_never_followed(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "private.txt").write_text("not for the store")
+        self.put("docs/private.txt", "mine")
+        number = self.create()["id"]
+        shutil.rmtree(self.home / "docs")
+        (self.home / "docs").symlink_to(outside)
+        (self.home / "one").symlink_to(outside / "private.txt")
+        made = self.create("auto")
+        names = snap.Store(str(self.store.parent), "scout", str(self.home)).entries(made["id"])["entries"]
+        self.assertEqual((names["docs"]["t"], names["one"]["t"]), ("l", "l"))
+        self.assertNotIn("docs/private.txt", names)
+        self.restore(number)
+        self.assertEqual((outside / "private.txt").read_text(), "not for the store")
+        self.assertEqual((self.home / "docs/private.txt").read_text(), "mine")
+        self.assertFalse((self.home / "docs").is_symlink())
+
+    def test_the_store_is_closed(self):
+        self.create()
+        for path in (self.store.parent, self.store, self.store / "snaps", self.store / "objects"):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700, path)
+
+
+class StoreTests(SnapshotCase):
+    def test_contents_are_kept_once_and_go_with_the_last_snapshot(self):
+        first = self.create()["id"]
+        count = len(self.objects())
+        self.assertTrue(self.create("auto")["unchanged"])
+        self.put("Projects/copy.txt", "one")
+        second = self.create()
+        self.assertEqual((second["added"], len(self.objects())), (0, count))
+        self.put("Projects/three.txt", "three")
+        third = self.create()["id"]
+        self.assertEqual(len(self.objects()), count + 1)
+        self.ok("snapshot-delete", "scout", third)
+        self.assertEqual(len(self.objects()), count)
+        self.ok("snapshot-delete", "scout", second["id"])
+        self.ok("snapshot-delete", "scout", first)
+        self.assertEqual((self.objects(), self.listed()), ([], []))
+
+    def test_a_change_that_hides_its_time_is_seen(self):
+        path = self.home / "Projects/one.txt"
+        before = path.stat().st_mtime_ns
+        self.create()
+        path.write_text("two")                          # the same size
+        os.utime(path, ns=(before, before))
+        number = self.create("auto")
+        self.assertNotIn("unchanged", number)
+        path.write_text("xyz")
+        self.restore(number["id"])
+        self.assertEqual(path.read_text(), "two")
+
+    def test_the_oldest_automatic_ones_make_room(self):
+        manual = self.create()["id"]
+        made = []
+        for _ in range(4):
+            self.put("noise.bin", os.urandom(400_000))
+            made.append(self.create("auto", mb=1)["id"])
+        kept = [h["id"] for h in self.listed()]
+        self.assertIn(manual, kept)
+        self.assertIn(made[-1], kept)
+        self.assertNotIn(made[0], kept)
+        self.assertLessEqual(self.ok("snapshot-list", "scout")["bytes"], 1024 * 1024)
+
+    def test_nothing_is_lost_when_there_is_no_room(self):
+        self.put("noise.bin", os.urandom(800_000))
+        self.create(mb=1)
+        self.put("noise.bin", os.urandom(800_000))
+        before = self.listed(), self.objects()
+        self.assertIn("take up the space", self.fails("snapshot-create", "scout", "auto", "1", stdin="{}"))
+        self.assertEqual((self.listed(), self.objects()), before)
+        self.put("noise.bin", os.urandom(1_500_000))
+        self.assertIn("more space", self.fails("snapshot-create", "scout", "manual", "1", stdin="{}"))
+        self.assertEqual((self.listed(), self.objects()), before)
+
+    def test_going_back_to_the_oldest_does_not_throw_it_away(self):
+        self.put("noise.bin", os.urandom(700_000))
+        first = self.create("auto", mb=1)["id"]
+        want = (self.home / "noise.bin").read_bytes()
+        self.put("noise.bin", os.urandom(700_000))
+        self.restore(first, mb=1)
+        self.assertEqual((self.home / "noise.bin").read_bytes(), want)
+        self.assertEqual(self.listed()[0]["kind"], "safety")
+
+    def test_a_full_disk(self):
+        store = snap.Store(str(self.store.parent), "scout", str(self.home), min_free=1 << 62)
+        with store, self.assertRaisesRegex(snap.SnapshotError, "almost full"):
+            store.create("auto", 100, {})
+
+    def test_too_many_files(self):
+        with mock.patch.object(snap, "MAX_FILES", 3), snap.Store(str(self.store.parent), "scout", str(self.home), min_free=0) as store:
+            with self.assertRaisesRegex(snap.SnapshotError, "more than 3 files"):
+                store.create("auto", 100, {})
+
+    def test_the_order_holds_when_the_clock_goes_back(self):
+        with snap.Store(str(self.store.parent), "scout", str(self.home), min_free=0) as store:
+            first = store.create("manual", 100, {})["id"]
+            self.put("x", "x")
+            with mock.patch.object(snap.time, "gmtime", lambda *_: (2001, 1, 1, 0, 0, 0, 0, 1, 0)):
+                second = store.create("manual", 100, {})["id"]
+            self.assertGreater(second, first)
+            self.assertEqual(store.heads()[0]["id"], second)
+
+
+class WhenItGoesWrongTests(SnapshotCase):
+    def test_a_damaged_part_changes_nothing(self):
+        number = self.create()["id"]
+        for path in self.home.glob("Projects/*.txt"):
+            path.write_text("newer")
+        before = look(self.home)
+        for path in self.objects():
+            path.write_bytes(snap.zlib.compress(b"something else"))
+        self.assertIn("damaged", self.fails("snapshot-restore", "scout", number, "100"))
+        self.assertEqual(look(self.home), before, "no rest of the preparation either")
+        for path in self.objects():
+            path.unlink()
+        self.assertIn("missing", self.fails("snapshot-restore", "scout", number, "100"))
+        self.assertEqual(look(self.home), before)
+
+    def test_a_restore_that_was_cut_off_is_finished(self):
+        before = look(self.home)
+        number = self.create()["id"]
+        self.put("Projects/one.txt", "changed")
+        self.put("New/thing.txt", "new")
+        real = snap._place
+        with snap.Store(str(self.store.parent), "scout", str(self.home), min_free=0) as store:
+            with mock.patch.object(snap, "_place", lambda *_: os._exit(9)), self.assertRaises(snap.SnapshotError):
+                store.restore(number, 100)
+        self.assertIs(snap._place, real)
+        self.assertNotEqual(look(self.home), before)
+        self.assertEqual(self.ok("snapshot-list", "scout")["unfinished"], number)
+        self.assertIn("interrupted", self.fails("snapshot-create", "scout", "auto", "100", stdin="{}"))
+        self.assertIn("needed", self.fails("snapshot-delete", "scout", number))
+        self.restore(number)
+        self.assertEqual(look(self.home), before)
+        self.assertIsNone(self.ok("snapshot-list", "scout")["unfinished"])
+        self.assertEqual([h["kind"] for h in self.listed()], ["safety", "manual"], "the way back is from before the first try")
+
+    def test_bad_arguments(self):
+        for args in (("snapshot-create", "scout", "safety", "100"), ("snapshot-create", "scout", "auto", "0"), ("snapshot-create", "scout", "auto", "1000000"),
+                     ("snapshot-create", "../x", "auto", "1"), ("snapshot-restore", "scout", "../../etc", "1"), ("snapshot-delete", "scout", "x"),
+                     ("snapshot-compare", "scout", "20270101-000000-zzzz"), ("snapshot-list",)):
+            self.assertEqual(self.run_ctl(*args, stdin="{}")[0], 2, args)
+        self.assertIn("no longer exists", self.fails("snapshot-restore", "scout", "20270101-000000-0000", "1"))
+        self.fails("snapshot-list", "nobody")
+
+    def test_paths_out_of_the_pipe_are_checked(self):
+        for path in ("", "/etc/passwd", "../x", "a/../b", "a//b", "./a", "a\0b", None, 5):
+            with self.assertRaises(snap.SnapshotError):
+                snap.safe_path(path)
+        self.assertEqual(snap.safe_path("a/..b/c"), "a/..b/c")
+
+    def test_a_deleted_program_takes_its_snapshots_along(self):
+        self.create()
+        self.ok("program-delete", "scout")
+        self.assertFalse(self.store.exists())
+
+    def test_not_while_an_upgrade_runs(self):
+        number = self.create()["id"]
+        folder = self.root / "var/lib/cybertron-update"
+        folder.mkdir(parents=True)
+        (folder / "in-progress.json").write_text(json.dumps({"state": "backing_up"}))
+        self.assertIn("upgrade", self.fails("snapshot-create", "scout", "auto", "100", stdin="{}"))
+        self.assertIn("upgrade", self.fails("snapshot-restore", "scout", number, "100"))
+
+
+class ChildTests(unittest.TestCase):
+    def who(self, who):
+        done = []
+        with mock.patch.object(os, "setgroups", lambda v: done.append(["groups", v])), mock.patch.object(
+                os, "setgid", lambda v: done.append(["gid", v])), mock.patch.object(os, "setuid", lambda v: done.append(["uid", v])):
+            with snap.Child(who, lambda pipe: pipe.send({"done": done})) as pipe:
+                return pipe.take()["done"]
+
+    def test_it_becomes_the_program_before_it_touches_a_file(self):
+        self.assertEqual(self.who((1234, 2345)), [["groups", []], ["gid", 2345], ["uid", 1234]])
+
+    def test_it_never_works_as_root(self):
+        for who in ((0, 5), (5, 0), (-1, 5)):
+            with self.assertRaises(snap.SnapshotError):
+                self.who(who)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Callable
 
 log = logging.getLogger("cybertron.gridctl")
@@ -35,6 +36,8 @@ _ENV_LINE_RE = re.compile(r"^[A-Z_][A-Z0-9_]*=.*$")
 _ARG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _TAG_RE = re.compile(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")
 _TAG_COMMANDS = frozenset({"update-wait", "update-apply"})
+# These lock the store of their program themselves. They can take long and must not hold up the others.
+_OWN_LOCK = frozenset({"snapshot-create", "snapshot-list", "snapshot-compare", "snapshot-delete"})
 
 # Read-only commands may run concurrently; everything else is serialized.
 _READ_COMMANDS = frozenset({"program-status", "list", "update-policy", "storage-usage", "feature-lock"})
@@ -43,7 +46,8 @@ _READ_COMMANDS = frozenset({"program-status", "list", "update-policy", "storage-
 _UNQUEUED = frozenset({"gpu-link", "gpu-request"})
 _TIMEOUTS = {"program-create": 300.0, "program-delete": 180.0, "program-status": 20.0, "list": 30.0, "update-policy": 20.0,
              "storage-usage": 150.0,      # it stops by itself after 120
-             "feature-lock": 20.0, "gpu-link": 20.0, "gpu-request": 20.0}
+             "feature-lock": 20.0, "gpu-link": 20.0, "gpu-request": 20.0,
+             "snapshot-create": 600.0, "snapshot-compare": 300.0, "snapshot-restore": 1800.0}
 _DEFAULT_TIMEOUT = 120.0
 
 COMMANDS = frozenset({
@@ -51,6 +55,7 @@ COMMANDS = frozenset({
     "program-env", "program-sudo", "program-internet", "program-localnet", "firewall-sync", "list", "storage-usage",
     "update-policy", "update-wait", "update-cancel", "update-apply", "update-web", "feature-lock",
     "gpu-link", "gpu-request",
+    "snapshot-create", "snapshot-list", "snapshot-compare", "snapshot-restore", "snapshot-delete",
 })
 # Of these the server uses only some forms: it may look at the locks, and has no way to set or remove one.
 # It can cut the connection to the GPU and ask the host for something, but it cannot make the connection.
@@ -58,7 +63,8 @@ _ONLY_FORMS = {"feature-lock": frozenset({()}), "update-web": frozenset({("on",)
                "gpu-link": frozenset({("off",), ("status",)}), "gpu-request": frozenset({("put",)})}
 # gridctl refuses these itself while an upgrade runs; here they get a clearer answer (SPEC section 12).
 NOT_DURING_UPDATE = frozenset({
-    "program-create", "program-delete", "program-env", "program-sudo", "program-internet", "program-localnet"})
+    "program-create", "program-delete", "program-env", "program-sudo", "program-internet", "program-localnet",
+    "snapshot-create", "snapshot-restore"})
 UPGRADE_RUNNING = "An upgrade is running. Try again when it has finished."
 
 
@@ -162,6 +168,8 @@ class FakeBackend:
         self.cut_gpu: Callable[[], None] = lambda: None     # the simulated computer, if there is one (gpu_fake.py)
         self.gpu_requests: list[str] = []       # lines left for the host, for tests and the simulation
         self.sudo_since_start: set[str] = set()     # as gridctl's marks: sudo was on since the desktop started
+        self.disk: object | None = None   # the simulated programd, whose files the snapshots are of
+        self.snapshots: dict[str, list[dict]] = {}      # slug -> newest first
 
     def _program(self, slug: str, create: bool = False) -> dict:
         program = self.programs.get(slug)
@@ -234,8 +242,11 @@ class FakeBackend:
             if len(args) == 3:
                 out["internet"] = args[2]
             return out
+        if cmd.startswith("snapshot-"):
+            return self._snapshot(cmd, slug, args[1:], stdin)
         if cmd == "program-delete":
             self.programs.pop(slug, None)
+            self.snapshots.pop(slug, None)
             return {"ok": True}
         if cmd == "program-status":
             # A dev server restarted with an existing database has no memory of its programs;
@@ -279,6 +290,51 @@ class FakeBackend:
         return {"ok": True}
 
 
+    def _snapshot(self, cmd: str, slug: str, args: tuple[str, ...], stdin: str | None) -> dict:
+        kept = self.snapshots.setdefault(slug, [])
+        public = [{k: v for k, v in s.items() if k not in ("tree", "dirs")} for s in kept]
+        tree, dirs = self.disk._tree(slug) if self.disk is not None else ({}, set())
+        if cmd == "snapshot-list":
+            return {"snapshots": public, "bytes": sum(s["size"] for s in kept), "unfinished": None}
+
+        def make(kind: str, why: str, run_id: int | None) -> dict:
+            now = time.time()
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now))
+            self._made += 1
+            size = sum(len(data) for data, _ in tree.values())
+            made = {"id": "%s-%04x" % (stamp, self._made % 65536), "kind": kind, "why": why, "run_id": run_id, "files": len(tree), "size": size,
+                    "added": size, "left_out": 0, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
+            kept.insert(0, {**made, "tree": dict(tree), "dirs": set(dirs)})
+            return made
+        if cmd == "snapshot-create":
+            head = json.loads(stdin or "{}")
+            if args[0] == "auto" and kept and {p: d for p, (d, _) in kept[0]["tree"].items()} == {p: d for p, (d, _) in tree.items()}:
+                return {"ok": True, "id": kept[0]["id"], "unchanged": True}
+            return {"ok": True, **make(args[0], str(head.get("why") or ""), head.get("run_id"))}
+        found = next((s for s in kept if s["id"] == args[0]), None)
+        if found is None:
+            raise GridctlError("gridctl %s failed: this snapshot no longer exists" % cmd)
+        if cmd == "snapshot-delete":
+            kept.remove(found)
+            return {"ok": True}
+        then = found["tree"]
+        home = "/home/program-%s/" % slug
+        back, gone = sorted(set(then) - set(tree)), sorted(set(tree) - set(then))
+        changed = sorted(p for p in set(then) & set(tree) if then[p][0] != tree[p][0])
+        if cmd == "snapshot-compare":
+            lists = {name: [p.removeprefix(home) for p in paths[:100]] for name, paths in
+                     (("back_files", back), ("changed_files", changed), ("gone_files", gone))}
+            return {"ok": True, "back": len(back), "changed": len(changed), "gone": len(gone), **lists}
+        safety = make("safety", "Before going back to the snapshot of %s" % found["at"], None)
+        tree.clear()
+        tree.update(then)
+        dirs.clear()
+        dirs.update(found["dirs"])
+        return {"ok": True, "id": found["id"], "safety": safety["id"], "written": len(back) + len(changed), "deleted": len(gone), "failed": 0}
+
+    _made = 0
+
+
 class Gridctl:
     def __init__(self, fake: bool | None = None, path: str | None = None):
         self.fake = fake_mode() if fake is None else bool(fake)
@@ -298,6 +354,10 @@ class Gridctl:
         if cmd in _ONLY_FORMS and str_args not in _ONLY_FORMS[cmd]:
             raise GridctlError(f"invalid gridctl arguments for {cmd}")
         if cmd in _READ_COMMANDS or cmd in _UNQUEUED:
+            return await self.backend.run(cmd, str_args, stdin)
+        if cmd in _OWN_LOCK:
+            if cmd in NOT_DURING_UPDATE and self.frozen():
+                raise GridctlBusy(UPGRADE_RUNNING)
             return await self.backend.run(cmd, str_args, stdin)
         async with self._lock:
             if cmd in NOT_DURING_UPDATE and self.frozen():
