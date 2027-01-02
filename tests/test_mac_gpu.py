@@ -500,6 +500,96 @@ class TestHelper(MacRig):
         self.assertIn("request.old", self.notes())
         self.assertEqual(len(self.work()), 1)
 
+    def after_worker(self, change: str = "") -> subprocess.CompletedProcess:
+        self.release()
+        body = r"""
+GPU_TOLD=""; GPU_AWAY=""; GPU_ABSENT=0; GPU_FAILS=0
+GPU_MARK_FILE="$(gpu_launcher_mark)"
+gpu_new_nonce
+gpu_work() {
+    echo "$1 $2" >> "$VM/work"
+    if [ "$1" = model-add ]; then
+        mkdir -p "$GPU_MODELS"
+        echo '{}' > "$GPU_MODELS/_$2.json"
+__CHANGE__
+    fi
+}
+send() {
+    local n="$(cat "$GPU_RUN/nonce")" words
+    [ -z @ARG3@ ] || n=@ARG3@
+    words="$1 __RID__ $n"
+    [ -z "$2" ] || words="$words $2"
+    printf '%s' "$words" > "$VM/next"
+}
+gpu_round
+first="$(cat "$GPU_RUN/nonce")"
+before="$(gpu_sha "$GPU_RUN/offer.json")"
+send model-add tiny-4bit
+gpu_round
+wait "$GPU_WORKER" || true
+# The owner sends the next request before the helper has published the new offer.
+send converter-add "$before"
+gpu_round
+echo "before=$before"
+echo "after=$(gpu_sha "$GPU_RUN/offer.json")"
+echo "work=$(tr '\n' '|' < "$VM/work")"
+[ -z "$GPU_WORKER" ] || wait "$GPU_WORKER" || true
+send test "" "$first"
+gpu_round
+echo "replay=$(cat "$VM/progress.json" 2>/dev/null)"
+echo "count=$(wc -l < "$VM/work" | tr -d ' ')"
+"""
+        body = body.replace("@ARG3@", '"' + chr(36) + '{3:-}"')
+        proc = self.source(body.replace("__CHANGE__", change).replace("__RID__", RID))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("unbound variable", proc.stderr)
+        return proc
+
+    def test_the_next_request_right_after_a_worker_is_taken(self):
+        proc = self.after_worker()
+        out = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+        self.assertNotEqual(out["before"], out["after"])       # the model is installed now
+        self.assertEqual(self.said("offer")["models"][0]["installed"], True)
+        self.assertEqual(out["work"], "model-add tiny-4bit|converter-add %s|" % out["before"])
+        replay = json.loads(out["replay"])
+        self.assertEqual((replay["phase"], replay["failure"]), ("failed", "changed"))
+        self.assertEqual(out["count"], "2")
+        self.assertIn("request.old", self.notes())
+
+    def test_a_changed_list_still_refuses_the_next_request(self):
+        code = (
+            "import json,sys; p=sys.argv[1]; d=json.load(open(p)); "
+            "d['converter'][0]['version']='9.9'; json.dump(d,open(p,'w'))")
+        proc = self.after_worker('        "$STUB_PYTHON" -c "%s" "$HOME/ct/share/gpu-install.json"' % code)
+        out = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+        self.assertEqual(out["work"], "model-add tiny-4bit|")
+        self.assertTrue(any(p["phase"] == "failed" and p["failure"] == "changed" for p in self.progress()))
+
+    def test_changed_files_behind_the_same_list_refuse_an_earlier_offer(self):
+        code = (
+            "import json,sys; p=sys.argv[1]; d=json.load(open(p)); "
+            "d['converter'][0]['files'][0]['sha256']='0'*64; json.dump(d,open(p,'w'))")
+        proc = self.after_worker('        "$STUB_PYTHON" -c "%s" "$HOME/ct/share/gpu-install.json"' % code)
+        out = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+        self.assertEqual(out["work"], "model-add tiny-4bit|")
+        self.assertTrue(any(p["phase"] == "failed" and p["failure"] == "changed" for p in self.progress()))
+
+    def test_a_finished_worker_does_not_make_the_next_request_busy(self):
+        self.release()
+        body = r"""
+gpu_new_nonce
+gpu_work() { echo "$1" >> "$VM/work"; }
+gpu_make_offer
+( exit 0 ) &
+GPU_WORKER=$!
+wait "$GPU_WORKER" || true
+gpu_take "test __RID__ $(cat "$GPU_RUN/nonce")"
+[ -z "$GPU_WORKER" ] || wait "$GPU_WORKER" || true
+"""
+        proc = self.source(body.replace("__RID__", RID))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.work(), ["test"])
+
     def test_every_verb_has_its_form(self):
         self.ready()
         good = {"test": "", "remove-install": "", "clear-halt": "", "model-add": "tiny-4bit", "model-remove": "tiny-4bit",

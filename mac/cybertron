@@ -1586,6 +1586,7 @@ GPU_SHOW=0              # 1: progress is shown in this terminal
 GPU_SAID=""             # the last answer of the VM, already looked at
 GPU_FAILED=""           # why the last piece of work failed (a word of hostgpu.FAILURES)
 GPU_WORKER=""
+GPU_REFRESH=0; GPU_OFFER_BASE=""; GPU_OFFER_PREVIOUS=""
 GPU_CALL=""; GPU_GUARD=""; GPU_NAP=""; GPU_CURL=""      # what runs beside this shell: see gpu_stop_calls
 
 gpu_dirs() { mkdir -p "$GPU_RUN" "$GPU_DIR/counts" "$LOG_DIR" && chmod 700 "$GPU_DIR" "$GPU_RUN"; }
@@ -2535,6 +2536,52 @@ gpu_host_update() {
     gpu_progress done 1 1
 }
 
+# What the owner agreed to, without whether things are installed already. The files themselves count too.
+gpu_offer_base() {
+    local file
+    [ -f "$1" ] || return 1
+    sed -E 's/"installed": (true|false)/"installed": false/g; s/"converter_installed": (true|false)/"converter_installed": false/g' "$1" || return 1
+    printf '\n'
+    for file in gpu-install.json gpu-models.json; do
+        if [ -f "$(share_file "$file")" ]; then gpu_sha "$(share_file "$file")"; else printf 'missing\n'; fi
+    done
+}
+
+# gpu_offer_next 1: a worker ended. Keep earlier offers only when the lists the owner saw are the same.
+gpu_offer_next() {
+    local old="" base
+    [ ! -f "$GPU_RUN/offer.json" ] || old="$(gpu_sha "$GPU_RUN/offer.json")"
+    gpu_make_offer
+    base="$(gpu_offer_base "$GPU_RUN/offer.json")" || base=""
+    if [ "$1" = 1 ] && [ -n "$old" ] && [ -n "$base" ] && [ "$base" = "$GPU_OFFER_BASE" ]; then
+        if [ "$old" != "$(gpu_sha "$GPU_RUN/offer.json")" ]; then
+            case " $GPU_OFFER_PREVIOUS " in
+                *" $old "*) ;;
+                *) GPU_OFFER_PREVIOUS="${GPU_OFFER_PREVIOUS:+$GPU_OFFER_PREVIOUS }$old" ;;
+            esac
+        fi
+        if [ "$(printf '%s\n' $GPU_OFFER_PREVIOUS | wc -l | tr -d ' ')" -gt 20 ]; then
+            GPU_OFFER_PREVIOUS="$(printf '%s\n' $GPU_OFFER_PREVIOUS | tail -n 20 | tr '\n' ' ')"
+            GPU_OFFER_PREVIOUS="${GPU_OFFER_PREVIOUS% }"
+        fi
+    else
+        GPU_OFFER_PREVIOUS=""
+    fi
+    GPU_OFFER_BASE="$base"
+}
+
+gpu_offer_agreed() {
+    local now
+    now="$(gpu_sha "$GPU_RUN/offer.json")"
+    [ -n "$1" ] && [ -n "$now" ] || return 1
+    [ "$1" = "$now" ] && return 0
+    [ -n "$GPU_OFFER_PREVIOUS" ] || return 1
+    case " $GPU_OFFER_PREVIOUS " in
+        *" $1 "*) [ "$(gpu_offer_base "$GPU_RUN/offer.json")" = "$GPU_OFFER_BASE" ] ;;
+        *) return 1 ;;
+    esac
+}
+
 # gpu_apply_stage: puts a confirmed upgrade in its place. Each step can be done again, the launcher
 # comes last, and the folder goes only when all is done: a stop in the middle is finished at the next start.
 gpu_apply_stage() {
@@ -2632,6 +2679,7 @@ cmd_gpu_helper() {
     trap gpu_helper_end EXIT
     GPU_MARK_FILE="$(gpu_launcher_mark)"
     GPU_TOLD=""; GPU_AWAY=""; GPU_ABSENT=0; GPU_FAILS=0
+    GPU_REFRESH=0; GPU_OFFER_BASE=""; GPU_OFFER_PREVIOUS=""
     gpu_apply_stage
     rm -rf "$CT_HOME"/.host-update-new.*            # of an upgrade that ended before it was decided
     gpu_new_nonce
@@ -2653,7 +2701,7 @@ gpu_helper_end() {
 
 # gpu_round: one turn; 1 ends the helper.
 gpu_round() {
-    local closed began wait rc lock
+    local closed began wait rc lock refresh
     if [ "$(gpu_launcher_mark)" != "$GPU_MARK_FILE" ] && [ -z "$GPU_WORKER" ]; then
         # Our own upgrade replaced the launcher (everything else ends the helper first): go on as the
         # new one, under the same process id.
@@ -2675,9 +2723,16 @@ gpu_round() {
     GPU_ABSENT=0; GPU_AWAY=""
     gpu_reap
     closed="$(gpu_closed page)$( [ -e "$GPU_ADMIN_LOCK" ] && printf ' admin')"
-    if [ "$GPU_TOLD" != "told $closed" ]; then
-        gpu_new_nonce
-        gpu_make_offer
+    if [ "$GPU_TOLD" != "told $closed" ] || [ "$GPU_REFRESH" = 1 ]; then
+        refresh=0
+        if [ "$GPU_TOLD" = "told $closed" ]; then
+            # Only a worker ended. The nonce after the last request is unused, and a request may already carry it.
+            refresh=1
+        else
+            gpu_new_nonce
+        fi
+        GPU_REFRESH=0
+        gpu_offer_next "$refresh"
         # an older grid does not know these words; then the page knows nothing of Use GPU either
         if ! gpu_tell offer "$GPU_RUN/offer.json"; then gpu_lost; return $?; fi
         case "$closed" in locked*) lock=on ;; *) lock=off ;; esac    # bash 3.2 cannot read a case inside $( )
@@ -2706,7 +2761,7 @@ gpu_round() {
     began="$SECONDS"
     gpu_call 75 4096 gpu-request wait "$wait" </dev/null; rc=$?
     # A Mac that slept: what was asked before that is not fresh any more.
-    [ $((SECONDS - began)) -le 120 ] || { gpu_new_nonce; return 0; }
+    [ $((SECONDS - began)) -le 120 ] || { gpu_new_nonce; GPU_OFFER_PREVIOUS=""; return 0; }
     [ "$rc" -ne 90 ] || { gpu_nap 1; return 0; }
     [ "$rc" -eq 0 ] || { gpu_lost; return $?; }
     # $( ) removes line ends, so an escaped one in the answer would not be seen in the line.
@@ -2733,7 +2788,7 @@ gpu_reap() {
     [ -n "$GPU_WORKER" ] || return 0
     case "$(ps -o stat= -p "$GPU_WORKER" 2>/dev/null)" in ''|Z*) ;; *) return 0 ;; esac
     wait "$GPU_WORKER" 2>/dev/null
-    GPU_WORKER=""; GPU_TOLD=""          # what is installed may have changed: a new offer and nonce
+    GPU_WORKER=""; GPU_REFRESH=1        # what is installed may have changed: a new offer, the same unused nonce
 }
 
 # gpu_come_back: it was on when an upgrade turned it off. The test decides, as always. The wish stays in
@@ -2808,6 +2863,8 @@ gpu_take() {
         return 0
     fi
     GPU_REQUEST="$id"
+    # The worker may have ended while this helper waited, and the next request came at once.
+    [ "$verb" = off ] || gpu_reap
     if [ "$verb" = off ]; then          # no nonce, no count, no lock: it only takes access away
         gpu_note request "Settings asked to turn Use GPU off." page
         gpu_turn_off page
@@ -2821,7 +2878,7 @@ gpu_take() {
         gpu_progress failed 0 0 limit
     elif [ "$(gpu_closed page)" = halted ] && case "$verb" in clear-halt|remove-install|host-update) false ;; esac; then
         gpu_progress failed 0 0 halted
-    elif case "$verb" in on|converter-add) [ "$arg" != "$(gpu_sha "$GPU_RUN/offer.json")" ] ;; *) false ;; esac; then
+    elif case "$verb" in on|converter-add) ! gpu_offer_agreed "$arg" ;; *) false ;; esac; then
         gpu_progress failed 0 0 changed
         GPU_TOLD=""
     else

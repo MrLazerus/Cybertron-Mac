@@ -94,6 +94,9 @@ $script:OffMark = '0'
 $script:Failed = ''
 $script:Tray = $null
 $script:Told = ''
+$script:OfferRefresh = $false
+$script:OfferBase = ''
+$script:OfferPrevious = @()
 $script:Fails = 0
 $script:Absent = 0
 $script:AwaySince = $null
@@ -614,6 +617,44 @@ function New-OfferText($Pc, [string]$Closed) {
         installed = (Test-Installed $table 'install')
         converter_installed = ($converter.Count -gt 0 -and (Test-Installed $table 'converter')); situation = $situation
     } | ConvertTo-Json -Compress -Depth 5)
+}
+
+# What the owner agreed to, without whether things are installed already. The files themselves count too.
+function Get-OfferBase {
+    $offer = Read-Text (Join-Path $RunDir 'offer.json')
+    if ($offer -eq '') { return '' }
+    $base = [regex]::Replace($offer, '"(installed|converter_installed)":(true|false)', '"$1":false')
+    foreach ($name in @('gpu-install.json', 'gpu-models.json')) {
+        $file = Join-Path (Join-Path $ShareDir 'hostgpu') $name
+        if (Test-Path -LiteralPath $file -PathType Leaf) { $base += [char]10 + (Get-FileSha256 $file) }
+        else { $base += [char]10 + 'missing' }
+    }
+    return $base
+}
+
+# Only a worker ended: keep earlier offers when the lists the owner saw are the same.
+function Save-Offer([string]$Offer, [bool]$Refreshed) {
+    $file = Join-Path $RunDir 'offer.json'
+    $old = ''
+    if (Test-Path -LiteralPath $file -PathType Leaf) { $old = Get-FileSha256 $file }
+    Write-Text $file $Offer
+    $base = Get-OfferBase
+    if ($Refreshed -and $old -ne '' -and $base -ne '' -and $base -ceq $script:OfferBase) {
+        if ($old -cne (Get-FileSha256 $file) -and @($script:OfferPrevious) -cnotcontains $old) {
+            $script:OfferPrevious = @( @($script:OfferPrevious) + @($old) | Select-Object -Last 20)
+        }
+    }
+    else { $script:OfferPrevious = @() }
+    $script:OfferBase = $base
+}
+
+function Test-OfferAgreed([string]$Digest) {
+    $file = Join-Path $RunDir 'offer.json'
+    if ($Digest -ceq (Get-FileSha256 $file)) { return $true }
+    if (@($script:OfferPrevious) -ccontains $Digest) {
+        return ($script:OfferBase -ne '' -and (Get-OfferBase) -ceq $script:OfferBase)
+    }
+    return $false
 }
 
 function Get-FreeGb {
@@ -1202,7 +1243,7 @@ function Receive-Request([string]$Line) {
     elseif ($closed -eq 'locked' -or (Test-Runs 'work')) { Write-GpuNote 'request.ignored' 'A request was not taken, because Use GPU is locked or busy.' }
     elseif (-not (Test-Count 'requests' 30 3600)) { Send-Progress 'failed' 0 0 'limit' }
     elseif ($closed -eq 'halted' -and @('clear-halt', 'remove-install') -cnotcontains $request.verb) { Send-Progress 'failed' 0 0 'halted' }
-    elseif (@('on', 'converter-add') -ccontains $request.verb -and $request.argument -cne (Get-FileSha256 (Join-Path $RunDir 'offer.json'))) {
+    elseif (@('on', 'converter-add') -ccontains $request.verb -and -not (Test-OfferAgreed $request.argument)) {
         Send-Progress 'failed' 0 0 'changed'
         $script:Told = ''
     }
@@ -1293,14 +1334,16 @@ function Invoke-Round {
     $working = Test-Runs 'work'
     if (-not $working -and (Test-Path -LiteralPath (Join-Path $RunDir 'work.pid'))) {
         Remove-Quietly (Join-Path $RunDir 'work.pid')
-        $script:Told = ''                       # what is installed may have changed: a new offer
+        $script:OfferRefresh = $true            # what is installed may have changed: a new offer, the same unused nonce
     }
     $closed = Get-Closed
     $admin = Test-AdminLock
-    if ($script:Told -ne ('told ' + $closed + $admin)) {
-        New-Nonce
+    if ($script:Told -ne ('told ' + $closed + $admin) -or $script:OfferRefresh) {
+        $refreshed = $script:Told -eq ('told ' + $closed + $admin)
+        if (-not $refreshed) { New-Nonce }      # a worker ending leaves the unused nonce valid
+        $script:OfferRefresh = $false
         $offer = New-OfferText (Get-ThisPc) $closed
-        Write-Text (Join-Path $RunDir 'offer.json') $offer
+        Save-Offer $offer $refreshed
         if (-not (Send-State 'offer' $offer)) { Wait-AfterLoss; return $true }
         Sync-GridLock ($closed -eq 'locked')
         if ($closed -eq 'halted') { Send-Progress 'stopped' 0 0 'halted' }
@@ -1333,7 +1376,7 @@ function Invoke-Round {
     $began = [DateTime]::UtcNow
     $answer = Invoke-Grid @('gpu-request', 'wait', $wait) $null 75
     # A PC that slept: what was asked before that is not fresh any more.
-    if (([DateTime]::UtcNow - $began).TotalSeconds -gt 120) { New-Nonce; return $true }
+    if (([DateTime]::UtcNow - $began).TotalSeconds -gt 120) { New-Nonce; $script:OfferPrevious = @(); return $true }
     if ($answer.Dropped) { Start-Sleep -Seconds 1; return $true }
     if (-not $answer.Ok) { Wait-AfterLoss; return $true }
     $line = $null

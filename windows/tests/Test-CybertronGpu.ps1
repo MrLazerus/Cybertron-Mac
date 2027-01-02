@@ -265,6 +265,67 @@ try {
     Send-Line "on $id $now $right; calc"
     Check 'odd line: nothing' @($script:Works.Count, $script:Offs.Count) @(0, 0)
 
+    # A request sent as soon as a worker ended keeps the unused nonce.
+    $raceInstalledBefore = ${function:Test-Installed}
+    $script:RaceInstalled = $false
+    function Test-Installed($Table, [string]$List) { return ($List -eq 'install' -and $script:RaceInstalled) }
+    function Finish-RaceWork { Write-Text (Join-Path $RunDir 'work.pid') 'finished'; $script:Running = @() }
+    Finish-RaceWork
+    [void](Invoke-Round)
+    $raceBefore = Get-FileSha256 (Join-Path $RunDir 'offer.json')
+    $raceNonce = Read-Text (Join-Path $RunDir 'nonce')
+    $script:RaceInstalled = $true
+    Finish-RaceWork
+    Send-Line "on $id $raceNonce $raceBefore"
+    Check 'after work: the offer is published again' ([bool]($script:Sent.ContainsKey('offer') -and ($script:Sent['offer'] | ConvertFrom-Json).installed)) $true
+    Check 'after work: the next request is taken' $script:Works @("page on $raceBefore")
+    Send-Line "test $id $raceNonce"
+    Check 'after work: a used nonce is still refused' @((Get-SentProgress).failure, $script:Works.Count) @('changed', 0)
+
+    # Only the files behind the lists change: an earlier offer is no longer good.
+    $raceManifest = Join-Path (Join-Path $ShareDir 'hostgpu') 'gpu-models.json'
+    [void](New-Item -ItemType Directory -Path (Split-Path -Parent $raceManifest) -Force)
+    $raceHadManifest = Test-Path -LiteralPath $raceManifest -PathType Leaf
+    $raceManifestBefore = ''
+    if ($raceHadManifest) { $raceManifestBefore = [IO.File]::ReadAllText($raceManifest) }
+    $raceNow = Get-FileSha256 (Join-Path $RunDir 'offer.json')
+    $script:RaceInstalled = $false
+    Finish-RaceWork
+    [void](Invoke-Round)
+    Check 'after work: an earlier equivalent offer' (Test-OfferAgreed $raceNow) $true
+    Write-Text $raceManifest '{"format":1,"models":[],"changed":true}'
+    Send-Line ("converter-add $id " + (Read-Text (Join-Path $RunDir 'nonce')) + " $raceNow")
+    Check 'after work: changed files refuse an earlier offer' @((Get-SentProgress).failure, $script:Works.Count) @('changed', 0)
+    if ($raceHadManifest) { Write-Text $raceManifest $raceManifestBefore } else { Remove-Quietly $raceManifest }
+    [void](Invoke-Round)
+
+    # What is shown changes: the earlier offer is refused.
+    $raceNow = Get-FileSha256 (Join-Path $RunDir 'offer.json')
+    $raceMemory = $script:Pc.memoryGb
+    $script:Pc.memoryGb = 32
+    Finish-RaceWork
+    Send-Line ("on $id " + (Read-Text (Join-Path $RunDir 'nonce')) + " $raceNow")
+    Check 'after work: a changed offer is refused' @((Get-SentProgress).failure, $script:Works.Count) @('changed', 0)
+    $script:Pc.memoryGb = $raceMemory
+    [void](Invoke-Round)
+
+    # Locking and unlocking also ends the use of earlier offers.
+    $raceNow = Get-FileSha256 (Join-Path $RunDir 'offer.json')
+    $script:RaceInstalled = $true
+    Finish-RaceWork
+    [void](Invoke-Round)
+    $raceNonce = Read-Text (Join-Path $RunDir 'nonce')
+    $script:AdminLocked = $true
+    Finish-RaceWork
+    [void](Invoke-Round)
+    Check 'after work: a lock renews the nonce' ((Read-Text (Join-Path $RunDir 'nonce')) -cne $raceNonce) $true
+    Check 'after work: a lock forgets earlier offers' @($script:OfferPrevious).Count 0
+    $script:AdminLocked = $false
+    ${function:Test-Installed} = $raceInstalledBefore
+    [void](Invoke-Round)
+    [void](Invoke-Round)
+    Clear-Calls
+
     # stop everything
     Write-Text (Join-Path $GpuDir 'HALT') '1'
     Send-Line ''
