@@ -193,8 +193,8 @@ CREATE TABLE IF NOT EXISTS admin_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, k
             answer = error_response(exc.status, exc.message, exc.headers, exc.code)
         except web.HTTPException as exc:
             answer = error_response(exc.status, "Not found." if exc.status == 404 else "This request is not allowed.")
-        except (asyncio.CancelledError, ConnectionResetError):
-            raise
+        except ConnectionResetError:                # the device has hung up
+            answer = error_response(400, "The connection ended.")
         except Exception:
             log.exception("a request of another device failed")
             answer = error_response(500, "Something went wrong.")

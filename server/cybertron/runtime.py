@@ -40,6 +40,7 @@ from cybertron_common import images as imagelib
 from cybertron_common.toolspecs import PROGRAM_TOOLS, SCREEN_TOOLS, TOOL_CLASS
 
 from . import attachments, compact, gpu_tools, gpu_units, llm, prompt, storage_data, team_messages, team_tools
+from .admin import machines as admin_machines
 from .api_util import ApiError, maintenance
 from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig
 from .scheduler import Scheduler, to_iso, utc_now
@@ -1241,6 +1242,10 @@ class Runtime:
         state = self._states.get(program_id)
         return state is not None and state.run_id is not None
 
+    def current_run(self, program_id: int) -> int | None:
+        state = self._states.get(program_id)
+        return state.run_id if state is not None else None
+
     def tell(self, program_id: int, notice: str, for_model: str) -> None:
         """Something happened to a program while it was not working. It reads about it in its next run; none is started."""
         self._close_dangling(program_id, None, INTERRUPTED_RESULT)
@@ -1998,6 +2003,9 @@ class Runtime:
         gpu = self._gpu if not read_only else None
         if gpu is not None and (offered := gpu.tools.offered(program)):
             self._set_tools(state, [*state.toolset.tools, *offered])
+        more = self._admin.machines.tools() if self._admin is not None and not read_only else []
+        if more:
+            self._set_tools(state, [*state.toolset.tools, *more])
         if read_only:
             self._set_tools(state, [t for t in state.toolset.tools if t["function"]["name"] in team_tools.READ_ONLY_TOOLS])
         return by_resource
@@ -2716,6 +2724,8 @@ class Runtime:
             elif gpu is not None:
                 program = self._program(program_id) or program      # the switch may have changed while the user was asked
                 result = await self._interruptible(state, gpu.tools.execute(program, name, args, tool.get("approval_id")))
+            elif self._admin is not None and name in admin_machines.TOOL_NAMES:
+                result = await self._interruptible(state, self._admin.machines.execute(program, name, args))
             elif name in SERVER_TOOL_NAMES:
                 secrets = self._secrets_to_hide(program_id)
                 result = await self._interruptible(state, self.server_tools.execute(
