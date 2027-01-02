@@ -1,1 +1,11 @@
-/* Settings > Role suggestions */
+/* Settings > Role suggestions (SPEC section 13.10). The list of programs is styled in admin-devices.css. */
+.sugg-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s3); min-width: 0; }
+.sugg-item { display: grid; gap: var(--s3); padding: var(--s4); border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--inset); min-width: 0; }
+.sugg-item p { margin: 0; overflow-wrap: anywhere; }
+.sugg-diff { border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--inset); padding: var(--s2) 0; font-size: 12.5px; line-height: 1.55; }
+.sugg-line { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: var(--s1); padding: 0 var(--s3); white-space: pre-wrap; overflow-wrap: anywhere; position: relative; }
+.sugg-line.is-in { background: rgba(123, 227, 106, 0.12); }
+.sugg-line.is-out { background: rgba(255, 42, 77, 0.14); }
+.sugg-line.is-same { color: var(--muted); }
+.sugg-sign { user-select: none; text-align: center; }
+.sugg-gap { padding: 0 var(--s3); color: var(--muted); }

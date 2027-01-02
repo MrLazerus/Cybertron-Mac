@@ -1,6 +1,6 @@
 """Model scorecards (SPEC section 13.5): short tests of the user's own models, and what follows from them for each role.
 
-Every answer is judged by a fixed check. The numbers stay small (32 questions in a round), so each comes with the range it
+Every answer is judged by a fixed check. The numbers stay small (33 questions in a round), so each comes with the range it
 can be in, and two models are only called different when that range says so. Tests run one at a time, only while no
 program works, and give way at once when one begins.
 """
