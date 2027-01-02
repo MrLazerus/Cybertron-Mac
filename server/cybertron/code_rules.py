@@ -420,7 +420,7 @@ _WHOLE_FOLDERS = frozenset(("rg", "ag", "ack", "tar", "zip", "7z", "rsync", "mv"
 _RECURSIVE = frozenset(("grep", "egrep", "fgrep", "cp", "rm", "diff", "chmod", "chown", "chgrp"))
 _PIECES = re.compile(r"""[^\s"'`=,;:()<>|&{}]+""")
 _HOME = re.compile(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)")
-_SECRET_FOLDER = "/etc/cybertron"
+_SECRET_FOLDERS = ("/etc/cybertron", "/run/cybertron-env")       # the second one: the secrets of resources
 
 
 def _resolve(text: str, folder: str, home: str) -> str:
@@ -477,11 +477,11 @@ def _file_rule_fits(rules: list[dict], reading: Reading, named: list[str], folde
 
 def _names_private(named: list[str]) -> bool:
     for path in named:
-        if private(path) or path == _SECRET_FOLDER or path.startswith(_SECRET_FOLDER + "/"):
+        if private(path) or any(path == folder or path.startswith(folder + "/") for folder in _SECRET_FOLDERS):
             return True
         # A star does not stand for the dot that hides a file, except where it is written.
-        if re.search(r"[*?\[]", path) and path.startswith((".", "/etc")):
-            if any(meet(place + end, path) for place in (*PRIVATE, _SECRET_FOLDER) for end in ("", "/*")):
+        if re.search(r"[*?\[]", path) and path.startswith((".", "/etc", "/run")):
+            if any(meet(place + end, path) for place in (*PRIVATE, *_SECRET_FOLDERS) for end in ("", "/*")):
                 return True
     return False
 

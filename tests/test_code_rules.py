@@ -281,9 +281,10 @@ class JudgeTests(unittest.TestCase):
                 got = command(text % path, allow)
                 self.assertEqual((got.effect, got.private, got.always), ("ask", True, False), text % path)
             self.assertEqual(judge("read_file", rules=[rule("read", "*", "deny")], ask_mode=False, path=path).effect, "deny")
-        for text in ("cat /etc/cybertron/programs/x.env", "cat ../../../../etc/cybertron/programs/x.env", "cat ~/.s*/id", "cat ~/.ss?/id", "cat ~/.net*"):
+        for text in ("cat /etc/cybertron/programs/x.env", "cat ../../../../etc/cybertron/programs/x.env", "cat ~/.s*/id", "cat ~/.ss?/id", "cat ~/.net*",
+                     "cat /run/cybertron-env/x.env", "cat ../../../../run/cybertron-env/x.env", "cat /run/cybertron-e*/*"):
             self.assertEqual(command(text).private, True, text)
-        for text in ("cat .npmrc", "cat .aws.md", "ls", "cat docs/.ssh.md"):
+        for text in ("cat .npmrc", "cat .aws.md", "ls", "cat docs/.ssh.md", "cat run/cybertron-env.md"):
             self.assertEqual(command(text).effect, "allow", text)
 
     def test_a_project_that_is_the_home_folder(self):

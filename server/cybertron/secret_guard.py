@@ -218,14 +218,36 @@ def _history_cell(red: Redactor, text: str) -> str:
     return json.dumps(clean_message(msg, red), ensure_ascii=False, separators=(",", ":")) if isinstance(msg, dict) else text
 
 
-# table -> (its key, the column with the program, {column: how})
+def _whole_cell(red: Redactor, text: str) -> str:
+    return red.whole.text(text)
+
+
+def _rules_cell(red: Redactor, text: str) -> str:
+    """Rules of the Code tab: an "always allow" for a command with a secret in it goes, and the command is asked about again.
+    One that forbids or asks stays as it is: with a marker in it, it would not fit any more."""
+    rules = serialize.loads(text, None)
+    if not isinstance(rules, list):
+        return text
+    kept = [r for r in rules if not (isinstance(r, dict) and r.get("effect") == "allow" and red.text(str(r.get("pattern"))) != str(r.get("pattern")))]
+    return serialize.dumps(kept) if len(kept) < len(rules) else text
+
+
+# table -> (its key, the column that says which program it belongs to, {column: how})
 TABLES: dict[str, tuple[str, str | None, dict[str, Callable[[Redactor, str], str] | None]]] = {
     "messages": ("id", "program_id", {"content": None, "reasoning": None, "tool": _json_cell}),
     "history": ("id", "program_id", {"msg": _history_cell}),
     "runs": ("id", "program_id", {"error": None}),
     "approvals": ("id", "program_id", {"args": _json_cell}),
     "audit": ("id", None, {"detail": None}),
+    # The Code tab (code_store.py). Whole files are in code_changes: there "[... cut]" is a text like any other (code_agent._masked).
+    "code_sessions": ("id", "program_id", {"title": None, "detail": None, "todos": _json_cell}),
+    "code_messages": ("id", "session_id", {"content": None, "reasoning": None, "tool": _json_cell}),
+    "code_history": ("id", "session_id", {"msg": _history_cell}),
+    "code_rules": ("program_id", "program_id", {"rules": _rules_cell}),
+    "code_changes": ("id", "session_id", {"old_text": _whole_cell, "new_text": _whole_cell}),
 }
+# How to get from that column to the program.
+_PROGRAM = {"program_id": "program_id", "session_id": "(SELECT s.program_id FROM code_sessions s WHERE s.id=session_id)"}
 
 
 def scrub_rows(db: Any, red_of: Callable[[int | None], Redactor], table: str, after: int) -> int | None:
@@ -235,11 +257,11 @@ def scrub_rows(db: Any, red_of: Callable[[int | None], Redactor], table: str, af
     columns = {name: how for name, how in columns.items() if name in there}     # an older copy may not have all of them
     if not columns or not {key, owner or key} <= there:
         return None
-    names = ", ".join([key, *([owner] if owner else []), *columns])
+    names = ", ".join([key, *([_PROGRAM[owner] + " AS its_program"] if owner else []), *columns])
     rows = db.q("SELECT %s FROM %s WHERE %s>? ORDER BY %s LIMIT ?" % (names, table, key, key), (after, SCRUB_ROWS))
     changes = []
     for row in rows:
-        red = red_of(row[owner] if owner else None)
+        red = red_of(row["its_program"] if owner else None)
         new = {}
         for name, how in columns.items():
             text = row[name]
@@ -265,15 +287,19 @@ class Scrubber:
     def _where(self) -> dict:
         return serialize.loads(self.db.get_setting(SCRUBBED), {})
 
+    def _stamp(self) -> str:
+        """Which secrets, in how many tables: a later version can know more of them."""
+        return "%s/%d" % (self.guard.stamp(), len(TABLES))
+
     def done(self) -> bool:
         at = self._where()
-        return at.get("of") == self.guard.stamp() and at.get("table") is None
+        return at.get("of") == self._stamp() and at.get("table") is None
 
     async def run(self, stop: Callable[[], bool]) -> bool:
         """Until it is finished, or ``stop`` says that somebody else needs the database. True when nothing is left."""
         tables = list(TABLES)
         while not stop():
-            at, stamp = self._where(), self.guard.stamp()
+            at, stamp = self._where(), self._stamp()
             if at.get("of") != stamp:
                 at = {"of": stamp, "table": tables[0], "id": 0}
             if at.get("table") not in tables:

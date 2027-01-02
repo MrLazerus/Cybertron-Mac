@@ -486,6 +486,11 @@ class CommandTests(Base):
         self.assertIn(str(home), self.code._policy({"folder": "app", "wide": True})["write"])
         self.assertNotIn(str(home), self.code._policy({"folder": "app", "wide": "yes"})["write"])
         offline.read_policy(json.dumps(policy))
+        self.cfg.run_env_file = self.base / "run" / "scout.env"         # where the secrets are now; the file need not be there yet
+        both = {os.path.realpath(self.cfg.env_file), os.path.realpath(self.cfg.run_env_file)}
+        for more in ({}, {"wide": True}):
+            self.assertLessEqual(both, set(self.code._policy({"folder": "app", **more})["hide"]))
+            self.assertEqual(set(self.code._policy({"folder": "app", "private": True, **more})["hide"]), both)
         shutil.rmtree(home / ".cache")
         (home / ".cache").mkdir()
         (home / ".cache" / "cybertron-code").symlink_to(home)           # must not open the home folder
@@ -501,6 +506,37 @@ class CommandTests(Base):
         out = await self.do("exec", command="env; cat /proc/self/environ 2>/dev/null; echo done", network=True)
         self.assertIn("done", out["text"])
         self.assertNotIn(canary, json.dumps(out))
+
+    async def test_no_secrets_for_commands_from_the_file_in_memory(self):
+        """Where gridctl puts them now. The one on the disk stays, and can still have something in it during an upgrade."""
+        old, new = ("-".join(("canary", "of", "the", "tests", word)) for word in ("disk", "memory"))
+        self.cfg.run_env_file = self.base / "run" / "scout.env"
+        self.cfg.env_file.write_text("THING_TOKEN=%s\n" % old)
+        policy = self.code._policy({"folder": "app"})
+        self.assertFalse(self.cfg.run_env_file.parent.exists())
+        for made in (False, True):              # a folder that is made after the look is not allowed either
+            readable = {path for path, rights in offline.rules_for(policy) if rights & offline._READ_FILE}
+            if made:
+                self.assertIn(os.path.realpath(self.cfg.run_env_file.parent / "other"), readable)      # it is this file, and not all of them
+            for file in (self.cfg.env_file, self.cfg.run_env_file):
+                place = Path(os.path.realpath(file))
+                self.assertFalse({str(p) for p in (place, *place.parents)} & readable)
+            self.cfg.run_env_file.parent.mkdir(exist_ok=True)
+            self.cfg.run_env_file.write_text("THING_TOKEN=%s\n" % new)
+            (self.cfg.run_env_file.parent / "other").write_text("x")
+        chat = self.code._online.cfg.child_env()
+        self.assertEqual(chat["THING_TOKEN"], new)          # the chat's shell has it, as before
+        for shell in (self.code._online, self.code._offline):
+            self.assertNotIn("canary", json.dumps(shell._env()))
+        out = await self.do("exec", command="env; cat /proc/self/environ 2>/dev/null; echo done", network=True)
+        self.assertIn("done", out["text"])
+        self.assertNotIn("canary", json.dumps(out))
+        if LINUX:                                           # elsewhere there is no sandbox, and nothing runs without network
+            read = "cat '%s' '%s'; cp '%s' copy; cat copy; echo END" % (self.cfg.run_env_file, self.cfg.env_file, self.cfg.run_env_file)
+            for more in ({}, {"private": True}, {"wide": True}, {"private": True, "wide": True}):
+                out = await self.do("exec", command=read, **more)
+                self.assertIn("END", out["text"])
+                self.assertNotIn("canary", json.dumps(out), more)
 
     async def test_nothing_planted_runs_with_network(self):
         """What an earlier command can have left behind: start files, programs in ~/bin, hooks and settings of git."""

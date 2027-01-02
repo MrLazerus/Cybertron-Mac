@@ -23,11 +23,13 @@ from typing import Any
 
 import aiohttp
 
-from . import code_rules, code_store, code_tools, compact, serialize, team_tools
+from cybertron_common.redact import Redactor
+
+from . import code_rules, code_store, code_tools, compact, secret_guard, serialize, team_tools
 from .api_util import ApiError, refuse_while_frozen
 from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig, explain_error
 from .programd_client import ProgramdError
-from .runtime import _well_formed, clip_result, is_context_overflow, reasoning_fallback
+from .runtime import _HIDDEN, _well_formed, clip_result, is_context_overflow, reasoning_fallback
 from .serialize import dumps, now_iso
 
 log = logging.getLogger("cybertron.code")
@@ -70,6 +72,12 @@ TOO_LONG = ("This file is run or read by other tools later, so the user has to s
 CHANGED_MEANWHILE = ("Not run: files that are run or read by other tools later changed again each time the user had approved this. Something is "
                      "still changing them. Tell the user.")
 HEAVY_OFF = "Heavy coding is off for this program. Turn it on in the program's Settings tab to work with the coding agent."
+HIDDEN_IN_FILE = ("Not done: the text contains \"[secret ... hidden]\", which stands where the value of a secret was taken out. Written to a file it would "
+                  "replace the real value. Use edit_file for the other lines, and leave the ones with a secret as they are.")
+HIDDEN_IN_COMMAND = ("Not run: the command contains \"[secret ... hidden]\", which stands where the value of a secret was taken out. Commands do not get "
+                     "the secrets of the program's resources. If one is needed, tell the user.")
+# A long line in the results of a search (code.py of programd). What comes after it is the next result, not the other half.
+_LONG_LINE = re.compile(r"(?m)^.*" + re.escape(" [... line cut]") + r"$\n?")
 INTERRUPTED = "The server restarted while this was running."
 
 
@@ -102,9 +110,15 @@ class _Stream:
         self.loop = asyncio.get_running_loop()
         self.timer: asyncio.TimerHandle | None = None
         self.saved = self.loop.time()
+        self.red = service._red(run.program_id)
+        self.hide = {kind: self.red.stream() for kind in self.text}     # the value of a secret can come in two pieces
 
     def on_delta(self, kind: str, text: str) -> None:
-        if kind not in self.text or not text:
+        if kind in self.text and text:
+            self._take(kind, self.hide[kind].feed(text))
+
+    def _take(self, kind: str, text: str) -> None:
+        if not text:
             return
         self.text[kind] += text
         if self.mid is None:
@@ -133,14 +147,17 @@ class _Stream:
             self._store()
 
     def _store(self) -> None:
+        red = self.service._red(self.run.program_id)        # as of now: one may have been stored since the answer began
         self.service.db.x("UPDATE code_messages SET content=?, reasoning=? WHERE id=?",
-                          (_well_formed(self.text["content"]), _well_formed(self.text["reasoning"]), self.mid))
+                          (red.text(_well_formed(self.text["content"])), red.text(_well_formed(self.text["reasoning"])), self.mid))
 
     def finish(self, result: LLMResult | None = None) -> None:
+        for kind, stream in self.hide.items():
+            self._take(kind, stream.flush())
         self.flush()
         self.run.live = None
         if result is not None:
-            self.text = {"content": result.content or "", "reasoning": result.reasoning or ""}
+            self.text = {"content": self.red.text(result.content or ""), "reasoning": self.red.text(result.reasoning or "")}
         if self.mid is None:
             if any(t.strip() for t in self.text.values()):
                 self.service._say(self.run.session_id, "assistant", "text", self.text["content"], self.text["reasoning"])
@@ -345,6 +362,7 @@ class CodeService:
     async def send(self, program: dict, session_id: int, text: str) -> None:
         row = self.session(program["id"], session_id)
         self._heavy(program)
+        text = self._red(program["id"]).text(text)          # before it is cut for the title, and kept for the model
         run = self.runs.get(program["id"])
         if run is not None and run.session_id == session_id and not run.accepting and run.task is not None:
             await asyncio.wait({run.task}, timeout=STOP_WAIT_S)     # it is stopping: this is for the next run
@@ -395,7 +413,18 @@ class CodeService:
             raise _Failed("The program is gone.")
         return row
 
+    def _red(self, program_id: int | None) -> Redactor:
+        """Takes the values of stored secrets out of what is kept, shown or sent to a model (secret_guard.py)."""
+        guard = getattr(self.ctx, "guard", None)
+        return guard.of(program_id) if guard is not None else secret_guard.NOTHING
+
+    def _red_of(self, session_id: int) -> Redactor:
+        row = self.db.one("SELECT program_id FROM code_sessions WHERE id=?", (session_id,))
+        return self._red(row["program_id"] if row else None)
+
     def _set(self, session_id: int, **values: Any) -> None:
+        red = self._red_of(session_id) if values.get("title") or values.get("detail") else secret_guard.NOTHING
+        values = {k: red.text(v) if k in ("title", "detail") and v else v for k, v in values.items()}
         values["updated_at"] = now_iso()
         self.db.x("UPDATE code_sessions SET %s WHERE id=?" % ", ".join(k + "=?" for k in values), (*values.values(), session_id))
         self._publish_session(session_id)
@@ -407,6 +436,8 @@ class CodeService:
 
     def _say(self, session_id: int, role: str, kind: str, content: str = "", reasoning: str = "", tool: dict | None = None,
              streaming: bool = False) -> int:
+        red = self._red_of(session_id)
+        content, reasoning, tool = red.text(content), red.text(reasoning), red.value(tool)
         mid = self.db.x("INSERT INTO code_messages(session_id, role, kind, content, reasoning, tool, created_at) VALUES(?,?,?,?,?,?,?)",
                         (session_id, role, kind, _well_formed(content), _well_formed(reasoning), dumps(tool) if tool else None, now_iso()))
         self._publish_message(mid, streaming)
@@ -418,6 +449,9 @@ class CodeService:
             self.ctx.events.publish("code.message", {"program_id": row["program_id"], "message": code_store.message(row, streaming)})
 
     def _show_tool(self, mid: int, tool: dict) -> None:
+        row = self.db.one("SELECT session_id FROM code_messages WHERE id=?", (mid,))
+        if row is not None:
+            tool = self._red_of(row["session_id"]).value(tool)
         self.db.x("UPDATE code_messages SET tool=? WHERE id=?", (dumps(tool), mid))
         self._publish_message(mid)
 
@@ -468,6 +502,7 @@ class CodeService:
                 self._close_tools(sid, CANCELLED)
                 code_store.take_unread(self.db, sid)        # not read any more, but part of the conversation
                 if error:
+                    error = self._red(run.program_id).text(error)       # before it is cut
                     self._say(sid, "system", "error", error)
                 self._set(sid, status=status, detail=error[:300])
             except Exception:
@@ -508,7 +543,7 @@ class CodeService:
                 break
             text = (await self.read_file(program["slug"], path, INSTRUCTIONS_MAX) or {}).get("text")
             if text and text.strip():
-                run.instructions = team_tools.mask_whole(text, self._secrets(program["id"]))
+                run.instructions = team_tools.mask_whole(self._red(program["id"]).text(text), self._secrets(program["id"]))
                 break
 
     def _row(self, run: _Run) -> dict:
@@ -552,7 +587,7 @@ class CodeService:
                 raise _Failed("The model keeps calling tools in a way that does not work. Try again, or pick another model.")
             for call in calls:
                 await self._gate(run)
-                text = await self._tool(run, call)
+                text = self._red(run.program_id).text(await self._tool(run, call))
                 code_store.add_history(self.db, run.session_id, {"role": "tool", "tool_call_id": call["id"], "content": text or "(no output)"})
         self._say(run.session_id, "system", "notice", "Stopped after %d steps (the program's step limit). Write a message to go on." % limit)
 
@@ -638,6 +673,8 @@ class CodeService:
             try:
                 shorter, what = await self._shrink(client, model, key, size, system, history, tools, force=attempt > 0 or run.full)
                 if what != "none":
+                    red = self._red(run.program_id)         # a secret may have been stored while the summary was made
+                    shorter = [secret_guard.clean_message(msg, red) for msg in shorter]
                     code_store.replace_history(self.db, run.session_id, shorter)
                     if what == "summarized":
                         self._say(run.session_id, "system", "notice", "Earlier conversation was condensed to fit the model's context window.")
@@ -690,14 +727,15 @@ class CodeService:
     def _record(self, run: _Run, result: LLMResult) -> list[dict]:
         calls = self._calls(result)
         if calls or (result.content or "").strip():
-            code_store.add_history(self.db, run.session_id, self._turn(result, calls))
+            code_store.add_history(self.db, run.session_id, secret_guard.clean_message(self._turn(result, calls), self._red(run.program_id)))
         return calls
 
     # -- tools ------------------------------------------------------------------------------------
     async def _tool(self, run: _Run, call: dict) -> str:
         """Carry out one call, with its card. Returns what the model reads."""
         name, args = call["name"], call["args"]
-        tool = {"name": name, "args": self._shown_args(args), "status": "running", "result": ""}
+        said = self._red(run.program_id).value(args)        # without secrets, for all but the work itself. Before anything is cut
+        tool = {"name": name, "args": self._shown_args(said), "status": "running", "result": ""}
         row = self._row(run)
 
         def refuse(text: str, status: str = "error") -> str:
@@ -711,7 +749,7 @@ class CodeService:
         if wrong:
             return refuse(wrong)
         if name == "todo":
-            todos = code_tools.clean_todos(args["items"])
+            todos = code_tools.clean_todos(said["items"])
             self._set(run.session_id, todos=dumps(todos))
             return "The list has %d steps, %d of them done." % (len(todos), sum(t["status"] == "done" for t in todos))
         if name == "explore":
@@ -742,7 +780,7 @@ class CodeService:
 
         def log(ran: bool = True) -> None:
             self.ctx.audit.log("program:" + program["slug"], "code." + name + ("" if ran else "_not_run"), {
-                "session": run.session_id, "what": code_tools.summary(name, args), "network": verdict.outside})
+                "session": run.session_id, "what": code_tools.summary(name, said), "network": verdict.outside})
         card, seen_by = verdict, ""
         for _ in range(MAX_CARDS):
             if verdict.effect == "ask":
@@ -760,7 +798,7 @@ class CodeService:
                 tool["status"] = "awaiting_approval"
                 if mid is None:
                     mid = self._say(run.session_id, "tool", "tool", tool=tool)
-                answer = await self._approve(run, program, row, name, args, path, card, mid, tool)
+                answer = await self._approve(run, program, row, name, said, path, card, mid, tool, said is args)
                 if answer != "approved":
                     return failed(DENIED if answer == "denied" else NOBODY, "denied")
                 tool.update(status="running", approved=True)
@@ -776,7 +814,7 @@ class CodeService:
                         continue
             elif mid is None:
                 mid = self._say(run.session_id, "tool", "tool", tool=tool)
-            self._set(run.session_id, status="working", detail=("%s %s" % (name, code_tools.summary(name, args)))[:200])
+            self._set(run.session_id, status="working", detail=("%s %s" % (name, code_tools.summary(name, said)))[:200])
             if name == code_rules.COMMAND:
                 # Logged when it is known whether it ran. Without an answer, or when it was stopped, it may have.
                 ran = True
@@ -812,7 +850,8 @@ class CodeService:
         return _well_formed(result["text"])
 
     def _note_changes(self, run: _Run, changes: list[dict]) -> None:
-        left_out = code_store.note_changes(self.db, run.session_id, changes)
+        red = self._red(run.program_id)
+        left_out = code_store.note_changes(self.db, run.session_id, [{**c, "path": red.text(c["path"])} for c in changes])
         if left_out:
             self._say(run.session_id, "system", "notice", "%d changed files are not in the list of changes: it is full." % left_out)
         self.ctx.events.publish("code.changes", {"program_id": run.program_id, "session_id": run.session_id})
@@ -822,11 +861,17 @@ class CodeService:
         return team_tools.secrets_of(self.db, program_id)
 
     def _masked(self, program_id: int, result: dict) -> dict:
-        secrets = self._secrets(program_id)
-        if not secrets:
+        red, secrets = self._red(program_id), self._secrets(program_id)
+        if not secrets and not red:
             return result
-        hide = lambda text: text if text is None else team_tools.mask_whole(text, secrets)      # noqa: E731
-        return {**result, "text": team_tools.mask(result["text"], secrets),
+        # Two nets: the first one knows more forms and more secrets, and says which one it was. The second one also takes out
+        # ordinary values of variables, and everything next to a cut.
+        hide = lambda text: text if text is None else team_tools.mask_whole(red.whole.text(text), secrets)      # noqa: E731
+        whole, text, at = team_tools.mask_whole(red.text(result["text"]), secrets), "", 0
+        for line in _LONG_LINE.finditer(whole):
+            text += team_tools.mask(whole[at:line.start()], secrets) + team_tools.mask(line[0], secrets)
+            at = line.end()
+        return {**result, "text": text + team_tools.mask(whole[at:], secrets),
                 "changes": [{**c, "before": hide(c["before"]), "after": hide(c["after"])} for c in result["changes"]]}
 
     # -- files that run later -----------------------------------------------------------------------
@@ -861,7 +906,7 @@ class CodeService:
             return [], [], [], "", NOT_CHECKED + " " + got["text"]
         meta = got["meta"]
         pairs = [[p, v] for p, v in zip(meta.get("later") or [], meta.get("later_versions") or []) if isinstance(p, str) and isinstance(v, str)]
-        addresses = [code_store.visible(team_tools.mask_whole(_well_formed(a), self._secrets(program["id"])))[:600] for a in got["meta"].get("addresses") or [] if isinstance(a, str)]
+        addresses = [code_store.visible(team_tools.mask_whole(self._red(program["id"]).text(_well_formed(a)), self._secrets(program["id"])))[:600] for a in got["meta"].get("addresses") or [] if isinstance(a, str)]
         # Only a clear yes counts: an answer that is missing does not mean that everything was looked at.
         why = ""
         instance = meta.get("watch")
@@ -891,11 +936,16 @@ class CodeService:
                 return none, "", "command is empty."
             if len(command) > MAX_COMMAND:
                 return none, "", "This command is too long to be checked. Write a script file and run that."
+            if _HIDDEN.search(command):
+                return none, "", HIDDEN_IN_COMMAND
             if code_store.UNSEEN_OR_RETURN.search(command):
                 return none, "", "This command contains invisible or control characters. Write it without them."
         else:
             if len(args.get("content") or "") > MAX_WRITE or len(args.get("new") or "") > MAX_WRITE:
                 return none, "", "This text is too long for one call. Write it in parts."
+            # Not filled in again, as in the chat: the value would be in a file of the project, where a command can read it.
+            if name in code_rules.EDIT_TOOLS and any(_HIDDEN.search(args.get(key) or "") for key in ("content", "old", "new")):
+                return none, "", HIDDEN_IN_FILE
             where = await self.ctx.programd.code(program["slug"], "code-%d-where" % run.session_id, "where",
                                                  {"path": args.get("path"), "folder": row["folder"]})
             path = where["meta"].get("path")
@@ -954,7 +1004,8 @@ class CodeService:
         client = self._client(row)[0]
         full = False
         program = self._program(run.program_id)
-        history: list[dict] = [{"role": "user", "content": task}]
+        red = self._red(run.program_id)
+        history: list[dict] = [{"role": "user", "content": red.text(task)}]
         tool["steps"] = []
         mid = self._say(run.session_id, "tool", "tool", tool=tool)
         self._set(run.session_id, status="working", detail="a helper is looking around")
@@ -977,7 +1028,7 @@ class CodeService:
                 if not calls or last:
                     answer, ok = (result.content or "").strip(), bool((result.content or "").strip())
                     break
-                history.append(self._turn(result, calls))
+                history.append(secret_guard.clean_message(self._turn(result, calls), red))
                 for call in calls:
                     name, args = call["name"], call["args"]
                     text = call["error"] or ("" if name in allowed else "You only have: %s." % ", ".join(sorted(allowed)))
@@ -987,35 +1038,39 @@ class CodeService:
                         # Nobody is asked on behalf of a helper: what needs a card, the agent has to do itself.
                         text = text or ("" if verdict.effect == "allow" else RULED_OUT)
                     if not text:
-                        tool["steps"] = (tool["steps"] + ["%s %s" % (name, code_tools.summary(name, args))])[-HELPER_STEPS * 2:]
+                        tool["steps"] = (tool["steps"] + ["%s %s" % (name, code_tools.summary(name, red.value(args)))])[-HELPER_STEPS * 2:]
                         self._show_tool(mid, tool)
                         text = (await self._carry_out(run, program, row, name, args, path, verdict))["text"]
-                    history.append({"role": "tool", "tool_call_id": call["id"], "content": _well_formed(text) or "(no output)"})
+                    history.append({"role": "tool", "tool_call_id": call["id"], "content": red.text(_well_formed(text)) or "(no output)"})
         except LLMError as exc:
             answer = "The helper could not finish: %s" % explain_error(exc, client.cfg, row["model"] or "")
-        answer = _well_formed(answer) or "The helper came back without an answer."
+        answer = red.text(_well_formed(answer)) or "The helper came back without an answer."
         tool.update(status="ok" if ok else "error", result=clip_result(answer))
         self._show_tool(mid, tool)
         return answer
 
     # -- approvals ----------------------------------------------------------------------------------
     async def _approve(self, run: _Run, program: dict, row: dict, name: str, args: dict, path: str, verdict: code_rules.Verdict,
-                       mid: int, tool: dict) -> str:
+                       mid: int, tool: dict, plain: bool) -> str:
+        """``args`` are without secrets. ``plain``: nothing was taken out of them. Otherwise a command has no "always allow": the
+        rule would either keep the secret or never fit."""
+        always = verdict.always and (plain or name != code_rules.COMMAND)
         provider = self.db.one("SELECT name FROM providers WHERE id=?", (row["provider_id"],)) or {}
         shown = self._shown_args(args)
         if path:
             shown["path"] = "~/" + code_store.visible(path)     # where it really is, not what the model called it
         shown["_code"] = {"session_id": run.session_id, "message_id": mid, "title": row["title"] or "", "model": row["model"] or "",
                           "provider": provider.get("name") or "", "reason": verdict.reason, "outside": verdict.outside,
-                          "always": verdict.always, "resource": args.get("command") or path, "wide": verdict.wide, "private": verdict.private,
+                          "always": always, "resource": args.get("command") or path, "wide": verdict.wide, "private": verdict.private,
                           "unseen": tool.get("unseen", ""), "later": tool.get("later", []), "addresses": tool.get("addresses", []), "lost": tool.get("lost", False),
                           "cut": any(isinstance(v, str) and len(code_store.visible(v)) > CARD_TEXT + 1000 for v in args.values())}
+        shown = self._red(program["id"]).value(shown)       # a path, a name
         aid = self.db.x("INSERT INTO approvals(program_id, message_id, tool, args, status, created_at) VALUES(?,NULL,?,?,'pending',?)",
                         (program["id"], TOOL_PREFIX + name, dumps(shown), now_iso()))
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         run.approval = (aid, future)
         self._publish_approval(aid, "created")          # first, so that the card can show all of it when its buttons appear
-        tool["approval_id"], tool["always"] = aid, verdict.always
+        tool["approval_id"], tool["always"] = aid, always
         self._show_tool(mid, tool)
         self._set(run.session_id, status="waiting_approval", detail=code_tools.summary(name, args))
         try:

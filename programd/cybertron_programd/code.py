@@ -9,7 +9,8 @@ approval. When the network cannot be cut off, a command without that is refused,
 it can change files only in the project folder, in a temporary folder and in a cache of its own, and cannot read
 passwords and keys; ``wide`` and ``private`` lift one of these each, again only after an approval.
 
-No command gets the secrets of the program's resources. One with network starts from a clean shell, so that what an
+No command is given the secrets of the program's resources, and one without network cannot read the files they are in. One with
+network is not in the sandbox and could open them like any other program of this user. It starts from a clean shell, so that what an
 earlier command left in start files, in ``~/bin`` or in the hooks of a repository does not run in it (code_guard.py). And
 nothing of a command without network is still running by then: offline.py ends all of it. Commands run one after the
 other, and what an earlier one has changed is looked at, and has to be known to the user, right before one with network.
@@ -382,7 +383,9 @@ class CodeTools:
         run_dir = Path(os.path.realpath(self.cfg.socket_path.parent))
         if any(run_dir.is_relative_to(os.path.realpath(place)) for place in write):
             raise ToolError(IN_RUN_DIR)
-        hide = {os.path.realpath(self.cfg.env_file)}
+        # The secrets of resources, in both places (config.py), whatever else was approved. Also when a file is not there
+        # yet: it can be written while the command runs.
+        hide = {os.path.realpath(path) for path in (self.cfg.env_file, self.cfg.run_env_file) if path is not None}
         if args.get("private") is not True:
             for name in PRIVATE:
                 hide |= {str(self.home / name), os.path.realpath(self.home / name)}
@@ -569,7 +572,7 @@ class CodeTools:
                 hidden[name] = self._hidden(Path(os.path.normpath(folder / name)), args)
             if not hidden[name]:
                 lines.append(f"{os.path.normpath(name)}:{rest}")
-        shown = [line if len(line) <= MAX_LINE else line[:MAX_LINE] + " [...]" for line in lines[:MAX_RESULTS]]
+        shown = [line if len(line) <= MAX_LINE else line[:MAX_LINE] + " [... line cut]" for line in lines[:MAX_RESULTS]]
         if len(lines) > MAX_RESULTS:
             shown.append("[more matches; use a narrower pattern or path]")
         return ToolResult(ok=True, text="\n".join(shown) or "No matches.")

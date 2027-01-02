@@ -369,13 +369,172 @@ def test_secrets_are_not_kept_or_sent(data_dir, mock_llm):
                           + tool("edit_file", path="conf", old="a=1", new="a=2") + tool("explore", task=tool("read_file", path="conf") + "!say seen")
                           + "!say ok")
         assert [t["status"] for t in tools_of(got)] == ["ok"] * 5, tools_of(got)
-        assert "token=***" in tools_of(got)[1]["result"] and "a=2" in json.dumps(tools_of(got)[3]["diff"])
+        hidden = "token=[secret THING_TOKEN hidden]"
+        assert hidden in tools_of(got)[1]["result"] and "a=2" in json.dumps(tools_of(got)[3]["diff"])
         diff = await g.call("GET", g.one + "/diff?path=code/conf")
         kept = [g.ctx.db.q("SELECT * FROM %s" % t) for t in ("code_messages", "code_history", "code_changes", "code_settings", "audit")]
         for where in (mock_llm.requests, got, g.events, diff, kept):
             assert canary not in json.dumps(where, default=str)
-        assert "token=***" in json.dumps(mock_llm.requests)
+        assert hidden in json.dumps(mock_llm.requests)
         assert canary in (await g.call("GET", g.url + "/file?path=code/conf"))["text"]                # the user's own editor shows the file
+    run(data_dir, scenario)
+
+
+CODE_TABLES = ("code_sessions", "code_messages", "code_history", "code_changes", "code_settings", "code_rules", "approvals", "audit")
+
+
+def test_secrets_that_are_typed_or_said(data_dir, mock_llm):
+    """By the user, by the model, in an approval and in an error: as in the chat, none of them is kept, shown or sent."""
+    canary = "-".join(("canary", "of", "the", "tests", "4712"))
+
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": [{"kind": "api", "name": "Thing", "env": {"THING_TOKEN": canary}}]})
+        await g.session()
+        # The model is told what to say in the message of the user. Written like this it is no secret yet there.
+        said = lambda *args, **kw: tool(*args, **kw).replace(canary, "\\u0063" + canary[1:])      # noqa: E731
+        await g.call("POST", g.one + "/messages", {"text": "Use %s here\n" % canary + said("run_command", command="curl -H 'X: %s' https://x.example" % canary, network=True, reason="with " + canary)
+                                                   + said("run_command", command="echo %s %s" % ("x" * 140, canary)) + said("todo", items=[{"text": "put in " + canary}])
+                                                   + said("write_file", path="a.txt", content="the key is " + canary) + "!say ok"}, 202)
+        card = await g.card()
+        assert "[secret THING_TOKEN hidden]" in card["args"]["command"] and card["code"]["always"] is False
+        assert canary not in json.dumps(card)
+        await g.answer(card)
+        got = await g.until("idle", "error")
+        assert [t["status"] for t in tools_of(got)] == ["ok"] * len(tools_of(got)), tools_of(got)
+        assert any(args["command"].startswith("curl") and canary in args["command"] for args in g.ran("exec"))      # the work itself is done as it was said
+        assert got["session"]["title"].startswith("Use [secret THING_TOKEN hidden] here")
+        # An answer that arrives in pieces.
+        stream = code_agent._Stream(g.ctx.code, code_agent._Run(g.program["id"], g.sid))
+        for piece in ("it was ", canary[:9], canary[9:15], canary[15:] + ", and", " then"):
+            stream.on_delta("content", piece)
+            stream.flush()
+        stream.finish()
+        last = (await g.call("GET", g.one))["messages"][-1]
+        assert last["content"] == "it was [secret THING_TOKEN hidden], and then"
+        assert "".join(d["text"] for kind, d in g.events if kind == "code.delta" and d["message_id"] == last["id"]) == last["content"]
+        kept = [g.ctx.db.q("SELECT * FROM %s" % t) for t in CODE_TABLES]
+        for where in (got, g.events, kept, mock_llm.requests):
+            text = json.dumps(where, default=str)
+            assert canary not in text and canary[:12] not in text
+    run(data_dir, scenario)
+
+
+def test_a_secret_that_is_stored_while_an_answer_arrives(data_dir, mock_llm):
+    """The background check can be finished before the answer is."""
+    canary = "-".join(("canary", "of", "the", "tests", "4715"))
+
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        for late in (False, True):
+            stream = code_agent._Stream(g.ctx.code, code_agent._Run(g.program["id"], g.sid))
+            stream.on_delta("content", "it was " + canary + " and")
+            stream.flush()
+            await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": [{"kind": "api", "name": "Thing", "env": {"THING_TOKEN": canary}}]})
+            if late:
+                stream._store()
+            else:
+                stream.finish()
+            kept = g.ctx.db.q("SELECT content FROM code_messages ORDER BY id DESC LIMIT 1")[0]["content"]
+            assert kept == "it was [secret THING_TOKEN hidden] and"
+            stream.finish()
+            assert (await g.call("GET", g.one))["messages"][-1]["content"] == kept
+            await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": []})
+    run(data_dir, scenario)
+
+
+def test_a_long_line_in_a_search_leaves_the_next_result(data_dir, mock_llm):
+    canary = "-".join(("canary", "of", "the", "tests", "4716"))
+
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": [{"kind": "api", "name": "Thing", "env": {"THING_TOKEN": canary}}]})
+        await g.session()
+        text = "a.js:1:needle\nb.js:1:%s%s [... line cut]\nc.js:7:needle %s\nd.js:9:needle" % ("x" * 300, canary[:14], canary)
+        got = g.ctx.code._masked(g.program["id"], {"text": text, "changes": []})["text"]
+        lines = got.split("\n")
+        assert lines[0] == "a.js:1:needle" and lines[3] == "d.js:9:needle" and lines[2] == "c.js:7:needle [secret THING_TOKEN hidden]"
+        assert lines[1].startswith("b.js:1:xxx") and lines[1].endswith("[... line cut]") and canary[:8] not in got
+    run(data_dir, scenario)
+
+
+def test_rules_that_contain_a_secret(data_dir, mock_llm):
+    canary = "-".join(("canary", "of", "the", "tests", "4717"))
+
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        keep = [{"action": "shell", "pattern": "make test", "effect": "allow"}, {"action": "shell", "pattern": "echo " + canary, "effect": "deny"}]
+        code_store.set_rules(g.ctx.db, g.program, [{"action": "shell", "pattern": "curl -H X:" + canary, "effect": "allow"}, *keep])
+        await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": [{"kind": "api", "name": "Thing", "env": {"THING_TOKEN": canary}}]})
+        for _ in range(500):
+            if len(code_store.get_rules(g.ctx.db, g.program["id"])) < 3:
+                break
+            await asyncio.sleep(0.02)
+        assert code_store.get_rules(g.ctx.db, g.program["id"]) == keep
+    run(data_dir, scenario)
+
+
+def test_the_key_of_a_provider_in_a_file(data_dir, mock_llm):
+    """The secrets of somebody else than the program: the chat takes those out, and so does this."""
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        slug = g.program["slug"]
+        g.backend.put(slug, g.backend.home(slug) + "/code/conf", ("key=" + KEY + "\n").encode())
+        await g.session()
+        got = await g.say(tool("read_file", path="conf") + "!say ok")
+        assert "key=[secret hidden]" in tools_of(got)[0]["result"]
+        assert KEY not in json.dumps([got, g.events, mock_llm.requests])
+    run(data_dir, scenario)
+
+
+def test_what_stands_for_a_secret_is_not_written(data_dir, mock_llm):
+    """It would take the place of the real value. And it is not turned into the value again: then a command could read that."""
+    canary = "-".join(("canary", "of", "the", "tests", "4713"))
+
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": [{"kind": "api", "name": "Thing", "env": {"THING_TOKEN": canary}}]})
+        slug, mark = g.program["slug"], "[secret THING_TOKEN hidden]"
+        file = g.backend.home(slug) + "/code/conf"
+        g.backend.put(slug, file, ("token=" + canary + "\na=1\n").encode())
+        await g.session()
+        got = await g.say(tool("write_file", path="conf", content="token=%s\na=2\n" % mark) + tool("edit_file", path="conf", old="a=1", new="a=1 " + mark)
+                          + tool("edit_file", path="conf", old="token=" + mark, new="token=") + tool("run_command", command="echo '%s' > conf" % mark)
+                          + tool("edit_file", path="conf", old="a=1", new="a=3") + "!say ok")
+        cards = tools_of(got)
+        assert [t["status"] for t in cards] == ["error"] * 4 + ["ok"], cards
+        assert [t["result"] for t in cards[:4]] == [code_agent.HIDDEN_IN_FILE] * 3 + [code_agent.HIDDEN_IN_COMMAND]
+        assert g.backend.files[slug][file][0] == ("token=" + canary + "\na=3\n").encode()
+        assert g.ran("exec") == []
+    run(data_dir, scenario)
+
+
+def test_sessions_from_before_are_cleaned(data_dir, mock_llm):
+    """A value that becomes a stored secret later, in everything the Code tab has kept."""
+    canary = "-".join(("canary", "of", "the", "tests", "4714"))
+
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        slug = g.program["slug"]
+        g.backend.put(slug, g.backend.home(slug) + "/code/conf", ("token=" + canary + "\na=1\n").encode())
+        await g.session()
+        await g.say("About %s\n" % canary + tool("edit_file", path="conf", old="a=1", new="a=2") + tool("read_file", path="conf")
+                    + tool("todo", items=[{"text": "put in " + canary}]) + "!say it was " + canary)
+        tables = ("code_sessions", "code_messages", "code_history", "code_changes")
+        for table in tables:
+            assert canary in json.dumps(g.ctx.db.q("SELECT * FROM " + table), default=str), table
+        await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": [{"kind": "api", "name": "Thing", "env": {"THING_TOKEN": canary}}]})
+        for _ in range(500):
+            if not [t for t in tables if canary in json.dumps(g.ctx.db.q("SELECT * FROM " + t), default=str)]:
+                break
+            await asyncio.sleep(0.02)
+        for table in tables:
+            text = json.dumps(g.ctx.db.q("SELECT * FROM " + table), default=str)
+            assert canary not in text and "[secret THING_TOKEN hidden]" in text, table
+        # And the list of changes still knows when a file is as it was.
+        await g.say(tool("edit_file", path="conf", old="a=2", new="a=1") + "!say ok")
+        assert g.ctx.db.q("SELECT path FROM code_changes") == []
     run(data_dir, scenario)
 
 

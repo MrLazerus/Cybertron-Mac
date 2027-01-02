@@ -547,16 +547,17 @@ reads and searches the code, changes files, runs builds and tests, and shows eac
 
 Commands that you were not asked about run without any network, not even to the program itself. So tests that open a port need your approval. They can
 write only in the project folder, a temporary folder and a cache of their own, and cannot read saved keys and logins. If the project folder is the whole home folder,
-every command asks. Tools that talk to a helper process of their own, such as Gradle, or that use shared memory, such as Python's `multiprocessing`, may need your approval too. Commands never get the keys of the program's resources. An approved command runs once with network access, without the start files
+every command asks. Tools that talk to a helper process of their own, such as Gradle, or that use shared memory, such as Python's `multiprocessing`, may need your approval too. Commands are not given the keys of the program's resources, and without network they cannot read them. An approved command runs once with network access, without the start files
 of the shell, without `~/bin`, and without the hooks, aliases and helpers of a git repository. If files that run later have changed, the next card for the network lists them,
 and the addresses that changed git settings name. If more of them change before the command runs, you are asked again. Nothing that a command without network has started keeps running after it.
 
 **What this does not catch**
 
 - An approved command with network access runs what is in the project: `npm install` or `make` can start a script that the agent wrote before. Look at the
-  changes before you approve.
+  changes before you approve. It could also read the keys of the program's resources from their file. For a key that only Cybertron should use,
+  keep it from the program: see [Secrets](#secrets).
 - A program can open files without naming them. A rule about a file does not stop `make test` from reading it.
-- Keys of resources are blacked out in what the agent sees, but not when they are shorter than 8 characters or written in another form, such as base64.
+- Keys of resources are taken out of what the agent sees: it says "[secret NAME hidden]" there. Not when they are shorter than 8 characters, or changed into a form that Cybertron does not recognise.
 - With an extremely large home folder (about two million files) no command gets network access, because not everything can be checked.
   The same goes for a folder in it that the program itself cannot read, and for a git settings file that git cannot read. The message names it.
 - If a command could not be ended completely, no command gets network access until you stop the program's desktop and start it again.
