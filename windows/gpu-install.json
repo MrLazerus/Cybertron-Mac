@@ -4,6 +4,609 @@
   "about": "What 'Use GPU' installs on Windows, in a WSL distribution of its own, and nothing else. See 'The two lists of Use GPU' in windows/README.md. released stays false until every version, size and SHA-256 was taken from the files themselves and the whole way was run on Windows with an NVIDIA card.",
   "min_driver": "",
   "min_wsl": "",
-  "install": [],
+  "install": [
+    {
+      "name": "linux-system",
+      "title": "A small Linux system (Ubuntu 24.04)",
+      "version": "24.04.5",
+      "size_mb": 30,
+      "files": [
+        {
+          "kind": "rootfs",
+          "name": "ubuntu-base-24.04.5-base-amd64.tar.gz",
+          "url": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz",
+          "size": 30028293,
+          "sha256": "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86"
+        }
+      ]
+    },
+    {
+      "name": "sandbox",
+      "title": "Sandbox for training jobs (bubblewrap 0.9.0)",
+      "version": "0.9.0",
+      "size_mb": 1,
+      "files": [
+        {
+          "kind": "deb",
+          "name": "bubblewrap_0.9.0-1ubuntu0.3_amd64.deb",
+          "url": "https://archive.ubuntu.com/ubuntu/pool/main/b/bubblewrap/bubblewrap_0.9.0-1ubuntu0.3_amd64.deb",
+          "size": 50436,
+          "sha256": "2461f1beee9cb04c8942739fe1a2b37e7b7c2a3d518f0779dc75f9245baa3094"
+        }
+      ]
+    },
+    {
+      "name": "python",
+      "title": "A private Python 3.12",
+      "version": "3.12.16",
+      "size_mb": 60,
+      "files": [
+        {
+          "kind": "runtime",
+          "name": "cpython-3.12.16+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz",
+          "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz",
+          "size": 59846364,
+          "sha256": "bcf13b51a5db1de95ae4e72498c0d46f14dd79a7fee55b58cb7f4166687b9093"
+        }
+      ]
+    },
+    {
+      "name": "training-tools",
+      "title": "Training tools (PyTorch 2.9.1 with CUDA 12.8, PEFT 0.22.0)",
+      "version": "2.9.1",
+      "size_mb": 4171,
+      "files": [
+        {
+          "kind": "wheel",
+          "name": "pip-26.3.1-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl",
+          "size": 1951159,
+          "sha256": "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb",
+          "package": "pip",
+          "version": "26.3.1"
+        },
+        {
+          "kind": "wheel",
+          "name": "accelerate-1.16.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/29/8e/d77aa769cf76472ede10e73e5c27ed22587ff12091fdd7408bc390f41af7/accelerate-1.16.0-py3-none-any.whl",
+          "size": 389390,
+          "sha256": "180885b6d7b05a19dc2dd6f722c5ce930f615e81e9e5f79d3ca910ddb9e6859e",
+          "package": "accelerate",
+          "version": "1.16.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "annotated_doc-0.0.7-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/5e/b1/9530d6bee606979d54501adcc767d958a38929827f11a524b0d93429d2ad/annotated_doc-0.0.7-py3-none-any.whl",
+          "size": 5286,
+          "sha256": "6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6",
+          "package": "annotated-doc",
+          "version": "0.0.7"
+        },
+        {
+          "kind": "wheel",
+          "name": "annotated_types-0.9.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/55/0d/2169574afa94e34f477ceba1e739ae508ddc920b8a54c9e8fa6427054fda/annotated_types-0.9.0-py3-none-any.whl",
+          "size": 13501,
+          "sha256": "aaec44242fa1ca64010f6ee8b9f5c19108ad9d0ffed1bdf51a6676c639261ed0",
+          "package": "annotated-types",
+          "version": "0.9.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "anyio-4.17.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/7f/91/e3093099b1b5fc519da2d0a3c08068408f0e9693481ae7bce5ccfd444280/anyio-4.17.0-py3-none-any.whl",
+          "size": 134670,
+          "sha256": "211f4001d0faeb9c51acbb0555f063aa074a1b19f93ae577af258c1a4b6db765",
+          "package": "anyio",
+          "version": "4.17.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "bitsandbytes-0.51.0-py3-none-manylinux_2_24_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/e8/15/89ced4ff66a257326286e1bc0e95066d880fb468c3d376dbbec6300745bf/bitsandbytes-0.51.0-py3-none-manylinux_2_24_x86_64.whl",
+          "size": 50225216,
+          "sha256": "9ba3e1fdb5744408447501cdd47f65a348fe32701f4e93dc15e4896bff678fe4",
+          "package": "bitsandbytes",
+          "version": "0.51.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "click-8.5.1-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl",
+          "size": 126163,
+          "sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37",
+          "package": "click",
+          "version": "8.5.1"
+        },
+        {
+          "kind": "wheel",
+          "name": "filelock-4.7.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/98/67/9a25620cfe8714d1cbc824dfa137726f51c3f96907d03481d59dc4b9a826/filelock-4.7.0-py3-none-any.whl",
+          "size": 250968,
+          "sha256": "4683ff145006a0a568ae9ebcacedab5b7c36974ff1852beb8d24eb543b68769b",
+          "package": "filelock",
+          "version": "4.7.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "fsspec-2026.9.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl",
+          "size": 221738,
+          "sha256": "8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f",
+          "package": "fsspec",
+          "version": "2026.9.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "h11-0.16.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl",
+          "size": 37515,
+          "sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86",
+          "package": "h11",
+          "version": "0.16.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "hf_xet-1.8.2-cp38-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/5c/10/512cf2d89ed1c9bd559ad6d7c44ef79f956d0ef44cb3817977244c201332/hf_xet-1.8.2-cp38-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 4416444,
+          "sha256": "37ca99065226ae1795d51108603d3b7822e2f95b6e643aa10a10ab59d0704802",
+          "package": "hf-xet",
+          "version": "1.8.2"
+        },
+        {
+          "kind": "wheel",
+          "name": "httpcore2-2.18.4-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/86/b8/0cc4999437049af13d0e41c74d4ba1e5aa43bae7ae8f3cc0897b9bdd21fa/httpcore2-2.18.4-py3-none-any.whl",
+          "size": 88157,
+          "sha256": "e9f94085143ae194800c2bc0278a4be9e313cab3924ee456471f3fd05145cc4e",
+          "package": "httpcore2",
+          "version": "2.18.4"
+        },
+        {
+          "kind": "wheel",
+          "name": "httpx2-2.18.4-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/10/41/186d361f3384ed64a0c7c915e0568ecfbe98e63d6494f62a912b4038f572/httpx2-2.18.4-py3-none-any.whl",
+          "size": 100778,
+          "sha256": "4927c24567c854a0dc8b36fdfad0c112145d201b6471da55e033bb12a1a7f689",
+          "package": "httpx2",
+          "version": "2.18.4"
+        },
+        {
+          "kind": "wheel",
+          "name": "huggingface_hub-2.9.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/71/52/67a74cc89ddb5019e76c161f50a813f3d5fc77dbe173c933bc87902d8e83/huggingface_hub-2.9.0-py3-none-any.whl",
+          "size": 880825,
+          "sha256": "ef7a99c29ce9320f07957d608362496454dfaf1700d3e924d6a663ca762b3a35",
+          "package": "huggingface_hub",
+          "version": "2.9.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "idna-3.22-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl",
+          "size": 70668,
+          "sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4",
+          "package": "idna",
+          "version": "3.22"
+        },
+        {
+          "kind": "wheel",
+          "name": "jinja2-3.1.6-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/62/a1/3d680cbfd5f4b8f15abc1d571870c5fc3e594bb582bc3b64ea099db13e56/jinja2-3.1.6-py3-none-any.whl",
+          "size": 134899,
+          "sha256": "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67",
+          "package": "Jinja2",
+          "version": "3.1.6"
+        },
+        {
+          "kind": "wheel",
+          "name": "kernels-0.19.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/ab/de/508de106e3c502b854a7150c1cbd4be201ee0f4fdf5a03cfa716256dd3a3/kernels-0.19.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 2672287,
+          "sha256": "93e947f89d41afb366e51578def8bc992ee8acb053e47ca4dd7199656037b40e",
+          "package": "kernels",
+          "version": "0.19.3"
+        },
+        {
+          "kind": "wheel",
+          "name": "markdown_it_py-4.4.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/18/9e/fe8e0e95757f448e97099819bdfcd0efeea28b85abb4944c13fa9165fe16/markdown_it_py-4.4.0-py3-none-any.whl",
+          "size": 100181,
+          "sha256": "54aabf22be5c222fb6267aa11bed4c616658c7cee1ba0dc9bd87a1e3258395ad",
+          "package": "markdown-it-py",
+          "version": "4.4.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/4f/a7/aeedb5140afa41fc74c225e9184ab96723a6e873b6ee1c9fede7283456d8/markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+          "size": 22985,
+          "sha256": "8e124f974786f831d6043728e38296969d3579db8896fe004682f5758e613581",
+          "package": "MarkupSafe",
+          "version": "3.0.4"
+        },
+        {
+          "kind": "wheel",
+          "name": "mdurl-0.1.2-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl",
+          "size": 9979,
+          "sha256": "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8",
+          "package": "mdurl",
+          "version": "0.1.2"
+        },
+        {
+          "kind": "wheel",
+          "name": "mpmath-1.3.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/43/e3/7d92a15f894aa0c9c4b49b8ee9ac9850d6e63b03c9c32c0367a13ae62209/mpmath-1.3.0-py3-none-any.whl",
+          "size": 536198,
+          "sha256": "a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c",
+          "package": "mpmath",
+          "version": "1.3.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "networkx-3.7-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl",
+          "size": 2142205,
+          "sha256": "e3fd2c13a7814cee3746340d8d7f8598a67f16a58bf47fb7f8793fab6efca1b0",
+          "package": "networkx",
+          "version": "3.7"
+        },
+        {
+          "kind": "wheel",
+          "name": "numpy-2.6.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/5d/fe/d2987a3ed1ea262dd5aeaea3d2cfd3a9901d1abbb77b27ee024ce7135dd6/numpy-2.6.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+          "size": 16399483,
+          "sha256": "9c1737987e8ec612b39a357447e3a6a4d5dbb385b05aa234ea913b2dacd3ecf4",
+          "package": "numpy",
+          "version": "2.6.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_cublas_cu12-12.8.4.1-py3-none-manylinux_2_27_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/dc/61/e24b560ab2e2eaeb3c839129175fb330dfcfc29e5203196e5541a4c44682/nvidia_cublas_cu12-12.8.4.1-py3-none-manylinux_2_27_x86_64.whl",
+          "size": 594346921,
+          "sha256": "8ac4e771d5a348c551b2a426eda6193c19aa630236b418086020df5ba9667142",
+          "package": "nvidia-cublas-cu12",
+          "version": "12.8.4.1"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_cuda_cupti_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/f8/02/2adcaa145158bf1a8295d83591d22e4103dbfd821bcaf6f3f53151ca4ffa/nvidia_cuda_cupti_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 10248621,
+          "sha256": "ea0cb07ebda26bb9b29ba82cda34849e73c166c18162d3913575b0c9db9a6182",
+          "package": "nvidia-cuda-cupti-cu12",
+          "version": "12.8.90"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_cuda_nvrtc_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/05/6b/32f747947df2da6994e999492ab306a903659555dddc0fbdeb9d71f75e52/nvidia_cuda_nvrtc_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+          "size": 88040029,
+          "sha256": "a7756528852ef889772a84c6cd89d41dfa74667e24cca16bb31f8f061e3e9994",
+          "package": "nvidia-cuda-nvrtc-cu12",
+          "version": "12.8.93"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_cuda_runtime_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/0d/9b/a997b638fcd068ad6e4d53b8551a7d30fe8b404d6f1804abf1df69838932/nvidia_cuda_runtime_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 954765,
+          "sha256": "adade8dcbd0edf427b7204d480d6066d33902cab2a4707dcfc48a2d0fd44ab90",
+          "package": "nvidia-cuda-runtime-cu12",
+          "version": "12.8.90"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/ba/51/e123d997aa098c61d029f76663dedbfb9bc8dcf8c60cbd6adbe42f76d049/nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl",
+          "size": 706758467,
+          "sha256": "949452be657fa16687d0930933f032835951ef0892b37d2d53824d1a84dc97a8",
+          "package": "nvidia-cudnn-cu12",
+          "version": "9.10.2.21"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_cufft_cu12-11.3.3.83-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/1f/13/ee4e00f30e676b66ae65b4f08cb5bcbb8392c03f54f2d5413ea99a5d1c80/nvidia_cufft_cu12-11.3.3.83-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 193118695,
+          "sha256": "4d2dd21ec0b88cf61b62e6b43564355e5222e4a3fb394cac0db101f2dd0d4f74",
+          "package": "nvidia-cufft-cu12",
+          "version": "11.3.3.83"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_cufile_cu12-1.13.1.3-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/bb/fe/1bcba1dfbfb8d01be8d93f07bfc502c93fa23afa6fd5ab3fc7c1df71038a/nvidia_cufile_cu12-1.13.1.3-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 1197834,
+          "sha256": "1d069003be650e131b21c932ec3d8969c1715379251f8d23a1860554b1cb24fc",
+          "package": "nvidia-cufile-cu12",
+          "version": "1.13.1.3"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_curand_cu12-10.3.9.90-py3-none-manylinux_2_27_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/fb/aa/6584b56dc84ebe9cf93226a5cde4d99080c8e90ab40f0c27bda7a0f29aa1/nvidia_curand_cu12-10.3.9.90-py3-none-manylinux_2_27_x86_64.whl",
+          "size": 63619976,
+          "sha256": "b32331d4f4df5d6eefa0554c565b626c7216f87a06a4f56fab27c3b68a830ec9",
+          "package": "nvidia-curand-cu12",
+          "version": "10.3.9.90"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_cusolver_cu12-11.7.3.90-py3-none-manylinux_2_27_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/85/48/9a13d2975803e8cf2777d5ed57b87a0b6ca2cc795f9a4f59796a910bfb80/nvidia_cusolver_cu12-11.7.3.90-py3-none-manylinux_2_27_x86_64.whl",
+          "size": 267506905,
+          "sha256": "4376c11ad263152bd50ea295c05370360776f8c3427b30991df774f9fb26c450",
+          "package": "nvidia-cusolver-cu12",
+          "version": "11.7.3.90"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_cusparse_cu12-12.5.8.93-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/c2/f5/e1854cb2f2bcd4280c44736c93550cc300ff4b8c95ebe370d0aa7d2b473d/nvidia_cusparse_cu12-12.5.8.93-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 288216466,
+          "sha256": "1ec05d76bbbd8b61b06a80e1eaf8cf4959c3d4ce8e711b65ebd0443bb0ebb13b",
+          "package": "nvidia-cusparse-cu12",
+          "version": "12.5.8.93"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_cusparselt_cu12-0.7.1-py3-none-manylinux2014_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/56/79/12978b96bd44274fe38b5dde5cfb660b1d114f70a65ef962bcbbed99b549/nvidia_cusparselt_cu12-0.7.1-py3-none-manylinux2014_x86_64.whl",
+          "size": 287193691,
+          "sha256": "f1bb701d6b930d5a7cea44c19ceb973311500847f81b634d802b7b539dc55623",
+          "package": "nvidia-cusparselt-cu12",
+          "version": "0.7.1"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_nccl_cu12-2.27.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/6e/89/f7a07dc961b60645dbbf42e80f2bc85ade7feb9a491b11a1e973aa00071f/nvidia_nccl_cu12-2.27.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 322348229,
+          "sha256": "ad730cf15cb5d25fe849c6e6ca9eb5b76db16a80f13f425ac68d8e2e55624457",
+          "package": "nvidia-nccl-cu12",
+          "version": "2.27.5"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_nvjitlink_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/f6/74/86a07f1d0f42998ca31312f998bd3b9a7eff7f52378f4f270c8679c77fb9/nvidia_nvjitlink_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+          "size": 39254836,
+          "sha256": "81ff63371a7ebd6e6451970684f916be2eab07321b73c9d244dc2b4da7f73b88",
+          "package": "nvidia-nvjitlink-cu12",
+          "version": "12.8.93"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_nvshmem_cu12-3.3.20-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/3b/6c/99acb2f9eb85c29fc6f3a7ac4dccfd992e22666dd08a642b303311326a97/nvidia_nvshmem_cu12-3.3.20-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 124657145,
+          "sha256": "d00f26d3f9b2e3c3065be895e3059d6479ea5c638a3f38c9fec49b1b9dd7c1e5",
+          "package": "nvidia-nvshmem-cu12",
+          "version": "3.3.20"
+        },
+        {
+          "kind": "wheel",
+          "name": "nvidia_nvtx_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/a2/eb/86626c1bbc2edb86323022371c39aa48df6fd8b0a1647bc274577f72e90b/nvidia_nvtx_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 89954,
+          "sha256": "5b17e2001cc0d751a5bc2c6ec6d26ad95913324a4adb86788c944f8ce9ba441f",
+          "package": "nvidia-nvtx-cu12",
+          "version": "12.8.90"
+        },
+        {
+          "kind": "wheel",
+          "name": "packaging-26.4-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+          "size": 140049,
+          "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+          "package": "packaging",
+          "version": "26.4"
+        },
+        {
+          "kind": "wheel",
+          "name": "peft-0.22.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/60/f2/107e752b64f5636ff92aed4010bad2448d9dd15d9fcf6c1c01b1075dfd76/peft-0.22.0-py3-none-any.whl",
+          "size": 886740,
+          "sha256": "397f09710e3e1b6ad730211468839aa271732b51a50e99d4f44f2a6e8d9a9f0b",
+          "package": "peft",
+          "version": "0.22.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "psutil-7.2.2-cp36-abi3-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/b5/70/5d8df3b09e25bce090399cf48e452d25c935ab72dad19406c77f4e828045/psutil-7.2.2-cp36-abi3-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl",
+          "size": 155560,
+          "sha256": "076a2d2f923fd4821644f5ba89f059523da90dc9014e85f8e45a5774ca5bc6f9",
+          "package": "psutil",
+          "version": "7.2.2"
+        },
+        {
+          "kind": "wheel",
+          "name": "pydantic-2.14.4-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/8a/8c/824a686c4ba815ddb0722f9e66272088bccd4e1ae1d2f7015375e4a4fc7f/pydantic-2.14.4-py3-none-any.whl",
+          "size": 494865,
+          "sha256": "653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc",
+          "package": "pydantic",
+          "version": "2.14.4"
+        },
+        {
+          "kind": "wheel",
+          "name": "pydantic_core-2.50.5-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/be/5b/897bf2e3cc5f65dc01507d90323c13cab659c0432cc3c70b353e5be40f2f/pydantic_core-2.50.5-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "size": 2264846,
+          "sha256": "470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d",
+          "package": "pydantic_core",
+          "version": "2.50.5"
+        },
+        {
+          "kind": "wheel",
+          "name": "pygments-2.21.1-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/1e/69/7571ad1e4f4bc84a53d917d18e4cf0b75c2c71b2ee5baeb44637a91c47f6/pygments-2.21.1-py3-none-any.whl",
+          "size": 1256096,
+          "sha256": "25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6",
+          "package": "Pygments",
+          "version": "2.21.1"
+        },
+        {
+          "kind": "wheel",
+          "name": "pyyaml-6.0.5-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/04/ab/fceba584a2f90d2a598200c932c94f1c2ce6f01290a0b0a4971097e46004/pyyaml-6.0.5-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+          "size": 848765,
+          "sha256": "16aa9de7f6e3f71936a4bd131b00fe968a35c5964ae7a2af6395c69686860426",
+          "package": "PyYAML",
+          "version": "6.0.5"
+        },
+        {
+          "kind": "wheel",
+          "name": "regex-2027.1.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/5a/f7/c751aea136dc99c9b299e21e981eb29fa3c3e891711e1453d98e26503de7/regex-2027.1.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+          "size": 891730,
+          "sha256": "b96fc3ff931804d171fdb720911d1e59d3d42e47ebaf272d2b160c0dc5ffff65",
+          "package": "regex",
+          "version": "2027.1.1"
+        },
+        {
+          "kind": "wheel",
+          "name": "rich-15.0.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/82/3b/64d4899d73f91ba49a8c18a8ff3f0ea8f1c1d75481760df8c68ef5235bf5/rich-15.0.0-py3-none-any.whl",
+          "size": 310654,
+          "sha256": "33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb",
+          "package": "rich",
+          "version": "15.0.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "safetensors-0.8.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/28/50/f203ff3a3ddfe19308efc83c5a3a29ed02bf786732ec35e68bf9162f3365/safetensors-0.8.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+          "size": 516040,
+          "sha256": "fd6f3f93c9a0a7cc2788ee63fb763353d4bd2e89b0751bc78fcf7dda00bea774",
+          "package": "safetensors",
+          "version": "0.8.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "setuptools-84.2.1-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl",
+          "size": 876263,
+          "sha256": "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2",
+          "package": "setuptools",
+          "version": "84.2.1"
+        },
+        {
+          "kind": "wheel",
+          "name": "shellingham-1.5.4-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/e0/f9/0595336914c5619e5f28a1fb793285925a8cd4b432c9da0a987836c7f822/shellingham-1.5.4-py2.py3-none-any.whl",
+          "size": 9755,
+          "sha256": "7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686",
+          "package": "shellingham",
+          "version": "1.5.4"
+        },
+        {
+          "kind": "wheel",
+          "name": "sympy-1.14.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl",
+          "size": 6299353,
+          "sha256": "e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5",
+          "package": "sympy",
+          "version": "1.14.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "tokenizers-0.23.3-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/3a/40/6706b82693715581457c6d5423eaa7faae576bb0526c5738a57085eb4449/tokenizers-0.23.3-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+          "size": 3396193,
+          "sha256": "376851d22bcf9d650a5c3090bb83e6cf9e895fbf0595369fa4cd43c1f69b5f87",
+          "package": "tokenizers",
+          "version": "0.23.3"
+        },
+        {
+          "kind": "wheel",
+          "name": "tomlkit-0.15.3-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/c3/49/6b0a22e69c844c0b18cb66c206bdd791693d0cf845badc5f84e6448f2192/tomlkit-0.15.3-py3-none-any.whl",
+          "size": 55467,
+          "sha256": "a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1",
+          "package": "tomlkit",
+          "version": "0.15.3"
+        },
+        {
+          "kind": "wheel",
+          "name": "torch-2.9.1-cp312-cp312-manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/19/17/e377a460603132b00760511299fceba4102bd95db1a0ee788da21298ccff/torch-2.9.1-cp312-cp312-manylinux_2_28_x86_64.whl",
+          "size": 899742281,
+          "sha256": "27331cd902fb4322252657f3902adf1c4f6acad9dcad81d8df3ae14c7c4f07c4",
+          "package": "torch",
+          "version": "2.9.1"
+        },
+        {
+          "kind": "wheel",
+          "name": "tqdm-4.70.2-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/62/3b/1be88874b4a3ba59026e1eb28bf3a1e9b56641162e86cbfd38baeb3282d9/tqdm-4.70.2-py3-none-any.whl",
+          "size": 80326,
+          "sha256": "5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e",
+          "package": "tqdm",
+          "version": "4.70.2"
+        },
+        {
+          "kind": "wheel",
+          "name": "transformers-5.27.1-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/07/b3/ddfec4c96dec0665e71b5d3df9137959e934888d392fa491532b90e8ba12/transformers-5.27.1-py3-none-any.whl",
+          "size": 14024846,
+          "sha256": "fa82934c056b7cbec8f5db14b2a9ed6ea80ca9e61594f35e434ce208ed5f3ca8",
+          "package": "transformers",
+          "version": "5.27.1"
+        },
+        {
+          "kind": "wheel",
+          "name": "triton-3.5.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/f2/50/9a8358d3ef58162c0a415d173cfb45b67de60176e1024f71fbc4d24c0b6d/triton-3.5.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+          "size": 170470207,
+          "sha256": "d2c6b915a03888ab931a9fd3e55ba36785e1fe70cbea0b40c6ef93b20fc85232",
+          "package": "triton",
+          "version": "3.5.1"
+        },
+        {
+          "kind": "wheel",
+          "name": "truststore-0.10.5-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl",
+          "size": 19017,
+          "sha256": "9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c",
+          "package": "truststore",
+          "version": "0.10.5"
+        },
+        {
+          "kind": "wheel",
+          "name": "typer-0.35.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/44/b5/7049c6c34a47875a6d5860ed395a4750f1ca8bbacb9b95b9eb1cc184e236/typer-0.35.0-py3-none-any.whl",
+          "size": 127352,
+          "sha256": "4c7dfb45d9c21c77873d92bbe2f43d0f13d32a5ecfe4c4ba9fa54c287ecd640e",
+          "package": "typer",
+          "version": "0.35.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "typing_extensions-4.16.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+          "size": 45571,
+          "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+          "package": "typing_extensions",
+          "version": "4.16.0"
+        },
+        {
+          "kind": "wheel",
+          "name": "typing_inspection-0.4.5-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/de/0c/ea2544850a7c135e15033a5c7a8e7211136184b7ae63e2239d557c2b3019/typing_inspection-0.4.5-py3-none-any.whl",
+          "size": 14874,
+          "sha256": "bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39",
+          "package": "typing-inspection",
+          "version": "0.4.5"
+        }
+      ]
+    }
+  ],
   "converter": []
 }

@@ -297,12 +297,34 @@ class MacRig(unittest.TestCase):
 
 
 class TestShipped(MacRig):
+    def check_pins(self, entries, entry):
+        """Every shipped pin names a real file: https, a size in bytes and a SHA-256 (see 'The two lists of Use GPU')."""
+        self.assertTrue(entries, entry)
+        for item in entries:
+            self.assertRegex(item["name"], r"^[a-z0-9-]+$")
+            self.assertIsInstance(item["size_mb"], int)
+            self.assertTrue(item["files"], item["name"])
+            for f in item["files"]:
+                self.assertTrue(f["url"].startswith("https://"), f["url"])
+                self.assertRegex(f["sha256"], r"^[0-9a-f]{64}$")
+                self.assertIsInstance(f["size"], int)
+                self.assertGreater(f["size"], 0)
+                if entry != "models":
+                    self.assertIn(f["kind"], ("runtime", "wheel", "folder"))
+                    if f["kind"] == "wheel":
+                        self.assertTrue(f["package"] and f["version"])
+        if entry == "install":
+            self.assertEqual([f["kind"] for f in entries[0]["files"]], ["runtime"])
+
     def test_the_lists_hold_nothing_yet_and_say_so(self):
         for name, lists in (("gpu-install.json", ("install", "converter")), ("gpu-models.json", ("models",))):
             data = json.loads((REPO / "mac" / name).read_text())
             self.assertEqual((data["format"], data["released"]), (1, False))
             for entry in lists:
-                self.assertEqual(data[entry], [], "a pin needs a real file: see 'The two lists of Use GPU'")
+                if entry == "converter" and data[entry] == []:
+                    continue          # the optional GGUF converter is not pinned yet
+                self.check_pins(data[entry], entry)
+        self.assertEqual(json.loads((REPO / "mac" / "gpu-install.json").read_text())["converter"], [])
         self.source("gpu_make_offer")
         offer, _ = hostgpu.check_offer((self.gpu / "run" / "offer.json").read_bytes())
         self.assertEqual((offer["situation"], offer["released"], offer["verbs"]), ("not-yet", False, ["off", "host-update"]))

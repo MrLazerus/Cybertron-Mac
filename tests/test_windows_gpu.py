@@ -186,12 +186,34 @@ def test_the_other_scripts():
         assert "'%s'" % name in install and (WINDOWS / name).is_file()
 
 
-def test_lists_are_empty_and_say_so():
+def check_pins(entries, models):
+    """Every shipped pin names a real file: https, a size in bytes and a SHA-256."""
+    import re
+    assert entries
+    for item in entries:
+        assert re.fullmatch(r"[a-z0-9-]+", item["name"]) and isinstance(item["size_mb"], int) and item["files"]
+        for f in item["files"]:
+            assert f["url"].startswith("https://") and re.fullmatch(r"[0-9a-f]{64}", f["sha256"])
+            assert isinstance(f["size"], int) and f["size"] > 0
+            if not models:
+                assert f["kind"] in ("rootfs", "runtime", "deb", "wheel", "folder")
+                if f["kind"] == "wheel":
+                    assert f["package"] and f["version"]
+
+
+def test_lists_are_pinned_and_not_released_yet():
     for name, lists in (("gpu-install.json", ("install", "converter")), ("gpu-models.json", ("models",))):
         table = json.loads((WINDOWS / name).read_text())
         assert table["format"] == 1 and table["released"] is False
-        assert all(table[one] == [] for one in lists)
-    assert json.loads((WINDOWS / "gpu-install.json").read_text())["min_driver"] == ""
+        for one in lists:
+            if one == "converter":
+                assert table[one] == []
+            else:
+                check_pins(table[one], one == "models")
+    install = json.loads((WINDOWS / "gpu-install.json").read_text())
+    assert install["min_driver"] == "" and install["min_wsl"] == ""
+    kinds = [f["kind"] for e in install["install"] for f in e["files"]]
+    assert kinds.count("rootfs") == 1 and kinds.index("runtime") < kinds.index("wheel")
 
 
 def test_the_service_finds_the_backend(tmp_path):
