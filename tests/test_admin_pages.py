@@ -271,8 +271,8 @@ class TogetherWithTeamsTests(unittest.TestCase):
 
     def test_always_allow_only_when_no_rule_no_origin_and_no_gpu_job_is_against_it(self):
         approvals = (WEB / "js" / "approvals.js").read_text(encoding="utf-8")
-        self.assertIn("!rule && alwaysOffered(origin) && !isGpuTool(toolName) ? button('Always allow'", approvals)
-        self.assertIn("approvalActions(approval.id, approval.tool, approval.origin, approval.rule)", approvals)
+        self.assertIn("mayKeep && !rule && alwaysOffered(origin) && !isGpuTool(toolName) ? button(", approvals)
+        self.assertIn("approval.code ? { always: Boolean(approval.code.always) } : approval.rule)", approvals)
         chat = (WEB / "js" / "views" / "chat.js").read_text(encoding="utf-8")
         self.assertIn("approvalActions(tool.approval_id, tool.name, message.origin, tool.rule)", chat)
 
