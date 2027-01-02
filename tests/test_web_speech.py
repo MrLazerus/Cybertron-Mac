@@ -14,6 +14,8 @@ import sys
 import unittest
 from pathlib import Path
 
+from node_support import NODE_FILTER
+
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
 for sub in ("common", "server"):
@@ -103,7 +105,7 @@ class SpeechModelTests(unittest.TestCase):
         node = _node()
         if not node:
             raise unittest.SkipTest("Node >= 22 is not installed")
-        proc = subprocess.run([node, "--input-type=module", "-", str(WEB)], input=HARNESS,
+        proc = subprocess.run([node, *NODE_FILTER, "--input-type=module", "-", str(WEB)], input=HARNESS,
                               capture_output=True, text=True, timeout=60)
         if proc.returncode != 0:
             raise AssertionError("harness failed:\n" + proc.stderr[-3000:])

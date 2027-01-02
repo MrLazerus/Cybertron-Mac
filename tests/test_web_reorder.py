@@ -13,6 +13,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from node_support import NODE_FILTER
 from test_web_messages import _node
 
 WEB = Path(__file__).resolve().parent.parent / "web"
@@ -159,7 +160,7 @@ class ReorderStoreTests(unittest.TestCase):
         node = _node()
         if not node:
             raise unittest.SkipTest("needs Node >= 22 on the dev machine")
-        proc = subprocess.run([node, "--input-type=module", "-", str(WEB)], input=HARNESS,
+        proc = subprocess.run([node, *NODE_FILTER, "--input-type=module", "-", str(WEB)], input=HARNESS,
                               capture_output=True, text=True, timeout=60)
         if proc.returncode != 0:
             raise AssertionError(f"harness crashed:\n{proc.stdout}\n{proc.stderr}")

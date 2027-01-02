@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from node_support import NODE_FILTER
+
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
 sys.path.insert(0, str(ROOT / "common"))
@@ -76,7 +78,7 @@ class RuleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "harness.mjs"
             script.write_text(HARNESS, encoding="utf-8")
-            run = subprocess.run(["node", str(script), str(WEB)], capture_output=True, text=True, timeout=60)
+            run = subprocess.run(["node", *NODE_FILTER, str(script), str(WEB)], capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
         results = json.loads(run.stdout.strip().splitlines()[-1])
         self.assertEqual(results.pop("limit"), MAX_TEXT_BYTES)

@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
+from node_support import NODE_FILTER
 from test_foundation_support import Harness
 from test_web_messages import _node
 
@@ -255,7 +256,7 @@ console.log(JSON.stringify(out));
 class PageModelTests(unittest.TestCase):
     def test_wording_filters_and_replay_clock(self):
         web = Path(__file__).resolve().parent.parent / "web"
-        done = subprocess.run([_node(), "--input-type=module", "-", str(web)], input=MODEL, capture_output=True, text=True, timeout=60)
+        done = subprocess.run([_node(), *NODE_FILTER, "--input-type=module", "-", str(web)], input=MODEL, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         for name, result in json.loads(done.stdout).items():
             with self.subTest(name):

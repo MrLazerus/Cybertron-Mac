@@ -10,6 +10,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from node_support import NODE_FILTER
+
 WEB = Path(__file__).resolve().parent.parent / "web"
 
 HARNESS = r"""
@@ -607,7 +609,7 @@ class CodeModelTests(unittest.TestCase):
         version = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=30).stdout
         if int(re.match(r"v(\d+)", version).group(1)) < 22:
             self.skipTest("needs node 22 or later")
-        proc = subprocess.run([node, "--input-type=module", "-", str(WEB)], input=script, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run([node, *NODE_FILTER, "--input-type=module", "-", str(WEB)], input=script, capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr, "")
         results = json.loads(proc.stdout.strip().splitlines()[-1])

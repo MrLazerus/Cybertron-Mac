@@ -14,6 +14,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from node_support import NODE_FILTER
+
 WEB = Path(__file__).resolve().parent.parent / "web"
 
 HARNESS = r"""
@@ -159,7 +161,7 @@ class ModelChoiceTests(unittest.TestCase):
         node = _node()
         if node is None:
             self.skipTest("Node.js >= 22 is not installed on this machine")
-        proc = subprocess.run([node, "--input-type=module", "-", str(WEB)], input=HARNESS,
+        proc = subprocess.run([node, *NODE_FILTER, "--input-type=module", "-", str(WEB)], input=HARNESS,
                               capture_output=True, text=True, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         results = json.loads(proc.stdout.strip().splitlines()[-1])

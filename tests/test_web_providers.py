@@ -14,6 +14,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from node_support import NODE_FILTER
+
 REPO = Path(__file__).resolve().parent.parent
 WEB = REPO / "web"
 
@@ -181,7 +183,7 @@ class ProviderPresetTests(unittest.TestCase):
         node = _node()
         if node is None:
             raise unittest.SkipTest("Node.js >= 22 is not installed on this machine")
-        proc = subprocess.run([node, "--input-type=module", "-", str(WEB)], input=HARNESS,
+        proc = subprocess.run([node, *NODE_FILTER, "--input-type=module", "-", str(WEB)], input=HARNESS,
                               capture_output=True, text=True, timeout=120)
         if proc.returncode != 0:
             raise AssertionError(f"node harness failed:\n{proc.stderr}")

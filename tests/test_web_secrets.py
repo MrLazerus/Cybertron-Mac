@@ -9,6 +9,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from node_support import NODE_FILTER
 from test_web_messages import _node
 
 WEB = Path(__file__).resolve().parent.parent / "web"
@@ -83,7 +84,7 @@ class SecretsModelTests(unittest.TestCase):
         node = _node()
         if not node:
             self.skipTest("Node 22 or later is not installed")
-        done = subprocess.run([node, "--input-type=module", "-", str(WEB)], input=HARNESS, capture_output=True, text=True, timeout=60)
+        done = subprocess.run([node, *NODE_FILTER, "--input-type=module", "-", str(WEB)], input=HARNESS, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         results = json.loads(done.stdout.strip().splitlines()[-1])
         self.assertGreater(len(results), 15)

@@ -10,6 +10,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from node_support import NODE_FILTER
 from admin_runtime_support import RuntimeCase, tool_call
 from test_web_messages import _node
 
@@ -245,7 +246,7 @@ finish();
 @unittest.skipUnless(_node(), "needs Node 22 or newer")
 class LogicTests(unittest.TestCase):
     def test_schedules_scores_and_prices_in_words(self):
-        done = subprocess.run([_node(), "--input-type=module", "-", str(WEB)], input=LOGIC, capture_output=True, text=True, timeout=60)
+        done = subprocess.run([_node(), *NODE_FILTER, "--input-type=module", "-", str(WEB)], input=LOGIC, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         for name, result in json.loads(done.stdout).items():
             with self.subTest(name):
@@ -281,7 +282,7 @@ class TogetherWithTeamsTests(unittest.TestCase):
 class PageTests(RuntimeCase):
     async def walk(self):
         proc = await asyncio.create_subprocess_exec(
-            _node(), "--input-type=module", "-", str(WEB), str(self.client.make_url("/")), str(self.pid),
+            _node(), *NODE_FILTER, "--input-type=module", "-", str(WEB), str(self.client.make_url("/")), str(self.pid),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, err = await asyncio.wait_for(proc.communicate(DOM.encode()), 240)
         self.assertEqual(proc.returncode, 0, err.decode()[-3000:])
