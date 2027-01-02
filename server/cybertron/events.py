@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, Callable
 
 log = logging.getLogger("cybertron.events")
 
@@ -43,6 +43,8 @@ class EventBus:
     def __init__(self) -> None:
         self._subs: set[Subscription] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
+        # Called with (type, data) in place. Not a subscriber: those are the open pages, and are counted as such.
+        self.taps: list[Callable[[str, dict], None]] = []
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Remember the server loop so publish() also works from worker threads."""
@@ -61,6 +63,11 @@ class EventBus:
         self._subs.discard(sub)
 
     def publish(self, event_type: str, data: dict | None = None) -> None:
+        for tap in self.taps:
+            try:
+                tap(event_type, data or {})
+            except Exception:
+                log.exception("a listener failed for %s", event_type)
         try:
             frame = encode_frame(event_type, data if data is not None else {})
         except (TypeError, ValueError):

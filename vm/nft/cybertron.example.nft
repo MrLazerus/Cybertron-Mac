@@ -19,6 +19,7 @@
 #       forward on the host would hand the connection back with the host's
 #       address, which CYBERTRON_ALLOW_FROM lets in). A forward that listens on
 #       a DIFFERENT port number cannot be recognised here: see README.
+#       The same for 7718, where paired phones and machines connect (SPEC 13.7).
 #   (e) no program can connect to TCP 11434 anywhere: Ollama on the host has no
 #       login (windows/Setup-LocalLLM.ps1: reachable from WSL; macOS
 #       `cybertron local-llm`: forwarded to the VM's own 127.0.0.1:11434)
@@ -47,6 +48,7 @@ table inet cybertron {
         type filter hook output priority 0; policy accept;
         meta skuid { 1001, 1002 } fib daddr type local tcp dport 7717 reject with tcp reset
         meta skuid { 1001, 1002 } tcp dport 7717 reject with tcp reset comment "ui-port any"
+        meta skuid { 1001, 1002 } tcp dport 7718 reject with tcp reset comment "link-port any"
         meta skuid { 1001, 1002 } tcp dport 11434 reject with tcp reset comment "local-llm"
         meta skuid { 1001, 1002 } fib daddr type local tcp dport 5910-6255 reject with tcp reset
         fib daddr type local tcp dport 9310 meta skuid != 1001 reject with tcp reset comment "cdp scout"

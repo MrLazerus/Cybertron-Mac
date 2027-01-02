@@ -469,6 +469,7 @@ LISTING_ONE_OFF = """table inet cybertron {
 		type filter hook output priority filter; policy accept;
 		meta skuid 1002 fib daddr type local tcp dport 7717 reject with tcp reset
 		meta skuid 1002 tcp dport 7717 reject with tcp reset comment "ui-port any"
+		meta skuid 1002 tcp dport 7718 reject with tcp reset comment "link-port any"
 		meta skuid 1002 tcp dport 11434 reject with tcp reset comment "local-llm"
 		meta skuid 1002 fib daddr type local tcp dport 5910-6255 reject with tcp reset
 		fib daddr type local tcp dport 9311 meta skuid != 1002 reject with tcp reset comment "cdp solo"
@@ -498,6 +499,7 @@ LISTING_TWO = """table inet cybertron {
 		type filter hook output priority filter; policy accept;
 		meta skuid { 1001, 1002 } fib daddr type local tcp dport 7717 reject with tcp reset
 		meta skuid { 1001, 1002 } tcp dport 7717 reject with tcp reset comment "ui-port any"
+		meta skuid { 1001, 1002 } tcp dport 7718 reject with tcp reset comment "link-port any"
 		meta skuid { 1001, 1002 } tcp dport 11434 reject with tcp reset comment "local-llm"
 		meta skuid { 1001, 1002 } fib daddr type local tcp dport 5910-6255 reject with tcp reset
 		fib daddr type local tcp dport 9310 meta skuid != 1001 reject with tcp reset comment "cdp b"
@@ -559,6 +561,17 @@ class TestLiveFirewallCheck(unittest.TestCase):
         only_any = "\n".join(line for line in LISTING_TWO.splitlines()
                              if "fib daddr type local tcp dport 7717" not in line)
         self.assertEqual(self.missing(only_any, [program("b", 1001, 10)]), ["b"])
+
+    def test_rules_without_the_port_for_devices_are_outdated(self):
+        programs = [program("b", 1001, 10), program("solo", 1002, 11)]
+        old = "\n".join(line for line in LISTING_TWO.splitlines() if "link-port any" not in line)
+        self.assertEqual(self.missing(old, programs), ["b", "solo"])
+
+    def test_the_port_for_devices(self):
+        for port, link in ((7717, 7718), (7718, 7719), (8080, 7718)):
+            rules = self.module.build_ruleset([program("b", 1001, 10)], port)
+            self.assertIn('meta skuid { 1001 } tcp dport %d reject with tcp reset comment "link-port any"' % link, rules)
+            self.assertEqual(self.module.link_port(port), link)
 
     def test_table_without_the_local_llm_rule_is_reloaded(self):
         """Ollama on the Windows host has no login: a table from before that rule lets programs reach it."""

@@ -53,6 +53,7 @@ DISPLAY_MAX = 255
 CDP_BASE = 9300
 DEFAULT_GEOMETRY = "1440x900"
 DEFAULT_SERVER_PORT = 7717
+LINK_PORT = 7718            # paired phones and machines (SPEC section 13.7)
 PROGRAM_GROUP = "cybertron-programs"
 SERVICE_GROUP = "cybertron"
 SERVICE_USER = "cybertron"
@@ -794,12 +795,18 @@ def lan_tag(programs: list, nameservers: list, onlink=None) -> str:
 # --------------------------------------------------------------------------
 
 PROGRAM_UI_MARK = "ui-port any"
+PROGRAM_LINK_MARK = "link-port any"
 # Ollama on the host (windows/Setup-LocalLLM.ps1: reachable from WSL; macOS
 # `cybertron local-llm`: forwarded to this VM's 127.0.0.1) has no login: the
 # control server talks to it, programs must not (they could delete or pull models).
 # Its default port, on every address - the forwarded loopback listener included.
 LOCAL_LLM_PORT = 11434
 PROGRAM_LLM_MARK = "local-llm"
+
+
+def link_port(port: int) -> int:
+    """The second port of the server, for paired devices: admin/devices.py has the same rule."""
+    return LINK_PORT + 1 if port == LINK_PORT else LINK_PORT
 
 
 def lan_chain(programs: list, nameservers: list, onlink=None) -> list:
@@ -871,6 +878,11 @@ def build_ruleset(programs: list, port: int, ui=None, nameservers=None, onlink=N
         out.append(
             "        meta skuid { %s } tcp dport %d reject with tcp reset comment \"%s\""
             % (all_uids, port, PROGRAM_UI_MARK)
+        )
+        out.append("        # ... nor to the port for paired phones and machines, here or on another computer")
+        out.append(
+            "        meta skuid { %s } tcp dport %d reject with tcp reset comment \"%s\""
+            % (all_uids, link_port(port), PROGRAM_LINK_MARK)
         )
         out.append("        # ... nor to a local LLM server (Ollama has no login; the control server uses it)")
         out.append(
@@ -1211,6 +1223,7 @@ def live_rules_missing(listing: str, programs: list, port: int, ui=None, nameser
         ok = lan_ok and has(uid, "jump %s" % LAN_CHAIN)
         ok = ok and has(uid, "fib daddr type local tcp dport %d reject" % port)
         ok = ok and has(uid, "tcp dport %d reject" % port, 'comment "%s"' % PROGRAM_UI_MARK)
+        ok = ok and has(uid, "tcp dport %d reject" % link_port(port), 'comment "%s"' % PROGRAM_LINK_MARK)
         ok = ok and has(uid, "tcp dport %d reject" % LOCAL_LLM_PORT, 'comment "%s"' % PROGRAM_LLM_MARK)
         ok = ok and has(uid, "tcp dport %d " % program["cdp_port"], "skuid != %d " % uid,
                         'comment "cdp %s"' % program["slug"], "reject")
