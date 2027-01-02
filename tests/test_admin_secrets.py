@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import sqlite3
@@ -11,8 +12,9 @@ from unittest import mock
 from admin_runtime_support import RuntimeCase, tool_call, wait_until
 from test_admin_devices import paired
 
-from cybertron import runtime, secret_requests, vault
+from cybertron import runtime, secret_requests, team_templates, vault
 from cybertron.admin import ask
+from cybertron.llm import LLMError, ProviderConfig
 from cybertron.secret_guard import SCRUBBED, TABLES, Scrubber, scrub_rows
 from cybertron_common.redact import Redactor
 
@@ -196,6 +198,18 @@ class SecretTests(RuntimeCase):
             self.assertTrue(phones.MARKER.search(json.dumps({"command": "echo [secret %s hidden]" % name}, ensure_ascii=False)), name)
         row = {"id": 1, "program_id": self.pid, "tool": "shell_exec", "args": {"command": "echo [secret SCHL\u00dcSSEL hidden]"}}
         self.assertTrue(self.admin.phones._approval(row)["cut"])
+
+    async def test_a_test_drive_says_that_the_key_is_locked_and_shows_no_secret(self):
+        await self.resource()
+        service, step = self.ctx.templates, {"text": ""}
+        with self.assertRaisesRegex(team_templates._Failed, "encrypted"):
+            await service._trial_step(step, (ProviderConfig.from_row({"base_url": "http://a", "api_key": LOCKED}), None, "s", ""), "q")
+        encoded = base64.b64encode(CANARY.encode()).decode()
+        with mock.patch("cybertron.team_templates.LLMClient.chat", side_effect=LLMError("you sent " + encoded)):
+            with self.assertRaises(team_templates._Failed) as caught:
+                await service._trial_step(step, (ProviderConfig.from_row({"base_url": "http://a"}), None, "s", ""), "q")
+        self.assertNotIn(encoded, str(caught.exception))
+        self.assertIn("hidden", str(caught.exception))
 
     async def test_only_work_that_needs_a_locked_key_waits(self):
         self.assertEqual(ask.program_locked(self.ctx, self.pid), "")

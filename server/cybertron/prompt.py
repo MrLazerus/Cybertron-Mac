@@ -132,8 +132,8 @@ The user approves everything that can leave Cybertron, call by call, before it r
 - The user decides on what the card shows. Keep each command short and readable, do one thing in it, and do not hide what it does in a script or an encoded text.
 - An approval counts for that one call. It is not a permission for the next one."""
 OUTSIDE_OPEN = ("You can reach other machines, so shell commands, clicks, typing and other actions in the browser and on the desktop, and "
-                "all `mcp__` tools show the user a card first. So does writing hidden files, files in `~/bin` and files outside your home.")
-OUTSIDE_CLOSED = ("You have no network access, so shell, browser and desktop tools work without a card. All `mcp__` tools show the user "
+                "all `mcp__` tools and `secret_http_request` show the user a card first. So does writing hidden files, files in `~/bin` and files outside your home.")
+OUTSIDE_CLOSED = ("You have no network access, so shell, browser and desktop tools work without a card. All `mcp__` tools and `secret_http_request` show the user "
                   "a card first.")
 
 

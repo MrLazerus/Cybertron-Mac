@@ -4,7 +4,7 @@ The promise to the user: nothing that such a program does reaches anything outsi
 exactly that call. Everything here decides from a row of ``programs`` and the call alone; ``runtime.py`` asks.
 
 * What can carry something out: every MCP tool (an HTTP server is contacted by the control server, whatever the
-  program's own network is), and, when the program can reach out at all, everything that runs a command or acts in
+  program's own network is), a request with a stored secret (the control server sends it, too), and, when the program can reach out at all, everything that runs a command or acts in
   the browser or on the desktop. Without internet, local network and sudo the firewall lets nothing out.
 * A file stays inside, unless the computer runs it or reads it by itself: a start file of the shell would turn the
   next harmless command that the user approves into another one.
@@ -26,6 +26,7 @@ from . import serialize
 log = logging.getLogger("cybertron.outside")
 
 MCP_PREFIX = "mcp__"
+REQUEST_TOOL = "secret_http_request"        # secret_requests.NAME; its grants begin with it
 CARD_TOOL = "approval_card"
 # Opening pages: the only calls for which the user can choose "always allow".
 PAGE_TOOLS = frozenset({"browser_navigate", "browser_back", "browser_tabs"})
@@ -109,7 +110,7 @@ def needs_card(program: dict, name: str, args: dict) -> bool:
     """For a program with the choice "outside". ``program`` can have two marks that are no columns:
     ``unsure_reach`` (nobody can say for certain that it is cut off) and ``command_servers`` (MCP servers that
     start by themselves on its computer, from files that it may be able to change)."""
-    if name.startswith(MCP_PREFIX):
+    if name.startswith((MCP_PREFIX, REQUEST_TOOL)):
         return True
     if not depends_on_network(name) or not (reaches_out(program) or program.get("unsure_reach")):
         return False

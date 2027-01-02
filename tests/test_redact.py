@@ -230,11 +230,11 @@ class WhichTests(unittest.TestCase):
             self.assertEqual(len(self.names(FEED_URL="https://x.example.com/?%s=northwest" % name)), 1, name)
 
     def test_a_password_with_odd_characters_makes_no_parameter(self):
-        word = base64.b64encode(secrets.token_bytes(10)).decode()
-        self.assertIn("==", word)
-        self.assertEqual(self.names(DATABASE_URL="postgres://svc_auth:%s@db.example.com/app" % word.replace("/", "x")),
-                         {word.replace("/", "x"): "DATABASE_URL password", **(
-                             {word.replace("/", "x").replace("+", " "): "DATABASE_URL password decoded as a form"} if "+" in word else {})})
+        made = "x" + base64.b64encode(secrets.token_bytes(10)).decode().replace("/", "x")
+        for word in (made.replace("+", "x"), made, "+" + made, made[:5] + "+" + made[5:]):
+            self.assertIn("==", word)
+            form = {word.replace("+", " ").strip(): "DATABASE_URL password decoded as a form"} if "+" in word else {}
+            self.assertEqual(self.names(DATABASE_URL="postgres://svc_auth:%s@db.example.com/app" % word), {word: "DATABASE_URL password", **form})
 
     def test_both_a_password_and_a_query(self):
         password, token = fake_key(), fake_key()

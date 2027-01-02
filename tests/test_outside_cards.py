@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_mcp_runtime as M  # noqa: E402
 import test_runtime_support as S  # noqa: E402
 
-from cybertron import outside, programs, prompt, runtime, serialize, teams  # noqa: E402
+from cybertron import outside, programs, prompt, runtime, secret_requests, serialize, teams  # noqa: E402
 from cybertron.api_util import ApiError  # noqa: E402
 from cybertron.db import Database  # noqa: E402
 
@@ -53,6 +53,16 @@ class DecisionTests(unittest.TestCase):
     def test_mcp_always_needs_one(self):
         for over in ({}, CLOSED, {"allowed_tools": '["mcp__a__b"]'}):
             self.assertTrue(self.needs("mcp__a__b", **over))
+
+    def test_a_request_with_a_secret_always_needs_one(self):
+        self.assertEqual(outside.REQUEST_TOOL, secret_requests.NAME)
+        grant = secret_requests.NAME + "@5-0a1b"
+        for name in (secret_requests.NAME, grant):
+            for over in ({}, CLOSED, {"allowed_tools": json.dumps([grant])}):
+                self.assertTrue(self.needs(name, **over))
+        self.assertFalse(outside.can_always(program(), secret_requests.NAME, {"url": "https://a.example"}))
+        self.assertEqual(outside.kept_tools([grant, "browser_back"]), ["browser_back"])
+        self.assertFalse(self.needs(grant, outside_cards=None, allowed_tools=json.dumps([grant])), "the choice \"ask\" is as before")
 
     def test_what_stays_inside_needs_none(self):
         for name, args in (("file_read", {"path": "/etc/x"}), ("file_write", {"path": "notes/a.md"}), ("memory_write", {}),

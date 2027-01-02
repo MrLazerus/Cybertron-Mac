@@ -981,7 +981,10 @@ class TemplateService:
         def on_delta(kind: str, text: str) -> None:
             if kind == "content":
                 pieces.append(text)
-        client = LLMClient(config, backoff_base=getattr(self.ctx.runtime, "llm_backoff", 1.0), max_tries=2)
+        try:
+            client = LLMClient(config, backoff_base=getattr(self.ctx.runtime, "llm_backoff", 1.0), max_tries=2)
+        except LLMError as exc:                     # its key is locked
+            raise _Failed(self._explain(exc, config, override))
         limit = min(config.max_output_tokens or TRIAL_OUTPUT_TOKENS, TRIAL_OUTPUT_TOKENS)
         call = loop.create_task(client.chat([{"role": "system", "content": system}, {"role": "user", "content": question}],
                                             model=override, on_delta=on_delta, max_tokens=limit))
@@ -1003,7 +1006,7 @@ class TemplateService:
             try:
                 result = call.result()
             except LLMError as exc:
-                raise _Failed(self._explain(exc, config, override))
+                raise _Failed(self.ctx.guard.text(self._explain(exc, config, override)))
         finally:
             for task in (call, wake):
                 task.cancel()
