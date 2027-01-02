@@ -6,7 +6,7 @@
 .rec-check { display: inline-flex; align-items: center; gap: var(--s2); cursor: pointer; font-size: 12.5px; }
 .rec-runs, .rec-events { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; min-width: 0; }
 .rec-runs > li { min-width: 0; }
-button.rec-run { display: grid; gap: 2px; width: 100%; text-align: left; padding: var(--s2) var(--s3); background: transparent; border: 1px solid transparent; border-left: 2px solid var(--line-soft); border-radius: 0; color: var(--text); text-transform: none; letter-spacing: 0; font-family: inherit; }
+button.rec-run { display: grid; gap: 2px; justify-content: stretch; justify-items: stretch; white-space: normal; width: 100%; text-align: left; padding: var(--s2) var(--s3); background: transparent; border: 1px solid transparent; border-left: 2px solid var(--line-soft); border-radius: 0; color: var(--text); text-transform: none; letter-spacing: 0; font-family: inherit; }
 button.rec-run:hover:not(:disabled) { background: rgba(0, 229, 255, 0.06); box-shadow: none; }
 .rec-run-head { display: flex; gap: var(--s2); align-items: baseline; flex-wrap: wrap; }
 .rec-title { overflow-wrap: anywhere; font-size: 13px; }

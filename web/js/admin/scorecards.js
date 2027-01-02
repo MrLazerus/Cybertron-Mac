@@ -1,8 +1,8 @@
 // Settings > Model scorecards (SPEC section 13.5): an overview, and a tab for each model.
 
-import { api, withQuery } from '../api.js';
+import { api, errorText, withQuery } from '../api.js';
 import { h, ago, button, bytes, debounce, fullTime, icon, replace } from '../dom.js';
-import { act, confirmDialog, openModal, toast } from '../modal.js';
+import { act, confirmDialog, openModal } from '../modal.js';
 import { field, nextId } from '../forms.js';
 import { scope } from '../store.js';
 import { empty, loaded, page, toggle } from './common.js';
@@ -52,7 +52,7 @@ function bar(k) {
 
 /** One line over the tests. The point under the pointer, or chosen with the arrow keys, is written below. */
 function chart(points) {
-  const W = 640;
+  const W = Math.max(280, Math.min(640, (window.innerWidth || 730) - 90)); // so that the words stay readable on a phone
   const H = 180;
   const L = 42;
   const R = 14;
@@ -202,10 +202,13 @@ export function mountScorecards(container) {
       }) });
       const text = test.waits || (test.status === 'running' ? `Question ${Math.min(test.done + 1, test.total)} of ${test.total}` : 'Waiting for its turn');
       return h('div', { class: 'score-active' }, h('div', null, h('p', { text: `Testing ${test.model}` }), h('p', { class: 'hint', text })), stop);
-    }), data.warnings.map((w) => h('div', { class: 'callout callout-warn' }, icon('warn'), h('p', { text: w.text }), w.program_id == null ? null : button('Got it', { cls: 'small', onClick: async () => {
-      await api.post('/api/admin/scorecards/seen', { program_id: w.program_id });
-      await read();
-    } }))));
+    }), data.warnings.map((w) => {
+      const seen = button('Got it', { cls: 'small', onClick: () => act(seen, async () => {
+        await api.post('/api/admin/scorecards/seen', { program_id: w.program_id });
+        await read();
+      }) });
+      return h('div', { class: 'callout callout-warn' }, icon('warn'), h('p', { text: w.text }), w.program_id == null ? null : seen);
+    }));
   }
 
   function overview() {
@@ -270,7 +273,9 @@ export function mountScorecards(container) {
     const items = [['', 'Overview'], ...data.models.map((m) => [keyOf(m), m.model])];
     if (!items.some(([key]) => key === open)) open = '';
     const focused = tabs.contains(document.activeElement);
-    replace(tabs, items.map(([key, text]) => h('button', { type: 'button', role: 'tab', class: ['score-tab', key === open ? 'is-open' : ''], 'aria-selected': String(key === open), 'aria-controls': panelId, tabindex: key === open ? 0 : -1, text, onClick: () => select(key) })));
+    const at = tabs.scrollLeft;
+    replace(tabs, items.map(([key, text]) => h('button', { type: 'button', role: 'tab', class: ['score-tab', key === open ? 'is-open' : ''], 'aria-selected': String(key === open), 'aria-controls': panelId, tabindex: key === open ? 0 : -1, title: text, onClick: () => select(key) }, h('span', { class: 'score-tab-name', text }))));
+    tabs.scrollLeft = at;
     if (focused) tabs.querySelector('[aria-selected="true"]').focus();
   }
   tabs.addEventListener('keydown', (e) => {
@@ -283,7 +288,13 @@ export function mountScorecards(container) {
   async function select(key) {
     open = key;
     drawTabs();
-    await drawPanel().catch(() => toast('This could not be loaded.', { kind: 'error' }));
+    tabs.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (key) replace(panel, h('p', { class: 'hint', role: 'status', text: 'Reading…' })); // never the last model under the new name
+    try {
+      await drawPanel();
+    } catch (err) {
+      if (alive && open === key) replace(panel, h('div', { class: 'callout callout-warn' }, icon('warn'), h('div', null, h('p', { text: errorText(err) }), button('Try again', { cls: 'small', onClick: () => select(key) }))));
+    }
   }
   async function drawPanel() {
     const mine = ++turn;

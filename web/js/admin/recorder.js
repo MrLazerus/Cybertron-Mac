@@ -69,7 +69,9 @@ function timeline({ runId = null, chainId = null, onBack, onChain }) {
     const rows = visible();
     const open = new Set(Array.from(list.querySelectorAll('details[open]')).map((d) => d.parentNode.dataset.id));
     const upTo = shown == null ? rows : rows.slice(0, shown);
+    const at = list.contains(document.activeElement) ? document.activeElement.closest('li')?.dataset.id : null;
     replace(list, upTo.map((event) => eventRow(event, { showProgram: Boolean(chainId) })));
+    if (at) Array.from(list.children).find((item) => item.dataset.id === at)?.querySelector('summary')?.focus({ preventScroll: true });
     for (const item of list.children) if (open.has(item.dataset.id)) item.querySelector('details').open = true;
     none.hidden = rows.length > 0;
     replayBtn.disabled = shown == null && rows.length < 2;
@@ -253,14 +255,17 @@ function runsCard(programId = null) {
     if (focused) list.querySelector(`[data-run="${Number(focused)}"]`)?.focus();
     moreBtn.hidden = !more;
   }
-  async function read(older = false) {
+  async function read(older = false, follow = false) {
     const mine = ++turn;
     const before = older && rows.length ? rows[rows.length - 1].id : null;
     const limit = older ? 50 : Math.min(200, Math.max(50, rows.length));
     const data = await api.get(withQuery('/api/admin/recorder/runs', { ...filters, outcome: filters.outcome || null, text: filters.text || null, before, limit }));
     if (!alive || mine !== turn) return;
-    rows = older ? rows.concat(data.runs) : data.runs;
-    more = data.more;
+    // A live update asks for at most 200. What the user has loaded below them stays.
+    const last = data.runs.length ? data.runs[data.runs.length - 1].id : 0;
+    const rest = !older && follow && data.more ? rows.filter((run) => run.id < last) : [];
+    rows = older ? rows.concat(data.runs) : data.runs.concat(rest);
+    if (!rest.length) more = data.more;
     const filtered = filters.outcome || filters.text || (!programId && filters.program);
     status.textContent = rows.length ? (data.on ? '' : 'The recorder is off. These are older recordings.')
       : filtered ? 'No run fits these filters.' : data.on ? 'No runs yet. The next message to a program shows up here.' : 'The recorder is off.';
@@ -291,7 +296,7 @@ function runsCard(programId = null) {
     h('div', { class: 'section-head' }, h('div', null, h('h2', { text: 'Runs' }), h('p', { class: 'hint', text: 'Choose a run to see what it did, step by step.' }))),
     h('div', { class: 'rec-controls' }, programId ? null : program, outcome.node, search), status, list, moreBtn);
   live.on('admin.recorder', debounce(() => {
-    if (alive && !open) read().catch(() => {});
+    if (alive && !open) read(false, true).catch(() => {});
   }, 500));
   live.on('programs', fillPrograms);
   showList();

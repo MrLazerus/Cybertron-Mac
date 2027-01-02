@@ -5,7 +5,7 @@ import { h, ago, button, bytes, debounce, fullTime, icon, replace } from '../dom
 import { act, confirmDialog, openModal, promptDialog, toast } from '../modal.js';
 import { field } from '../forms.js';
 import { getProgram, scope } from '../store.js';
-import { empty, loaded, page, resultLine, toggle } from './common.js';
+import { empty, keepPlace, loaded, page, resultLine, toggle } from './common.js';
 
 const KINDS = { auto: ['Automatic', 'badge-memory'], manual: ['Made by you', 'badge-user'], safety: ['Before going back', 'badge-pin'] };
 const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -20,6 +20,7 @@ function autoSwitch(settings) {
       'To undo it, switch it off. The snapshots that exist stay until you delete them.',
     ],
     value: settings.auto,
+    confirm: { title: 'Turn on automatic snapshots?', message: 'Before risky steps, a copy of what has changed in the files of the program is kept on this grid. That takes some disk space and a moment each time.' },
     save: (on) => api.put('/api/admin/snapshots/settings', { auto: on }),
   });
 }
@@ -86,40 +87,53 @@ function programCard(programId) {
 
   function row(snap) {
     const [label, cls] = KINDS[snap.kind] || KINDS.auto;
-    const remove = button('Delete', { icon: 'trash', cls: 'ghost danger small', onClick: async () => {
+    const remove = button('Delete', { icon: 'trash', cls: 'ghost danger small', title: `Delete the snapshot of ${fullTime(snap.at)}`, onClick: async () => {
       if (!(await confirmDialog({ title: 'Delete this snapshot?', message: `You can then no longer go back to ${fullTime(snap.at)}.`, confirmLabel: 'Delete', danger: true }))) return;
       await act(remove, () => api.del(`/api/admin/snapshots/${programId}/${snap.id}`));
       await read();
     } });
-    return h('li', { class: 'snap-item' },
+    return h('li', { class: 'snap-item', 'data-key': snap.id },
       h('div', { class: 'snap-words' }, h('p', { class: 'snap-why', text: snap.why || label }),
         h('p', { class: 'snap-tags' }, h('span', { class: ['badge', cls], text: label }),
           h('span', { class: 'hint', title: fullTime(snap.at), text: `${ago(snap.at)}, ${count(snap.files, 'file')}, ${bytes(snap.size)}` }),
           snap.left_out ? h('span', { class: 'hint', text: `${count(snap.left_out, 'item')} left out (too large, or not readable)` }) : null)),
-      h('div', { class: 'snap-actions' }, button('Go back', { icon: 'reset', cls: 'small', onClick: () => askRestore(program(), snap, read) }), remove));
+      h('div', { class: 'snap-actions' }, button('Go back', { icon: 'reset', cls: 'small', title: `Go back to ${fullTime(snap.at)}`, onClick: () => askRestore(program(), snap, read) }), remove));
   }
 
   let turn = 0;
+  let restoring = false;
+  const poll = () => {
+    clearTimeout(timer);
+    if (alive) timer = setTimeout(() => read().catch(() => {}), 1500);
+  };
   async function read() {
     const mine = ++turn;
     clearTimeout(timer);
-    const data = await api.get(`/api/admin/snapshots/${programId}`);
+    let data;
+    try {
+      data = await api.get(`/api/admin/snapshots/${programId}`);
+    } catch (err) {
+      if (restoring && mine === turn) poll(); // one lost answer must not leave "being put back" on the page
+      throw err;
+    }
     if (!alive || mine !== turn) return data;
+    restoring = data.restoring;
     make.disabled = data.restoring;
     if (data.restoring) {
       replace(status, h('div', { class: 'callout' }, icon('reset'), h('p', { text: 'The files are being put back. The program waits until this is done.' })));
       replace(list);
       none.hidden = true;
-      timer = setTimeout(() => read().catch(() => {}), 1500); // the event can be missed
+      poll(); // the event can be missed
       return data;
     }
+    const finish = button('Finish it', { cls: 'small', onClick: () => act(finish, async () => {
+      await api.post(`/api/admin/snapshots/${programId}/${data.unfinished}/restore`, { stop: true });
+      await read();
+    }) });
     replace(status, data.unfinished ? h('div', { class: 'callout callout-warn' }, icon('warn'), h('div', null,
       h('p', { text: 'Going back was cut off before it was done, so the files are a mixture of old and new.' }),
-      button('Finish it', { cls: 'small', onClick: async () => {
-        await api.post(`/api/admin/snapshots/${programId}/${data.unfinished}/restore`, { stop: true });
-        await read();
-      } }))) : data.result ? resultLine(data.result.ok && !data.result.failed ? 'ok' : data.result.ok ? 'warn' : 'error', data.result.ok ? 'Done' : 'That did not work', data.result.text) : null);
-    replace(list, data.snapshots.map(row));
+      finish)) : data.result ? resultLine(data.result.ok && !data.result.failed ? 'ok' : data.result.ok ? 'warn' : 'error', data.result.ok ? 'Done' : 'That did not work', data.result.text) : null);
+    keepPlace(list, () => replace(list, data.snapshots.map(row)));
     none.hidden = data.snapshots.length > 0;
     used.textContent = `Snapshots of this program use ${bytes(data.bytes)} of at most ${bytes(data.settings.max_mb * 1024 * 1024)}.`;
     return data;
@@ -155,10 +169,10 @@ export function mountSnapshots(container) {
     detail.firstElementChild.focus();
   }
   const draw = (data) => {
-    replace(rows, data.programs.map((p) => h('li', { class: 'snap-item' },
+    keepPlace(rows, () => replace(rows, data.programs.map((p) => h('li', { class: 'snap-item', 'data-key': p.id },
       h('div', { class: 'snap-words' }, h('p', { class: 'snap-why', text: p.name }),
         h('p', { class: ['hint', p.error ? 'snap-error' : ''], text: p.error || (p.count ? `${count(p.count, 'snapshot')}, ${bytes(p.bytes)}, newest ${ago(p.newest)}` : 'No snapshots yet') })),
-      h('div', { class: 'snap-actions' }, button('Open', { cls: 'small', title: `Snapshots of ${p.name}`, onClick: () => show(p.id) })))));
+      h('div', { class: 'snap-actions' }, button('Open', { cls: 'small', title: `Snapshots of ${p.name}`, onClick: () => show(p.id) }))))));
   };
   const read = () => api.get('/api/admin/snapshots');
   replace(container, page('Snapshots', 'Go back to how the files of a program were before something went wrong.', slot));
@@ -176,7 +190,7 @@ export function mountSnapshots(container) {
       h('section', { class: 'card stack' }, h('h2', { text: 'Programs' }), data.programs.length ? rows : empty('There are no programs yet.')), detail];
   }, () => alive);
   live.on('admin.snapshots', debounce(() => {
-    if (alive && !rows.contains(document.activeElement)) read().then((data) => alive && draw(data), () => {});
+    if (alive) read().then((data) => alive && draw(data), () => {});
   }, 500));
   return {
     destroy() {

@@ -45,7 +45,7 @@ class TextNode { constructor(text) { this.text = text; this.parentNode = null; }
 class El {
   constructor(tag) {
     Object.assign(this, { tagName: tag.toUpperCase(), className: '', childNodes: [], attrs: {}, listeners: {}, dataset: {}, parentNode: null, hidden: false, disabled: false,
-      checked: false, open: false, id: '', title: '', type: '', name: '', tabIndex: -1, scrollTop: 0, scrollHeight: 0, clientHeight: 0, style: { setProperty() {} } });
+      checked: false, open: false, id: '', title: '', type: '', name: '', tabIndex: -1, scrollTop: 0, scrollLeft: 0, scrollHeight: 0, clientHeight: 0, style: { setProperty() {} } });
     this.value = '';
     const names = () => new Set(this.className.split(/\s+/).filter(Boolean));
     const put = (set) => { this.className = [...set].join(' '); };
@@ -102,7 +102,7 @@ class El {
     });
   }
   closest(selector) { let n = this; while (n && !n.matches(selector)) n = n.parentNode; return n; }
-  querySelectorAll(selector) { return this.all().filter((n) => n.matches(selector.split(' ').at(-1))); }
+  querySelectorAll(selector) { return this.all().filter((n) => selector.split(',').some((one) => n.matches(one.trim().split(' ').at(-1)))); }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
@@ -281,7 +281,7 @@ class PageTests(RuntimeCase):
         self.assertIn("Scout", report["recorder"]["text"])
         self.assertIn("Never delete anything outside Projects", report["rules"]["text"])
         self.assertIn("When a new file is in ~/Inbox", report["triggers"]["text"])
-        for name in ("recorder", "rules", "snapshots", "triggers", "machines", "phones", "suggestions"):
+        for name in ("recorder", "rules", "scorecards", "snapshots", "triggers", "machines", "phones", "suggestions"):
             with self.subTest(name):
                 self.assertGreater(report[name]["info"], 0, "no information button")
 

@@ -5,7 +5,7 @@ import { h, ago, button, bytes, debounce, icon, replace } from '../dom.js';
 import { act, confirmDialog, openModal } from '../modal.js';
 import { field, nextId } from '../forms.js';
 import { getProgram, programList, scope } from '../store.js';
-import { empty, loaded, page, toggle } from './common.js';
+import { empty, keepPlace, loaded, page, toggle } from './common.js';
 import { deviceList, linkCard, pairDialog } from './devices.js';
 
 const STATUS = { queued: ['Waiting for a machine', 'badge-pin'], sent: ['Sent', 'badge-memory'], running: ['Running', 'badge-memory'], done: ['Done', 'badge-user'], failed: ['Failed', 'badge-off'], cancelled: ['Cancelled', 'badge-off'] };
@@ -82,12 +82,19 @@ async function showJob(id) {
 function workerCard(read) {
   const body = h('div', { class: 'stack' });
   let shown = '';
+  let typed = null; // the field for the link, while the form is on the page
   function draw(worker) {
     const key = JSON.stringify(worker);
-    if (key === shown || (body.contains(document.activeElement) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName))) return;
+    // What the user is writing stays, until this computer is paired.
+    if (key === shown || (!worker.paired && typed && (typed.value.trim() || body.contains(document.activeElement)))) return;
     shown = key;
+    keepPlace(body, () => build(worker));
+  }
+  function build(worker) {
+    typed = null;
     if (!worker.paired) {
       const link = h('textarea', { rows: 3, class: 'mono', spellcheck: false, placeholder: 'cybertron://pair?…' });
+      typed = link;
       const name = h('input', { type: 'text', maxLength: 60, value: worker.computer });
       const program = programSelect(null);
       const go = button('Connect', { cls: 'primary', type: 'submit' });
@@ -98,7 +105,6 @@ function workerCard(read) {
         act(go, async () => {
           if (!(await confirmDialog({ title: 'Let another Cybertron use this computer?', message: 'Its jobs are done here by the program you chose, and use this computer and its AI model. You can stop that at any time.', confirmLabel: 'Connect' }))) return;
           await api.post('/api/admin/machines/worker/pair', { link: link.value.trim(), name: name.value.trim(), program_id: program.value ? Number(program.value) : null });
-          go.blur();
           await read();
         });
       });
@@ -144,14 +150,16 @@ export function mountMachines(container) {
   const create = button('New job', { icon: 'plus', onClick: () => newJob(machines, read) });
   const row = (job) => {
     const [text, cls] = STATUS[job.status] || STATUS.failed;
-    const cancel = OPEN.includes(job.status) ? button('Cancel', { cls: 'ghost small', onClick: async () => {
+    const cancel = OPEN.includes(job.status) ? button('Cancel', { cls: 'ghost small', title: `Cancel job ${job.id}`, onClick: async () => {
+      if (job.status !== 'queued' && !(await confirmDialog({ title: 'Cancel this job?', message: `${job.done_by_name || 'The other machine'} stops working on it, and what it has done so far is lost.`, confirmLabel: 'Cancel the job', cancelLabel: 'Keep it', danger: true }))) return;
       await act(cancel, () => api.post(`/api/admin/machines/jobs/${job.id}/cancel`, {}));
       await read();
     } }) : null;
-    return h('li', { class: 'dev-item' }, h('div', { class: 'dev-words' }, h('p', { class: 'dev-name', text: job.title }),
+    const look = button('Open', { cls: 'small', title: `Open job ${job.id}`, onClick: () => act(look, () => showJob(job.id)) });
+    return h('li', { class: 'dev-item', 'data-key': job.id }, h('div', { class: 'dev-words' }, h('p', { class: 'dev-name', text: job.title }),
       h('p', null, h('span', { class: ['badge', cls], text }), h('span', { class: 'hint', text: ` Asked by ${job.asked_by}, ${ago(job.created_at)}${job.done_by_name ? `, on ${job.done_by_name}` : ''}` })),
       job.error ? h('p', { class: 'hint', text: job.error }) : null),
-    h('div', { class: 'dev-actions' }, button('Open', { cls: 'small', title: `Open job ${job.id}`, onClick: () => showJob(job.id) }), cancel));
+    h('div', { class: 'dev-actions' }, look, cancel));
   };
   const worker = workerCard(() => read());
   async function read() {
@@ -159,7 +167,7 @@ export function mountMachines(container) {
     if (!alive) return data;
     machines = data.machines;
     create.disabled = !machines.length;
-    replace(jobs, data.jobs.map(row));
+    keepPlace(jobs, () => replace(jobs, data.jobs.map(row)));
     noJobs.hidden = data.jobs.length > 0;
     replace(where, PLATFORM[data.platform] ? h('div', { class: 'callout callout-warn' }, icon('warn'), h('p', { text: PLATFORM[data.platform] })) : null);
     worker.draw(data.worker);

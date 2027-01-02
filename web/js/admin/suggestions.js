@@ -4,7 +4,7 @@ import { api } from '../api.js';
 import { h, ago, button, debounce, icon, replace } from '../dom.js';
 import { act, confirmDialog } from '../modal.js';
 import { getProgram, scope } from '../store.js';
-import { empty, loaded, page, toggle } from './common.js';
+import { empty, keepPlace, loaded, page, toggle } from './common.js';
 
 const MARK = { in: ['+', 'Added: '], out: ['-', 'Removed: '], same: [' ', ''], gap: ['', ''] };
 const DECIDED = { accepted: ['Accepted', 'badge-user'], rejected: ['Rejected', 'badge-off'], undone: ['Taken back', 'badge-pin'] };
@@ -40,7 +40,7 @@ export function mountSuggestions(container) {
     });
     const accept = button('Accept', { icon: 'check', cls: 'primary', disabled: !s.fits, title: `Accept this change for ${nameOf(s.program_id)}`, onClick: () => decide(accept, 'accept', { hash: s.hash }) });
     const reject = button('Reject', { title: `Reject this change for ${nameOf(s.program_id)}`, onClick: () => decide(reject, 'reject', {}) });
-    return h('li', { class: 'sugg-item' }, h('p', { class: 'dev-name', text: nameOf(s.program_id) }), h('p', { text: s.reason }),
+    return h('li', { class: 'sugg-item', 'data-key': s.id }, h('p', { class: 'dev-name', text: nameOf(s.program_id) }), h('p', { text: s.reason }),
       s.warnings.length ? h('div', { class: 'callout callout-warn' }, icon('warn'), h('p', { text: `Read this one with care. ${s.warnings.join(' ')}` })) : null,
       s.fits ? difference(s.diff) : h('p', { class: 'hint', text: 'The instructions have changed, and this no longer fits. Reject it.' }),
       h('div', { class: 'form-actions' }, h('span', { class: 'hint', text: `Suggested ${ago(s.at)} by ${s.model}` }), reject, accept));
@@ -52,7 +52,7 @@ export function mountSuggestions(container) {
       await act(undo, () => api.post(`/api/admin/suggestions/${s.id}/undo`, {}));
       await read();
     } }) : null;
-    return h('li', { class: 'sugg-item' }, h('div', { class: 'section-head' }, h('p', null, h('span', { class: ['badge', cls], text }), h('span', { text: ` ${nameOf(s.program_id)}, ${ago(s.decided_at)}` })), undo), h('p', { class: 'hint', text: s.reason }),
+    return h('li', { class: 'sugg-item', 'data-key': s.id }, h('div', { class: 'section-head' }, h('p', null, h('span', { class: ['badge', cls], text }), h('span', { text: ` ${nameOf(s.program_id)}, ${ago(s.decided_at)}` })), undo), h('p', { class: 'hint', text: s.reason }),
       h('details', { class: 'advanced' }, h('summary', { text: 'The change' }), difference(s.diff)));
   }
   function programRow(p) {
@@ -62,7 +62,7 @@ export function mountSuggestions(container) {
       await read();
     }) });
     const last = !p.last ? 'Not reviewed yet.' : busy ? 'The review is going on.' : `Last review ${ago(p.last.at)}: ${p.last.summary}`;
-    return h('li', { class: 'dev-item' }, h('div', { class: 'dev-words' }, h('p', { class: 'dev-name', text: p.name }), h('p', { class: 'hint', text: last }),
+    return h('li', { class: 'dev-item', 'data-key': p.id }, h('div', { class: 'dev-words' }, h('p', { class: 'dev-name', text: p.name }), h('p', { class: 'hint', text: last }),
       p.problems ? h('p', { class: 'hint', text: `${p.problems} ${p.problems === 1 ? 'run' : 'runs'} with a problem since then.` }) : null), go);
   }
   let turn = 0;
@@ -70,10 +70,10 @@ export function mountSuggestions(container) {
     const mine = ++turn;
     const data = await api.get('/api/admin/suggestions');
     if (!alive || mine !== turn) return data;
-    replace(open, data.open.map(openRow));
+    keepPlace(open, () => replace(open, data.open.map(openRow)));
     none.hidden = data.open.length > 0;
-    replace(programs, data.programs.map(programRow));
-    replace(decided, data.decided.map(decidedRow));
+    keepPlace(programs, () => replace(programs, data.programs.map(programRow)));
+    keepPlace(decided, () => replace(decided, data.decided.map(decidedRow)));
     noneDecided.hidden = data.decided.length > 0;
     replace(recorder, data.recorder_on ? null : h('div', { class: 'callout callout-warn' }, icon('warn'), h('p', { text: 'The flight recorder is off. A review needs its records, so it will find nothing.' })));
     return data;

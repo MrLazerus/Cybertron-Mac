@@ -5,7 +5,7 @@ import { h, ago, button, debounce, fullTime, icon, replace } from '../dom.js';
 import { act, confirmDialog, openModal, toast } from '../modal.js';
 import { field } from '../forms.js';
 import { getProgram, programList, scope } from '../store.js';
-import { empty, loaded, page, resultLine, toggle } from './common.js';
+import { empty, keepPlace, loaded, page, resultLine, toggle } from './common.js';
 import { linkCard } from './devices.js';
 
 const KINDS = { schedule: 'At a time', folder: 'A new file in a folder', email: 'A new email', push: 'New code in a repository', form: 'A web form' };
@@ -192,8 +192,10 @@ export function mountTriggers(container) {
     return `the manager of the team ${data.units.find((u) => u.id === t.unit_id)?.name || ''}${manager ? ` (${manager.name})` : ''}`;
   };
 
+  const results = new Map(); // what a test said stays when the list is drawn again
   function row(t) {
-    const result = h('div', { role: 'status' });
+    const result = results.get(t.id) || h('div', { role: 'status' });
+    results.set(t.id, result);
     const sw = toggle({
       title: t.name,
       hint: `${describe(t)}, ${starter(t)} starts to work.`,
@@ -220,11 +222,12 @@ export function mountTriggers(container) {
       if (!(await confirmDialog({ title: 'Make a new address?', message: 'The old one stops working at once.', confirmLabel: 'Make it' }))) return;
       await act(fresh, async () => showAddress(await api.post(`/api/admin/triggers/${t.id}/address`, {})));
     } }) : null;
+    const past = button('What happened', { cls: 'small', title: `What happened with ${t.name}`, onClick: () => act(past, () => history(t)) });
     const facts = [t.last ? `Last: ${t.last.what}, ${ago(t.last.at)}. ${STATUS[t.last.status][0]}.` : 'It has not started anything yet.', t.last?.error,
       t.waiting ? `${t.waiting} waiting.` : '', t.enabled && t.next_at ? `Next: ${fullTime(t.next_at)}.` : ''];
-    return h('li', { class: 'trig-item' }, sw.node, t.problem ? h('div', { class: 'callout callout-warn' }, icon('warn'), h('p', { text: t.problem })) : null,
+    return h('li', { class: 'trig-item', 'data-key': t.id }, sw.node, t.problem ? h('div', { class: 'callout callout-warn' }, icon('warn'), h('p', { text: t.problem })) : null,
       h('p', { class: 'hint', text: facts.filter(Boolean).join(' ') }), result,
-      h('div', { class: 'form-actions' }, test, button('What happened', { cls: 'small', title: `What happened with ${t.name}`, onClick: () => history(t) }), fresh,
+      h('div', { class: 'form-actions' }, test, past, fresh,
         button('Edit', { icon: 'edit', cls: 'small', title: `Edit ${t.name}`, onClick: () => editor(t, data, () => read(true)) }), remove));
   }
   let shown = '';
@@ -236,7 +239,7 @@ export function mountTriggers(container) {
     const key = JSON.stringify(got.triggers);
     if (key !== shown || force === true) {
       shown = key;
-      replace(list, got.triggers.map(row));
+      keepPlace(list, () => replace(list, got.triggers.map(row)));
     }
     none.hidden = got.triggers.length > 0;
     return got;
@@ -246,8 +249,7 @@ export function mountTriggers(container) {
     h('section', { class: 'card stack' }, h('div', { class: 'section-head' }, h('div', null, h('h2', { text: 'Your triggers' }), h('p', { class: 'hint', text: 'A new trigger is off until you switch it on.' })), add), slot), link.node));
   loaded(slot, read, () => [list, none], () => alive);
   live.on('admin.triggers', debounce(() => {
-    // Not while the user has the focus in the list: it would be lost.
-    if (alive && !list.contains(document.activeElement)) read().catch(() => {});
+    if (alive) read().catch(() => {});
   }, 400));
   return {
     destroy() {

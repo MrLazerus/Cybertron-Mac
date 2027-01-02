@@ -1,7 +1,7 @@
 /* The connection for other devices, and paired devices (SPEC section 13.7). */
 .dev-address { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: flex-end; }
 .dev-address[hidden] { display: none; }
-.dev-steps { margin: 0; padding-left: 20px; display: grid; gap: var(--s1); font-size: 13px; line-height: 1.5; }
+.dev-steps { margin: 0; list-style: decimal; padding-left: 20px; display: grid; gap: var(--s1); font-size: 13px; line-height: 1.5; }
 .dev-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); min-width: 0; }
 .dev-item { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4); align-items: center; justify-content: space-between; padding: var(--s3) var(--s4); border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--inset); min-width: 0; }
 .dev-item.is-waiting { border-color: var(--yellow); }

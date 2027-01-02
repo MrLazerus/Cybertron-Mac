@@ -92,6 +92,22 @@ export function toggle({ title, hint = '', info, value = false, confirm = null, 
   };
 }
 
+/**
+ * Draws a list again and keeps what the user has there: the focus, what is folded open, and open descriptions.
+ * The rows carry data-key. Without it a live update would take the focus away from a keyboard user.
+ */
+export function keepPlace(root, draw) {
+  const nameOf = (node) => `${node.closest('[data-key]')?.getAttribute('data-key') || ''}|${node.tagName}|${node.type || ''}|${node.getAttribute('aria-label') || node.title || (node.tagName === 'SELECT' ? '' : node.textContent)}`;
+  const now = document.activeElement;
+  const focused = now && now !== root && root.contains(now) ? nameOf(now) : '';
+  const opened = new Set(Array.from(root.querySelectorAll('details')).filter((d) => d.open).map((d) => nameOf(d.querySelector('summary'))));
+  const told = new Set(Array.from(root.querySelectorAll('.info-btn')).filter((b) => b.getAttribute('aria-expanded') === 'true').map(nameOf));
+  draw();
+  for (const item of root.querySelectorAll('details')) if (opened.has(nameOf(item.querySelector('summary')))) item.open = true;
+  for (const btn of root.querySelectorAll('.info-btn')) if (told.has(nameOf(btn))) btn.click();
+  if (focused) Array.from(root.querySelectorAll('button, input, select, textarea, summary')).find((n) => nameOf(n) === focused)?.focus({ preventScroll: true });
+}
+
 /** The scrolling page of an admin tab: a title, one sentence, and cards below it. */
 export function page(title, intro, ...cards) {
   return h('div', { class: 'admin-page scroll-view' },

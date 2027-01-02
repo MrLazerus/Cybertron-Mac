@@ -18,3 +18,13 @@
 .approval-rule { color: var(--yellow); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
 @media (pointer: coarse) { .info-btn { width: 40px; height: 40px; } }
 @container view (max-width: 680px) { .admin-page { padding: var(--s4) var(--s3); } }
+/* Addresses, paths and names of models can be long and without a space. */
+.admin-toggle-title > label, .admin-toggle-text > .hint, .admin-page .callout p, .info-panel p, .modal-text, .modal-body > .hint { overflow-wrap: anywhere; }
+.admin-toggle-title > label, .admin-page .callout > p, .admin-page .callout > div { min-width: 0; }
+.admin-page .callout > .icon { flex: none; }
+/* Settings has more sections than fit in one row. On a narrow screen they stay in one row that shows its scroll bar. */
+.settings-tabs { flex-wrap: wrap; }
+@media (max-width: 720px) {
+  .settings-tabs { flex-wrap: nowrap; scrollbar-width: thin; }
+  .settings-tabs::-webkit-scrollbar { display: block; height: 6px; }
+}

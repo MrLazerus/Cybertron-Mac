@@ -13,6 +13,7 @@ export function mountPhones(container) {
     extra: (device) => {
       const test = button('Send a test alert', { cls: 'linkish', onClick: () => act(test, async () => {
         const { sent } = await api.post(`/api/admin/phones/${device.id}/test`, {});
+        list.read().catch(() => {});
         toast(sent ? 'Sent. It should appear on the phone now.' : 'The phone is not connected right now, so nothing was sent.', { kind: sent ? 'ok' : 'info' });
       }) });
       return h('p', null, test);
@@ -23,7 +24,7 @@ export function mountPhones(container) {
     steps: ['Open the Cybertron app on the phone and choose "Pair".', 'Enter the link below.', 'Compare the number on the phone with the one shown here, and confirm.'],
   })) });
   replace(container, page('Phones', 'Approve, deny or stop from your phone.',
-    h('section', { class: 'card stack' }, h('div', { class: 'callout' }, h('p', { text: 'The apps for iPhone and Android are not out yet. This is the part they will connect to. You can already pair any program that speaks the protocol in SPEC section 13.9.' }))),
+    h('section', { class: 'card stack' }, h('div', { class: 'callout' }, h('p', { text: 'The apps for iPhone and Android are not out yet. This is the part they will connect to, so there is nothing to pair yet, unless you have an app of your own.' }))),
     link.node,
     h('section', { class: 'card stack' }, h('div', { class: 'section-head' }, h('div', null, h('h2', { text: 'Paired phones' }),
       h('p', { class: 'hint', text: 'A phone can answer one question at a time, stop a program, and stop everything. It cannot change settings, allow a tool for good, or switch the kill switch off.' })), pair), list.node)));

@@ -775,6 +775,7 @@ export function openSettings(initial = 'providers', preset = undefined) {
     for (const [key, btn] of buttons) {
       btn.classList.toggle('is-active', key === def.id);
       btn.setAttribute('aria-pressed', String(key === def.id));
+      if (key === def.id && btn.isConnected) btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
     body.className = `settings-body settings-${def.id}`;
     current = { id: def.id, view: def.mount(body, given) };

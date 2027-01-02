@@ -1,7 +1,8 @@
 /* Settings > Model scorecards (SPEC section 13.5). The lists are styled in admin-devices.css. */
 .score-head { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: center; justify-content: space-between; max-width: 980px; }
 .score-tabs { display: flex; gap: var(--s1); overflow-x: auto; min-width: 0; max-width: 100%; border-bottom: 1px solid var(--line-soft); }
-.score-tab { flex: none; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: var(--s2) var(--s3); border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); text-transform: none; letter-spacing: 0; }
+.score-tab { flex: none; max-width: 240px; padding: var(--s2) var(--s3); border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); text-transform: none; letter-spacing: 0; }
+.score-tab-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .score-tab.is-open { color: var(--text); border-bottom-color: var(--cyan); }
 .score-active { display: flex; gap: var(--s4); align-items: center; justify-content: space-between; max-width: 980px; padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--inset); }
 .score-active p { margin: 0; overflow-wrap: anywhere; }

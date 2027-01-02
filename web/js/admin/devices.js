@@ -5,7 +5,7 @@ import { h, ago, button, debounce, icon, replace } from '../dom.js';
 import { act, confirmDialog, openModal, toast } from '../modal.js';
 import { field } from '../forms.js';
 import { scope } from '../store.js';
-import { loaded, resultLine, toggle } from './common.js';
+import { keepPlace, loaded, resultLine, toggle } from './common.js';
 
 const LOCAL = ['localhost', '127.0.0.1', '[::1]'];
 
@@ -101,12 +101,12 @@ export function deviceList(kind, { none, extra = () => null }) {
       await api.post(`/api/admin/devices/${device.id}/confirm`, {});
       await read();
     }) }) : null;
-    const remove = button(waiting ? 'Refuse' : 'Remove', { cls: 'ghost danger small', onClick: async () => {
+    const remove = button(waiting ? 'Refuse' : 'Remove', { cls: 'ghost danger small', title: `${waiting ? 'Refuse' : 'Remove'} ${device.name}`, onClick: async () => {
       if (!waiting && !(await confirmDialog({ title: `Remove "${device.name}"?`, message: 'It is cut off at once. To use it again, pair it again.', confirmLabel: 'Remove', danger: true }))) return;
       await act(remove, () => api.del(`/api/admin/devices/${device.id}`));
       await read();
     } });
-    return h('li', { class: ['dev-item', waiting ? 'is-waiting' : ''] },
+    return h('li', { class: ['dev-item', waiting ? 'is-waiting' : ''], 'data-key': device.id },
       h('div', { class: 'dev-words' }, h('p', { class: 'dev-name', text: device.name }),
         waiting ? h('p', { text: `Wants to be paired. Confirm only if it shows the number ${device.number}.` })
           : h('p', { class: 'hint' }, h('span', { class: ['badge', device.online ? 'badge-user' : 'badge-off'], text: device.online ? 'Connected' : 'Not connected' }),
@@ -118,17 +118,20 @@ export function deviceList(kind, { none, extra = () => null }) {
     const { devices } = await api.get('/api/admin/devices');
     if (!alive) return null;
     const mine = devices.filter((d) => d.kind === kind);
-    replace(list, mine.map(row));
+    keepPlace(list, () => replace(list, mine.map(row)));
     nothing.hidden = mine.length > 0;
     return mine;
   }
   loaded(slot, read, () => [list, nothing], () => alive);
   live.on('admin.devices', debounce(() => read().catch(() => {}), 200));
+  // Whether a device is connected, and its free memory, change without an event.
+  const again = setInterval(() => read().catch(() => {}), 20000);
   return {
     node: slot,
     read,
     destroy() {
       alive = false;
+      clearInterval(again);
       live.dispose();
     },
   };

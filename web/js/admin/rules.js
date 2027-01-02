@@ -5,7 +5,7 @@ import { h, button, icon, replace, debounce } from '../dom.js';
 import { act, confirmDialog, openModal } from '../modal.js';
 import { field, nextId } from '../forms.js';
 import { getProgram, programList, scope } from '../store.js';
-import { empty, infoButton, loaded, page, resultLine, toggle } from './common.js';
+import { empty, infoButton, keepPlace, loaded, page, resultLine, toggle } from './common.js';
 
 const EXAMPLES = ['Never delete anything outside Projects', 'Ask me before anything costs over $5', 'Never run sudo', 'Ask me before visiting any site except example.com',
   'Never work between 22:00 and 6:00'];
@@ -152,30 +152,32 @@ export function mountRules(container) {
 
   function row(rule) {
     const [text, cls] = badgeOf(rule);
-    const input = h('input', { type: 'checkbox', role: 'switch', checked: rule.enabled, 'aria-label': `Rule on: ${rule.text}` });
-    input.addEventListener('change', async () => {
-      const on = input.checked;
-      input.disabled = true;
-      await act(button(''), () => api.put(`/api/admin/rules/${rule.id}`, { enabled: on }));
-      await read();
+    const sw = toggle({
+      title: rule.text,
+      hint: rule.enabled ? who(rule) : `${who(rule)}. Switched off.`,
+      info: [rule.guidance ? 'While this is on, programs are told this sentence. Cybertron has no exact check for it, so a program could ignore it.'
+        : 'While this is on, Cybertron checks every step of these programs against the lines below, before the step happens. A program cannot talk its way around that.',
+      'To undo it, switch it off. Steps are then no longer checked against it, and the rule stays here.'],
+      value: rule.enabled,
+      confirm: { title: 'Turn on this rule?', message: rule.text, detail: rule.preview.join(' ') },
+      save: async (on) => {
+        await api.put(`/api/admin/rules/${rule.id}`, { enabled: on });
+        await read();
+      },
     });
     const test = h('details', { class: 'advanced' }, h('summary', { text: 'Test this rule' }));
     test.addEventListener('toggle', () => {
       if (test.open && test.children.length === 1) test.append(tester(() => ({ text: rule.text, unsure: rule.unsure })));
     });
-    const remove = button('Delete', { icon: 'trash', cls: 'ghost danger small', onClick: async () => {
+    const remove = button('Delete', { icon: 'trash', cls: 'ghost danger small', title: `Delete the rule: ${rule.text}`, onClick: async () => {
       if (!(await confirmDialog({ title: 'Delete this rule?', message: rule.text, confirmLabel: 'Delete', danger: true }))) return;
       await act(remove, () => api.del(`/api/admin/rules/${rule.id}`));
       await read();
     } });
-    return h('li', { class: ['rule-item', rule.enabled ? '' : 'is-off'], dataset: { rule: rule.id } },
-      h('div', { class: 'rule-head' },
-        h('label', { class: 'switch' }, input, h('span', { class: 'switch-track' })),
-        h('div', { class: 'rule-words' }, h('p', { class: 'rule-text', text: rule.text }),
-          h('p', { class: 'rule-tags' }, h('span', { class: ['badge', cls], text }), h('span', { class: 'hint', text: rule.enabled ? who(rule) : `${who(rule)}. Switched off.` })))),
+    return h('li', { class: ['rule-item', rule.enabled ? '' : 'is-off'], 'data-key': rule.id }, sw.node, h('p', { class: 'rule-tags' }, h('span', { class: ['badge', cls], text })),
       h('ul', { class: 'rule-lines' }, rule.preview.map((line) => h('li', { text: line }))),
       rule.broken ? null : test,
-      h('div', { class: 'form-actions' }, button('Edit', { icon: 'edit', cls: 'small', onClick: () => editor(rule, read) }), remove));
+      h('div', { class: 'form-actions' }, button('Edit', { icon: 'edit', cls: 'small', title: `Edit the rule: ${rule.text}`, onClick: () => editor(rule, read) }), remove));
   }
 
   let turn = 0;
@@ -183,7 +185,7 @@ export function mountRules(container) {
     const mine = ++turn;
     const data = await api.get('/api/admin/rules');
     if (!alive || mine !== turn) return data;
-    replace(list, data.rules.map(row));
+    keepPlace(list, () => replace(list, data.rules.map(row)));
     none.hidden = data.rules.length > 0;
     ai?.set(data.ai);
     return data;
@@ -216,8 +218,8 @@ export function mountRules(container) {
     return [list, none];
   }, () => alive);
   live.on('admin.rules', debounce(() => {
-    // Not while the user is in the middle of trying something out in the list.
-    if (alive && !list.contains(document.activeElement)) read().catch(() => {});
+    // Not while the user tries something out in the list. Rules change only when the user changes them.
+    if (alive && !Array.from(list.querySelectorAll('details')).some((d) => d.open)) read().catch(() => {});
   }, 300));
   return {
     destroy() {
