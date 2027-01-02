@@ -212,6 +212,7 @@ def resources_section(resources: list[dict], mcp_tools: dict | None = None) -> s
     """``mcp_tools``: resource id -> function names of that MCP server offered in this run
     (None when the caller does not know, e.g. a prompt preview)."""
     lines: list[str] = []
+    kept = web = False
     for res in resources:
         env = res.get("env")
         if isinstance(env, str):
@@ -250,13 +251,21 @@ def resources_section(resources: list[dict], mcp_tools: dict | None = None) -> s
         notes = " ".join(str(res.get("notes") or "").split())
         if notes:
             lines.append("  - Notes: %s" % notes[:1500])
-        if keys:
+        if keys and res.get("delivery") == "server":
+            kept = True
+            lines.append("  - Secrets kept by Cybertron, for `secret_http_request` only (not in your environment): %s"
+                         % ", ".join("`%s`" % key for key in keys))
+        elif keys:
+            web = web or (kind != "mcp" and location.lower().startswith(("http://", "https://")))
             lines.append("  - Environment variables: %s" % ", ".join("`$%s`" % key for key in keys))
     if not lines:
         return ""
     return "\n".join(["## Resources", "",
                       "Systems the user has given you access to. Secret values are in your shell environment "
-                      "under the listed variable names — reference them, never print them.", *lines])
+                      "under the listed variable names — reference them, never print them. Where a value would "
+                      "show up, you see `[secret NAME hidden]` instead." + (
+                          " For a resource with a web address use the tool `secret_http_request`: it puts the secret into "
+                          "the request for you, so that it is never in a command or a file." if kept or web else ""), *lines])
 
 
 def first_heading(text: str) -> str:

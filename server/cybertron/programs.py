@@ -53,7 +53,7 @@ ORDER_BY = "ORDER BY position, id"
 AVATAR_MAX_BYTES = 200 * 1024
 AVATAR_MAX_SIDE = 512
 AVATAR_TYPES = ("image/png", "image/jpeg", "image/webp")
-_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")       # @: secret_requests.grant_of
 _SLUG_MAX = 24
 
 EDITABLE = (

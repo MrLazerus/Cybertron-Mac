@@ -19,6 +19,8 @@ import {
   TIMEOUT_MIN, TIMEOUT_MAX, pickTestProgram, keepTestPrograms, localPortRisk,
 } from '../resource-model.js';
 
+import { keepSwitch } from './secrets.js';
+
 const LOCATION_HINT = {
   url: 'https://intranet.example.com/wiki',
   ssh: 'deploy@build01.example.com',
@@ -403,6 +405,8 @@ export function mountResourceEditor(container, options) {
       const location = h('input', {
         type: 'text', value: draft.location, placeholder: LOCATION_HINT[draft.kind] || '', spellcheck: false, onInput: bind(draft, 'location'),
       });
+      const keep = isMcp ? null : keepSwitch(draft, markDirty);
+      if (keep) location.addEventListener('input', keep.refresh);
       const mcp = isMcp ? mcpBlock(draft, fill, refreshHead) : null;
       view = { refreshState() {
         refreshHead();
@@ -432,6 +436,7 @@ export function mountResourceEditor(container, options) {
           label: 'Secret environment variables', addLabel: 'Add variable', what: 'Variable', namePlaceholder: 'NAS_PASSWORD', upper: true,
           hintText: isMcp ? 'Set in the shell of the program, like those of any resource.' : '',
         }) : null,
+        keep ? keep.node : null,
         h('div', { class: 'card-actions' },
           button('Remove resource', { icon: 'trash', cls: 'ghost danger small', onClick: () => {
             drafts = drafts.filter((d) => d !== draft);
@@ -472,7 +477,7 @@ export function mountResourceEditor(container, options) {
         h('span', { class: 'shared-name', text: draft.name }),
         h('span', { class: 'badge badge-shared', text: 'Shared' }),
         isMcp ? mcpSummary(draft) : h('span', { class: 'badge', text: kindLabel(draft.kind) }),
-        draft.env.length ? h('span', { class: 'mcp-fact', text: `${draft.env.length} variable${draft.env.length === 1 ? '' : 's'}` }) : null),
+        draft.env.length ? h('span', { class: 'mcp-fact', text: `${draft.env.length} variable${draft.env.length === 1 ? '' : 's'}${draft.keep ? ', kept from the program' : ''}` }) : null),
       target ? h('div', { class: 'shared-target mono', text: target }) : null,
       draft.notes ? h('div', { class: 'shared-notes', text: draft.notes }) : null,
       testBtn ? h('div', { class: 'shared-act' }, testBtn) : null,
@@ -709,7 +714,7 @@ export function mountSharedResources(container) {
     testUrl: (rid, program) => (program == null ? `/api/resources/shared/${rid}/mcp/test` : `/api/resources/shared/${rid}/mcp/test?program=${program}`),
     acceptUrl: (rid) => `/api/resources/shared/${rid}/mcp/accept`,
     title: 'Shared resources',
-    hint: 'Systems and MCP servers several programs should know about. Each one is shared with every program or only with the programs chosen under "Shared with"; programs outside that list do not see it, its secret variables or its tools. Names, locations and notes go into the prompt of each program it is shared with; secret variables are set in their shells (a program\'s own resource wins on the same name). HTTP MCP servers are contacted by Cybertron itself, so they also work for programs with Internet off.',
+    hint: 'Systems and MCP servers several programs should know about. Each one is shared with every program or only with the programs chosen under "Shared with"; programs outside that list do not see it, its secret variables or its tools. Names, locations and notes go into the prompt of each program it is shared with; secret variables are set in their shells, unless they are kept from the programs (a program\'s own resource wins on the same name). HTTP MCP servers are contacted by Cybertron itself, so they also work for programs with Internet off.',
     emptyText: 'Add what all programs share: the company wiki, a common file share, an MCP server everyone may use.',
   });
 }
@@ -762,7 +767,7 @@ export function mountResources(container, programId, ctx = null) {
     testUrl: (rid) => `/api/programs/${id}/resources/${rid}/mcp/test`,
     acceptUrl: (rid) => `/api/programs/${id}/resources/${rid}/mcp/accept`,
     title: 'Resources',
-    hint: 'Systems and MCP servers this program should know about. Names, locations and notes go into its prompt; secrets are exposed only as environment variables in its shell, and an MCP server\'s tools become tools of the program.',
+    hint: 'Systems and MCP servers this program should know about. Names, locations and notes go into its prompt; secrets are environment variables in its shell, unless they are kept from the program, and an MCP server\'s tools become tools of the program.',
     emptyText: 'Add the file shares, hosts, dashboards, APIs and MCP servers this program works with, and tell it how to use them.',
     lead: access,
     openSettings: ctx && ctx.openSettings,

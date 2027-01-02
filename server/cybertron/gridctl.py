@@ -40,7 +40,7 @@ _TAG_COMMANDS = frozenset({"update-wait", "update-apply"})
 _OWN_LOCK = frozenset({"snapshot-create", "snapshot-list", "snapshot-compare", "snapshot-restore", "snapshot-delete"})
 
 # Read-only commands may run concurrently; everything else is serialized.
-_READ_COMMANDS = frozenset({"program-status", "list", "update-policy", "storage-usage", "feature-lock"})
+_READ_COMMANDS = frozenset({"program-status", "list", "update-policy", "storage-usage", "feature-lock", "secrets-status"})
 # These two change something, but must not wait behind a program that is being created: turning the GPU off is one
 # of them. gridctl puts them in order itself.
 _UNQUEUED = frozenset({"gpu-link", "gpu-request"})
@@ -56,6 +56,7 @@ COMMANDS = frozenset({
     "update-policy", "update-wait", "update-cancel", "update-apply", "update-web", "feature-lock",
     "gpu-link", "gpu-request",
     "snapshot-create", "snapshot-list", "snapshot-compare", "snapshot-restore", "snapshot-delete",
+    "secrets-status", "secrets-adopt", "secrets-forget",
 })
 # Of these the server uses only some forms: it may look at the locks, and has no way to set or remove one.
 # It can cut the connection to the GPU and ask the host for something, but it cannot make the connection.
@@ -64,7 +65,8 @@ _ONLY_FORMS = {"feature-lock": frozenset({()}), "update-web": frozenset({("on",)
 # gridctl refuses these itself while an upgrade runs; here they get a clearer answer (SPEC section 12).
 NOT_DURING_UPDATE = frozenset({
     "program-create", "program-delete", "program-env", "program-sudo", "program-internet", "program-localnet",
-    "snapshot-create", "snapshot-restore"})
+    "snapshot-create", "snapshot-restore",
+    "secrets-adopt", "secrets-forget"})
 UPGRADE_RUNNING = "An upgrade is running. Try again when it has finished."
 
 
@@ -202,6 +204,10 @@ class FakeBackend:
                 "more": False} for slug in sorted(self.programs)}}
         if cmd == "firewall-sync":
             self.firewall_syncs += 1
+            return {"ok": True}
+        if cmd == "secrets-status":     # where each env file is: run (memory), etc (an older version), none
+            return {"ok": True, "env": {slug: "run" if program["env"] else "none" for slug, program in self.programs.items()}}
+        if cmd in ("secrets-adopt", "secrets-forget"):      # the keys of a simulation are vault.FakeKeys
             return {"ok": True}
         if cmd == "update-policy":
             locked = self.locks["web-updates"]

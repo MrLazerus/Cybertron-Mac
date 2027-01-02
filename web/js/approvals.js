@@ -7,6 +7,7 @@ import { state, on, emit, getProgram, pendingApprovals } from './store.js';
 import { toast, toastError } from './modal.js';
 import { alwaysOffered, originLine } from './teams-model.js';
 import { approvalView, isGpuTool } from './gpu-texts.js';
+import { REQUEST_TOOL } from './secrets-model.js';
 import { APPROVAL_CARD, cardRows, toolIcon, toolLabel, toolSummary, prettyArgs } from './tools.js';
 import { askerText } from './code-model.js';
 
@@ -66,7 +67,8 @@ export function approvalActions(approvalId, toolName, origin = null, extra = nul
     mayKeep && !rule && canAlways !== false && alwaysOffered(origin) && !isGpuTool(toolName) ? button(ALWAYS_LABEL[toolName] || 'Always allow', {
       icon: 'shield',
       cls: 'ghost',
-      title: ALWAYS_TITLE[toolName] || `Approve and stop asking for ${toolName || 'this tool'} on this program`,
+      title: ALWAYS_TITLE[toolName] || (toolName === REQUEST_TOOL ? 'Approve and stop asking for requests with the secrets of this resource on this program'
+        : `Approve and stop asking for ${toolName || 'this tool'} on this program`),
       onClick: () => decide('approve', true),
     }) : null,
   );

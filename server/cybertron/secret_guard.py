@@ -1,0 +1,260 @@
+"""Keeps the values of stored secrets out of what the server stores, shows and logs (SPEC section 4.7).
+
+``Guard`` knows every secret that can be read at the moment and hands out a ``Redactor`` (cybertron_common/redact.py):
+for one program, which names its own secrets, and for everything else, which names none. Of secrets that a program does
+not have, only long ones are looked for in its texts, and their names are not said: a short one could be a word, and
+the place where it disappears would tell the program something about it.
+
+``Scrubber`` goes once over what was stored before: after the upgrade to this version, and whenever a secret is added.
+In small steps, and it goes on where it was after a restart.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+from typing import Any, Callable
+
+from cybertron_common.redact import Redactor, header_values, secret_values
+
+from . import audience, serialize, vault
+
+log = logging.getLogger("cybertron.secrets")
+
+FOREIGN_MIN = 16
+SCRUB_ROWS = 40                     # per step
+SCRUB_PAUSE_S = 0.02
+SCRUBBED = "secrets_scrubbed"       # settings: {"of": which secrets, "table", "id"}
+NOTHING = Redactor({})
+
+
+class Guard:
+    """``ctx.guard``. ``latest``: the one for texts of nobody in particular, as of the last look into the database."""
+
+    def __init__(self, db: Any):
+        self.db = db
+        self.latest = NOTHING
+        self._stamp: str | None = None
+        self._made: dict[int | None, Redactor] = {}
+        # (resource, its program; 0 = shared, {value: name}, does a program that has the resource get the values?)
+        self._rows: list[tuple[int | None, int | None, dict[str, str], bool]] = []
+
+    # -- which secrets there are ----------------------------------------------------------------------
+    def stamp(self) -> str:
+        """Another one when a secret, or who may use it, has changed. Made from what is in the database, which is
+        encrypted, so it says nothing about the values."""
+        db = self.db
+        rows = [[tuple(row.values()) for row in db.raw(sql)] for sql in (
+            "SELECT id, api_key, headers FROM providers ORDER BY id", "SELECT id, program_id, env, mcp, delivery FROM resources ORDER BY id",
+            "SELECT kind, ref, program_ids FROM shared_audience ORDER BY kind, ref")]
+        return hashlib.sha256(repr((db.vault.state == "ready", rows)).encode("utf-8", "replace")).hexdigest()
+
+    def _load(self) -> None:
+        stamp = self.stamp()
+        if stamp == self._stamp:
+            return
+        rows: list[tuple[int | None, int | None, dict[str, str], bool]] = []
+        for row in self.db.q("SELECT id, api_key, headers FROM providers"):
+            found: dict[str, str] = {}
+            secret_values({"API_KEY": self._good(row["api_key"])}, found)
+            header_values(self._readable(serialize.loads(row["headers"], {})), found)
+            rows.append((None, None, found, False))
+        for row in self.db.q("SELECT id, program_id, env, mcp, delivery FROM resources"):
+            found, cfg = {}, serialize.loads(row["mcp"], {})
+            secret_values(self._readable(serialize.loads(row["env"], {})), found)
+            secret_values(self._readable(cfg.get("env")), found)
+            rows.append((row["id"], row["program_id"] or 0, found, row["delivery"] != "server"))
+            rows.append((row["id"], row["program_id"] or 0, header_values(self._readable(cfg.get("headers"))), False))
+        self._rows, self._made, self._stamp = rows, {}, stamp
+        self.latest = self._made[None] = self._make(None)
+
+    @staticmethod
+    def _good(value: Any) -> str:
+        return "" if value is None or vault.unreadable(value) else str(value)
+
+    @classmethod
+    def _readable(cls, values: Any) -> dict[str, str]:
+        return {str(name): cls._good(value) for name, value in values.items()} if isinstance(values, dict) else {}
+
+    # -- redactors -------------------------------------------------------------------------------------
+    def of(self, program_id: int | None) -> Redactor:
+        """For texts of this program; None: for texts of nobody in particular (logs, the audit log, errors)."""
+        try:
+            self._load()
+            made = self._made.get(program_id)
+            if made is None:
+                made = self._made[program_id] = self._make(program_id)
+            return made
+        except Exception as exc:        # a text must be stored all the same; the last known secrets are better than none
+            log.error("the stored secrets could not be looked up for redaction: %s", type(exc).__name__)
+            return self._made.get(program_id) or self.latest
+
+    def _make(self, program_id: int | None) -> Redactor:
+        rules = audience.restricted(self.db, audience.RESOURCE)
+        named: dict[str, str] = {}
+        others: dict[str, str] = {}
+        cut: set[str] = set()
+        for resource, owner, found, raw in self._rows:
+            own = program_id is not None and resource is not None and (
+                owner == program_id or (owner == 0 and audience.visible(rules, resource, program_id)))
+            for value, name in found.items():
+                if own:
+                    named.setdefault(value, name)
+                    if raw:
+                        cut.add(value)
+                elif program_id is None or len(value) >= FOREIGN_MIN:
+                    others.setdefault(value, "")
+        return Redactor({**others, **named}, cut=cut)
+
+    def text(self, text: str, program_id: int | None = None) -> str:
+        return self.of(program_id).text(text) if isinstance(text, str) and text else text
+
+    def value(self, value: Any, program_id: int | None = None) -> Any:
+        return self.of(program_id).value(value)
+
+
+# -- a message of the transcript -----------------------------------------------------------------------------
+def clean_message(msg: dict, red: Redactor) -> dict:
+    """A message of ``history``: only its texts. Roles, ids and the names of tools have to stay what they are. What
+    other programs have sent (``_team``) stays as it was sent, and was looked at before it was sent."""
+    if not red or isinstance(msg.get("_team"), dict):
+        return msg
+    new = dict(msg)
+    for key in ("content", "reasoning_content"):
+        if isinstance(new.get(key), str):
+            new[key] = red.text(new[key])
+    if isinstance(new.get("content"), list):
+        new["content"] = [{**part, "text": red.text(part["text"])} if isinstance(part, dict) and isinstance(part.get("text"), str)
+                          else part for part in new["content"]]
+    if isinstance(new.get("tool_calls"), list):
+        new["tool_calls"] = [_clean_call(call, red) for call in new["tool_calls"]]
+    return new
+
+
+def _clean_call(call: Any, red: Redactor) -> Any:
+    function = call.get("function") if isinstance(call, dict) else None
+    text = function.get("arguments") if isinstance(function, dict) else None
+    if not isinstance(text, str) or not red.found_in(text):
+        return call
+    try:                                    # what goes back to the model has to stay valid JSON
+        fresh = json.dumps(red.value(json.loads(text)), ensure_ascii=False)
+        fresh = fresh if not red.found_in(fresh) else red.text(fresh)
+    except (ValueError, RecursionError):
+        fresh = "{}"
+    return {**call, "function": {**function, "arguments": fresh}}
+
+
+# -- logs ------------------------------------------------------------------------------------------------------
+class LogFormatter(logging.Formatter):
+    """Around the formatter of a handler, so that also the text of an exception goes through it."""
+
+    def __init__(self, inner: logging.Formatter, hide: Callable[[str], str]):
+        super().__init__()
+        self.inner, self.hide = inner, hide
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self.hide(self.inner.format(record))
+
+
+def guard_logs(guard: Guard) -> Callable[[], None]:
+    """Every handler there is now. Returns what undoes it."""
+    changed = []
+    for handler in logging.getLogger().handlers:
+        inner = handler.formatter
+        while isinstance(inner, LogFormatter):
+            inner = inner.inner             # of a server that has ended (tests)
+        changed.append((handler, inner))
+        # Not ``guard.text``: a handler is locked while it formats, and must not wait for the database then.
+        handler.setFormatter(LogFormatter(inner or logging.Formatter(), lambda text: guard.latest.text(text)))
+
+    def undo() -> None:
+        for handler, inner in changed:
+            handler.setFormatter(inner)
+    return undo
+
+
+# -- what was stored before -------------------------------------------------------------------------------------
+def _json_cell(red: Redactor, text: str) -> str:
+    try:
+        return json.dumps(red.value(json.loads(text)), ensure_ascii=False, separators=(",", ":"))
+    except (ValueError, RecursionError):
+        return red.text(text)
+
+
+def _history_cell(red: Redactor, text: str) -> str:
+    try:
+        msg = json.loads(text)
+    except (ValueError, RecursionError):
+        return red.text(text)
+    return json.dumps(clean_message(msg, red), ensure_ascii=False, separators=(",", ":")) if isinstance(msg, dict) else text
+
+
+# table -> (its key, the column with the program, {column: how})
+TABLES: dict[str, tuple[str, str | None, dict[str, Callable[[Redactor, str], str] | None]]] = {
+    "messages": ("id", "program_id", {"content": None, "reasoning": None, "tool": _json_cell}),
+    "history": ("id", "program_id", {"msg": _history_cell}),
+    "runs": ("id", "program_id", {"error": None}),
+    "approvals": ("id", "program_id", {"args": _json_cell}),
+    "audit": ("id", None, {"detail": None}),
+}
+
+
+def scrub_rows(db: Any, red_of: Callable[[int | None], Redactor], table: str, after: int) -> int | None:
+    """One step. Returns the id to go on after, or None at the end of the table. ``db`` has q, x and tx."""
+    key, owner, columns = TABLES[table]
+    names = ", ".join([key, *([owner] if owner else []), *columns])
+    rows = db.q("SELECT %s FROM %s WHERE %s>? ORDER BY %s LIMIT ?" % (names, table, key, key), (after, SCRUB_ROWS))
+    changes = []
+    for row in rows:
+        red = red_of(row[owner] if owner else None)
+        new = {}
+        for name, how in columns.items():
+            text = row[name]
+            if isinstance(text, str) and text and red.found_in(text):
+                fresh = how(red, text) if how else red.text(text)
+                if fresh != text:
+                    new[name] = fresh
+        if new:
+            changes.append((row[key], new))
+    if changes:
+        with db.tx():
+            for rid, new in changes:
+                db.x("UPDATE %s SET %s WHERE %s=?" % (table, ", ".join(name + "=?" for name in new), key), (*new.values(), rid))
+    return rows[-1][key] if len(rows) == SCRUB_ROWS else None
+
+
+class Scrubber:
+    def __init__(self, db: Any, guard: Guard):
+        self.db, self.guard = db, guard
+
+    def _where(self) -> dict:
+        return serialize.loads(self.db.get_setting(SCRUBBED), {})
+
+    def done(self) -> bool:
+        at = self._where()
+        return at.get("of") == self.guard.stamp() and at.get("table") is None
+
+    async def run(self, stop: Callable[[], bool]) -> bool:
+        """Until it is finished, or ``stop`` says that an upgrade has begun. True when nothing is left."""
+        tables = list(TABLES)
+        while not stop():
+            at, stamp = self._where(), self.guard.stamp()
+            if at.get("of") != stamp:
+                at = {"of": stamp, "table": tables[0], "id": 0}
+            if at.get("table") not in tables:
+                return True
+            following = scrub_rows(self.db, self.guard.of, at["table"], int(at.get("id") or 0))
+            if following is None:
+                rest = tables[tables.index(at["table"]) + 1:]
+                at = {"of": stamp, "table": rest[0] if rest else None, "id": 0}
+            else:
+                at = {**at, "id": following}
+            self.db.set_setting(SCRUBBED, json.dumps(at))
+            if at["table"] is None:
+                self.db.checkpoint()
+                log.info("stored conversations and logs were checked for the values of secrets")
+                return True
+            await asyncio.sleep(SCRUB_PAUSE_S)
+        return False

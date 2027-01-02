@@ -39,7 +39,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import portguard
+from . import portguard, vault
 
 log = logging.getLogger("cybertron.llm")
 
@@ -672,6 +672,9 @@ class LLMClient:
                  idle_timeout: float = IDLE_TIMEOUT_S, connect_timeout: float = CONNECT_TIMEOUT_S,
                  stream_options: bool = True, quirks: set[str] | None = None):
         self.cfg = provider_row if isinstance(provider_row, ProviderConfig) else ProviderConfig.from_row(provider_row)
+        if vault.unreadable(self.cfg.api_key) or vault.any_unreadable(self.cfg.headers):
+            raise LLMError("The API key of this provider is stored encrypted and cannot be read now. Settings > Stored "
+                           "secrets says why and what to do.", 503)
         self._session = session
         self.backoff_base = backoff_base
         self.max_tries = max(1, max_tries)

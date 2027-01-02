@@ -50,7 +50,8 @@ tests/                        pytest (stdlib unittest style is fine; run with py
 | Version record | `/opt/cybertron/VERSION.json` (0644 root): what is installed. Written by `provision.sh` together with the code; see §9 |
 | Updater | `/usr/local/lib/cybertron-update/current` (root): the updater, its checks and the release keys in force. State in `/var/lib/cybertron-update` (root; only `status.json` is readable by others). The version before the last upgrade: `/opt/cybertron.prev`. See §12 |
 | Per-program config | `/etc/cybertron/programs/<slug>.conf` (0644): `DISPLAY_NUM=`, `CDP_PORT=`, `GEOMETRY=1440x900` |
-| Per-program secrets env | `/etc/cybertron/programs/<slug>.env` (0640 root:program-<slug>): `KEY=value` lines for resources |
+| Per-program secrets env | `/run/cybertron-env/<slug>.env` (0640 root:program-<slug>, memory only): `KEY=value` lines for resources. `/etc/cybertron/programs/<slug>.env` stays, empty |
+| Key of the stored secrets | `/run/cybertron-secrets/` (memory only): `host.key` from the launcher, or `local.key`; see §13 |
 | Per-program run dir | `/run/cybertron/<slug>/` (2770 program-<slug>:cybertron) |
 | VNC socket | `/run/cybertron/<slug>/vnc.sock` (0660) — Xtigervnc `-rfbunixpath`, no TCP listener, SecurityTypes None |
 | programd socket | `/run/cybertron/<slug>/programd.sock` (0660) |
@@ -76,6 +77,11 @@ print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
 | `desktop-start|desktop-stop|desktop-restart <slug>` | start/stop/restart both units (desktop then programd) |
 | `program-status <slug>` | `{"desktop":"active|inactive|failed|activating","programd":"...","display":N}` |
 | `program-env <slug>` | replace `<slug>.env` with stdin (validated `^[A-Z_][A-Z0-9_]*=.*$` lines), restart programd |
+| `secrets-status` | read-only: `{"store":"host|local|none|unknown","key_id","local":bool,"host":bool,"env":{slug:"run|etc|none"}}` (§13) |
+| `secrets-key` | takes the key of the user's keystore from stdin into `/run` |
+| `secrets-adopt <key id>` | the stored secrets use that key now: the one of this machine is deleted |
+| `secrets-forget` | a new key, after the user gave up what cannot be read |
+| `secrets-load` | `ExecStartPre` of the server: the key of this machine into `/run`, made when there is none yet |
 | `program-sudo <slug> on|off` | add/remove `/etc/sudoers.d/cybertron-program-<slug>` (NOPASSWD ALL) |
 | `program-internet <slug> on|off` | record in conf (`INTERNET=on|off`), firewall-sync |
 | `program-localnet <slug>` | replace the program's local network allow-list with stdin (one entry per line, at most 16; see Deviations "Local network"), record in conf (`LOCALNET=a,b`), firewall-sync; exit 2 on an invalid entry, nothing changed |
@@ -331,6 +337,7 @@ sign-in, so the UI opens straight into the grid, on first run and ever after.
 {"id":1,"name":"Build NAS","kind":"url|ssh|smb|api|database|note|mcp","location":"smb://nas/builds",
  "notes":"how/when to use it","env":{"NAS_USER":"..."},  // env values are returned as "" with env_keys list
  "env_keys":["NAS_USER"],"scope":"program|shared",
+ "delivery":"program|server",                           // server: the program never gets the values (§13); in a PUT: absent = as it is
  "audience":null,                                         // shared resources only: null = every program, else [program id] ([] = none)
  "mcp":McpConfig}                                         // only when kind == "mcp"
 
@@ -553,6 +560,12 @@ POST /api/resources/shared/{rid}/mcp/test[?program=<id>]  same for a shared one;
 POST /api/programs/{id}/resources/{rid}/mcp/accept      accept the changed definitions shown, body {"digests":{name: digest}}; 409 when one changed again
 POST /api/resources/shared/{rid}/mcp/accept             same for a shared one (a command server: each instance whose pending definition is the one shown)
                                         → {"ok":true,"accepted":[name],"resource":Resource}
+
+GET  /api/secrets                       → {"state":"ready|plain|locked","store","message","unreadable":[{"kind":"provider|resource","id","name","fields":[..]}],"lost":[same]}
+POST /api/secrets/reset                 {"confirm":true}: remove what cannot be read, so that it can be entered again → same
+POST /api/secrets/seen                  {}: the user has read "lost" → same
+                                        what would store a secret without a key: 503 {"error","code":"secrets_locked"}
+
 GET/POST /api/programs/{id}/routines    PUT/DELETE /api/routines/{id}     POST /api/routines/{id}/run
 GET  /api/programs/{id}/files?path=     GET /api/programs/{id}/file?path=  PUT /api/programs/{id}/file?path= (upload, raw body, ≤ 200 MB)
 
@@ -743,6 +756,7 @@ GET  /api/events                        SSE, see 4.4
 | `grid.updated` | `{"kill":bool}` |
 | `providers.updated` | `{}` |
 | `settings.updated` | `{"speech":Speech}` (after PUT /api/settings) |
+| `secrets.updated` | `{"state"}`: GET /api/secrets has changed |
 | `brain.updated` | `{"program_id":int|null}` |
 | `resources.updated` | `{"program_id":int|null}` (null: the shared list; also sent when an MCP server's cached tool list or error changes) |
 | `storage.updated` | `{"programs":[id,..]}`: a clean-up has removed pictures or details of these programs; their messages have to be loaded again |
@@ -764,7 +778,9 @@ GET  /api/events                        SSE, see 4.4
 `x(sql, params=()) -> int` (lastrowid/rowcount), `tx()` context manager, and creates this schema:
 
 ```sql
+-- secrets (api_key, headers, env, and headers and env in mcp) are tokens of secretbox.py: §13
 settings(key TEXT PRIMARY KEY, value TEXT);                 -- admin_pw, kill, schema_version, speech_* (api_speech.py),
+                                                            -- secrets_* (vault.py, secret_guard.py),
                                                             -- team_enabled, team_revision, team_limits (teams.py),
                                                             -- team_counter (team_messages.py),
                                                             -- update_seen, update_wait_end, update_result (api_update.py),
@@ -795,7 +811,8 @@ runs(id INTEGER PRIMARY KEY, program_id INTEGER, source TEXT, status TEXT, steps
 approvals(id INTEGER PRIMARY KEY, program_id INTEGER, message_id INTEGER, tool TEXT, args TEXT, status TEXT, created_at TEXT);
 brain_meta(program_id INTEGER, name TEXT, mode TEXT, enabled INTEGER, PRIMARY KEY(program_id, name));  -- program_id 0 = shared
 resources(id INTEGER PRIMARY KEY, program_id INTEGER, name TEXT, kind TEXT, location TEXT, notes TEXT, env TEXT,
-          mcp TEXT, mcp_state TEXT);  -- program_id 0 = shared; mcp = McpConfig incl. secrets (JSON), mcp_state = tool cache (JSON)
+          mcp TEXT, mcp_state TEXT,   -- program_id 0 = shared; mcp = McpConfig incl. secrets (JSON), mcp_state = tool cache (JSON)
+          delivery TEXT);             -- NULL = program; server = the program never gets the values of env (§13)
 routines(id INTEGER PRIMARY KEY, program_id INTEGER, name TEXT, schedule TEXT, prompt TEXT, enabled INTEGER,
          last_run_at TEXT, next_run_at TEXT, last_status TEXT);
 audit(id INTEGER PRIMARY KEY, at TEXT, actor TEXT, action TEXT, detail TEXT);
@@ -1021,6 +1038,7 @@ for them. Foundation routes only call the methods above for anything run-related
 - Routines (`scheduler.py`): 5-field cron (`*`, lists, ranges, steps) and `every <N>(m|h|d)`;
   fire `submit(program_id, prompt, source="routine")`; skipped while paused/kill.
 - Every tool call, approval decision, control change and config change goes to `audit`.
+- Secrets: what a program gets of them, `secret_http_request`, and how they are taken out of texts: §13.
 - Messages between programs: a program with a link gets `team_directory`, `team_send`, `team_inbox` and `team_reply`, and the
   section "Your team" in its prompt. One that may give a task also gets `team_task`, `team_tasks` and `team_cancel`, and one
   that has direct reports `team_tasks` and `team_escalate`. Everything a run may do because of them: Deviations "Messages
@@ -1116,6 +1134,8 @@ Single page, Tron look (see `web/css/tron.css` seed tokens below). Layout:
   not tested / switched off). Below the program's own list a read-only group **Shared** lists the
   shared resources shared with this program (with TEST for MCP servers, run as this program) and links to the settings. The
   editor reloads on `resources.updated`; with unsaved edits only the connection state is updated.
+  "Keep the secrets from the program" (`delivery`) is a switch with a question before it changes and an ⓘ button that
+  explains it.
 - **Routines**: list + editor (name, schedule with examples, prompt, enabled, RUN NOW).
 - **Files**: browse the program's home, download, upload (drag-and-drop → `~/.cybertron/inbox`).
 - **Program settings**: name, role, colour, picture, provider, Model override (a list) with
@@ -1130,7 +1150,7 @@ Single page, Tron look (see `web/css/tron.css` seed tokens below). Layout:
   own = Corporate (OpenAI-compatible server or gateway), Local (Ollama, LM Studio, vLLM; fills in
   no address and no model, and shows the guided setup command on Mac and WSL grids); a Protocol control "OpenAI-compatible" / "Claude (Anthropic)"; LIST MODELS
   saves the form first, like TEST; for a provider that is not added yet it stores the model `choose-a-model` when none is set, for a saved provider an empty model field is left out of the PUT so the stored model stays; `choose-a-model` is a placeholder everywhere: the UI shows "no model", the welcome screen does not count such a provider as connected, and `ProviderConfig` reads it as no model, so a request fails with "No model is chosen for this provider yet" instead of sending the name), shared brain, shared resources (the Resources editor against
-  `/api/resources/shared`; a shared Command server is tested as a program chosen there), speech to
+  `/api/resources/shared`; a shared Command server is tested as a program chosen there), stored secrets (§13: how they are kept, what has to be entered again), speech to
   text (Engine Browser | Model provider; for the provider engine an OpenAI-compatible provider —
   Claude-protocol ones are not offered — and a model, default `whisper-1`; Language, empty =
   automatic; one privacy line per engine: "Chrome sends audio to Google, Edge to Microsoft, Safari to
@@ -1944,6 +1964,84 @@ POST `/api/admin/phones/{id}/test` sends a test alert.
 **Undo.** An accepted change can be taken back. When the instructions were changed elsewhere since, only this part is taken back; when its place was changed too, the page says so.
 
 Tables `admin_reviews` (20 for each program), `admin_suggestions` (200); setting `admin_suggestions_auto`. Routes: GET `/api/admin/suggestions`; PUT `/api/admin/suggestions/settings` (`auto`); POST `/api/admin/suggestions/review` (`program_id`), `/{id}/accept` (`hash`), `/{id}/reject`, `/{id}/undo`. SSE `admin.suggestions`.
+
+## 13. Stored secrets
+
+**What is a secret.** `providers.api_key`, the values of `providers.headers`, the values of `resources.env`, and the values of
+`headers` and `env` in `resources.mcp`. Names are not secret. Something typed into a URL, a location, notes, `mcp.args` or
+`extra_body` is not treated as a secret.
+
+**At rest** (`secretbox.py`, `vault.py`). Each value is a token `cybsec1:<key id>:<base64url(nonce + ciphertext + tag)>` in the
+column it always had: ChaCha20-Poly1305 (RFC 8439), with its purpose (`provider.api_key`, `resource.env:NAS_PASSWORD`, ...) as
+associated data, so that a token cannot be moved to another field. The cipher is written in Python, because nothing may be installed
+with pip and the standard library has none. It is checked against the vectors of the RFC; it does not run in constant time.
+
+- The *data key* encrypts the values. It is in `settings.secrets_keyring`, encrypted with the *store key*.
+- The *store key* is never in the database, on a command line, in a log or in an answer.
+
+| Where Cybertron runs | Store key |
+|---|---|
+| started by the Mac launcher | an item of the login keychain, service `io.github.mrlazerus.cybertron.secrets` |
+| started by `Start-Cybertron.ps1` in WSL mode | a file below `%LOCALAPPDATA%\Cybertron`, encrypted with DPAPI for the Windows user |
+| anywhere else (Linux without a launcher, a VM in ssh mode) | `systemd-creds`, which uses the TPM when there is one, else the host key of systemd on the same disk |
+
+The server is the user `cybertron` in the VM and reaches no keystore of the host. The launcher hands the key over through stdin
+after each start (`gridctl secrets-key`), root puts it into `/run/cybertron-secrets`, which is memory, and the server reads it there.
+A new grid begins with a key of `systemd-creds`; when the launcher's has come, the data key is encrypted with that one, and root's
+is deleted (`secrets-adopt`).
+
+| State (`GET /api/secrets`) | |
+|---|---|
+| `ready` | encrypts and decrypts |
+| `plain` | nothing is encrypted and there is no key: old values work, new secrets are refused (503, code `secrets_locked`) |
+| `locked` | there are encrypted values and not their key: they stay as they are, what needs them says so, new secrets are refused |
+
+Nothing makes a new key while encrypted values exist. Only `POST /api/secrets/reset`, after the user has confirmed it, gives up
+what cannot be read. Names of what has to be entered again are then in `lost`.
+
+**Migration.** At the start and whenever a key arrives; in one transaction, so an interruption leaves all or nothing; again and
+again without an effect. Afterwards the database is compacted and its WAL emptied (`secure_delete` is on). When the disk is too full for
+that, it is tried again later. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
+API keys have to be entered again. The rollback of an upgrade does not need that, because it restores the database of that version.
+
+**Copies.** A database that is copied has tokens in it. The copy that the updater makes before an upgrade (§12) is never changed while the
+upgrade can still need it. In the first upgrade from a version without encryption it therefore holds the secrets as they were until the
+upgrade has ended; then the server encrypts them in it. There is no export of users, programs or diagnostics in this version. On another
+computer, a restored database is `locked`, and the secrets have to be entered again.
+
+**What a program gets.** The env file of a program is in `/run/cybertron-env/<slug>.env` (memory). `resources.delivery` decides for each resource:
+
+- NULL or `program`: its variables are in that file, and the program can read them. This is the default, and it is the only
+  way for command line tools, ssh, databases, file shares, signatures and secrets in a request body.
+- `server`: they are never in the file. Possible for a resource of any kind but `mcp` whose location is an http(s) address. Handing them over, or
+  another scheme, host or port in the location, needs the values again.
+
+With both, the tool `secret_http_request` (`secret_requests.py`) uses them without showing them. It is offered when the program has a resource with an
+http(s) location and variables, but not in a run that another program may only ask questions in. The model names the resource, a variable and how it is sent
+(bearer, basic, header, query); the server puts the value in.
+
+- Only to the scheme, host and port of the location. Redirects are reported, not followed. No cookies, no proxy, certificates are always checked.
+- The firewall of the program does not see this request, so the server checks the same: no public address with internet access off, a local
+  address only when `local_network` has it, never this machine. Each address of the name is checked, and the checked ones are used.
+- Access is looked up for every call, and again after an approval.
+- In "ask" mode every call is asked about. ALWAYS ALLOW is stored as `secret_http_request@<resource id>-<mark>`; the mark covers the name, owner
+  and address of the resource. It goes when one of them changes.
+- The answer comes back without the value, also when that is short. `Set-Cookie` is left out.
+
+MCP servers over HTTP and model providers are contacted by the server as before. A command MCP server gets its `env` and can read it.
+
+**In texts** (`common/cybertron_common/redact.py`, `secret_guard.py`). The values of stored secrets are replaced by `[secret NAME hidden]` in the chat, the
+history, events, approvals, the audit log, the log of the server, answers with errors, results of tools and `terminal.log`. Also found: base64 at any offset, hex,
+URL and JSON escapes, a token behind `Bearer`, the password in a URL, lines of a PEM key. Values of fewer than 8 characters are left alone, they could be
+words. Secrets that the program does not have are replaced in its texts from 16 characters on, without the name. What was stored earlier is gone through once,
+and again after a new secret. When the model writes the marker in `file_write`, `file_edit`, `browser_type` or `desktop_type`, the program's own value is put
+in; in a shell command it is refused, because there the variable does it.
+
+This is a net, not a wall: a program that has a value can change it into something that is not recognised. Not covered are files that the program writes,
+brain files, pictures, and values that were replaced or removed before the text was written.
+
+**What still exposes a value:** a variable with delivery `program`; the `env` of a command MCP server; a program with sudo, which is root and can read the memory of the
+server; whoever is root in the VM; any process of the user on the Mac or PC, which can ask the keystore as the launcher does.
 
 ## 14. Use GPU
 

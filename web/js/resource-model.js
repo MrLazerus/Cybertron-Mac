@@ -4,6 +4,8 @@
 // Secrets are write-only everywhere: the server returns names with "" values. A stored secret
 // is sent back as "" (= keep it); a name left out is removed.
 
+import { webOrigin } from './secrets-model.js';
+
 export const KINDS = [
   ['url', 'URL / web app'],
   ['ssh', 'SSH host'],
@@ -103,6 +105,8 @@ export function toDraft(resource = {}) {
     location: resource.location || '',
     notes: resource.notes || '',
     env: secretRows(resource.env_keys || Object.keys(resource.env || {})),
+    keep: resource.delivery === 'server', // the program never gets the values (secrets-model.js)
+    stored: { keep: resource.delivery === 'server', origin: webOrigin(resource.location) },
     mcp: {
       transport: m.transport === 'stdio' ? 'stdio' : 'http',
       enabled: m.enabled !== false,
@@ -142,6 +146,13 @@ export function validateDrafts(drafts) {
     if (!where) return 'Every resource needs a name.';
     let problem = checkSecrets(draft.env, where, { pattern: ENV_KEY_RE, what: 'variable name (A-Z, 0-9, _)', needValue: true });
     if (problem) return problem;
+    if (draft.kind !== 'mcp' && draft.keep && !webOrigin(draft.location)) {
+      return `${where} keeps its secrets from the program, so its location must be a web address (https://…), without a user name or password in it.`;
+    }
+    const again = reenter(draft).filter((entry) => !entry.value).map((entry) => entry.name);
+    if (again.length) {
+      return `Enter ${again.join(', ')} of ${where} again: ${keeps(draft) ? 'its address changed, and the stored secret is never sent to another one.' : 'a secret that was kept from the program is not handed over to it.'}`;
+    }
     if (draft.kind !== 'mcp') continue;
     const m = draft.mcp;
     const timeout = Number(m.timeout);
@@ -158,6 +169,15 @@ export function validateDrafts(drafts) {
     if (problem) return problem;
   }
   return '';
+}
+
+const keeps = (draft) => draft.kind !== 'mcp' && draft.keep;
+
+/** The stored secrets that have to be entered again: kept from the program until now, and that or the address changes. */
+export function reenter(draft) {
+  const was = draft.stored;
+  if (!was || !was.keep || (keeps(draft) && webOrigin(draft.location) === was.origin)) return [];
+  return draft.env.filter((entry) => entry.stored);
 }
 
 function draftAudience(audience, programs) {
@@ -178,6 +198,9 @@ export function toPayload(draft, { shared = false, programs = null } = {}) {
     notes: draft.notes.trim(),
     env: secretObject(draft.env),
   };
+  // Left out when nothing is or was kept from the program.
+  if (keeps(draft)) out.delivery = 'server';
+  else if (draft.stored.keep) out.delivery = 'program';
   if (draft.id != null) out.id = draft.id;
   // Only a new resource carries its audience in the list PUT; a stored one keeps the audience
   // saved with "Shared with" (the key is left out, so the server keeps it).

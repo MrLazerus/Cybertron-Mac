@@ -74,6 +74,9 @@ def provider(row: dict) -> dict:
     }
 
 
+DELIVERIES = ("program", "server")       # who gets the secrets of a resource
+
+
 def local_network(row: dict) -> list[str]:
     """The program's "Local network access" entries (stored by ProgramService, already validated)."""
     value = loads(row.get("local_network"), [])
@@ -328,6 +331,7 @@ def resource(row: dict, mcp_info: dict | None = None, program_id: int | None = N
         "env": {k: "" for k in env},  # values are write-only
         "env_keys": list(env.keys()),
         "scope": "program" if row.get("program_id") else "shared",
+        "delivery": row.get("delivery") or "program",        # "server": the program never gets the values
     }
     if out["kind"] == "mcp":
         out["mcp"] = mcp_public(row, mcp_info, program_id)

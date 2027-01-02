@@ -14,6 +14,9 @@ Environment=PYTHONPATH=/opt/cybertron/common:/opt/cybertron/server:/opt/cybertro
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 WorkingDirectory=/opt/cybertron
+# The key for the stored secrets, into /run/cybertron-secrets (as root: +). The server also
+# starts without one (-), keeps what is encrypted as it is, and says what is missing.
+ExecStartPre=-+/opt/cybertron/vm/gridctl secrets-load
 ExecStart=/usr/bin/python3 -m cybertron
 Restart=always
 RestartSec=2

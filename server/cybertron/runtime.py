@@ -37,9 +37,13 @@ import aiohttp
 
 from cybertron_common import hostgpu
 from cybertron_common import images as imagelib
+from cybertron_common.redact import Redactor, fill_in
 from cybertron_common.toolspecs import PROGRAM_TOOLS, SCREEN_TOOLS, TOOL_CLASS
 
-from . import attachments, compact, gpu_tools, gpu_units, llm, outside, prompt, storage_data, team_messages, team_tools
+from . import (
+    api_resources, attachments, compact, gpu_tools, gpu_units, llm, outside, prompt, secret_guard, secret_requests,
+    storage_data, team_messages, team_tools,
+)
 from .admin import machines as admin_machines
 from .api_util import ApiError, maintenance
 from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig
@@ -155,6 +159,12 @@ TRUNCATED_CALL = (
     "and append the rest in further calls, or use several shorter shell commands).")
 BAD_JSON_RETRY = " Call the tool again with a valid JSON object."
 ROUTINE_BUSY = "its previous run is still queued or in progress"
+
+FILL_IN_TOOLS = frozenset({"file_write", "file_edit", "browser_type", "desktop_type"})      # see _filled_in
+SHELL_TOOLS = frozenset({"shell_exec", "shell_background"})
+_HIDDEN = re.compile(r"\[secret (?:[\w.-]+ )?hidden(?:, encoded)?\]")
+USE_THE_NAME = ("Not run: the command contains \"[secret ... hidden]\", which stands where the value of a secret was taken out. "
+                "In a shell command use the variable by its name, for example \"$NAME\".")
 
 _TRUNCATED_FINISH = ("length", "max_tokens")
 # Generation stopped because prompt + output filled the model's context window (llm.FINISH_CONTEXT).
@@ -313,6 +323,9 @@ def needs_approval(program: dict, name: str, args: dict) -> bool:
         return outside.needs_card(program, name, args)
     if (program.get("approval_mode") or "auto") != "ask":
         return False
+    if secret_requests.is_grant(name):
+        # A request with a secret changes something elsewhere, or can: asked about for each resource.
+        return name not in _loads(program.get("allowed_tools"), [])
     if name.startswith(MCP_PREFIX):
         # An MCP tool does whatever a third-party server makes of it: always ask, unless the
         # user chose "always allow" for exactly this tool.
@@ -494,6 +507,7 @@ class _ProgramState:
     waiter: asyncio.Future | None = None
     waiter_kind: str = ""
     approvals: dict = field(default_factory=dict)       # approval id -> Future
+    grants: dict = field(default_factory=dict)          # approval id -> what "always allow" stands for, if not the tool
     images_ok: set = field(default_factory=set)         # pictures a provider has accepted in a request
     image_bytes: int | None = None                      # stored tool pictures of this program (None: not counted yet)
     resume: asyncio.Event = field(default_factory=asyncio.Event)
@@ -522,9 +536,15 @@ class _Streamer:
         self.timer: asyncio.TimerHandle | None = None
         self.closed = False
         self.visible = False            # something other than whitespace has arrived
+        red = rt._redactor(program_id)
+        self.hide = {kind: red.stream() for kind in self.parts}     # the value of a secret can come in two pieces
 
     def on_delta(self, kind: str, text: str) -> None:
-        if self.closed or kind not in self.parts or not text:
+        if not self.closed and kind in self.parts and text:
+            self._take(kind, self.hide[kind].feed(text))
+
+    def _take(self, kind: str, text: str) -> None:
+        if not text:
             return
         self.parts[kind].append(text)
         self.buf[kind].append(text)
@@ -572,6 +592,8 @@ class _Streamer:
         """Close the message with its final text. Returns the message id (None if nothing to show)."""
         if self.closed:
             return self.mid
+        for kind, stream in self.hide.items():
+            self._take(kind, stream.flush())
         self.flush()
         self.closed = True
         if self.mid is not None:
@@ -758,6 +780,11 @@ class Runtime:
         except Exception:
             log.exception("audit failed (%s %s)", actor, action)
 
+    def _redactor(self, program_id: int | None) -> Redactor:
+        """Takes the values of secrets out of what is stored or shown for this program (secret_guard.py)."""
+        guard = getattr(self.ctx, "guard", None)
+        return guard.of(program_id) if guard is not None else secret_guard.NOTHING
+
     def _program(self, program_id: int) -> dict | None:
         return self.ctx.db.one("SELECT * FROM programs WHERE id=?", (program_id,))
 
@@ -793,7 +820,7 @@ class Runtime:
             log.exception("programs.publish(%s) failed", program_id)
 
     async def _set_status(self, state: _ProgramState, phase: str, detail: str = "") -> None:
-        detail = " ".join((detail or "").split())[:200]
+        detail = " ".join(self._redactor(state.program_id).text(detail or "").split())[:200]
         if state.phase == phase and state.detail == detail:
             return
         state.phase, state.detail = phase, detail
@@ -836,6 +863,8 @@ class Runtime:
                        images: list[dict] | None = None) -> int:
         db = self.ctx.db
         stamp = now_iso()
+        red = self._redactor(program_id)
+        content, reasoning, tool = red.text(content), red.text(reasoning), red.value(tool)
         with db.tx():
             mid = db.x(
                 "INSERT INTO messages(program_id, run_id, role, kind, content, reasoning, tool, source, image, created_at) "
@@ -852,15 +881,16 @@ class Runtime:
     def _update_message(self, mid: int, content: str | None = None, reasoning: str | None = None,
                         tool: dict | None = None, image: bytes | None = None) -> dict | None:
         sets, params = [], []
+        red = self._redactor((self.ctx.db.one("SELECT program_id FROM messages WHERE id=?", (mid,)) or {}).get("program_id"))
         if content is not None:
             sets.append("content=?")
-            params.append(content)
+            params.append(red.text(content))
         if reasoning is not None:
             sets.append("reasoning=?")
-            params.append(reasoning)
+            params.append(red.text(reasoning))
         if tool is not None:
             sets.append("tool=?")
-            params.append(_dumps(tool))
+            params.append(_dumps(red.value(tool)))
         if image is not None:
             sets.append("image=?")
             params.append(image)
@@ -892,6 +922,10 @@ class Runtime:
 
     # -- history (LLM transcript) ---------------------------------------------------------
     def _hist_add(self, program_id: int, run_id: int | None, msg: dict) -> int:
+        looks_only = self._looks_only(program_id)
+        if msg.get("role") != "assistant" or not looks_only:        # see _build_messages
+            red = self._redactor(program_id)
+            msg = secret_guard.clean_message(msg, red.whole if looks_only else red)
         return self.ctx.db.x("INSERT INTO history(program_id, run_id, msg, created_at) VALUES(?,?,?,?)",
                              (program_id, run_id, _dumps(msg), now_iso()))
 
@@ -930,9 +964,10 @@ class Runtime:
     def _enqueue(self, state: _ProgramState, item: _Pending) -> None:
         state.queue.append(item)
         if item.message_id is not None and item.task is None:       # the feature keeps its own record of a task
+            red = self._redactor(state.program_id)
             self.ctx.db.x("INSERT OR REPLACE INTO pending_inputs(message_id, program_id, source, routine_id, text, llm_text) "
                           "VALUES(?,?,?,?,?,?)", (item.message_id, state.program_id, item.source, item.routine_id,
-                                                  item.text, item.llm_text))
+                                                  red.text(item.text), red.text(item.llm_text) if item.llm_text else item.llm_text))
 
     def _dequeue(self, state: _ProgramState, items: list[_Pending] | None = None) -> list[_Pending]:
         """Remove ``items`` (default: everything) from the queue and from pending_inputs."""
@@ -1436,8 +1471,9 @@ class Runtime:
             program = self._program(row["program_id"])
             if program is not None:
                 allowed = _loads(program.get("allowed_tools"), [])
-                if row["tool"] not in allowed:
-                    allowed.append(row["tool"])
+                grant = state.grants.get(approval_id) or row["tool"]
+                if grant not in allowed:
+                    allowed.append(grant)
                     db.x("UPDATE programs SET allowed_tools=? WHERE id=?", (_dumps(allowed), row["program_id"]))
         approval = self._approval(row, status)
         self._audit("user", "approval." + decision, {"approval_id": approval_id, "program_id": row["program_id"], "tool": row["tool"],
@@ -1934,6 +1970,7 @@ class Runtime:
                           streamer: _Streamer | None, routine_ids: list[int], source: str) -> None:
         db = self.ctx.db
         program_id = state.program_id
+        error = self._redactor(program_id).text(error)
         try:
             if state.deleted:
                 return
@@ -2024,6 +2061,8 @@ class Runtime:
             state.toolset, by_resource = self._base_tools, {}
         else:
             by_resource = await self._mcp_tools(state, program, run_id)
+            if secret_requests.usable(self.ctx, program["id"]):
+                self._set_tools(state, [*state.toolset.tools, secret_requests.TOOL])
         if teams is not None and teams.offers(state.team):
             self._set_tools(state, [*state.toolset.tools, *teams.tools(state.team)])
         gpu = self._gpu if not read_only else None
@@ -2223,10 +2262,12 @@ class Runtime:
     def _secrets_to_hide(self, program_id: int) -> team_tools.Secrets:
         """In a run that another program's question has started, the model does not get to see the program's
         secrets: also not in a copy of the file, or where an earlier run has printed them."""
+        return team_tools.secrets_of(self.ctx.db, program_id) if self._looks_only(program_id) else team_tools.Secrets()
+
+    def _looks_only(self, program_id: int) -> bool:
+        """Is this a run that another program's question has started?"""
         state = self._states.get(program_id)
-        if self._teams is None or state is None or not self._teams.read_only(state.team):
-            return team_tools.Secrets()
-        return team_tools.secrets_of(self.ctx.db, program_id)
+        return self._teams is not None and state is not None and self._teams.read_only(state.team)
 
     def _count_call(self, program_id: int) -> None:
         """One call of the model counts, whatever it is for and however it ends."""
@@ -2702,6 +2743,13 @@ class Runtime:
             if isinstance(blocked, str) and blocked:
                 self._quick_result(program_id, run_id, call, source, "error", blocked, tool=tool)
                 return
+        request: secret_requests.Plan | None = None
+        if name == secret_requests.NAME:
+            try:
+                request = secret_requests.plan(self.ctx, program_id, args)     # the user is only asked about what can be sent
+            except secret_requests.RequestRefused as exc:
+                self._quick_result(program_id, run_id, call, source, "error", str(exc), tool=tool)
+                return
         mid: int | None = None
         teams, team = self._teams, state.team
         origin = teams.origin(team, name) if teams is not None else None
@@ -2718,7 +2766,7 @@ class Runtime:
                 return
             if verdict.action == "ask":
                 tool["rule"] = {"text": verdict.text}       # shown on the card; "always allow" is then refused
-        if (verdict is not None and verdict.action == "ask") or needs_approval(program, name, args):
+        if (verdict is not None and verdict.action == "ask") or needs_approval(program, request.grant if request is not None else name, args):
             if name in team_tools.ASKING_TOOLS:
                 refused, args, receiver, allowed = teams.rehearse(team, name, args)
                 if refused:
@@ -2738,7 +2786,7 @@ class Runtime:
                     return
             if not outside.can_always(program, name, args):
                 tool["can_always"] = False      # the page then has no such button; resolve_approval refuses it as well
-            decision, mid = await self._decision(state, run_id, name, args, tool, source)
+            decision, mid = await self._decision(state, run_id, name, args, tool, source, request.grant if request is not None else None)
             if decision != "approved":
                 text = DENIED_RESULT if decision == "denied" else "The approval request expired without an answer."
                 if gpu is not None:
@@ -2776,6 +2824,8 @@ class Runtime:
             self._audit("program:%s" % slug, "tool.mcp", {"server": mcp_ref.resource_name, "tool": mcp_ref.tool,
                                                       "name": name, "arg_keys": sorted(map(str, args))[:40],
                                                       "run_id": run_id, **behind})
+        elif request is not None:
+            self._audit("program:%s" % slug, "tool." + name, {**behind, **secret_requests.audit_entry(request), "run_id": run_id})
         else:
             self._audit("program:%s" % slug, "tool." + name, {**behind, "args": args, "run_id": run_id})
         try:
@@ -2793,6 +2843,11 @@ class Runtime:
                 secrets = self._secrets_to_hide(program_id)
                 result = await self._interruptible(state, self.server_tools.execute(
                     program, name, args, (lambda text: team_tools.mask(text, secrets)) if secrets else None))
+            elif request is not None:
+                try:
+                    result = await self._interruptible(state, secret_requests.send(self.ctx, program, request))
+                except secret_requests.RequestRefused as exc:
+                    result = {"ok": False, "text": str(exc)}
             elif mcp_ref is not None:
                 # Runs in this process (HTTP) or through programd (stdio); the manager applies the
                 # server's own timeout and never raises for a failing server.
@@ -2801,9 +2856,9 @@ class Runtime:
                 timeout = tool_timeout(name, args)
                 state.current_call = (slug, call["id"])
                 state.current_tool = name
-                result = await self._interruptible(state, asyncio.wait_for(
-                    _maybe_await(self.ctx.programd.call_tool(
-                        slug, call["id"], name, outside.sent_args(program, name, args, "approval_id" in tool), timeout)), timeout + 30))
+                result = await self._interruptible(state, asyncio.wait_for(_maybe_await(self.ctx.programd.call_tool(
+                    slug, call["id"], name, outside.sent_args(program, name, self._filled_in(program_id, name, args), "approval_id" in tool),
+                    timeout)), timeout + 30))
         except _Stop:
             tool.update(status="cancelled", result=state.stop_reason or CANCELLED_RESULT)
             self._update_message(mid, tool=tool)
@@ -2838,6 +2893,9 @@ class Runtime:
         if name in SCREEN_TOOLS and state.human_used:
             state.human_used = False
             text = HUMAN_USED_NOTE + text
+        if not result.get("found"):         # before it is cut; what other programs wrote stays as it was sent
+            red = self._redactor(program_id)
+            text = (red.whole if self._looks_only(program_id) else red).text(text)
         image, mime = self._first_image(result.get("images"))
         tool.update(status="ok" if ok else "error", result=clip_result(text), has_image=image is not None)
         if result.get("team"):
@@ -2868,20 +2926,23 @@ class Runtime:
         return gpu.tools.refused(self._program(state.program_id) or {}, name)
 
     async def _decision(self, state: _ProgramState, run_id: int, name: str, args: dict, tool: dict,
-                        source: str) -> tuple[str, int]:
-        """Show an approval card and wait for the answer: ("approved" | "denied" | "expired", id of the card)."""
+                        source: str, grant: str | None = None) -> tuple[str, int]:
+        """Show an approval card and wait for the answer: ("approved" | "denied" | "expired", id of the card).
+        ``grant``: what "always allow" stands for, when that is not the name of the tool."""
         program_id = state.program_id
         tool["status"] = "awaiting_approval"
         tool.setdefault("result", "")
         mid = self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)["id"]
         approval_id = self.ctx.db.x(
             "INSERT INTO approvals(program_id, message_id, tool, args, status, created_at) VALUES(?,?,?,?,'pending',?)",
-            (program_id, mid, name, _dumps(args), now_iso()))
+            (program_id, mid, name, _dumps(self._redactor(program_id).value(args)), now_iso()))
         tool["approval_id"] = approval_id
         self._update_message(mid, tool=tool)
         row = self.ctx.db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         state.approvals[approval_id] = future
+        if grant is not None:
+            state.grants[approval_id] = grant
         facts = {"run_id": run_id, "program_id": program_id, "approval_id": approval_id, "name": name, "args": args,
                  "rule": tool.get("rule")}
         self._note("approval", status="pending", ms=0, **facts)
@@ -2896,15 +2957,26 @@ class Runtime:
             self.ctx.db.x("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
             self._publish("approval.resolved", {"approval": self._approval(row, "expired")})
         finally:
+            state.grants.pop(approval_id, None)
             if future.done() and not future.cancelled():
                 state.approvals.pop(approval_id, None)
             self._note("approval", status=decision, ms=int((time.monotonic() - began) * 1000), **facts)
         return decision, mid
 
+    def _filled_in(self, program_id: int, name: str, args: dict) -> dict:
+        """The model is shown ``[secret NAME hidden]`` in place of a value. Where it types or writes exactly that, the
+        value of the program's own variable takes its place again: a form can be filled in, and a file that was read
+        and is written back keeps what it had. Nothing else sees it, also not the chat or an approval."""
+        if name not in FILL_IN_TOOLS or "[secret " not in _dumps(args):
+            return args
+        return fill_in(args, api_resources.program_variables(self.ctx, program_id))
+
     def _refused_here(self, state: _ProgramState, name: str, args: dict) -> str:
         """Why this run may not do what the program may do otherwise: because of what it has read from other
         programs, or because one of them has started it. From the database, whatever was offered."""
         teams, team = self._teams, state.team
+        if name in SHELL_TOOLS and _HIDDEN.search(str(args.get("command") or "")):
+            return USE_THE_NAME
         if teams is None or team is None:
             return ""
         if teams.read_only(team):

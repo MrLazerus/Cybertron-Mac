@@ -39,7 +39,7 @@ from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
-from . import __version__, audience, serialize
+from . import __version__, audience, serialize, vault
 from .api_util import maintenance
 from .programd_client import ProgramdError
 
@@ -1146,6 +1146,9 @@ class McpManager:
 
     def _session(self, program: dict | None, row: dict) -> McpSession:
         cfg = load_config(row)
+        if vault.any_unreadable(cfg.get("headers")) or vault.any_unreadable(cfg.get("env")):
+            raise McpError("the secrets of this MCP server are stored encrypted and cannot be read now. Settings > Stored "
+                           "secrets says why and what to do", kind="transport")
         program_id = int(program["id"]) if program else 0
         slug = str(program["slug"]) if program else ""
         key = (program_id, int(row["id"]))

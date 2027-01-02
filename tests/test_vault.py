@@ -1,0 +1,474 @@
+"""server/cybertron/vault.py and secrets_keeper.py: stored secrets encrypted, moved over from older databases, locked
+without their key, and never lost. The keystores are folders with throw-away keys."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from cybertron import api_resources, secretbox, secrets_keeper, vault
+from cybertron.db import Database
+from cybertron.gridctl import GridctlError
+from cybertron.llm import LLMClient, LLMError
+
+
+def made_up(kind: str = "value") -> str:
+    """Looks like nothing a scanner knows, and is another one each time."""
+    return "%s-%s" % (kind, secrets.token_hex(12))
+
+
+class VaultCase(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.path = self.root / "data" / "grid.db"
+        self.run_dir = self.root / "run"
+        self.run_dir.mkdir()
+        self.values = {name: made_up(name) for name in ("key", "header", "variable", "token", "mcpvar")}
+
+    def put_key(self, store: str, key: bytes | None = None) -> bytes:
+        key = key or secretbox.new_key()
+        (self.run_dir / (store + ".key")).write_text(key.hex() + "\n")
+        return key
+
+    def open(self, unlock: bool = True) -> Database:
+        db = Database(self.path)
+        self.addCleanup(db.close)
+        db.vault.keys = vault.KeyFolder(self.run_dir)
+        if unlock:
+            db.vault.unlock()
+        return db
+
+    def fill_plain(self, path: Path | None = None) -> None:
+        """What a version before encryption has stored."""
+        db = Database(path or self.path)
+        db.x("INSERT INTO providers(name, api_key, headers) VALUES('one', ?, ?)",
+             (self.values["key"], json.dumps({"X-Key": self.values["header"]})))
+        db.x("INSERT INTO resources(program_id, name, kind, env) VALUES(1, 'site', 'url', ?)",
+             (json.dumps({"TOKEN": self.values["variable"], "EMPTY": ""}),))
+        db.x("INSERT INTO resources(program_id, name, kind, env, mcp) VALUES(0, 'srv', 'mcp', '{}', ?)",
+             (json.dumps({"transport": "http", "url": "https://mcp.example.test", "headers": {"Authorization": self.values["token"]},
+                          "env": {"V": self.values["mcpvar"]}}),))
+        db.close()
+
+    def read(self, db: Database) -> dict:
+        provider = db.one("SELECT * FROM providers")
+        own, shared = db.q("SELECT * FROM resources ORDER BY id")
+        cfg = json.loads(shared["mcp"])
+        return {"key": provider["api_key"], "header": json.loads(provider["headers"])["X-Key"],
+                "variable": json.loads(own["env"])["TOKEN"], "token": cfg["headers"]["Authorization"], "mcpvar": cfg["env"]["V"]}
+
+    def on_disk(self, folder: Path | None = None) -> bytes:
+        return b"".join(p.read_bytes() for p in (folder or self.root / "data").rglob("*") if p.is_file())
+
+    def assert_nothing_plain(self, folder: Path | None = None) -> None:
+        data = self.on_disk(folder)
+        for name, value in self.values.items():
+            self.assertNotIn(value.encode(), data, name)
+
+
+class MigrationTests(VaultCase):
+    def test_an_old_database_is_encrypted_and_reads_the_same(self):
+        self.fill_plain()
+        self.assertIn(self.values["key"].encode(), self.on_disk())
+        store_key = self.put_key("local")
+        db = self.open()
+        self.assertEqual((db.vault.state, db.vault.store), ("ready", "local"))
+        self.assertEqual(self.read(db), self.values)
+        self.assertTrue(db.vault.clean())
+        self.assert_nothing_plain()
+        self.assertNotIn(store_key.hex().encode(), self.on_disk())
+        self.assertNotIn(db.vault._key.hex().encode(), self.on_disk())
+        own = json.loads(db.raw("SELECT env FROM resources WHERE id=1")[0]["env"])
+        self.assertEqual(own["EMPTY"], "")                      # nothing to hide, and "no value" stays visible
+        self.assertEqual(list(own), ["TOKEN", "EMPTY"])
+
+    def test_doing_it_again_changes_nothing(self):
+        self.fill_plain()
+        self.put_key("local")
+        db = self.open()
+        rows = db.raw("SELECT * FROM providers") + db.raw("SELECT * FROM resources") + db.raw("SELECT * FROM settings")
+        self.assertFalse(db.vault.unlock())
+        db.close()
+        again = self.open()
+        self.assertEqual(rows, again.raw("SELECT * FROM providers") + again.raw("SELECT * FROM resources") + again.raw("SELECT * FROM settings"))
+
+    def test_an_interruption_leaves_all_or_nothing(self):
+        self.fill_plain()
+        self.put_key("local")
+        db, seen = self.open(unlock=False), []
+        real = db.x
+
+        def failing(sql, params=()):
+            if sql.startswith("UPDATE resources"):
+                seen.append(sql)
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(sql, params)
+        with mock.patch.object(db, "x", failing):
+            db.vault.unlock()
+        self.assertTrue(seen)
+        self.assertEqual(db.vault.state, "plain")
+        self.assertIsNone(db.get_setting(vault.RING))
+        self.assertEqual(self.read(db), self.values)
+        self.assertEqual(db.raw("SELECT api_key FROM providers")[0]["api_key"], self.values["key"])
+        db.vault.unlock()
+        self.assertEqual(db.vault.state, "ready")
+        self.assertEqual(self.read(db), self.values)
+
+    def test_without_a_key_old_values_work_and_new_ones_are_refused(self):
+        self.fill_plain()
+        db = self.open()
+        self.assertEqual(db.vault.state, "plain")
+        self.assertEqual(self.read(db), self.values)
+        with self.assertRaises(vault.SecretsLocked):
+            db.vault.seal_provider({"api_key": made_up()})
+        kept = json.dumps({"TOKEN": self.values["variable"]}, separators=(",", ":"))
+        self.assertEqual(db.vault.seal_env({"TOKEN": self.values["variable"]}), kept)      # unchanged: can be saved
+        self.assertEqual(db.vault.seal_provider({"name": "x", "api_key": ""}), {"name": "x", "api_key": ""})
+
+    def test_what_an_older_version_writes_later_is_encrypted_too(self):
+        self.fill_plain()
+        self.put_key("local")
+        self.open().close()
+        late = made_up("late")
+        conn = sqlite3.connect(self.path)
+        conn.execute("UPDATE providers SET api_key=?", (late,))
+        conn.commit()
+        conn.close()
+        db = self.open()
+        self.assertEqual(db.one("SELECT api_key FROM providers")["api_key"], late)
+        self.assertTrue(secretbox.is_token(db.raw("SELECT api_key FROM providers")[0]["api_key"]))
+        self.assertEqual({**self.read(db), "key": ""}, {**self.values, "key": ""})
+
+    def test_rows_that_are_no_json_are_left_alone(self):
+        self.fill_plain()
+        conn = sqlite3.connect(self.path)
+        conn.execute("UPDATE providers SET headers='not json'")
+        conn.execute("UPDATE resources SET env='[1]', mcp=NULL WHERE id=1")
+        conn.commit()
+        conn.close()
+        self.put_key("local")
+        db = self.open()
+        self.assertEqual(db.vault.state, "ready")
+        self.assertEqual(db.one("SELECT headers FROM providers")["headers"], "not json")
+        self.assertEqual(db.one("SELECT env FROM resources WHERE id=1")["env"], "[1]")
+
+
+class KeyTests(VaultCase):
+    def ready(self, store: str = "local") -> bytes:
+        self.fill_plain()
+        key = self.put_key(store)
+        self.open().close()
+        return key
+
+    def stored(self, db: Database) -> list:
+        return db.raw("SELECT * FROM providers") + db.raw("SELECT * FROM resources") + db.raw("SELECT * FROM settings WHERE key=?", (vault.RING,))
+
+    def test_no_key_or_another_one_locks_and_changes_nothing(self):
+        key = self.ready()
+        for what in ("missing", "another", "broken"):
+            with self.subTest(what):
+                (self.run_dir / "local.key").unlink(missing_ok=True)
+                if what == "another":
+                    self.put_key("local")
+                elif what == "broken":
+                    (self.run_dir / "local.key").write_text("zz" * 32)
+                db = self.open(unlock=False)
+                before = self.stored(db)
+                db.vault.unlock()
+                self.assertEqual(db.vault.state, "locked")
+                self.assertTrue(db.vault.reason)
+                self.assertEqual(self.stored(db), before)
+                for value in self.read(db).values():
+                    self.assertTrue(vault.unreadable(value))
+                with self.assertRaises(vault.SecretsLocked):
+                    db.vault.seal_provider({"api_key": made_up()})
+                kept = db.one("SELECT env FROM resources WHERE id=1")["env"]
+                self.assertEqual(json.loads(db.vault.seal_env(json.loads(kept))), json.loads(before[1]["env"]))
+                self.put_key("local", key)                      # it comes later: everything is back
+                self.assertTrue(db.vault.unlock())
+                self.assertEqual(self.read(db), self.values)
+                db.close()
+
+    def test_a_lost_or_damaged_ring_never_gets_a_new_key(self):
+        self.ready()
+        for ring in (None, "{}", "not json", '{"v":1}'):
+            with self.subTest(ring):
+                db = self.open(unlock=False)
+                good = db.get_setting(vault.RING)
+                db.set_setting(vault.RING, ring)
+                db.vault.unlock()
+                self.assertEqual(db.vault.state, "locked")
+                self.assertEqual(db.get_setting(vault.RING), ring)
+                db.set_setting(vault.RING, good)
+                db.vault.unlock()
+                self.assertEqual(self.read(db), self.values)
+                db.close()
+
+    def test_one_damaged_value_does_not_lock_the_others(self):
+        self.ready()
+        db = self.open()
+        token = db.raw("SELECT api_key FROM providers")[0]["api_key"]
+        db.x("UPDATE providers SET api_key=?", (token[:-3] + ("AAA" if token[-3:] != "AAA" else "BBB"),))
+        self.assertEqual(db.vault.state, "ready")
+        self.assertEqual({**self.read(db), "key": ""}, {**self.values, "key": ""})
+        self.assertEqual(db.vault.problems(), [{"kind": "provider", "id": 1, "name": "one", "fields": ["API key"]}])
+        self.assertEqual(db.vault.reset(), [{"kind": "provider", "id": 1, "name": "one", "fields": ["API key"]}])
+        self.assertEqual(db.vault.state, "ready")
+        self.assertEqual(self.read(db), {**self.values, "key": ""})
+
+    def test_a_value_cannot_be_moved_to_another_field(self):
+        self.ready()
+        db = self.open()
+        token = db.raw("SELECT api_key FROM providers")[0]["api_key"]
+        db.x("UPDATE resources SET env=? WHERE id=1", (json.dumps({"SHOW": token}),))
+        self.assertEqual(json.loads(db.one("SELECT env FROM resources WHERE id=1")["env"])["SHOW"], token)
+
+    def test_going_over_to_the_keystore_of_the_computer(self):
+        self.ready()
+        host = self.put_key("host")
+        db = self.open(unlock=False)
+        tokens = db.raw("SELECT * FROM resources")
+        db.vault.unlock(may_change_store=False)
+        self.assertEqual(db.vault.store, "local")
+        db.vault.unlock()
+        self.assertEqual(db.vault.store, "host")
+        self.assertEqual(json.loads(db.get_setting(vault.RING))["kek_id"], secretbox.key_id(host))
+        self.assertEqual(db.raw("SELECT * FROM resources"), tokens)
+        self.assertEqual(self.read(db), self.values)
+        db.close()
+        (self.run_dir / "local.key").unlink()
+        self.assertEqual(self.read(self.open()), self.values)
+
+    def test_a_cipher_that_does_not_work_changes_nothing(self):
+        self.fill_plain()
+        self.put_key("local")
+        db = self.open(unlock=False)
+        with mock.patch.object(secretbox, "check", side_effect=secretbox.CryptoUnavailable("x")):
+            db.vault.unlock()
+            self.assertEqual((db.vault.state, db.vault.reason), ("plain", vault.NO_CIPHER))
+            with self.assertRaises(vault.SecretsLocked):
+                db.vault.seal_provider({"api_key": made_up()})
+        self.assertEqual(self.read(db), self.values)
+
+    def test_a_model_call_with_a_locked_key_says_so_and_sends_nothing(self):
+        self.ready()
+        (self.run_dir / "local.key").unlink()
+        row = self.open().one("SELECT * FROM providers")
+        with self.assertRaisesRegex(LLMError, "encrypted") as caught:
+            LLMClient(row)
+        self.assertNotIn("cybsec1", str(caught.exception))
+
+    def test_giving_up_removes_only_what_cannot_be_read(self):
+        self.ready()
+        (self.run_dir / "local.key").unlink()
+        db = self.open()
+        gone = db.vault.reset()
+        self.assertEqual({(one["kind"], one["name"]) for one in gone}, {("provider", "one"), ("resource", "site"), ("resource", "srv")})
+        self.assertEqual(db.one("SELECT api_key, headers FROM providers"), {"api_key": "", "headers": "{}"})
+        self.assertEqual(json.loads(db.one("SELECT env FROM resources WHERE id=1")["env"]), {"EMPTY": ""})
+        self.put_key("local")
+        db.vault.unlock()
+        self.assertEqual(db.vault.state, "ready")
+        self.assertEqual(db.vault.lost(), gone)
+        new = made_up()
+        db.x("UPDATE providers SET api_key=?", (db.vault.seal_provider({"api_key": new})["api_key"],))
+        self.assertEqual(db.one("SELECT api_key FROM providers")["api_key"], new)
+
+
+class CopyTests(VaultCase):
+    """The copies that the updater keeps."""
+
+    def test_the_secrets_in_a_copy_are_encrypted_and_it_can_be_restored(self):
+        copy = self.root / "data" / "update" / "previous.db"
+        copy.parent.mkdir(parents=True)
+        self.fill_plain(copy)
+        self.fill_plain()
+        self.put_key("local")
+        db = self.open()
+        db.vault.clean()
+        self.assertTrue(db.vault.seal_copy(copy))
+        self.assert_nothing_plain()
+        before = copy.read_bytes()
+        self.assertTrue(db.vault.seal_copy(copy))               # nothing left to do
+        self.assertEqual(copy.read_bytes(), before)
+        self.put_key("host")                                    # the copy goes over to the new key with the database
+        db.vault.unlock()
+        self.assertTrue(db.vault.seal_copy(copy))
+        (self.run_dir / "local.key").unlink()
+        restored = Database(copy)
+        self.addCleanup(restored.close)
+        restored.vault.keys = vault.KeyFolder(self.run_dir)
+        restored.vault.unlock()
+        self.assertEqual(self.read(restored), self.values)
+
+    def test_a_copy_that_is_no_database_or_a_link_is_left_alone(self):
+        self.put_key("local")
+        db = self.open()
+        odd = self.root / "odd.db"
+        self.assertFalse(db.vault.seal_copy(odd))
+        self.assertFalse(odd.exists())
+        odd.write_bytes(b"not a database, and long enough to be looked at " * 40)
+        before = odd.read_bytes()
+        self.assertFalse(db.vault.seal_copy(odd))
+        self.assertEqual(odd.read_bytes(), before)
+        link = self.root / "link.db"
+        link.symlink_to(self.path)
+        self.assertFalse(db.vault.seal_copy(link))
+
+
+class Grid:
+    """Just enough of ``ctx`` for the keeper."""
+
+    def __init__(self, db: Database, data_dir: Path):
+        self.db, self.data_dir, self.is_frozen, self.fail = db, data_dir, False, ""
+        self.calls: list[tuple] = []
+        self.env: dict[str, str] = {}
+        self.env_dirty: set[int] = set()
+        self.updates = self.audit = self.events = self.gridctl = self.programs = self
+        self.teams = None
+
+    def frozen(self):
+        return self.is_frozen
+
+    def log(self, *args):
+        self.calls.append(("audit", *args))
+
+    def publish(self, *args):
+        self.calls.append(("event", *args))
+
+    def unclear_access(self):
+        return {}
+
+    async def run(self, cmd, *args, stdin=None):
+        self.calls.append((cmd, *args))
+        if cmd == self.fail:
+            raise GridctlError("gridctl %s failed: no" % cmd)
+        if cmd == "program-env":
+            self.env[args[0]] = stdin
+        return {"ok": True, "env": {"old": "etc", **{slug: "run" for slug in self.env}}}
+
+    def ran(self, name):
+        return [call for call in self.calls if call[0] == name]
+
+
+class KeeperTests(VaultCase):
+    def setUp(self):
+        super().setUp()
+        self.fill_plain()
+        db = self.open(unlock=False)
+        db.x("INSERT INTO programs(id, slug, name) VALUES(1, 'old', 'Old')")
+        self.grid = Grid(db, self.root / "data")
+        self.keeper = secrets_keeper.Keeper(self.grid)
+        refresh = mock.patch("cybertron.teams.refresh")
+        refresh.start()
+        self.addCleanup(refresh.stop)
+
+    def tick(self) -> bool:
+        return asyncio.run(self.keeper.tick())
+
+    def test_from_a_late_key_to_nothing_left_to_do(self):
+        box = self.grid.db.vault
+        self.assertFalse(self.tick())
+        self.assertEqual(box.state, "plain")
+        self.put_key("local")
+        self.tick()
+        self.assertEqual(self.grid.env, {"old": "TOKEN=%s\nEMPTY=\n" % self.values["variable"]})
+        self.assertEqual(self.grid.ran("secrets-adopt"), [])
+        host = self.put_key("host")
+        self.tick()
+        self.assertEqual(self.grid.ran("secrets-adopt"), [("secrets-adopt", secretbox.key_id(host))])
+        (self.run_dir / "local.key").unlink()                   # what gridctl does then
+        self.assertTrue(self.tick())
+        self.assertEqual(len(self.grid.ran("program-env")), 1)
+        self.assert_nothing_plain()
+
+    def test_during_an_upgrade_the_store_and_the_copies_stay(self):
+        copy = self.root / "data" / "update" / "previous.db"
+        copy.parent.mkdir(parents=True)
+        self.fill_plain(copy)
+        before = copy.read_bytes()
+        self.put_key("local")
+        self.put_key("host")
+        self.grid.db.vault.unlock(may_change_store=False)
+        self.grid.is_frozen = True
+        ring = self.grid.db.get_setting(vault.RING)
+        self.assertFalse(self.tick())
+        self.assertEqual((copy.read_bytes(), self.grid.db.get_setting(vault.RING)), (before, ring))
+        self.assertEqual(self.grid.ran("program-env") + self.grid.ran("secrets-adopt"), [])
+        self.grid.is_frozen = False
+        self.tick()
+        self.assertNotEqual(copy.read_bytes(), before)
+        self.assert_nothing_plain()
+
+    def test_a_copy_that_appears_later_is_found(self):
+        self.put_key("host")
+        self.assertTrue(self.tick())
+        folder = self.root / "data" / "update" / "replaced"
+        folder.mkdir(parents=True)
+        self.fill_plain(folder / "grid.db")
+        self.assertTrue(self.tick())
+        self.assert_nothing_plain()
+
+    def test_roots_key_stays_while_a_copy_needs_it(self):
+        self.put_key("local")
+        self.tick()
+        folder = self.root / "data" / "update"
+        folder.mkdir(parents=True)
+        (folder / "previous.db").write_bytes(b"damaged " * 400)
+        self.put_key("host")
+        self.assertFalse(self.tick())
+        self.assertEqual(self.grid.ran("secrets-adopt"), [])
+
+    def test_giving_up_asks_root_first(self):
+        self.put_key("local")
+        self.tick()
+        (self.run_dir / "local.key").unlink()
+        self.grid.db.vault._set("locked", "x")
+        before = self.grid.db.raw("SELECT * FROM providers")
+        self.grid.fail = "secrets-forget"
+        with self.assertRaises(GridctlError):
+            asyncio.run(self.keeper.reset())
+        self.assertEqual(self.grid.db.raw("SELECT * FROM providers"), before)
+        self.grid.fail = ""
+        asyncio.run(self.keeper.reset())
+        self.assertEqual(self.grid.db.one("SELECT api_key FROM providers")["api_key"], "")
+
+
+class WriteTests(VaultCase):
+    def test_a_resource_is_stored_encrypted_and_kept_while_locked(self):
+        self.put_key("local")
+        db = self.open()
+        ctx = mock.Mock(db=db)
+        value, second = made_up(), made_up()
+        new = api_resources._seal_items(ctx, api_resources._parse_items(
+            [{"name": "a", "kind": "url", "location": "https://a.example.test", "env": {"A": value, "B": second}}], []))
+        self.assertNotIn(value, new[0]["stored"][0])
+        db.x("INSERT INTO resources(program_id, name, kind, env) VALUES(1, 'a', 'url', ?)", (new[0]["stored"][0],))
+        (self.run_dir / "local.key").unlink()
+        db.vault._set("locked", "x")
+        rows = db.q("SELECT * FROM resources")
+        self.assertEqual(api_resources.env_file_text(api_resources._env_of(rows)), "")      # never a token in a program
+        # One variable is removed, the other one kept without its value being known.
+        kept = api_resources._seal_items(ctx, api_resources._parse_items([{"name": "a", "kind": "url", "env": {"B": ""}}], rows))
+        db.x("UPDATE resources SET env=?", (kept[0]["stored"][0],))
+        db.vault.keys = vault.KeyFolder(self.run_dir)
+        self.assertEqual(list(json.loads(db.raw("SELECT env FROM resources")[0]["env"])), ["B"])
+
+    def test_our_own_tokens_are_not_accepted_as_values(self):
+        token = secretbox.seal(secretbox.new_key(), "x", "resource.env:A")
+        with self.assertRaises(api_resources.ApiError):
+            api_resources._clean_env({"A": token}, {})
+        with self.assertRaises(api_resources.ApiError):
+            api_resources._mcp_headers({"A": token}, {}, True)
+
+
+if __name__ == "__main__":
+    unittest.main()

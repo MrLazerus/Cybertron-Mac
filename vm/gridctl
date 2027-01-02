@@ -21,10 +21,12 @@ Python 3.9+ compatible (target is 3.12), standard library only.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import grp
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -59,6 +61,7 @@ SERVICE_GROUP = "cybertron"
 SERVICE_USER = "cybertron"
 INSTALL_DIR = "/opt/cybertron"
 MAX_ENV_BYTES = 256 * 1024
+ENV_RUN_DIR = "/run/cybertron-env"      # memory: gone when the machine stops, and the server writes it again
 
 # Per-program private /tmp: both units of a program bind-mount <base>/<slug> over /tmp,
 # so X lock files and the X socket of one program are out of reach of every other
@@ -167,6 +170,11 @@ USAGE = """usage: gridctl <command> [args]
   snapshot-restore <slug> <id> <max_mb> [without]   (stops the program, keeps its files as they are, goes back, starts
                                                      it; "without": what was made since is deleted and not kept)
   snapshot-delete <slug> <id>
+  secrets-status            which key protects the stored secrets, and where the env files are (read-only)
+  secrets-key               take over the key from the keystore of the user's computer (on stdin)
+  secrets-adopt <key id>    the stored secrets use that key now: retire the one of this machine
+  secrets-forget            start over with a new key, after the user gave up what cannot be read
+  secrets-load              (internal: ExecStartPre of the control server)
   list
   storage-usage             how much the home folders of the programs take up (read-only, numbers only)
   session-prep <slug>       (internal: ExecStartPre of the desktop unit)
@@ -274,6 +282,12 @@ def conf_path(slug: str) -> str:
 
 def env_path(slug: str) -> str:
     return P("/etc/cybertron/programs/%s.env" % slug)
+
+
+def env_run_path(slug: str) -> str:
+    """Where the variables are since they are no longer kept on the disk. The one above holds them only on a
+    grid that was upgraded and has not written them again yet."""
+    return P("%s/%s.env" % (ENV_RUN_DIR, slug))
 
 
 def sudoers_path(slug: str) -> str:
@@ -2007,6 +2021,7 @@ def cmd_program_delete(slug: str) -> dict:
             pass
 
     remove_file(sudoers_path(slug))
+    remove_file(env_run_path(slug))
     remove_file(env_path(slug))
     remove_file(conf_path(slug))
     remove_file(run_dir(slug))
@@ -2106,7 +2121,14 @@ def cmd_program_env(slug: str) -> dict:
         if not entry:
             raise GridError("user %s does not exist" % program_user(slug))
         gid = entry.pw_gid
-    write_file(env_path(slug), content, 0o640, 0, gid)
+    if files_are_real():
+        os.makedirs(os.path.dirname(P(ENV_RUN_DIR)), mode=0o755, exist_ok=True)
+        make_root_dir(P(ENV_RUN_DIR), 0o711)        # a program can open its own file, and list nobody's
+    write_file(env_run_path(slug), content, 0o640, 0, gid)
+    # Only now the old place, on the disk. During an upgrade this command is refused, so a version that goes back
+    # to the one before finds its files as they were.
+    if not os.path.lexists(env_path(slug)) or os.path.getsize(env_path(slug)):
+        write_file(env_path(slug), "", 0o640, 0, gid)
     # No restart of programd: it re-reads this file for every shell command, and a
     # restart would cut off whatever tool call is running right now.
     return {"ok": True, "slug": slug, "vars": content.count("\n")}
@@ -2278,7 +2300,7 @@ TAG_RE = re.compile(r"v(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}")
 UPDATE_EARLY = frozenset(("preflight", "downloading", "verifying"))
 NOT_DURING_UPDATE = frozenset(
     "program-create program-delete program-env program-sudo program-internet program-localnet "
-    "snapshot-create snapshot-restore".split())
+    "snapshot-create snapshot-restore secrets-adopt secrets-forget".split())
 
 
 def check_tag(value: str) -> str:
@@ -2682,6 +2704,200 @@ def forget_snapshots(slug: str) -> None:
         note("remove the snapshots of %s" % slug)
         if files_are_real():
             remove_tree(P(SNAPSHOT_DIR + "/" + slug))
+
+
+# the key of the stored secrets (SPEC section 4.7)
+# --------------------------------------------------------------------------
+# The server encrypts the secrets in its database. The key for that is kept in the keystore of the user's computer,
+# and its launcher hands it over after every start (secrets-key). Where no launcher does that, this machine has a
+# key of its own, encrypted by systemd with the host key that only root can read. While the machine runs, the
+# server finds the key in SECRETS_RUN, which is memory. A key is never an argument and never printed.
+
+SECRETS_RUN = "/run/cybertron-secrets"
+SECRETS_ETC = "/etc/cybertron/secrets"
+SECRETS_CRED = "cybertron-local-key"        # part of what systemd authenticates
+KEY_RE = re.compile(r"[0-9a-f]{64}")
+KEY_ID_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def check_key_id(value: str) -> str:
+    if not isinstance(value, str) or not KEY_ID_RE.fullmatch(value):
+        raise UsageError("invalid key id")
+    return value
+
+
+def secrets_key_id(key: str) -> str:
+    """The same as in server/cybertron/secretbox.py and in the launchers."""
+    return hashlib.sha256(b"cybertron-key-id:" + bytes.fromhex(key)).hexdigest()[:16]
+
+
+def secrets_record() -> tuple:
+    """("host", key id) once the user's computer has the key, ("none", None) before; ("unknown", None) when the
+    record is damaged: then no key is made, because there is one already."""
+    path = SECRETS_ETC + "/store.json"
+    if not os.path.lexists(P(path)):
+        return "none", None
+    data = read_json_file(path)
+    if data.get("store") == "host" and isinstance(data.get("key_id"), str) and KEY_ID_RE.fullmatch(data["key_id"]):
+        return "host", data["key_id"]
+    return "unknown", None
+
+
+def secrets_lock():
+    """Of its own: secrets-load runs while the server starts, and must not wait for a long gridctl command."""
+    if not files_are_real():
+        return None
+    os.makedirs(os.path.dirname(P(SECRETS_RUN)), mode=0o755, exist_ok=True)
+    make_root_dir(P(SECRETS_RUN), 0o750)
+    if not DRY:
+        os.chown(P(SECRETS_RUN), 0, gid_for_group(SERVICE_GROUP), follow_symlinks=False)
+    handle = open(P(SECRETS_RUN + "/.lock"), "a")
+    os.fchmod(handle.fileno(), 0o600)
+    deadline = time.time() + 20
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except OSError:
+            if time.time() > deadline:
+                handle.close()
+                raise GridError("another command is still working with the key")
+            time.sleep(0.1)
+
+
+def put_run_key(store: str, key: str) -> None:
+    write_file(P("%s/%s.key" % (SECRETS_RUN, store)), key + "\n", 0o640, 0, gid_for_group(SERVICE_GROUP))
+
+
+def read_run_key(store: str):
+    try:
+        with open(P("%s/%s.key" % (SECRETS_RUN, store)), "r", encoding="ascii") as handle:
+            key = handle.read(200).strip()
+    except (OSError, ValueError):
+        return None
+    return key if KEY_RE.fullmatch(key) else None
+
+
+def systemd_creds(action: str, source: str, text=None) -> tuple:
+    """(worked, output, reason). What is encrypted and decrypted goes through pipes only."""
+    command = ["systemd-creds", "--name=" + SECRETS_CRED] + (["--with-key=host"] if action == "encrypt" else []) + [action, source, "-"]
+    rc, out, err = run(command, check=False, input_text=text, timeout=20)
+    return rc == 0, out, " ".join(err.split())[-200:] or "exit %d" % rc
+
+
+def local_key(create: bool):
+    """This machine's own key, or None when there is none and none is to be made. One that cannot be opened stays as
+    it is: another one would not open what was encrypted with it."""
+    path = P(SECRETS_ETC + "/local.cred")
+    if os.path.lexists(path):
+        worked, out, reason = systemd_creds("decrypt", path)
+        if worked and KEY_RE.fullmatch(out.strip()):
+            return out.strip()
+        raise GridError("the key that this machine keeps for the stored secrets cannot be opened (%s). It was left as it is" % reason)
+    if not create:
+        return None
+    key = os.urandom(32).hex()
+    worked, sealed, reason = systemd_creds("encrypt", "-", key)
+    if worked and sealed.strip():
+        worked, back, reason = systemd_creds("decrypt", "-", sealed)
+        worked = worked and back.strip() == key
+    if not worked or not sealed.strip():
+        raise GridError("systemd could not protect a key for the stored secrets on this machine (%s), so none was made" % reason)
+    if files_are_real():
+        os.makedirs(os.path.dirname(P(SECRETS_ETC)), mode=0o755, exist_ok=True)
+        make_root_dir(P(SECRETS_ETC), 0o700)
+    write_file(path, sealed, 0o600)
+    return key
+
+
+def cmd_secrets_load() -> dict:
+    """Before the server starts. Without a key it starts too, and says what is missing."""
+    with contextlib.closing(secrets_lock() or io.StringIO()):
+        store, recorded = secrets_record()
+        if store != "none":
+            if store == "host":                     # secrets-adopt was interrupted
+                remove_file(P(SECRETS_ETC + "/local.cred"))
+                remove_file(P(SECRETS_RUN + "/local.key"))
+            return {"ok": True, "store": store, "key_id": recorded}
+        try:
+            key = local_key(create=True)
+        except GridError as exc:
+            journal(str(exc))
+            raise
+        put_run_key("local", key)
+        return {"ok": True, "store": "local", "key_id": secrets_key_id(key)}
+
+
+def env_place(slug: str) -> str:
+    if os.path.isfile(env_run_path(slug)):
+        return "run"
+    try:
+        return "etc" if os.path.getsize(env_path(slug)) else "none"
+    except OSError:
+        return "none"
+
+
+def cmd_secrets_status() -> dict:
+    store, recorded = secrets_record()
+    if store == "none" and os.path.lexists(P(SECRETS_ETC + "/local.cred")):
+        store = "local"
+    return {"ok": True, "store": store, "key_id": recorded, "local": read_run_key("local") is not None,
+            "host": read_run_key("host") is not None, "env": {slug: env_place(slug) for slug, _ in all_confs()}}
+
+
+def cmd_secrets_key() -> dict:
+    """On stdin, because every user of this machine can read arguments. Another key than the recorded one would be of
+    no use, and a mistake somewhere; the server compares it with its database once more."""
+    raw = sys.stdin.buffer.read(1024)
+    text = raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
+    key = text.decode("ascii", "replace").strip()
+    if not KEY_RE.fullmatch(key):
+        raise GridError("that is not a key")
+    with contextlib.closing(secrets_lock() or io.StringIO()):
+        store, recorded = secrets_record()
+        if store == "unknown":
+            raise GridError("the record of the key for the stored secrets is damaged")
+        if recorded is not None and recorded != secrets_key_id(key):
+            raise GridError("the stored secrets of this grid are encrypted with another key")
+        put_run_key("host", key)
+    return {"ok": True, "key_id": secrets_key_id(key)}
+
+
+def cmd_secrets_adopt(key_id: str) -> dict:
+    with contextlib.closing(secrets_lock() or io.StringIO()):
+        store, recorded = secrets_record()
+        if store == "unknown" or recorded not in (None, key_id):
+            raise GridError("another key is recorded for the stored secrets")
+        key = read_run_key("host")
+        if key is None or secrets_key_id(key) != key_id:
+            raise GridError("the key from the user's computer is not here")
+        if files_are_real():
+            os.makedirs(os.path.dirname(P(SECRETS_ETC)), mode=0o755, exist_ok=True)
+            make_root_dir(P(SECRETS_ETC), 0o700)
+        # First the record, then the key goes: cut off in between, secrets-load finishes it.
+        write_file(P(SECRETS_ETC + "/store.json"), json.dumps({"store": "host", "key_id": key_id}) + "\n", 0o600)
+        remove_file(P(SECRETS_ETC + "/local.cred"))
+        remove_file(P(SECRETS_RUN + "/local.key"))
+    return {"ok": True, "store": "host", "key_id": key_id}
+
+
+def cmd_secrets_forget() -> dict:
+    """The new key first: if that fails, nothing has changed."""
+    with contextlib.closing(secrets_lock() or io.StringIO()):
+        old = P(SECRETS_ETC + "/local.cred")
+        aside = old + ".old"
+        if os.path.lexists(old) and files_are_real():
+            os.replace(old, aside)
+        try:
+            key = local_key(create=True)
+        except BaseException:
+            if os.path.lexists(aside) and files_are_real():
+                os.replace(aside, old)
+            raise
+        put_run_key("local", key)
+        for path in (aside, P(SECRETS_ETC + "/store.json"), P(SECRETS_RUN + "/host.key")):
+            remove_file(path)
+    return {"ok": True, "store": "local", "key_id": secrets_key_id(key)}
 
 
 def cmd_list() -> dict:
@@ -3541,6 +3757,21 @@ def dispatch(command: str, args: list) -> dict:
         need(args, 2)
         number = check_snapshot_id(args[1])
         return with_snapshots(check_slug(args[0]), lambda store: store.delete(number))
+    if command == "secrets-load":
+        need(args, 0)
+        return cmd_secrets_load()
+    if command == "secrets-status":
+        need(args, 0)
+        return cmd_secrets_status()
+    if command == "secrets-key":
+        need(args, 0)
+        return cmd_secrets_key()
+    if command == "secrets-adopt":
+        need(args, 1)
+        return cmd_secrets_adopt(check_key_id(args[0]))
+    if command == "secrets-forget":
+        need(args, 0)
+        return cmd_secrets_forget()
     if command == "list":
         need(args, 0)
         return cmd_list()

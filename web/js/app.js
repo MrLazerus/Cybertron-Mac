@@ -19,6 +19,7 @@ import { openWizard } from './wizard.js';
 import { modelOf } from './provider-presets.js';
 import { initComputerPane } from './desktop.js';
 import { initApprovalsIndicator } from './approvals.js';
+import { initSecretsIndicator, refreshSecrets } from './views/secrets.js';
 
 const KEY_LAST = 'cybertron.last';
 
@@ -281,6 +282,7 @@ async function resync({ announce }) {
     const snap = await api.get('/api/state');
     applySnapshot(snap);
     if (wasReady && announce) emit('resync');
+    emit('secrets.stale');
   } finally {
     syncing = false;
     for (const [type, data] of queued.splice(0)) applyEvent(type, data);
@@ -349,6 +351,8 @@ function init() {
   initSidebar($('#sidebar'), { newProgram, addTeam: () => openTeamGallery({ navigate, openSettings }) });
   initApprovalsIndicator($('#btn-approvals'), { openProgram: (programId, tab = 'chat') => navigate({ view: 'program', programId, tab }) });
 
+  initSecretsIndicator($('#btn-secrets'), { openSettings });
+
   gridBtn.addEventListener('click', () => {
     if (state.route.view === 'grid') navigate({ view: 'program', programId: defaultProgramId(), tab: 'chat' });
     else navigate({ view: 'grid' });
@@ -389,6 +393,10 @@ function init() {
   });
   on('providers.stale', () => {
     refreshProviders().catch((err) => console.warn('provider refresh failed', err));
+  });
+
+  on('secrets.stale', () => {
+    refreshSecrets().catch((err) => console.warn('asking about the stored secrets failed', err));
   });
 
   renderKill();

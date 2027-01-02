@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from . import api_speech, serialize, teams
+from . import api_speech, serialize, teams, vault
 from .api_util import (
     ApiError, as_bool, as_int, as_str, get_ctx, json_response, path_int, read_json, runtime_call,
 )
@@ -60,7 +60,7 @@ def _headers(value, stored: dict | None = None) -> dict:
     for name, val in value.items():
         if not isinstance(name, str) or not _HEADER_NAME_RE.match(name):
             raise ApiError(400, f"Invalid header name: {name!r}")
-        if not isinstance(val, str) or len(val) > 4000 or any(c in val for c in "\r\n\x00"):
+        if not isinstance(val, str) or len(val) > 4000 or any(c in val for c in "\r\n\x00") or vault.unreadable(val):
             raise ApiError(400, f"Invalid value for header {name}")
         if name.lower() in seen:
             raise ApiError(400, f"Header {name} is listed twice")
@@ -108,7 +108,8 @@ def _validate(data: dict, existing: dict | None) -> dict:
         key = data["api_key"]
         if key is None:
             out["api_key"] = ""
-        elif not isinstance(key, str) or len(key) > 8000 or any(c in key for c in "\r\n\x00"):
+        elif (not isinstance(key, str) or len(key) > 8000 or any(c in key for c in "\r\n\x00")
+              or vault.unreadable(key.strip())):        # looks like one of our encrypted values
             raise ApiError(400, "api_key is not valid")
         elif key.strip():
             out["api_key"] = key.strip()
@@ -134,6 +135,14 @@ def _validate(data: dict, existing: dict | None) -> dict:
     if "is_default" in data:
         out["is_default"] = 1 if as_bool(data, "is_default") else 0
     return out
+
+
+def _sealed(ctx, values: dict) -> dict:
+    """As it is stored: secrets encrypted (vault.py)."""
+    try:
+        return ctx.db.vault.seal_provider(values)
+    except vault.SecretsLocked as exc:
+        raise ApiError(exc.status, str(exc), code=exc.code)
 
 
 def _ensure_default(db, prefer: int | None = None) -> None:
@@ -179,7 +188,7 @@ def _forget(ctx, provider_id: int) -> None:
 
 async def create_provider(request: web.Request) -> web.Response:
     ctx = get_ctx(request)
-    values = _validate(await read_json(request), None)
+    values = _sealed(ctx, _validate(await read_json(request), None))
     if ctx.db.one("SELECT COUNT(*) AS n FROM providers")["n"] >= 100:
         raise ApiError(409, "Too many providers")
     make_default = bool(values.pop("is_default", 0))
@@ -200,7 +209,7 @@ async def update_provider(request: web.Request) -> web.Response:
     ctx = get_ctx(request)
     provider_id = path_int(request, "id")
     existing = _row(ctx, provider_id)
-    values = _validate(await read_json(request), existing)
+    values = _sealed(ctx, _validate(await read_json(request), existing))
     default_flag = values.pop("is_default", None)
     with ctx.db.tx():
         if values:
@@ -258,7 +267,7 @@ async def test_provider(request: web.Request) -> web.Response:
         result = {"ok": False, "detail": "No result", "latency_ms": 0, "tools_ok": False}
     out = {
         "ok": bool(result.get("ok")),
-        "detail": str(result.get("detail") or ""),
+        "detail": ctx.guard.text(str(result.get("detail") or "")),
         "latency_ms": int(result.get("latency_ms") or 0),
         "tools_ok": bool(result.get("tools_ok")),
     }

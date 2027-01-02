@@ -1,7 +1,7 @@
 // Program settings tab (SPEC §5 "Program settings"): identity, model, approvals, limits,
 // desktop power, reset, delete.
 
-import { api, unwrap, errorText } from '../api.js';
+import { api, listOf, unwrap, errorText } from '../api.js';
 import { add, h, button, icon, replace, busy, fullTime } from '../dom.js';
 import { state, getProgram, getProvider, defaultProvider, scope, removeProgram, upsertProgram } from '../store.js';
 import { avatar, squarePicture, uploadAvatar, AVATAR_ACCEPT, AVATAR_SIZE } from '../avatars.js';
@@ -11,6 +11,7 @@ import { field, segmented, colorPicker, providerSelect, modelField } from '../fo
 import { modelTestView } from '../model-choice.js';
 import { PAGE_TOOLS, toolLabel } from '../tools.js';
 import { heavyCodingCard } from '../code-switch.js';
+import { grantResource } from '../secrets-model.js';
 
 export function mountProgramSettings(container, programId, ctx) {
   const subs = scope();
@@ -137,6 +138,7 @@ export function mountProgramSettings(container, programId, ctx) {
     renderAllowed();
   });
   const maxSteps = h('input', { type: 'number', min: 1, max: 1000, step: 1, value: String(program?.max_steps ?? 80), onInput: mark });
+  const resourceNames = new Map(); // of the resources in "Always allowed tools"
   const allowedBox = h('div', { class: 'allowed-box' });
 
   function renderAllowed() {
@@ -147,7 +149,7 @@ export function mountProgramSettings(container, programId, ctx) {
       h('span', { class: 'label', text: 'Always allowed tools' }),
       allowed.length
         ? h('div', { class: 'chips' }, allowed.map((tool) => h('span', { class: 'chip chip-removable' },
-          h('span', { text: toolLabel(tool) }),
+          h('span', { text: `${toolLabel(tool)}${grantResource(tool) == null ? '' : ` · ${resourceNames.get(grantResource(tool)) || `resource ${grantResource(tool)}`}`}` }),
           button(`Stop always allowing ${tool}`, { icon: 'close', iconOnly: true, cls: 'ghost small', onClick: () => {
             removed.add(tool);
             mark();
@@ -160,6 +162,12 @@ export function mountProgramSettings(container, programId, ctx) {
         ? h('p', { class: 'hint', text: 'The other tools you have always allowed are taken off this list when you save.' }) : null);
   }
   renderAllowed();
+  if (shownAllowed().some((tool) => grantResource(tool) != null)) {
+    api.get(`/api/programs/${id}/resources`).then((res) => {
+      for (const one of [...listOf(res, 'resources'), ...listOf(res, 'shared')]) resourceNames.set(one.id, one.name);
+      renderAllowed();
+    }).catch(() => {}); // then it says the number
+  }
 
   // Picture: saved at once (not with "Save changes"); the browser makes the 128 px square.
   const picPreview = h('span', { class: 'picture-preview' });

@@ -40,6 +40,7 @@ class Config:
     allow_no_sandbox_file: Path = paths.ALLOW_NO_SANDBOX_FILE
     # resource variable names found in the inherited environment at start-up (see load_config)
     inherited_secret_keys: frozenset = frozenset()
+    run_env_file: Path | None = None        # read instead of env_file as soon as it exists
 
     # ---- derived paths ----------------------------------------------------------------------
     @property
@@ -80,9 +81,12 @@ class Config:
 
     # ---- environment for child processes ------------------------------------------------------
     def program_env_vars(self) -> dict[str, str]:
-        """KEY=value pairs from /etc/cybertron/programs/<slug>.env (re-read on every call so the
+        """KEY=value pairs from /run/cybertron-env/<slug>.env, or from /etc/cybertron/programs/<slug>.env
+        as long as an upgraded grid has not written the first one (re-read on every call so the
         user's resource changes apply without a restart). Values are taken verbatim: this
         file is the only source of resource variables and this is its only parser."""
+        if self.run_env_file is not None and self.run_env_file.exists():
+            return paths.parse_env_file_raw(self.run_env_file)
         return paths.parse_env_file_raw(self.env_file)
 
     def child_env(self, with_secrets: bool = True) -> dict[str, str]:
@@ -167,10 +171,13 @@ def load_config(slug: str, home: str | None = None, socket_path: str | None = No
     else:
         cdp_port = paths.CDP_PORT_BASE
     home_path = Path(home or os.environ.get("CYBERTRON_PROGRAM_HOME") or Path.home())
-    env_file = Path(os.environ.get("CYBERTRON_PROGRAM_ENV_FILE") or paths.program_env(slug))
+    chosen = os.environ.get("CYBERTRON_PROGRAM_ENV_FILE")
+    env_file = Path(chosen or paths.program_env(slug))
+    run_env_file = None if chosen else paths.program_env_run(slug)
     # Drop resource variables that the service manager put into programd's own environment: the
     # file is re-read verbatim for every child, and nothing in programd reads them from os.environ.
-    inherited = frozenset(k for k in paths.parse_env_file_raw(env_file)
+    inherited = frozenset(k for k in {**paths.parse_env_file_raw(env_file),
+                                      **(paths.parse_env_file_raw(run_env_file) if run_env_file else {})}
                           if k in os.environ and k not in _PROTECTED_ENV)
     for key in inherited:
         os.environ.pop(key, None)
@@ -183,6 +190,7 @@ def load_config(slug: str, home: str | None = None, socket_path: str | None = No
         geometry=setting("GEOMETRY", paths.DEFAULT_GEOMETRY),
         env_file=env_file,
         inherited_secret_keys=inherited,
+        run_env_file=run_env_file,
         browser_override=os.environ.get("CYBERTRON_BROWSER", ""),
         headless=os.environ.get("CYBERTRON_BROWSER_HEADLESS", "") in ("1", "true", "yes"),
         browser_args=shlex.split(os.environ.get("CYBERTRON_BROWSER_ARGS", "")),

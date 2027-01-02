@@ -865,6 +865,103 @@ provision() {
 }
 
 # ---------------------------------------------------------------------------
+# The key of the stored secrets (SPEC section 4.7). It is in the login keychain; the VM keeps it
+# in memory only, so it is handed over after every start. It goes through pipes and builtins:
+# never an argument, never in a file, a log or a trace.
+# ---------------------------------------------------------------------------
+# CYBERTRON_SECURITY is a test hook: no test may touch a real keychain.
+SECURITY="${CYBERTRON_SECURITY:-/usr/bin/security}"
+KEY_SERVICE="$ID_PREFIX.secrets$ID_SUFFIX"
+KEY_ID_FILE="$CT_HOME/keychain-id"      # the name of the item (not the key); kept with a kept VM
+GUEST_GRIDCTL="/opt/cybertron/vm/gridctl"
+
+is_key() { case "$1" in *[!0-9a-f]*) return 1 ;; esac; [ "${#1}" -eq 64 ]; }
+is_key_id() { case "$1" in *[!0-9a-f]*) return 1 ;; esac; [ "${#1}" -eq 16 ]; }
+
+# key_id_of KEY: the same as in vm/gridctl and server/cybertron/secretbox.py.
+key_id_of() {
+    local bytes
+    bytes="$(printf '%s' "$1" | sed 's/../\\x&/g')"
+    { printf 'cybertron-key-id:'; printf "$bytes"; } | shasum -a 256 | cut -c 1-16
+}
+
+# keychain_get ID: prints the key. 1: there is none; 2: the keychain does not give it out now (it
+# is locked, or nobody can be asked, as over ssh).
+keychain_get() {
+    local key rc
+    key="$("$SECURITY" find-generic-password -s "$KEY_SERVICE" -a "$1" -w 2>/dev/null)"; rc=$?
+    [ "$rc" -eq 44 ] && return 1
+    [ "$rc" -eq 0 ] || return 2
+    is_key "$key" && [ "$(key_id_of "$key")" = "$1" ] || return 2
+    printf '%s' "$key"
+}
+
+# keychain_new: makes a key, stores it, reads it back and prints it.
+keychain_new() {
+    local key id back
+    key="$(od -An -v -tx1 -N32 /dev/urandom | tr -d ' \n')"
+    is_key "$key" || return 1
+    id="$(key_id_of "$key")"
+    is_key_id "$id" || return 1
+    # "security -i" takes its command from stdin, so the key is in nobody's argument list.
+    printf 'add-generic-password -s "%s" -a "%s" -l "Cybertron: key for stored secrets" -w "%s"\n' "$KEY_SERVICE" "$id" "$key" |
+        "$SECURITY" -i >/dev/null 2>&1
+    back="$(keychain_get "$id")" && [ "$back" = "$key" ] || return 1
+    printf '%s\n' "$id" > "$KEY_ID_FILE" || return 1
+    printf '%s' "$key"
+}
+
+# give_key: hand the key to the grid when it needs it. Nothing here makes a command fail: without
+# the key the grid runs, keeps its secrets encrypted, and says in the UI what is missing.
+give_key() {
+    { set +x; } 2>/dev/null
+    local status store id key rc
+    status="$(guest sudo "$GUEST_GRIDCTL" secrets-status 2>/dev/null </dev/null | tail -n 1)"
+    store="$(printf '%s' "$status" | plutil -extract store raw -o - - 2>/dev/null)" || return 0    # an older grid
+    [ "$(printf '%s' "$status" | plutil -extract host raw -o - - 2>/dev/null)" = true ] && return 0
+    key=""; rc=1
+    case "$store" in
+        host)
+            # Only the key that the secrets were encrypted with. Another one would open nothing.
+            id="$(printf '%s' "$status" | plutil -extract key_id raw -o - - 2>/dev/null)"
+            is_key_id "$id" || return 0
+            key="$(keychain_get "$id")"; rc=$?
+            if [ "$rc" -eq 1 ]; then
+                warn "the key for Cybertron's stored API keys and passwords is not in this Mac's keychain, so they stay locked. Nothing was changed. Settings > Stored secrets in the UI says what to do."
+                return 0
+            fi
+            printf '%s\n' "$id" > "$KEY_ID_FILE" ;;
+        local|none)
+            id="$(head -n 1 "$KEY_ID_FILE" 2>/dev/null)"
+            if is_key_id "$id"; then key="$(keychain_get "$id")"; rc=$?; fi
+            if [ "$rc" -eq 1 ]; then key="$(keychain_new)" || rc=3; [ "$rc" -eq 3 ] || rc=0; fi
+            if [ "$rc" -ne 0 ]; then
+                info "the key for stored secrets stays in the grid for now: this Mac's keychain did not take or give one (is it locked?)"
+                return 0
+            fi ;;
+        *)
+            warn "the grid's record of the key for its stored secrets is damaged. Settings > Stored secrets in the UI says what to do."
+            return 0 ;;
+    esac
+    if [ "$rc" -ne 0 ]; then
+        warn "this Mac's keychain is locked, so Cybertron's stored API keys and passwords stay locked too. Nothing is lost. Log in at the Mac itself and open Cybertron there: that hands over the key."
+        return 0
+    fi
+    printf '%s\n' "$key" | guest sudo "$GUEST_GRIDCTL" secrets-key >/dev/null 2>&1 ||
+        warn "the grid did not take the key for its stored secrets. They may stay locked; Settings > Stored secrets in the UI says what to do."
+    return 0
+}
+
+# forget_key: only the one item that this installation has recorded.
+forget_key() {
+    local id
+    id="$(head -n 1 "$KEY_ID_FILE" 2>/dev/null)"
+    is_key_id "$id" || return 0
+    "$SECURITY" delete-generic-password -s "$KEY_SERVICE" -a "$id" >/dev/null 2>&1 ||
+        warn "the keychain item \"$KEY_SERVICE\" could not be removed. It opens nothing any more; Keychain Access can delete it."
+}
+
+# ---------------------------------------------------------------------------
 # Launcher files on the Mac: CLI copy, app bundle, LaunchAgent
 # ---------------------------------------------------------------------------
 xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
@@ -3067,6 +3164,7 @@ cmd_install() {
     step "Waiting for the UI"
     wait_ui "$new_port" "$UI_WAIT_INSTALL" || die 7 "the grid is installed but its UI did not answer on $(ui_url) within $UI_WAIT_INSTALL s. See: $(cli_hint) logs --server"
 
+    ( give_key )
     step "Installing the launcher"
     install_cli
     install_app "${version:-0}"
@@ -3159,6 +3257,7 @@ cmd_start() {
             ;;
         *) die 1 "the grid VM is in state '$state'. See: $(cli_hint) logs --vm. Clear it with: $(cli_hint) stop --force, then start again." ;;
     esac
+    ( give_key )
     llm_relink
     gpu_helper_start
     ok "Cybertron is running at $(ui_url)"
@@ -3353,6 +3452,7 @@ cmd_open() {
         cmd_start
         return $?
     fi
+    ( give_key )
     open_ui
 }
 
@@ -3402,6 +3502,7 @@ cmd_upgrade() {
     cfg_set VERSION "${version:-unknown}"
     step "Waiting for the UI"
     wait_ui "$(port)" "$UI_WAIT_INSTALL" || die 7 "the UI did not answer on $(ui_url) after the upgrade. See: $(cli_hint) logs --server"
+    ( give_key )
     install_cli
     install_app "${version:-0}"
     cfg_set UPGRADED_AT "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -4133,7 +4234,7 @@ cmd_uninstall() {
             for entry in "$CT_HOME"/* "$CT_HOME"/.[!.]*; do
                 [ -e "$entry" ] || continue
                 case "$entry" in
-                    "$LIMA_HOME"|"$LIMA_DIST"|"$LLM_STATE"|"$CT_HOME/$HOME_MARKER") ;;   # the provider lives in the VM too
+                    "$LIMA_HOME"|"$LIMA_DIST"|"$LLM_STATE"|"$KEY_ID_FILE"|"$CT_HOME/$HOME_MARKER") ;;   # the provider and the secrets live in the VM too
                     "$GPU_DIR")     # a later install must not come up unlocked, and programs still know their results
                         for entry in "$GPU_DIR"/* "$GPU_DIR"/.[!.]*; do
                             case "$entry" in
@@ -4146,6 +4247,7 @@ cmd_uninstall() {
                 esac
             done
         else
+            forget_key          # the VM, whose secrets it opens, is gone by now
             step "Removing $(tildify "$CT_HOME")"
             rm -rf "$CT_HOME"
         fi

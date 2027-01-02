@@ -688,7 +688,7 @@ except OSError: pass' "$link" >/dev/null 2>&1 || true
     if [ -L /etc/binfmt.d/WSLInterop.conf ] && [ "$(readlink /etc/binfmt.d/WSLInterop.conf)" = /dev/null ]; then
         rm -f /etc/binfmt.d/WSLInterop.conf
     fi
-    rm -rf "$ETC_DIR" "$DATA_DIR" /var/lib/cybertron-tmp /var/lib/cybertron-dev /var/lib/cybertron-snapshots /run/cybertron /run/cybertron-hostgpu "$INSTALL_DIR"
+    rm -rf "$ETC_DIR" "$DATA_DIR" /var/lib/cybertron-tmp /var/lib/cybertron-dev /var/lib/cybertron-snapshots /run/cybertron /run/cybertron-hostgpu /run/cybertron-env /run/cybertron-secrets "$INSTALL_DIR"
     # what an upgrade leaves: the version before, and the trust root
     rm -rf "$INSTALL_DIR.prev" "$INSTALL_DIR.prev.tmp" "$INSTALL_DIR.failed" "$INSTALL_DIR.reserve" "$TRUST_DIR"
     # and what a run of this script that was stopped leaves

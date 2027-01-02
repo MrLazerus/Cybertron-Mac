@@ -25,6 +25,7 @@ class Audit:
         self.listener: Callable[[str, str, Any, str], None] | None = None
         self._held: list[tuple[tuple, Any]] | None = None   # a list while storage.py copies the database
         self._lock = threading.Lock()
+        self.hide: Callable[[Any], Any] = lambda detail: detail     # takes the values of secrets out (secret_guard.py)
 
     def hold(self) -> None:
         """Keep new entries in memory until ``release``, so that a failed login or a warning about a program does
@@ -54,6 +55,7 @@ class Audit:
         """Record one entry. ``actor`` is "user", "program:<slug>" or "system". Never raises."""
         whole = detail              # the flight recorder hides secrets, which it must do before anything is cut
         try:
+            detail = self.hide(detail)
             if not isinstance(detail, str):
                 detail = json.dumps(detail, ensure_ascii=False, default=str, separators=(",", ":"))
             if len(detail) > MAX_DETAIL:

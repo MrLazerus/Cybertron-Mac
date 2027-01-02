@@ -8,6 +8,7 @@ all import it without side effects. Environment overrides exist only for develop
   CYBERTRON_DATA    replaces /var/lib/cybertron
   CYBERTRON_ROOT    replaces /opt/cybertron
   CYBERTRON_UPDATE  replaces /var/lib/cybertron-update
+  CYBERTRON_SECRETS replaces /run/cybertron-secrets
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ INSTALL_DIR = Path(os.environ.get("CYBERTRON_ROOT", "/opt/cybertron"))
 ETC_DIR = Path(os.environ.get("CYBERTRON_ETC", "/etc/cybertron"))
 RUN_DIR = Path(os.environ.get("CYBERTRON_RUN", "/run/cybertron"))
 DATA_DIR = Path(os.environ.get("CYBERTRON_DATA", "/var/lib/cybertron"))
+# The keys that open the stored secrets, while the machine runs (memory, 0750 root:cybertron; SPEC section 4.7).
+SECRETS_RUN_DIR = Path(os.environ.get("CYBERTRON_SECRETS", "/run/cybertron-secrets"))
 
 WEB_DIR = INSTALL_DIR / "web"
 NOVNC_DIR = Path("/usr/share/novnc")
@@ -96,6 +99,11 @@ def program_conf(slug: str) -> Path:
 def program_env(slug: str) -> Path:
     """/etc/cybertron/programs/<slug>.env — KEY=value secrets for the program's resources."""
     return PROGRAMS_ETC_DIR / f"{slug}.env"
+
+
+def program_env_run(slug: str) -> Path:
+    """/run/cybertron-env/<slug>.env — the same since they are kept in memory only. Used when it exists."""
+    return RUN_DIR.with_name(RUN_DIR.name + "-env") / f"{slug}.env"
 
 
 def program_run_dir(slug: str) -> Path:

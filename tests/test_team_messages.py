@@ -784,7 +784,8 @@ class ReadOnlyTests(TeamRunCase):
         put("atlas", "/home/program-atlas/copy.txt", b"the key is " + key.encode())
         # An earlier run of the user has printed it.
         await self.tell("Atlas", call("shell_exec", command="echo " + key), {"content": "The key is " + key})
-        self.assertIn(key, json.dumps(self.seen["Atlas"][-1]))
+        self.assertNotIn(key, json.dumps(self.seen["Atlas"][-1]))
+        self.assertIn("The key is [secret SHOP_KEY hidden]", json.dumps(self.ctx.db.q("SELECT content FROM messages")))
         before = len(self.seen["Atlas"])
 
         self.plays["Atlas"] = [
@@ -811,10 +812,10 @@ class ReadOnlyTests(TeamRunCase):
                     self.assertIn("It is " + key, json.dumps(message))      # the same for what it then wrote itself
                 else:
                     self.assertNotIn(key, json.dumps(message))
-        self.assertIn("the key is ***", json.dumps(sent[2]))
-        # In the user's own run nothing is hidden.
+        self.assertIn("the key is [secret SHOP_KEY hidden]", json.dumps(sent[2]))
+        # In the user's own run what the program itself has written there is still what it was: a guess.
         await self.tell("Atlas")
-        self.assertIn(key, json.dumps(self.seen["Atlas"][-1]))
+        self.assertIn("It is " + key, json.dumps(self.seen["Atlas"][-1]))
 
     async def own_secret(self, key):
         await self.team("Nova", "Atlas")
@@ -906,7 +907,7 @@ class ReadOnlyTests(TeamRunCase):
         self.assertIn("The shop key is *** here.", read)
         # In the user's own run it is found as before.
         await self.tell("Atlas", call("brain_search", query="s3cret-v"), DONE)
-        self.assertIn(key, results(self.seen["Atlas"][-1])[-1])
+        self.assertIn("The shop key is [secret SHOP_KEY hidden] here.", results(self.seen["Atlas"][-1])[-1])
 
     async def test_a_secret_that_was_cut_in_an_earlier_run(self):
         """The user had it print something long, and condensing has cut that in the middle of the key."""

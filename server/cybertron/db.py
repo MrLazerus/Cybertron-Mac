@@ -10,6 +10,9 @@ use it from a worker thread.
     with db.tx(): ...   -> atomic block (nestable; rolls back on exception)
 
 Never ``await`` inside a ``tx()`` block.
+
+Secrets are stored encrypted (vault.py). ``q`` and ``one`` return them decrypted when their key is there;
+``raw`` is ``q`` without that.
 """
 
 from __future__ import annotations
@@ -57,7 +60,7 @@ CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY, program_id INTEGER,
 CREATE TABLE IF NOT EXISTS brain_meta(program_id INTEGER, name TEXT, mode TEXT, enabled INTEGER,
      PRIMARY KEY(program_id, name));
 CREATE TABLE IF NOT EXISTS resources(id INTEGER PRIMARY KEY, program_id INTEGER, name TEXT, kind TEXT, location TEXT,
-     notes TEXT, env TEXT, mcp TEXT, mcp_state TEXT);
+     notes TEXT, env TEXT, mcp TEXT, mcp_state TEXT, delivery TEXT);
 CREATE TABLE IF NOT EXISTS routines(id INTEGER PRIMARY KEY, program_id INTEGER, name TEXT, schedule TEXT, prompt TEXT,
      enabled INTEGER, last_run_at TEXT, next_run_at TEXT, last_status TEXT);
 CREATE TABLE IF NOT EXISTS pending_inputs(message_id INTEGER PRIMARY KEY, program_id INTEGER, source TEXT,
@@ -167,14 +170,18 @@ class Database:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)
+        self._conn.execute("PRAGMA secure_delete=ON")       # what is deleted or replaced is overwritten in the file
         self._conn.executescript(SCHEMA)
         self._conn.executescript(code_store.SCHEMA)
         self._migrate()
         self._conn.execute(
             "INSERT OR IGNORE INTO settings(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),)
         )
+        from .vault import Vault
+
+        self.vault = Vault(self)
         if self.path != ":memory:":
-            # The database holds provider API keys and session hashes.
+            # The database holds provider API keys (encrypted) and session hashes.
             with contextlib.suppress(OSError):
                 os.chmod(self.path, 0o600)
 
@@ -228,7 +235,9 @@ class Database:
         # MCP servers (kind 'mcp'): ``mcp`` = configuration incl. secret headers/env (JSON),
         # ``mcp_state`` = cached tool list, server info and last error (JSON). NULL for every
         # other kind. program_id 0 = a shared resource (applies to every program), like brain_meta.
-        for name in ("mcp", "mcp_state"):
+        # ``delivery``: who gets the values of ``env``. NULL or 'program' = the program, in its environment; 'server' =
+        # only the server, which puts them into requests itself (secret_requests.py).
+        for name in ("mcp", "mcp_state", "delivery"):
             if name not in columns:
                 self._conn.execute(f"ALTER TABLE resources ADD COLUMN {name} TEXT")
         # shared_audience (audience.py): who a shared brain file or shared resource is shared
@@ -333,12 +342,17 @@ class Database:
     def q(self, sql: str, params: Sequence[Any] = ()) -> list[dict]:
         with self._lock:
             cur = self._conn.execute(sql, tuple(params))
-            return [dict(r) for r in cur.fetchall()]
+            return [self.vault.open_row(dict(r)) for r in cur.fetchall()]
+
+    def raw(self, sql: str, params: Sequence[Any] = ()) -> list[dict]:
+        """The rows as they are stored, with their secrets encrypted."""
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, tuple(params)).fetchall()]
 
     def one(self, sql: str, params: Sequence[Any] = ()) -> dict | None:
         with self._lock:
             row = self._conn.execute(sql, tuple(params)).fetchone()
-            return dict(row) if row is not None else None
+            return self.vault.open_row(dict(row)) if row is not None else None
 
     def x(self, sql: str, params: Sequence[Any] = ()) -> int:
         self._announce_write()
@@ -420,6 +434,17 @@ class Database:
     def small_write(self) -> None:
         """Changes nothing. After everything was copied back, a write is what makes the write-ahead file small."""
         self.x("UPDATE settings SET value=value WHERE key='schema_version'")
+
+    def checkpoint(self) -> None:
+        """Everything from the log into the database, and the log emptied."""
+        with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def vacuum(self) -> None:
+        """Write the file anew, without what is left over in it."""
+        with self._lock:
+            self._conn.execute("VACUUM")
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def close(self) -> None:
         with self._lock:

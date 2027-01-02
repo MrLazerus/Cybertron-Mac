@@ -23,6 +23,7 @@ import { mountTriggers } from '../admin/triggers.js';
 import { mountMachines } from '../admin/machines.js';
 import { mountPhones } from '../admin/phones.js';
 import { mountSuggestions } from '../admin/suggestions.js';
+import { mountSecrets } from './secrets.js';
 import { hostRows, pressureHint } from '../host-usage.js';
 import { withInfo } from '../feature-toggle.js';
 import { SWITCH_INFO } from '../switch-texts.js';
@@ -739,6 +740,7 @@ const TABS = [
   { id: 'providers', label: 'LLM providers', mount: providersTab },
   { id: 'brain', label: 'Shared brain', mount: (c) => mountBrain(c, null) },
   { id: 'shared-resources', label: 'Shared resources', mount: mountSharedResources },
+  { id: 'secrets', label: 'Stored secrets', mount: mountSecrets },
   { id: 'speech', label: 'Speech to text', mount: speechTab },
   { id: 'storage', label: 'Storage', mount: mountStorage },
   { id: 'gpu', label: 'Use GPU', mount: mountGpu },

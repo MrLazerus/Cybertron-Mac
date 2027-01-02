@@ -412,7 +412,7 @@ class MigrationTests(unittest.TestCase):
             conn.close()
             db = Database(path)
             columns = [r["name"] for r in db.q("PRAGMA table_info(resources)")]
-            self.assertEqual(columns[-2:], ["mcp", "mcp_state"])
+            self.assertEqual(columns[-3:], ["mcp", "mcp_state", "delivery"])
             row = db.one("SELECT * FROM resources")
             self.assertEqual((row["name"], row["kind"], row["env"], row["mcp"], row["mcp_state"]),
                              ("NAS", "smb", '{"A": "1"}', None, None))

@@ -255,6 +255,7 @@ class TestLocalLlmDry(unittest.TestCase):
             "HOME": str(self.home), "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin,
             "CYBERTRON_HOME": str(self.ct), "STUB_LOG": str(self.log), "CYBERTRON_NO_OPEN": "1",
             "CYBERTRON_LIMA_FALLBACKS": "", "CYBERTRON_NO_HELPER": "1", "CYBERTRON_OLLAMA_URL": api,
+            "CYBERTRON_SECURITY": "/usr/bin/false",
             "CYBERTRON_OLLAMA_FALLBACKS": str(self.ollama_dir / "ollama") if ollama else "",
         }
         return subprocess.run([SYSTEM_BASH, str(CLI), "local-llm"] + list(args), env=env, capture_output=True,
@@ -355,6 +356,7 @@ class TestRelinkAndStatus(unittest.TestCase):
     def env(self, **extra):
         env = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin,
                "CYBERTRON_HOME": str(self.ct), "STUB_LOG": str(self.log), "CYBERTRON_NO_OPEN": "1",
+               "CYBERTRON_SECURITY": "/usr/bin/false",
                "CYBERTRON_LIMA_FALLBACKS": "", "CYBERTRON_OLLAMA_URL": "http://127.0.0.1:9",
                "CYBERTRON_NO_HELPER": "1", "CYBERTRON_OLLAMA_FALLBACKS": ""}
         env.update(extra)
@@ -816,6 +818,7 @@ class TestGuide(unittest.TestCase):
     def env(self, **extra):
         env = {
             "HOME": str(self.tmp), "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin, "CYBERTRON_HOME": str(self.ct),
+            "CYBERTRON_SECURITY": "/usr/bin/false",
             "STUB_LOG": str(self.log), "STUB_STATE": "Running", "STUB_PYTHON": sys.executable, "CYBERTRON_NO_OPEN": "1",
             "CYBERTRON_LIMA_FALLBACKS": "", "CYBERTRON_NO_HELPER": "1", "STUB_CURL": '{"version":"0.9.1"}', "STUB_TAG": "qwen3.8:27b-q4_K_M",
             "STUB_SS": 'LISTEN 0 128 127.0.0.1:11434 0.0.0.0:* users:(("sshd",pid=900,fd=9))',

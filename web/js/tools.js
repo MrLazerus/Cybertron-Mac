@@ -3,6 +3,7 @@
 import { truncate } from './dom.js';
 import { kindLabel } from './teams-model.js';
 import { gpuToolLabel, isGpuTool } from './gpu-texts.js';
+import { REQUEST_TOOL } from './secrets-model.js';
 
 const str = (value) => (value == null ? '' : String(value));
 
@@ -53,6 +54,7 @@ export function toolIcon(name) {
   if (tool.startsWith('shell_')) return 'terminal';
   if (tool.startsWith('file_')) return 'file';
   if (tool === 'image_view') return 'image';
+  if (tool.split('@')[0] === REQUEST_TOOL) return 'key';
   if (tool.startsWith('browser_')) return 'globe';
   if (tool.startsWith('desktop_')) return 'cursor';
   if (tool.startsWith('brain_') || tool === 'memory_write') return 'brain';
@@ -70,6 +72,7 @@ export function toolLabel(name) {
   // The server reads like the other tool names; the tool keeps the spelling its server gave it.
   if (mcp) return `MCP ${mcp.server.replace(/_/g, ' ').toUpperCase()} · ${mcp.tool}`;
   if (isGpuTool(name)) return gpuToolLabel(name).toUpperCase();
+  if (str(name).split('@')[0] === REQUEST_TOOL) return 'REQUEST WITH A SECRET';
   return str(name).replace(/_/g, ' ').toUpperCase() || 'TOOL';
 }
 
@@ -92,6 +95,9 @@ export function toolSummary(name, args, lengths = null) {
     case 'file_list':
     case 'image_view':
       text = str(a.path || '~');
+      break;
+    case REQUEST_TOOL:
+      text = `${str(a.method || 'GET')} ${str(a.url)} · ${str(a.resource)} (${str(a.auth && a.auth.variable)})`;
       break;
     case 'browser_navigate':
       text = str(a.url);

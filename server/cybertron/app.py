@@ -15,7 +15,7 @@ from aiohttp import web
 
 from . import (
     access, api_programs, api_brain, api_code, api_core, api_gpu, api_providers, api_resources, api_speech, api_storage,
-    api_teams, api_templates, api_update, auth, hostcheck, hostinfo, vnc,
+    api_teams, api_templates, api_update, auth, hostcheck, hostinfo, secret_guard, secrets_keeper, vnc,
 )
 from .admin import Admin
 from .api_util import ApiError, error_response, maintenance
@@ -45,12 +45,14 @@ try:
     _SETUP_TOKEN_FILE = Path(_paths.SETUP_TOKEN_FILE)
     _DB_NAME = _paths.DB_NAME
     _UPDATE_STATUS_FILE = Path(_paths.UPDATE_STATUS_FILE)
+    _SECRETS_RUN_DIR = Path(_paths.SECRETS_RUN_DIR)
 except Exception:  # pragma: no cover
     _DATA_DIR = Path("/var/lib/cybertron")
     _NOVNC_DIR = Path("/usr/share/novnc")
     _SETUP_TOKEN_FILE = Path("/etc/cybertron/setup-token")
     _DB_NAME = "grid.db"
     _UPDATE_STATUS_FILE = Path("/var/lib/cybertron-update/status.json")
+    _SECRETS_RUN_DIR = Path("/run/cybertron-secrets")
 
 MAX_JSON_BODY = 4 * 1024 * 1024
 
@@ -124,6 +126,8 @@ class Ctx:
     hostinfo: hostinfo.HostInfo      # GET /api/host (hostinfo.py)
     storage: Storage                 # sizes, cleaning up, giving empty space back (storage.py)
     updates: api_update.Updates      # upgrades from the web: hold, freeze, /api/update (api_update.py)
+    secrets: secrets_keeper.Keeper   # the key of the stored secrets (secrets_keeper.py; the values: db.vault)
+    guard: secret_guard.Guard        # takes the values of secrets out of texts (secret_guard.py)
     admin: Admin                     # flight recorder, snapshots, rules and the rest of SPEC section 13 (admin/)
 
     def __init__(self) -> None:
@@ -141,7 +145,7 @@ async def error_middleware(request: web.Request, handler):
     try:
         return await handler(request)
     except ApiError as exc:
-        return error_response(exc.status, exc.message, exc.headers, exc.code)
+        return error_response(exc.status, request.app["ctx"].guard.text(exc.message), exc.headers, exc.code)
     except web.HTTPException as exc:
         if is_api and exc.status >= 400:
             message = {404: "Not found", 405: "Method not allowed", 413: "Request body too large"}.get(
@@ -253,6 +257,7 @@ def _default_runtime_factory(ctx: Ctx):
 async def _on_startup(app: web.Application) -> None:
     ctx: Ctx = app["ctx"]
     ctx.events.bind_loop(asyncio.get_running_loop())
+    ctx.unguard_logs = secret_guard.guard_logs(ctx.guard)
     ctx.updates.start()         # first: in the middle of an upgrade no work may start
     try:
         ctx.team_messages.prepare()     # before anything runs: paused units, and what was going on when the server ended
@@ -266,6 +271,7 @@ async def _on_startup(app: web.Application) -> None:
     ctx.templates.start()           # removes a team that was only half made when the server ended
     ctx.storage.start()
     await ctx.gpu.start()
+    ctx.secrets.start()
     await ctx.admin.start()
     ctx.audit.log("system", "server.start", {"fake": ctx.fake})
     if ctx.env_dirty:
@@ -305,6 +311,7 @@ async def _on_shutdown(app: web.Application) -> None:
 async def _on_cleanup(app: web.Application) -> None:
     ctx: Ctx = app["ctx"]
     await ctx.updates.close()       # first: runs that end now must not look like the idle grid an upgrade waits for
+    await ctx.secrets.close()
     try:
         await ctx.storage.close()   # its connections to the database end before the one of the server
     except Exception:
@@ -335,6 +342,7 @@ async def _on_cleanup(app: web.Application) -> None:
             log.exception("shutdown step failed")
     ctx.auth.close()
     ctx.db.close()
+    getattr(ctx, "unguard_logs", lambda: None)()
 
 
 def refuse_while_restoring(status_file: Path) -> None:
@@ -385,11 +393,16 @@ def create_app(
 
     refuse_while_restoring(_UPDATE_STATUS_FILE)
     ctx.db = Database(ctx.data_dir / _DB_NAME)
+    ctx.db.vault.keys = secrets_keeper.key_folder(is_fake, ctx.data_dir, _SECRETS_RUN_DIR)
+    ctx.db.vault.unlock(may_change_store=False)         # encrypts what is not encrypted yet; the rest: secrets_keeper.py
     # Programs whose env file write failed (api_resources.py): kept in the database, so a failed
     # write (e.g. one removing a revoked shared secret) is retried after a restart too.
     ctx.env_dirty = ctx.db.id_set("env_dirty")
     ctx.events = EventBus()
     ctx.audit = Audit(ctx.db)
+    ctx.guard = secret_guard.Guard(ctx.db)
+    ctx.audit.hide = ctx.guard.value
+    ctx.guard.of(None)
     ctx.brain = BrainStore(ctx.db, ctx.data_dir, ctx.events)
     ctx.gridctl = Gridctl(fake=is_fake)
     ctx.programd = ProgramdClient(fake=is_fake)
@@ -420,6 +433,7 @@ def create_app(
     ctx.storage = Storage(ctx)
     ctx.updates = api_update.Updates(ctx)
     ctx.gridctl.frozen = ctx.updates.frozen
+    ctx.secrets = secrets_keeper.Keeper(ctx)
     ctx.admin = Admin(ctx)
 
     def _peer_mismatch(info: dict) -> None:
@@ -464,6 +478,7 @@ def create_app(
     api_update.setup_routes(app)
     api_gpu.setup_routes(app)
     ctx.admin.setup_routes(app)
+    secrets_keeper.setup_routes(app)
     vnc.setup_routes(app)
 
     app.router.add_get("/", index_handler)

@@ -137,9 +137,10 @@ Everything Cybertron keeps is in `~/.cybertron`:
 | `~/.cybertron/local-llm` | Only after `cybertron local-llm`: the model, its alias, context and memory estimate, provider id and name |
 | `~/.cybertron/browser-profile/` | Only with `--browser-profile own`: the browser profile the UI opens in (its session and cache, nothing else) |
 | `~/.cybertron/gpu/` | [Use GPU](#use-gpu): its marks and record; after it was turned on also a private Python with its packages, models, datasets and results |
+| `~/.cybertron/keychain-id` | The name of the keychain item below. Not the key |
 | `~/.cybertron/logs/` | Install, Lima, app, autostart and GPU logs |
 
-Outside it: `~/Applications/Cybertron.app`, and with autostart on
+Outside it: `~/Applications/Cybertron.app`, one item in your login keychain ("Cybertron: key for stored secrets"), and with autostart on
 `~/Library/LaunchAgents/io.github.mrlazerus.cybertron.grid.plist`. After `cybertron local-llm`,
 Ollama has one more model name, `cybertron-<model>` (an alias: no second download). Nothing else:
 no system settings, no network settings, no changes to Ollama's configuration, nothing installed
@@ -286,6 +287,13 @@ them (`ollama rm <model>`; Ollama itself: quit it and move Ollama.app to the Tra
 A program with `allow sudo` is root in the VM and can reach Ollama (and pull or delete models),
 but still nothing else on the Mac.
 
+**The key of the stored secrets.** API keys and passwords in the VM are encrypted
+([Secrets](../README.md#secrets)). Their key is in your login keychain, and `cybertron start`, `open` and the app hand it to the VM, where it is in
+memory only. It is never an argument of a command, and never in a file or a log. macOS lets a program of your own user ask for it the way the
+launcher does (`/usr/bin/security`), so it protects the disk of the VM and its copies, not against software that runs as you. Over ssh the keychain is
+usually locked: after a restart of the VM the secrets stay locked until Cybertron is opened at the Mac itself. If you will be
+away, leave the Mac logged in and the grid running.
+
 ## Use GPU
 
 Programs can ask to train a model on this Mac's GPU. **It is not in this version yet**: the two lists
@@ -401,7 +409,8 @@ that is interrupted after that is finished by the next helper.
 ```
 
 It lists what will go and asks first. It removes the LaunchAgent, deletes the VM (**all
-programs, their files, brains and settings**), the app and `~/.cybertron`. With `--keep-vm` the
+programs, their files, brains and settings**), the app, the keychain item and `~/.cybertron`. With `--keep-vm` the
+keychain item stays, because the kept VM needs it. The
 VM is stopped and kept in `~/.cybertron/lima`; `bash mac/cybertron install` brings it back on the same port, as it
 was. If Lima is gone and the VM still runs, `--keep-vm` stops with an error and removes nothing
 (it could not stop the VM). The UI's own browser profile (`--browser-profile own`) is removed
@@ -420,6 +429,7 @@ a folder above it, so a mistyped `CYBERTRON_HOME` is refused instead of deleted.
 | The UI does not answer (exit 7) | `cybertron logs --server`; `cybertron shell systemctl status cybertron`. `cybertron upgrade --fast` from the folder repairs a broken install. |
 | Provisioning failed (exit 5) | `bash mac/cybertron logs --install` (from the folder; the installed `cybertron` exists only after a first install finished) has the whole output. Re-running the install is safe; until it finishes, `start` says to run it again. |
 | The VM is in state "Broken" | `cybertron logs --vm`; `cybertron stop --force` (it forces Lima to stop from any state but Stopped) then `cybertron start`. |
+| The UI says "Secrets locked" | The VM runs without its key. Open Cybertron at the Mac itself (not over ssh), or run `cybertron start` there. If the keychain item was deleted, **Settings > Stored secrets** lets you enter the secrets again. |
 | The Mac feels slow / memory is used | `cybertron resources` shows what the VM holds; `cybertron restart` gives memory back; a lower `--memory` caps it. |
 | A program using the local model fails with "Cannot reach the model endpoint … Server disconnected" (or "connection refused") | `cybertron status` shows whether the VM reaches Ollama. "linked, Ollama is not running": start the Ollama app (the link is already there; while Ollama is closed, the link takes the request and drops it, hence "Server disconnected"). "NOT linked": `cybertron start` ("connection refused" usually means this). If a program holds the port, `status` names it, and the model request is refused with "port 11434 on this machine is held by the program account …"; stop that program's desktop. |
 | A program says the model was not found, although the provider's TEST passes | Its Model override names a model the provider does not have. Clear it in the program's settings, or run `cybertron local-llm` again: it keeps the model that is set up (press Enter), finds such programs and offers to repair them. |

@@ -2010,4 +2010,5 @@ def secrets_file(slug: str, path: Any) -> bool:
     """Does this path, as a tool got it, mean the file with the program's own secrets?"""
     if not isinstance(path, str):
         return False
-    return os.path.normpath("/" + os.path.expanduser(path.strip())).endswith(f"/cybertron/programs/{slug}.env")
+    return os.path.normpath("/" + os.path.expanduser(path.strip())).endswith(
+        (f"/cybertron/programs/{slug}.env", f"/cybertron-env/{slug}.env"))

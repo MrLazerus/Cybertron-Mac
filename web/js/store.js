@@ -6,6 +6,7 @@
 // 'teams' (state.teams, or anything GET /api/teams shows), the events 'team.chain' and 'team.message',
 // 'template.team' (a ready-made team that is being made), 'template.trial' (its test drive, or null),
 // 'teams.unit' (state.showUnit was set),
+// 'secrets' (how the stored secrets are kept, state.secrets), 'secrets.stale' (ask again),
 // 'approvals', 'kill', 'conn', 'route', 'resync', 'brain' ({program_id}), 'resources' ({program_id};
 // null: the shared list), 'gpu' (something about Use GPU has changed; GET /api/gpu says what),
 // and the raw message events 'message.created' | 'message.delta' | 'message.updated', and those of the
@@ -13,6 +14,7 @@
 // | 'code.settings'.
 
 import { normalizeSpeech } from './speech-model.js';
+import { normalizeSecrets } from './secrets-model.js';
 
 const listeners = new Map();
 
@@ -32,6 +34,7 @@ export const state = {
   speech: normalizeSpeech(null), // {engine, provider_id, model, language}: Settings > Speech to text
   teams: { enabled: false, needs_you: 0 }, // messages between programs; the Teams view loads the rest
   showUnit: null, // a unit that Teams > Organisation brings into view once, as soon as it has it
+  secrets: normalizeSecrets(null), // GET /api/secrets: Settings > Stored secrets
   approvals: new Map(), // id → pending Approval
   route: { view: 'program', programId: null, tab: 'chat' },
 };
@@ -174,6 +177,11 @@ export function setSpeech(speech) {
   emit('speech');
 }
 
+export function setSecrets(secrets) {
+  state.secrets = normalizeSecrets(secrets);
+  emit('secrets');
+}
+
 export function setConn(conn) {
   if (state.conn === conn) return;
   state.conn = conn;
@@ -246,6 +254,9 @@ export function applyEvent(type, data) {
       break;
     case 'settings.updated':
       setSpeech(data.speech);
+      break;
+    case 'secrets.updated':
+      emit('secrets.stale');
       break;
     case 'brain.updated':
       emit('brain', { program_id: data.program_id ?? null });

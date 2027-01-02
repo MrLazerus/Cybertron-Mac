@@ -390,7 +390,8 @@ live view appears on the right after a few seconds. Then just type in the chat.
   program itself never sees it.
 - **Routines** run a prompt on a schedule (`every 30m`, or cron such as `0 9 * * 1-5`).
 - **Resources** tell a program about systems it may use (URLs, shares, hosts) and can carry secret
-  environment variables that are exported into the program's shell. The program can read those values.
+  environment variables that are exported into the program's shell. The program can read those values, unless you switch on
+  **Keep the secrets from the program**: see [Secrets](#secrets).
 
 ### MCP servers
 
@@ -628,7 +629,7 @@ What Cybertron enforces:
   explicit operator decision (`provision.sh --allow-no-sandbox`, undo by deleting
   `/etc/cybertron/allow-no-sandbox`).
 - **Keys stay in the server.** LLM API keys live in the server's SQLite database
-  (`/var/lib/cybertron`, mode `0750`, owner `cybertron`). Programs never receive them.
+  (`/var/lib/cybertron`, mode `0750`, owner `cybertron`), encrypted. Programs never receive them. See [Secrets](#secrets).
 - **No exposed desktops.** VNC is a unix socket per program (`0660`, group `cybertron`) and each X
   display requires that program's X authority cookie.
 - **No login - the network is the lock** (`CYBERTRON_AUTH=none`, the default). The UI asks for
@@ -776,6 +777,26 @@ What it does **not** protect against - read this before giving a program real cr
 - **Plain HTTP.** The UI is served without TLS on port 7717. Never expose it to the internet,
   with or without the password. To bind differently: `sudo bash /opt/cybertron/vm/provision.sh
   --skip-packages --bind <address>`.
+
+### Secrets
+
+API keys of providers, secret variables of resources and headers of MCP servers are encrypted in the database. There is nothing to
+set up: an existing installation is changed over at the first start after the upgrade. **Settings > Stored secrets** shows how they are kept.
+
+- **Where the key is.** In the keystore of your computer: the macOS Keychain, or a file that Windows protects for your user (DPAPI).
+  The launcher hands it over each time it starts Cybertron; in the VM it is in memory only. On a Linux machine or in a VM that is reached over ssh, `systemd-creds`
+  keeps it. Without a TPM its own key is on the same disk, so there it protects a copied database, not a copied disk.
+- **Start Cybertron with its launcher.** When only the VM was started, or the Mac's keychain is locked (for example after a login over ssh), the secrets
+  stay *locked*: programs cannot reach their model until Cybertron has been opened on the computer. Nothing is lost, and nothing is overwritten.
+- **Backups.** A copy of the database has no readable secrets in it, and neither has the copy that an upgrade keeps, once that upgrade has ended. On another computer
+  Cybertron says which secrets have to be entered again.
+- **Using a secret without seeing it.** For a resource with a web address, a program can ask Cybertron to send the request (`secret_http_request`). The secret goes only
+  to that address, not to where it redirects. With *Keep the secrets from the program* this is the only way. Without it the program can still read the variables, and for
+  ssh, databases, file shares and command line tools it has to.
+- **In chats and logs** the value of a stored secret is replaced by `[secret NAME hidden]`. Values of fewer than 8 characters are not, and a program that has a value can
+  disguise it. Treat this as a safety net.
+
+What can still read them: a program with *allow sudo* and anyone who is root in the VM, and every process of your own user on the Mac or PC.
 
 ### Program teams
 

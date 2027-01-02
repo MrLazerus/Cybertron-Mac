@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from cybertron_common.redact import Redactor, secret_values
 from cybertron_common.toolspecs import SHELL_TIMEOUT_DEFAULT, SHELL_TIMEOUT_MAX
 
 from .config import Config
@@ -38,10 +39,21 @@ class TerminalLog:
     def __init__(self, path: Path, max_bytes: int = LOG_ROTATE_BYTES):
         self.path = path
         self.max_bytes = max_bytes
+        self._secrets: dict[str, str] = {}
+        self._filter = Redactor({}).byte_stream()
+
+    def hide(self, secrets: dict[str, str]) -> None:
+        """``{value: name}`` of what must not be in it from now on. It is on the screen all the time."""
+        if secrets != self._secrets:
+            self._append(self._filter.flush())
+            self._secrets, self._filter = dict(secrets), Redactor(secrets).byte_stream()
 
     def write(self, data: str | bytes) -> None:
         if isinstance(data, str):
             data = data.encode("utf-8", "replace")
+        self._append(self._filter.feed(data))
+
+    def _append(self, data: bytes) -> None:
         if not data:
             return
         try:
@@ -280,6 +292,12 @@ class ShellManager:
     def _began(self, proc: asyncio.subprocess.Process) -> None:
         """A shell_exec command has been started; the Code tab keeps track of it (code.py)."""
 
+    def _hide_secrets(self) -> None:
+        try:
+            self.tlog.hide(secret_values(self.cfg.program_env_vars()))
+        except OSError as exc:
+            log.warning("the variables could not be read: %s", exc)
+
     def _check_bash(self) -> None:
         if not os.access(self.bash, os.X_OK):
             raise ToolError("bash is not installed at /bin/bash on this machine.")
@@ -317,6 +335,7 @@ class ShellManager:
             f"{command}\n"
         )
         started = time.monotonic()
+        self._hide_secrets()
         self.tlog.write(f"\n$ {command}\n")
         # programd owns the output pipe itself (instead of stdout=PIPE) so that it can keep
         # draining it, and finally close it, independently of the bash process: children
@@ -566,6 +585,7 @@ class ShellManager:
         self._jobs[job_id] = job
         self._write_record(job)
         self._prune_records()
+        self._hide_secrets()
         self.tlog.write(f"\n$ {command} &\n[background job {job_id}, pid {proc.pid}, output: {log_path}]\n")
         return ToolResult(
             ok=True,

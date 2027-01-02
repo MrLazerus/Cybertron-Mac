@@ -13,7 +13,7 @@ from aiohttp import web
 
 from . import audience
 from . import mcp as mcp_mod
-from . import serialize, teams
+from . import serialize, teams, vault
 from .api_util import (
     ApiError, as_bool, as_int, as_str, get_ctx, json_response, path_int, read_json, require_program, runtime_call,
 )
@@ -79,20 +79,35 @@ def _clean_env(raw, previous: dict) -> dict:
             if key in previous:           # "" = keep the stored secret
                 out[key] = previous[key]
             continue                      # a new variable without a value is dropped
+        if vault.unreadable(value):       # looks like one of our encrypted values
+            raise ApiError(400, f"Invalid value for {key}")
         out[key] = value
     return out
 
 
-def env_file_text(resources: list[dict]) -> str:
-    """Merged KEY=value lines for gridctl program-env (later resources win on duplicate names)."""
+def _merged(resources: list[dict]) -> dict[str, str]:
+    """Later resources win on duplicate names."""
     merged: dict[str, str] = {}
     for res in resources:
-        merged.update(res["env"])
-    return "".join(f"{k}={v}\n" for k, v in merged.items())
+        if res.get("delivery") == "server":
+            continue                    # only through this server (secret_requests.py)
+        # What cannot be decrypted now is left out; the file is written again when it can.
+        merged.update({k: v for k, v in res["env"].items() if not vault.unreadable(v)})
+    return merged
+
+
+def env_file_text(resources: list[dict]) -> str:
+    """Merged KEY=value lines for gridctl program-env."""
+    return "".join(f"{k}={v}\n" for k, v in _merged(resources).items())
+
+
+def program_variables(ctx, program_id: int) -> dict[str, str]:
+    """What is in the env file of a program."""
+    return _merged([*_env_of(shared_rows_for(ctx, program_id)), *_env_of(_resource_rows(ctx, program_id))])
 
 
 def _env_of(rows: list[dict]) -> list[dict]:
-    return [{"env": serialize.loads(r.get("env"), {})} for r in rows]
+    return [{"env": serialize.loads(r.get("env"), {}), "delivery": r.get("delivery")} for r in rows]
 
 
 def program_env_text(ctx, program_id: int, own: list[dict] | None = None, shared: list[dict] | None = None) -> str:
@@ -137,7 +152,10 @@ class EnvChange:
         ctx, writing = self.ctx, _env_writing(self.ctx)
         self.shown = self._shown()
         owed = _env_dirty(ctx) & set(self.ids)          # an earlier write has failed: written even if nothing changes
-        known = {p: _EnvFile(None if p in owed else program_env_text(ctx, p), p in owed) for p in self.ids if p not in writing}
+        # With locked secrets the file can hold variables that the text does not show, and one of them may be going.
+        blind = ctx.db.vault.state == "locked"
+        known = {p: _EnvFile(None if p in owed or blind else program_env_text(ctx, p), p in owed)
+                 for p in self.ids if p not in writing}
         with ctx.db.tx():
             for program_id in self.ids:
                 _env_dirty(ctx).add(program_id)
@@ -248,6 +266,8 @@ def _mcp_headers(raw, previous: dict, keep_previous: bool) -> dict:
             raise ApiError(400, f"Invalid value for header {name}")
         if any(c in value for c in "\r\n\x00"):
             raise ApiError(400, f"The value of header {name} must be a single line")
+        if vault.unreadable(value):
+            raise ApiError(400, f"Invalid value for header {name}")
         if value == "":
             if low in stored and keep_previous:   # "" = keep the stored secret
                 out[name] = stored[low][1]
@@ -378,6 +398,32 @@ def _resources_reply(ctx, program_id: int, **extra) -> dict:
     return out
 
 
+def _delivery(item: dict, old: dict | None, name: str, kind: str, location: str) -> tuple[str | None, dict]:
+    """(who gets the secrets, the stored ones that "" stands for). ``"server"``: they are never given to the program,
+    only put into requests to the address of the resource (secret_requests.py). Without the key it stays as it is.
+    Secrets that were kept from the program are not handed over, nor sent to another address, by a change of the
+    resource alone: they have to be entered again, like the headers of an MCP server."""
+    from .secret_requests import origin         # late: it needs this module
+
+    stored = (old or {}).get("delivery") or "program"
+    value = item.get("delivery")
+    value = ("program" if kind == "mcp" else stored) if value is None else value
+    if value not in serialize.DELIVERIES:
+        raise ApiError(400, "delivery must be one of: " + ", ".join(serialize.DELIVERIES))
+    if value == "server" and (kind == "mcp" or origin(location) is None):
+        raise ApiError(400, f"{name}: secrets can be kept from the program only for a resource whose location is a web "
+                            "address (http:// or https://, without a user name or password in it)")
+    previous = serialize.loads(old["env"], {}) if old else {}
+    if old and stored == "server" and (value != "server" or origin(location) != origin(old["location"] or "")):
+        env = item.get("env")
+        again = [k for k, v in env.items() if k in previous and v in ("", None)] if isinstance(env, dict) else []
+        if again:
+            raise ApiError(400, f"{name}: enter the value of {', '.join(again)} again. " + (
+                "The address changed, and a secret that is kept from the program is never sent to a different address."
+                if value == "server" else "A secret that was kept from the program is not handed over to it."))
+    return (value if value == "server" else None), previous
+
+
 def _parse_items(items, old_rows: list[dict], ctx=None) -> list[dict]:
     """``ctx`` is given for the shared list only: then an item's ``audience`` (null = every
     program, or program ids) is read too; without the key the stored audience is kept. A program's
@@ -403,12 +449,14 @@ def _parse_items(items, old_rows: list[dict], ctx=None) -> list[dict]:
             old = by_name[name]
         if old is not None:
             used_ids.add(old["id"])
-        previous = serialize.loads(old["env"], {}) if old else {}
+        location = as_str(item, "location", max_len=2000)
+        delivery, previous = _delivery(item, old, name, kind, location)
         res = {
             "id": old["id"] if old else None,
             "name": name,
             "kind": kind,
-            "location": as_str(item, "location", max_len=2000),
+            "location": location,
+            "delivery": delivery,
             "notes": as_str(item, "notes", max_len=8000),
             "env": _clean_env(item.get("env"), previous),
             "mcp": None,
@@ -451,6 +499,8 @@ def _prune_mcp_grants(ctx, before: dict[int, dict[str, int]]) -> list[int]:
     renamed or deleted must never inherit the approval given to another one.
     Called in the transaction of that change, so that neither is ever stored without the other.
     Returns the programs to publish once it is committed."""
+    from . import secret_requests               # late: it needs this module
+
     after = _slug_owners(ctx, list(before))
     changed = []
     for program_id, owners in before.items():
@@ -461,7 +511,11 @@ def _prune_mcp_grants(ctx, before: dict[int, dict[str, int]]) -> list[int]:
         if not isinstance(allowed, list):
             continue
         kept, removed = [], []
+        requests = secret_requests.grants(ctx, program_id)
         for name in allowed:
+            if secret_requests.is_grant(name) and name not in requests:
+                removed.append(name)
+                continue
             if mcp_mod.is_mcp_tool(name):
                 slug = name[len(mcp_mod.TOOL_PREFIX):].split("__", 1)[0]
                 owner = owners.get(slug)
@@ -473,7 +527,8 @@ def _prune_mcp_grants(ctx, before: dict[int, dict[str, int]]) -> list[int]:
             continue
         ctx.db.x("UPDATE programs SET allowed_tools=? WHERE id=?", (serialize.dumps(kept), program_id))
         ctx.audit.log("system", "approval.grants_removed", {"slug": program["slug"], "tools": removed,
-                                                             "reason": "MCP resources changed"})
+                                                             "reason": "MCP resources changed" if any(map(mcp_mod.is_mcp_tool, removed))
+                                                             else "resources changed"})
         changed.append(program_id)
     return changed
 
@@ -487,7 +542,21 @@ def _publish_programs(ctx, program_ids: list[int]) -> None:
             log.exception("publishing program %s failed", program_id)
 
 
+def _seal_items(ctx, new: list[dict]) -> list[dict]:
+    """Encrypt what is going to be stored (vault.py). Called before anything is changed: without a key a new
+    secret is refused."""
+    try:
+        for res in new:
+            if "stored" not in res:
+                res["stored"] = (ctx.db.vault.seal_env(res["env"]),
+                                 ctx.db.vault.seal_mcp(res["mcp"]) if res["mcp"] is not None else None)
+    except vault.SecretsLocked as exc:
+        raise ApiError(exc.status, str(exc), code=exc.code)
+    return new
+
+
 def _store(ctx, program_id: int, old_rows: list[dict], new: list[dict]) -> None:
+    _seal_items(ctx, new)
     affected = [program_id] if program_id else [b["id"] for b in ctx.db.q("SELECT id FROM programs ORDER BY position, id")]
     grants_before = _slug_owners(ctx, affected)
     with ctx.db.tx():
@@ -511,11 +580,10 @@ def _store(ctx, program_id: int, old_rows: list[dict], new: list[dict]) -> None:
                     audience.forget(ctx.db, audience.RESOURCE, row["id"])
         for res in new:
             rid = ctx.db.x(
-                "INSERT INTO resources(id, program_id, name, kind, location, notes, env, mcp, mcp_state) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO resources(id, program_id, name, kind, location, notes, env, mcp, mcp_state, delivery) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (res["id"], program_id, res["name"], res["kind"], res["location"], res["notes"],
-                 serialize.dumps(res["env"]), serialize.dumps(res["mcp"]) if res["mcp"] is not None else None,
-                 res["mcp_state"]),
+                 *res["stored"], res["mcp_state"], res["delivery"]),
             )
             if not program_id and res.get("audience", _KEEP) is not _KEEP:
                 audience.put(ctx.db, audience.RESOURCE, rid, res["audience"])
@@ -543,6 +611,8 @@ def _audit_list(new: list[dict]) -> list[dict]:
     out = []
     for res in new:
         entry = {"name": res["name"], "kind": res["kind"], "env_keys": list(res["env"])}
+        if res["delivery"]:
+            entry["delivery"] = res["delivery"]
         if res.get("audience", _KEEP) is not _KEEP:
             entry["audience"] = res["audience"]
         if res["mcp"] is not None:
@@ -565,7 +635,7 @@ async def put_resources(request: web.Request) -> web.Response:
     async with _env_turn(ctx, program["id"]):
         ctx.programs.require_same(program)
         old_rows = _resource_rows(ctx, program["id"])
-        new = _parse_items(data.get("resources"), old_rows)
+        new = _seal_items(ctx, _parse_items(data.get("resources"), old_rows))
         shared_rows = shared_rows_for(ctx, program["id"])
         if _stdio_count(new) + _stdio_count(shared_rows) > MAX_STDIO_SERVERS:
             raise ApiError(400, f"A program can run at most {MAX_STDIO_SERVERS} command (stdio) MCP servers, shared "
@@ -635,7 +705,7 @@ async def put_shared_resources(request: web.Request) -> web.Response:
     ctx = get_ctx(request)
     data = await read_json(request)
     old_rows = _resource_rows(ctx, 0)
-    new = _parse_items(data.get("resources"), old_rows, ctx)
+    new = _seal_items(ctx, _parse_items(data.get("resources"), old_rows, ctx))
     programs = ctx.db.q("SELECT id, slug, name FROM programs ORDER BY position, id")
     old_rules = audience.restricted(ctx.db, audience.RESOURCE)
     _check_stdio_limit(ctx, programs, new, [_audience_of(ctx, res, old_rules) for res in new])

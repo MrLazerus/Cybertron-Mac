@@ -19,7 +19,7 @@ from typing import Any, Iterable
 
 from cybertron_common.toolspecs import TOOL_CLASS
 
-from . import audience, serialize
+from . import audience, secret_requests, serialize
 from . import team_policy as policy
 from .api_util import ApiError, as_bool, as_int, as_str
 from .team_policy import ALLOW, DENY, PROGRAM, UNIT, Org, Policy, Program, Reach, Rule, Unit
@@ -100,6 +100,8 @@ def acts(tool: str) -> bool:
 
     if tool in _TALKING_TOOLS:
         return False
+    if secret_requests.is_grant(tool):
+        return True
     return (tool.startswith(MCP_PREFIX) or tool in APPROVAL_SERVER_TOOLS
             or (TOOL_CLASS.get(tool) in ("write", "screen") and tool not in APPROVAL_EXEMPT))
 

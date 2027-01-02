@@ -376,6 +376,7 @@ class TestCliDry(unittest.TestCase):
             "CYBERTRON_NO_OPEN": "1",
             "CYBERTRON_LIMA_FALLBACKS": "",      # never fall back to a real Homebrew Lima
             "CYBERTRON_NO_HELPER": "1",          # leave no background process behind
+            "CYBERTRON_SECURITY": "/usr/bin/false",     # and never reach a real keychain (test_mac_secrets.py)
         }
         env.update(extra)
         return env
@@ -897,7 +898,7 @@ class TestVersionOptions(unittest.TestCase):
         env = {"HOME": str(self.ct_home.parent), "PATH": path or "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin,
                "CYBERTRON_HOME": str(self.ct_home), "STUB_LOG": str(self.log), "STUB_STATE": "Running", "CLI": str(CLI),
                "CYBERTRON_NO_OPEN": "1", "CYBERTRON_LIMA_FALLBACKS": "", "CYBERTRON_NO_HELPER": "1",
-               "REPO_DIR": str(self.repo)}
+               "REPO_DIR": str(self.repo), "CYBERTRON_SECURITY": "/usr/bin/false"}
         return subprocess.run([SYSTEM_BASH, "-c", 'source "$CLI"; ' + script], env=env, capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=60)
 
@@ -1157,6 +1158,7 @@ class TestImageFallback(unittest.TestCase):
             'create_vm 2 4 20 7717; echo "rc=$?"' % (digest, digest))
         env = {"HOME": str(self.ct_home.parent), "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin,
                "CYBERTRON_HOME": str(self.ct_home), "STUB_LOG": str(self.log), "CLI": str(CLI),
+               "CYBERTRON_SECURITY": "/usr/bin/false",
                "STUBBIN": str(self.bin), "REPO_DIR": str(REPO), "STUB_IMAGE_TEXT": image_text,
                "CYBERTRON_NO_OPEN": "1"}
         env.update(extra)
@@ -1216,6 +1218,7 @@ class TestUnfinishedVm(unittest.TestCase):
             for name in files:
                 (inst / name).write_text("x")
             env = {"HOME": tmp, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "CYBERTRON_HOME": str(Path(tmp) / ".ct"),
+                   "CYBERTRON_SECURITY": "/usr/bin/false",
                    "CLI": str(CLI)}
             res = subprocess.run([SYSTEM_BASH, "-c", 'source "$CLI"; vm_unfinished && echo yes || echo no'],
                                  env=env, capture_output=True, text=True, timeout=30)
@@ -1244,7 +1247,8 @@ class TestRefusesRoot(unittest.TestCase):
             stub.write_text('#!/bin/bash\n[ "$1" = "-u" ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n')
             stub.chmod(0o755)
             env = {"HOME": tmp, "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % tmp,
-                   "CYBERTRON_HOME": str(Path(tmp) / ".ct"), "CYBERTRON_NO_OPEN": "1"}
+                   "CYBERTRON_HOME": str(Path(tmp) / ".ct"), "CYBERTRON_NO_OPEN": "1",
+                   "CYBERTRON_SECURITY": "/usr/bin/false"}
             env.update(extra)
             return subprocess.run([SYSTEM_BASH, str(CLI)] + list(args), env=env, capture_output=True, text=True,
                                   stdin=subprocess.DEVNULL, timeout=60)

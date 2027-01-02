@@ -345,7 +345,8 @@ class GridctlTests(FolderCase):
     def test_changes_of_programs_during_an_upgrade(self):
         changes = (["program-create", "scout", "10"], ["program-delete", "scout"], ["program-env", "scout"],
                    ["program-sudo", "scout", "on"], ["program-internet", "scout", "off"], ["program-localnet", "scout", "off"],
-                   ["snapshot-create", "scout", "auto", "100"], ["snapshot-restore", "scout", "20270101-000000-0000", "100"])
+                   ["snapshot-create", "scout", "auto", "100"], ["snapshot-restore", "scout", "20270101-000000-0000", "100"],
+                   ["secrets-adopt", "0" * 16], ["secrets-forget"])
         self.assertEqual({change[0] for change in changes}, self.gridctl.NOT_DURING_UPDATE)
         with mock.patch.object(self.gridctl.sys, "stdin", io.StringIO("")):
             for state in STATES + ("", "something else"):
@@ -898,6 +899,7 @@ class TableTests(FolderCase):
             "/etc/systemd/system/user@", "/etc/cron.deny", "/etc/at.deny", "/etc/dbus-1/system.d/", "/var/lib/cybertron-tmp",
             "/var/lib/systemd/linger", "/var/spool/cron/crontabs"),
         "what was seen on this machine: every installation tries it again": ("/etc/cybertron/program-devices.json",),
+        "the key that opens the stored secrets. It is only ever made or retired, and not during an upgrade": ("/etc/cybertron/secrets",),
         "no settings in it": ("/etc/cybertron/.lock", "/etc/cybertron/.gridctl.lock", "/etc/cybertron/.storage-usage.lock"),
         "switched off or locked during an upgrade, that has to stay so after a rollback": (
             "/etc/cybertron/web-updates", "/etc/cybertron/lock-"),

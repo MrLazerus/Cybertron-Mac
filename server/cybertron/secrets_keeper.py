@@ -1,0 +1,230 @@
+"""Looks after the key of the stored secrets while the server runs, and ``/api/secrets`` (SPEC sections 4.3 and 4.7).
+
+The key can arrive after the server has started: the launcher on the user's computer hands it over when everything
+is up. Until then ``vault.py`` is locked. From then on this finishes, step by step and each step as often as needed,
+what makes the secrets unreadable everywhere else:
+
+    1. encrypt what is stored; go over to the key of the user's keystore when it is there
+    2. write the env files of programs anew that are not in memory yet (``gridctl program-env``)
+    3. clear the database of leftovers, and encrypt the secrets in the copies that the updater keeps
+    4. tell root that its own key is no longer needed (``gridctl secrets-adopt``)
+    5. take the values of secrets out of the conversations and logs from before (secret_guard.py)
+
+Nothing but the first half of 1 is done while an upgrade works: until it has ended, the copy from before it must stay
+what it is, and root's key must stay where it is.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+
+from . import api_resources, secret_guard, teams, vault
+from .api_util import ApiError, get_ctx, json_response, read_json
+from .gridctl import GridctlError
+
+log = logging.getLogger("cybertron.secrets")
+
+LOOK_SECONDS = 4.0              # while a key is missing, or a better one may come
+SETTLED_SECONDS = 60.0
+
+
+def key_folder(fake: bool, data_dir: Path, run_dir: Path) -> vault.KeyFolder:
+    return vault.FakeKeys(Path(data_dir) / "fake-keystore") if fake else vault.KeyFolder(run_dir)
+
+
+class Keeper:
+    """``ctx.secrets``."""
+
+    def __init__(self, ctx: Any):
+        self.ctx = ctx
+        self._task: asyncio.Task | None = None
+        self._turn = asyncio.Lock()
+        self._copies: dict[str, tuple] = {}     # copies of the database that are done, by their place and state
+        self._env_due = True                    # the env files are still to be looked at
+        self._told = ""                         # the last failure that was written to the log
+
+    def start(self) -> None:
+        self._task = asyncio.get_running_loop().create_task(self._run())
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                settled = await self.tick()
+                if self.ctx.db.vault.state == "ready":
+                    await self.scrub()
+            except Exception as exc:            # CancelledError is not one
+                self._note("looking after the stored secrets failed: %s" % type(exc).__name__)
+                settled = False
+            await asyncio.sleep(SETTLED_SECONDS if settled else LOOK_SECONDS)
+
+    def _note(self, text: str) -> None:
+        """Every few seconds the same line would fill the log."""
+        if text != self._told:
+            self._told = text
+            log.warning("%s", text)
+
+    async def tick(self) -> bool:
+        """True when nothing is left to do for now."""
+        async with self._turn:
+            return await self._tick()
+
+    async def _tick(self) -> bool:
+        ctx, box = self.ctx, self.ctx.db.vault
+        frozen = ctx.updates.frozen()
+        if box.unlock(may_change_store=not frozen):
+            self.changed()
+        if frozen or box.state != "ready":
+            return False
+        done = await self._env_files() if self._env_due else True
+        done = box.clean() and done
+        copies = self._seal_copies()
+        if copies and box.store == "host" and box.keys is not None and "local" in box.keys.get():
+            ring = box._ring() or {}
+            try:
+                await ctx.gridctl.run("secrets-adopt", ring["kek_id"])
+            except GridctlError as exc:
+                self._note("the key of this machine could not be retired yet: %s" % exc)
+                return False
+        return done and copies and box.store != "local"
+
+    async def scrub(self) -> bool:
+        """Take the values of secrets out of the conversations and logs that are stored already, here and in the copies
+        that the updater keeps. True when that is done. Stops as soon as an upgrade begins."""
+        ctx, frozen = self.ctx, self.ctx.updates.frozen
+        if not frozen() and not secret_guard.Scrubber(ctx.db, ctx.guard).done():
+            await secret_guard.Scrubber(ctx.db, ctx.guard).run(frozen)
+        for path in [Path(path) for path in self._copies]:
+            if frozen() or self._copies.get(str(path)) != self._stamp(path):
+                return False
+            with contextlib.closing(vault.Copy(path)) as copy:
+                work = secret_guard.Scrubber(copy, ctx.guard)
+                if work.done():
+                    continue
+                if not await work.run(frozen):
+                    return False
+                copy.finish()
+            self._copies[str(path)] = self._stamp(path)
+        return not frozen()
+
+    def changed(self) -> None:
+        """The secrets can be read now, or no longer."""
+        ctx, box = self.ctx, self.ctx.db.vault
+        self._env_due, self._copies = True, {}
+        ctx.audit.log("system", "secrets.state", {"state": box.state, "store": box.store})
+        log.info("stored secrets: %s%s", box.state, " (key: %s)" % box.store if box.store else "")
+        ctx.events.publish("secrets.updated", {"state": box.state})
+        teams.refresh(ctx)
+
+    async def _env_files(self) -> bool:
+        """Env files live in memory (/run) and are gone after a restart of the machine; an older version kept them on
+        the disk; and while the secrets were locked some were written without them."""
+        ctx = self.ctx
+        programs = ctx.db.q("SELECT id, slug FROM programs ORDER BY id")
+        if not programs:
+            self._env_due = False
+            return True
+        try:
+            where = (await ctx.gridctl.run("secrets-status")).get("env") or {}
+        except GridctlError as exc:
+            self._note("the env files could not be looked at: %s" % exc)
+            return False
+        done = True
+        for program in programs:
+            text = api_resources.program_env_text(ctx, program["id"])
+            if program["id"] not in ctx.env_dirty and (where.get(program["slug"]) == "run" or
+                                                       (not text and where.get(program["slug"]) != "etc")):
+                continue
+            try:
+                await api_resources.sync_program_env(ctx, program)
+            except GridctlError as exc:
+                self._note("the env file of %s could not be written: %s" % (program["slug"], exc))
+                done = False
+        self._env_due = not done
+        return done
+
+    def _seal_copies(self) -> bool:
+        folder, good = self.ctx.data_dir / "update", True
+        found = [folder / "previous.db"]
+        try:
+            found += [path for path in (folder / "replaced").glob("grid.db*") if not path.name.endswith(("-wal", "-shm", "-journal"))]
+        except OSError:
+            return False
+        for path in found:
+            try:
+                before = self._stamp(path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                good = False
+                continue
+            if self._copies.get(str(path)) == before:
+                continue
+            if self.ctx.db.vault.seal_copy(path):
+                self._copies[str(path)] = self._stamp(path)
+            else:
+                self._note("the secrets in %s could not be encrypted yet" % path.name)
+                good = False
+        return good
+
+    @staticmethod
+    def _stamp(path: Path) -> tuple:
+        found = os.lstat(path)
+        return found.st_ino, found.st_mtime_ns, found.st_size
+
+    async def reset(self) -> list[dict]:
+        """Give up what cannot be read. Raises GridctlError, and then nothing has changed."""
+        async with self._turn:
+            box = self.ctx.db.vault
+            box.unlock(may_change_store=False)      # it may have come in this moment
+            if box.state == "locked":
+                await self.ctx.gridctl.run("secrets-forget")
+            gone = box.reset()
+            box.unlock(may_change_store=False)
+            self.changed()
+        self.ctx.audit.log("user", "secrets.reset", {"removed": gone})
+        self.ctx.events.publish("providers.updated", {})
+        self.ctx.events.publish("resources.updated", {"program_id": None})
+        return gone
+
+
+async def get_secrets(request: web.Request) -> web.Response:
+    return json_response(get_ctx(request).db.vault.public())
+
+
+async def reset_secrets(request: web.Request) -> web.Response:
+    """``{"confirm": true}``: remove the stored values that cannot be decrypted, so that they can be entered again."""
+    ctx = get_ctx(request)
+    data = await read_json(request)
+    if data.get("confirm") is not True:
+        raise ApiError(400, "confirm must be true: the API keys and passwords that cannot be read are removed for good")
+    try:
+        await ctx.secrets.reset()
+    except GridctlError as exc:
+        raise ApiError(exc.status, f"Nothing was removed: {exc}")
+    return json_response(ctx.db.vault.public())
+
+
+async def forget_lost(request: web.Request) -> web.Response:
+    """The user has read which ones have to be entered again."""
+    ctx = get_ctx(request)
+    await read_json(request, allow_empty=True)
+    ctx.db.vault.forget_lost()
+    return json_response(ctx.db.vault.public())
+
+
+def setup_routes(app: web.Application) -> None:
+    app.router.add_get("/api/secrets", get_secrets)
+    app.router.add_post("/api/secrets/reset", reset_secrets)
+    app.router.add_post("/api/secrets/seen", forget_lost)

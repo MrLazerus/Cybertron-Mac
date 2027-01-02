@@ -232,6 +232,7 @@ class CompatCase:
 
             # 2. The older one: it starts, and everything it offers works.
             with grid(self.old, self.data) as port:
+                check_compat.enter_key_again(port, self.old)
                 if self.knows_teams:
                     # It knows the company, and that messages cannot be switched on.
                     shown = call(port, "GET", "/api/teams")

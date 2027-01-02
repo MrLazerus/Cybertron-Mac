@@ -14,7 +14,9 @@ docs/releases/limits.json) on, with both versions taken from git and run on this
   1. the old version creates programs, messages, brain files, routines and resources; a copy of the
      database is taken
   2. the new version opens the data, must show all of it, changes some, adds more and stops all programs
-  3. the old version is started on that, must show all of it and still run an old and a new program
+  3. the old version is started on that, must show all of it and still run an old and a new program. A version
+     from before secrets were encrypted cannot read them, so there the API key is entered again first, as its
+     user would have to. Nobody has to after a rollback: that is step 4
   4. the copy of the database is put back, and the old version must show its content and the brain files,
      and run a program
   5. the old version is started on a grid that the new version made from nothing
@@ -271,6 +273,13 @@ def new_program(port: int, name: str, provider: int) -> int:
         time.sleep(0.1)
 
 
+def enter_key_again(port: int, tree: Path) -> None:
+    """For a version that cannot decrypt secrets (it has no vault.py) on a database of one that encrypts them."""
+    if not (tree / "server" / "cybertron" / "vault.py").exists():
+        for entry in call(port, "GET", "/api/providers")["providers"]:
+            call(port, "PUT", "/api/providers/%d" % entry["id"], {"api_key": MODEL_KEY})
+
+
 def shared_notes(text: str, private_to: int) -> dict:
     return {"resources": [
         {"name": "Shared note", "kind": "note", "location": "somewhere", "notes": text, "env": {"SHARED_VALUE": "1"}},
@@ -488,6 +497,7 @@ def compare(old: Path, new: Path, folder: Path) -> None:
             after = view(port)
         with step("the old version on the data of the new one"), grid(old, data) as port:
             expect(view(port), after)
+            enter_key_again(port, old)
             call(port, "POST", "/api/kill", {"on": False})
             for number in (program_numbers(after)[0], program_numbers(after)[-1]):
                 run_program(port, number, "old-again-%d" % number)
@@ -504,6 +514,7 @@ def compare(old: Path, new: Path, folder: Path) -> None:
             made = view(port)
         with step("the old version on a grid the new one made"), grid(old, fresh) as port:
             expect(view(port), made)
+            enter_key_again(port, old)
             run_program(port, new_program(port, "Later", call(port, "GET", "/api/providers")["providers"][0]["id"]), "old-later")
 
 

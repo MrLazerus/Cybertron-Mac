@@ -176,7 +176,7 @@ class TestProgramLifecycle(GridctlCase):
         self.assertFalse(again["created"])
         self.assertNotIn("useradd", "\n".join(again["commands"]))
         self.assertEqual(self.conf("scout")["INTERNET"], "off")
-        self.assertEqual((self.root / "etc/cybertron/programs/scout.env").read_text(), "API_KEY=abc\n")
+        self.assertEqual((self.root / "run/cybertron-env/scout.env").read_text(), "API_KEY=abc\n")
 
     def test_display_conflicts(self):
         self.ok("program-create", "scout", "10")
@@ -322,7 +322,7 @@ class TestEnvSudoInternet(GridctlCase):
     def setUp(self):
         super().setUp()
         self.ok("program-create", "scout", "10")
-        self.env_file = self.root / "etc/cybertron/programs/scout.env"
+        self.env_file = self.root / "run/cybertron-env/scout.env"
 
     def test_env_replaces_file_without_restarting_programd(self):
         data = self.ok("program-env", "scout", stdin="NAS_USER=build\nNAS_PASS=p@ss w0rd=\"x\"\n\n_X1=\n")
