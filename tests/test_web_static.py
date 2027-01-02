@@ -314,7 +314,7 @@ API_ROUTES = [
     r"/api/gpu/(workspace|log|units)", r"/api/gpu/units/{}", r"/api/gpu/jobs/{}/{}/cancel",
     r"/api/programs/{}/code", r"/api/programs/{}/code/(rules|settings|file|sessions)", r"/api/programs/{}/code/sessions/{}",
     r"/api/programs/{}/code/sessions/{}/(messages|stop|diff)",
-    r"/api/admin/[\w/{}-]+(\?[\w={}&-]*\*)?",         # test_admin_routes.py compares these with the server's routes
+    r"/api/admin/[\w/{}-]+(\?[\w={}&-]*)?",         # test_admin_routes.py compares these with the server's routes
 ]
 API_ROUTE_RES = [re.compile("^" + r.replace("{}", r"\{\}") + "$") for r in API_ROUTES]
 
