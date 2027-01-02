@@ -97,7 +97,7 @@ export function mountSuggestions(container) {
     ];
   }, () => alive);
   live.on('admin.suggestions', debounce(() => alive && read().catch(() => {}), 300));
-  live.on('brain.updated', debounce(() => alive && read().catch(() => {}), 600));
+  live.on('brain', debounce(() => alive && read().catch(() => {}), 600));
   return {
     destroy() {
       alive = false;

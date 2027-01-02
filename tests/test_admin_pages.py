@@ -262,6 +262,13 @@ class TogetherWithTeamsTests(unittest.TestCase):
         self.assertLessEqual({"recorder", "syslog", "snapshots", "rules", "scorecards", "triggers", "machines", "devices", "suggestions"}, written)
         self.assertEqual(written - listed, set())
 
+    def test_pages_listen_to_what_the_store_sends(self):
+        store = "".join((WEB / "js" / name).read_text(encoding="utf-8") for name in ("store.js", "app.js"))
+        for path in (WEB / "js" / "admin").glob("*.js"):
+            for topic in re.findall(r"live\.on\('([\w.-]+)'", path.read_text(encoding="utf-8")):
+                with self.subTest(path.name, topic=topic):
+                    self.assertTrue(topic.startswith("admin.") or "emit('%s'" % topic in store or "case '%s':\n      emit(type" % topic in store)
+
     def test_always_allow_only_when_no_rule_no_origin_and_no_gpu_job_is_against_it(self):
         approvals = (WEB / "js" / "approvals.js").read_text(encoding="utf-8")
         self.assertIn("!rule && alwaysOffered(origin) && !isGpuTool(toolName) ? button('Always allow'", approvals)

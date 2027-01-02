@@ -476,7 +476,8 @@ check('approve', sent.at(-1).url === '/api/approvals/7' && JSON.stringify(sent.a
 
 store.applySnapshot({ version: '1', programs: [program], pending_approvals: [
   { id: 1, program_id: 1, tool: 'gpu_lora_train', args: { model: 'small' }, gpu, created_at: '2027-01-01T10:00:00Z' },
-  { id: 2, program_id: 1, tool: 'shell_exec', args: { command: 'ls' }, created_at: '2027-01-01T10:00:00Z' }] });
+  { id: 2, program_id: 1, tool: 'shell_exec', args: { command: 'ls' }, created_at: '2027-01-01T10:00:00Z' },
+  { id: 3, program_id: 1, tool: 'gpu_job_cancel', args: { job: 'j1' }, gpu: null, rule: { text: 'Ask me first' }, created_at: '2027-01-01T10:00:00Z' }] });
 const indicator = new El('button');
 indicator.getBoundingClientRect = () => ({ bottom: 0, right: 0 });
 const create = document.createElement;
@@ -488,6 +489,7 @@ await click(indicator);
 const pop = body.all().find((n) => n.className.includes('approvals-pop'));
 const items = pop.all().filter((n) => n.className === 'approval-item');
 check('popover', shown(items[0]).includes('Ada wants to train') && !shown(items[0]).includes('Always allow') && shown(items[1]).includes('ls') && shown(items[1]).includes('Always allow'), shown(pop));
+check('popover_names_the_tool_when_only_a_rule_asks', /cancel/i.test(shown(items[2])) && shown(items[2]).includes('Ask me first') && !shown(items[2]).includes('Always allow'), shown(items[2]));
 
 // --- the switch of a program --------------------------------------------------------------------------
 const { mountResources } = await mod('views/resources.js');
@@ -539,7 +541,7 @@ class GpuCardTests(_Harness):
     SOURCE = CARDS
 
     def test_all(self):
-        self.check_all(14)
+        self.check_all(15)
 
 
 class GpuStaticTests(unittest.TestCase):

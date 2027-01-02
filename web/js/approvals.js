@@ -170,7 +170,8 @@ export function initApprovalsIndicator(btn, { openProgram }) {
               },
             }),
             h('span', { class: 'muted small', text: relTime(approval.created_at) })),
-          isGpuTool(approval.tool) ? gpuApproval(approval.gpu, approval.args, program?.name) : [
+          // Without a card of a job (a rule asks about a tool that only looks) the name of the tool has to be there.
+          approval.gpu && isGpuTool(approval.tool) ? gpuApproval(approval.gpu, approval.args, program?.name) : [
             approval.code ? approvalAbout(approval, program, { whole: true }) : h('div', { class: 'approval-tool' }, icon(toolIcon(approval.tool)),
               h('span', { class: 'label', text: toolLabel(approval.tool) }),
               h('span', { class: 'approval-args', text: toolSummary(approval.tool, approval.args) })),
