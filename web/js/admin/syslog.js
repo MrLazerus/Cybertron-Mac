@@ -86,18 +86,17 @@ export function syslogCard() {
       confirm: () => ({ title: 'Send events to a log collector?', message: `Events about your programs will leave this machine and go to ${host.value.trim() || 'the collector'}.`, detail: 'You can switch it off at any time.' }),
       save: (wanted) => store(wanted ? { ...values(), on: true } : { on: false }),
     });
-    const verify = toggle({
-      title: 'Check the collector\'s certificate',
-      hint: 'Keep this on. It makes sure that the events go to your collector and to nobody else.',
+    const unchecked = toggle({
+      title: 'Send without checking the certificate',
+      hint: 'Keep this off. The check makes sure that the events go to your collector and to nobody else.',
+      warn: true,
       info: [
-        'Cybertron only sends when the certificate of the collector is valid and belongs to its name.',
-        'Without the check, somebody on the network could pretend to be the collector and read everything. To undo it, switch it on again.',
+        'Cybertron normally only sends when the certificate of the collector is valid and belongs to its name. This leaves that check out.',
+        'Without it, somebody on the network could pretend to be the collector and read everything. To undo it, switch it off.',
       ],
-      value: cfg.verify,
-      save: async (wanted) => {
-        if (!wanted && !(await confirmDialog({ title: 'Send without checking?', message: 'Somebody on your network could pretend to be the collector and read the events.', confirmLabel: 'Do not check', danger: true }))) throw new Error('The certificate is still checked.');
-        await store({ verify: wanted });
-      },
+      value: !cfg.verify,
+      confirm: { title: 'Send without checking?', message: 'Somebody on your network could pretend to be the collector and read the events.', confirmLabel: 'Do not check', danger: true },
+      save: (wanted) => store({ verify: !wanted }),
     });
     const contents = toggle({
       title: 'Include contents',
@@ -132,7 +131,7 @@ export function syslogCard() {
     return [main.node, status,
       h('div', { class: 'sys-where' }, field('Collector (name or address)', host), field('Port', port, { hint: 'Usually 6514' })),
       h('fieldset', { class: 'sys-kinds' }, h('legend', { class: 'label', text: 'Which events' }), boxes.map((b) => b.node)),
-      contents.node, verify.node,
+      contents.node, unchecked.node,
       h('details', { class: 'advanced' }, h('summary', { text: 'Certificates and queue' }), h('div', { class: 'stack sys-more' }, ca.node, cert.node, key.node,
         field('Keep at most (MB) while the collector is away', size, { hint: 'When it is full, the oldest events are dropped, and the collector is told how many.' }), clear)),
       result, h('div', { class: 'form-actions' }, test, save)];
