@@ -158,7 +158,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
         for number in sorted(self._due):
             if self.admin.may_start() or not self._auto():
                 return
-            if self.ctx.runtime.is_working(number) or number in self._working:
+            if self.ctx.runtime.is_working(number) or number in self._working or ask.program_locked(self.ctx, number):
                 continue
             self._due.discard(number)
             program = self.db.one("SELECT * FROM programs WHERE id=?", (number,))
@@ -317,7 +317,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
         program = self.db.one("SELECT * FROM programs WHERE id=?", (number,)) if type(number) is int else None
         if program is None:
             raise ApiError(404, "There is no such program.")
-        why = self.admin.may_start()
+        why = self.admin.may_start() or ask.locked(ask.provider_of(self.ctx, program)[0])
         if why:
             raise ApiError(409, why)
         if program["id"] in self._working:

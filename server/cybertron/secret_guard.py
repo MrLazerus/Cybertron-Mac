@@ -1,4 +1,4 @@
-"""Keeps the values of stored secrets out of what the server stores, shows and logs (SPEC section 13).
+"""Keeps the values of stored secrets out of what the server stores, shows and logs (SPEC section 15).
 
 ``Guard`` knows every secret that can be read at the moment and hands out a ``Redactor`` (cybertron_common/redact.py):
 for one program, which names its own secrets, and for everything else, which names none. Of secrets that a program does
@@ -255,7 +255,17 @@ TABLES: dict[str, tuple[str, str | None, dict[str, Callable[[Redactor, str], str
     "code_history": ("id", "session_id", {"msg": _history_cell}),
     "code_rules": ("program_id", "program_id", {"rules": _rules_cell}),
     "code_changes": ("id", "session_id", {"old_text": _whole_cell, "new_text": _whole_cell}),
+    # The admin features (admin/). Not the texts of suggestions that are looked for in instructions or put back into them.
+    "admin_events": ("id", "program_id", {"title": None, "detail": _json_cell}),
+    "admin_jobs": ("id", "program_id", {"title": None, "text": None, "result": None, "error": None}),
+    "admin_work": ("id", "program_id", {"title": None, "result": None, "error": None}),
+    "admin_trigger_runs": ("id", "program_id", {"what": None, "data": None, "error": None}),
+    "admin_suggestions": ("id", "program_id", {"reason": None}),
+    "admin_reviews": ("id", "program_id", {"summary": None}),
+    "admin_scores": ("id", None, {"results": _json_cell, "error": None}),
 }
+# Left as they are: the worker would be given the marker. machines.py cleans the text of a job when it ends.
+_NOT_YET = {"admin_jobs": "status IN ('queued','sent','running')"}
 # How to get from that column to the program.
 _PROGRAM = {"program_id": "program_id", "session_id": "(SELECT s.program_id FROM code_sessions s WHERE s.id=session_id)"}
 
@@ -268,7 +278,7 @@ def scrub_rows(db: Any, red_of: Callable[[int | None], Redactor], table: str, af
     if not columns or not {key, owner or key} <= there:
         return None
     names = ", ".join([key, *([_PROGRAM[owner] + " AS its_program"] if owner else []), *columns])
-    rows = db.q("SELECT %s FROM %s WHERE %s>? ORDER BY %s LIMIT ?" % (names, table, key, key), (after, SCRUB_ROWS))
+    rows = db.q("SELECT %s FROM %s WHERE %s>? AND COALESCE(%s, 0)=0 ORDER BY %s LIMIT ?" % (names, table, key, _NOT_YET.get(table, "0"), key), (after, SCRUB_ROWS))
     changes = []
     for row in rows:
         red = red_of(row["its_program"] if owner else None)

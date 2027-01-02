@@ -34,7 +34,7 @@ CHAIN_EVENTS = 3000
 MAX_HELD = 2000                 # events kept in memory while storage.py copies the database; no program works then
 ROW_COST = 200                  # bytes of a row besides its texts, roughly
 
-SECURITY = ("auth.", "security.", "grid.kill", "approval.", "rules.", "devices.", "phones.", "machines.", "syslog.", "recorder.",
+SECURITY = ("auth.", "security.", "grid.kill", "approval.", "rules.", "devices.", "phones.", "machines.", "syslog.", "recorder.", "secrets.",
             "desktop.control", "program.access", "program.local_network", "mcp.tool")
 RUN_KINDS = ("run_started", "run_ended", "model_call", "tool", "file", "approval", "question", "answer")
 PROBLEMS = ("error", "denied", "expired", "interrupted", "max_steps", "failed", "cancelled")

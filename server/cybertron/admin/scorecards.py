@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
         self._note(row, "started", "Test of %s started" % row["model"])
         broken = 0
         while len(results) < len(asked):
-            self._wait_for(self._busy())
+            self._wait_for(self._busy() or ask.locked(self._provider(row)))
             if number in self._stop:
                 self._stop.discard(number)
                 self._finish(number, "stopped", "Stopped by you.")

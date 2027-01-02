@@ -161,16 +161,18 @@ BAD_JSON_RETRY = " Call the tool again with a valid JSON object."
 ROUTINE_BUSY = "its previous run is still queued or in progress"
 
 FILL_IN_TOOLS = frozenset({"file_write", "file_edit", "browser_type", "desktop_type"})      # see _filled_in
+# Only these arguments. A path with such a text is refused: the rules and the user would have judged another one.
+FILL_IN_ARGS = frozenset({"content", "old", "new", "old_string", "new_string", "text"})
 SHELL_TOOLS = frozenset({"shell_exec", "shell_background"})
 _HIDDEN = re.compile(r"\[secret (?:[\w.-]+ )?hidden(?:, encoded)?\]")
 USE_THE_NAME = ("Not run: the command contains \"[secret ... hidden]\", which stands where the value of a secret was taken out. "
                 "In a shell command use the variable by its name, for example \"$NAME\".")
 EDIT_THE_REST = ("Not run: the arguments contain \"[secret ... hidden]\" in a form that cannot be turned back into the value, and "
                  "writing it would destroy the secret that stands there. Change only the part that you mean to change, with "
-                 "file_edit, and leave every line with such a text out of old_string and new_string. To write a secret of your "
+                 "file_edit, and leave every line with such a text out of its old and new text. It can never stand in a path. To write a secret of your "
                  "own, use its variable in a shell command, for example \"$NAME\".")
 # What could write such a text over the secret somewhere else. Nothing is filled in there.
-PASSING_ON_TOOLS = frozenset({secret_requests.NAME, "browser_eval"})
+PASSING_ON_TOOLS = frozenset({secret_requests.NAME, "browser_eval", "machine_job"})
 LEAVE_IT_OUT = ("Not run: the arguments contain \"[secret ... hidden]\", which stands where the value of a secret was taken out. This "
                 "tool would pass on these words instead of the value, and could overwrite the secret with them. Leave that part out.")
 
@@ -2982,7 +2984,8 @@ class Runtime:
             return args
         guard = getattr(self.ctx, "guard", None)
         values = {**api_resources.program_variables(self.ctx, program_id), **(guard.named(program_id) if guard is not None else {})}
-        return fill_in(args, {key: value for key, value in values.items() if value is not None})
+        known = {key: value for key, value in values.items() if value is not None}
+        return {key: fill_in(value, known) if key in FILL_IN_ARGS else value for key, value in args.items()}
 
     @staticmethod
     def _cannot_be_written(name: str, filled: dict) -> bool:

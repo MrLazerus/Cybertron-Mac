@@ -51,7 +51,7 @@ tests/                        pytest (stdlib unittest style is fine; run with py
 | Updater | `/usr/local/lib/cybertron-update/current` (root): the updater, its checks and the release keys in force. State in `/var/lib/cybertron-update` (root; only `status.json` is readable by others). The version before the last upgrade: `/opt/cybertron.prev`. See §12 |
 | Per-program config | `/etc/cybertron/programs/<slug>.conf` (0644): `DISPLAY_NUM=`, `CDP_PORT=`, `GEOMETRY=1440x900` |
 | Per-program secrets env | `/run/cybertron-env/<slug>.env` (0640 root:program-<slug>, memory only): `KEY=value` lines for resources. `/etc/cybertron/programs/<slug>.env` stays, empty |
-| Key of the stored secrets | `/run/cybertron-secrets/` (memory only): `host.key` from the launcher, or `local.key`; see §13 |
+| Key of the stored secrets | `/run/cybertron-secrets/` (memory only): `host.key` from the launcher, or `local.key`; see §15 |
 | Per-program run dir | `/run/cybertron/<slug>/` (2770 program-<slug>:cybertron) |
 | VNC socket | `/run/cybertron/<slug>/vnc.sock` (0660) — Xtigervnc `-rfbunixpath`, no TCP listener, SecurityTypes None |
 | programd socket | `/run/cybertron/<slug>/programd.sock` (0660) |
@@ -77,7 +77,7 @@ print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
 | `desktop-start|desktop-stop|desktop-restart <slug>` | start/stop/restart both units (desktop then programd) |
 | `program-status <slug>` | `{"desktop":"active|inactive|failed|activating","programd":"...","display":N}` |
 | `program-env <slug>` | replace `<slug>.env` with stdin (validated `^[A-Z_][A-Z0-9_]*=.*$` lines), restart programd |
-| `secrets-status` | read-only: `{"store":"host|local|none|unknown","key_id","pending_id","replaceable":bool,"local":bool,"host":bool,"host_id","env":{slug:"run|etc|none"}}` (§13) |
+| `secrets-status` | read-only: `{"store":"host|local|none|unknown","key_id","pending_id","replaceable":bool,"local":bool,"host":bool,"host_id","env":{slug:"run|etc|none"}}` (§15) |
 | `secrets-key` | takes the key of the user's keystore from stdin into `/run`; as long as none is recorded, its id is written down first (`pending_id`) |
 | `secrets-adopt <key id>` | the stored secrets use that key now: it is recorded, and the one of this machine, if there is one, is deleted |
 | `secrets-settle` | the server says that nothing depends on the key of `pending_id`: the note goes, unless that key is in `/run` |
@@ -338,7 +338,7 @@ sign-in, so the UI opens straight into the grid, on first run and ever after.
 {"id":1,"name":"Build NAS","kind":"url|ssh|smb|api|database|note|mcp","location":"smb://nas/builds",
  "notes":"how/when to use it","env":{"NAS_USER":"..."},  // env values are returned as "" with env_keys list
  "env_keys":["NAS_USER"],"scope":"program|shared",
- "delivery":"program|server",                           // server: the program never gets the values (§13); in a PUT: absent = as it is
+ "delivery":"program|server",                           // server: the program never gets the values (§15); in a PUT: absent = as it is
  "audience":null,                                         // shared resources only: null = every program, else [program id] ([] = none)
  "mcp":McpConfig}                                         // only when kind == "mcp"
 
@@ -779,7 +779,7 @@ GET  /api/events                        SSE, see 4.4
 `x(sql, params=()) -> int` (lastrowid/rowcount), `tx()` context manager, and creates this schema:
 
 ```sql
--- secrets (api_key, headers, env, and headers and env in mcp) are tokens of secretbox.py: §13
+-- secrets (api_key, headers, env, and headers and env in mcp) are tokens of secretbox.py: §15
 settings(key TEXT PRIMARY KEY, value TEXT);                 -- admin_pw, kill, schema_version, speech_* (api_speech.py),
                                                             -- secrets_* (vault.py, secret_guard.py),
                                                             -- team_enabled, team_revision, team_limits (teams.py),
@@ -813,7 +813,7 @@ approvals(id INTEGER PRIMARY KEY, program_id INTEGER, message_id INTEGER, tool T
 brain_meta(program_id INTEGER, name TEXT, mode TEXT, enabled INTEGER, PRIMARY KEY(program_id, name));  -- program_id 0 = shared
 resources(id INTEGER PRIMARY KEY, program_id INTEGER, name TEXT, kind TEXT, location TEXT, notes TEXT, env TEXT,
           mcp TEXT, mcp_state TEXT,   -- program_id 0 = shared; mcp = McpConfig incl. secrets (JSON), mcp_state = tool cache (JSON)
-          delivery TEXT);             -- NULL = program; server = the program never gets the values of env (§13)
+          delivery TEXT);             -- NULL = program; server = the program never gets the values of env (§15)
 routines(id INTEGER PRIMARY KEY, program_id INTEGER, name TEXT, schedule TEXT, prompt TEXT, enabled INTEGER,
          last_run_at TEXT, next_run_at TEXT, last_status TEXT);
 audit(id INTEGER PRIMARY KEY, at TEXT, actor TEXT, action TEXT, detail TEXT);
@@ -931,7 +931,7 @@ schema is the same as before, so an older version can use the database, and a ro
   from tools, nor an attached picture that `history` still refers to. A program with a run, also a waiting or paused one, is
   skipped and named. What a preview has counted is the most that is removed: a row that has changed, or a conversation that
   was reset in between, ends it (`changed`). The values of stored secrets are taken out of a card before it is shortened: of one
-  that is cut in two, nothing could find the rest later. So while the secrets are `locked` (§13) no card is shortened.
+  that is cut in two, nothing could find the rest later. So while the secrets are `locked` (§15) no card is shortened.
 - *Giving space back*: `storage_shrink.py`, a child process, has three modes. `steps` is `incremental_vacuum` in small pieces.
   `full` is one `VACUUM`, which also converts a file from before this feature; only the user starts it, never an upgrade and never
   the server by itself. `finish` copies the write-ahead file back afterwards. New files are made with
@@ -945,7 +945,7 @@ schema is the same as before, so an older version can use the database, and a ro
 - *`owed`*: after `full` the write-ahead file is as large as the database, and a rollback would read all of it. While it is
   larger than 64 MiB no upgrade starts, neither from the page nor through `gridctl`. If the server stops then, it does not copy the
   file back while closing (`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`); the next start goes on with it in the background.
-- *Stored secrets*: `full` waits for an env file that is being written, and for what looks after the key (§13), because a write follows
+- *Stored secrets*: `full` waits for an env file that is being written, and for what looks after the key (§15), because a write follows
   both and would end it.
 - *Limit for tool details* (off by default): after a tool step that takes a program over its limit, the oldest cards are shortened
   until it is below 90 % of it, at most 20 cards after each step, never the newest 50.
@@ -1042,7 +1042,7 @@ for them. Foundation routes only call the methods above for anything run-related
 - Routines (`scheduler.py`): 5-field cron (`*`, lists, ranges, steps) and `every <N>(m|h|d)`;
   fire `submit(program_id, prompt, source="routine")`; skipped while paused/kill.
 - Every tool call, approval decision, control change and config change goes to `audit`.
-- Secrets: what a program gets of them, `secret_http_request`, and how they are taken out of texts: §13.
+- Secrets: what a program gets of them, `secret_http_request`, and how they are taken out of texts: §15.
 - Messages between programs: a program with a link gets `team_directory`, `team_send`, `team_inbox` and `team_reply`, and the
   section "Your team" in its prompt. One that may give a task also gets `team_task`, `team_tasks` and `team_cancel`, and one
   that has direct reports `team_tasks` and `team_escalate`. Everything a run may do because of them: Deviations "Messages
@@ -1154,7 +1154,7 @@ Single page, Tron look (see `web/css/tron.css` seed tokens below). Layout:
   own = Corporate (OpenAI-compatible server or gateway), Local (Ollama, LM Studio, vLLM; fills in
   no address and no model, and shows the guided setup command on Mac and WSL grids); a Protocol control "OpenAI-compatible" / "Claude (Anthropic)"; LIST MODELS
   saves the form first, like TEST; for a provider that is not added yet it stores the model `choose-a-model` when none is set, for a saved provider an empty model field is left out of the PUT so the stored model stays; `choose-a-model` is a placeholder everywhere: the UI shows "no model", the welcome screen does not count such a provider as connected, and `ProviderConfig` reads it as no model, so a request fails with "No model is chosen for this provider yet" instead of sending the name), shared brain, shared resources (the Resources editor against
-  `/api/resources/shared`; a shared Command server is tested as a program chosen there), stored secrets (§13: how they are kept, what has to be entered again), speech to
+  `/api/resources/shared`; a shared Command server is tested as a program chosen there), stored secrets (§15: how they are kept, what has to be entered again), speech to
   text (Engine Browser | Model provider; for the provider engine an OpenAI-compatible provider —
   Claude-protocol ones are not offered — and a model, default `whisper-1`; Language, empty =
   automatic; one privacy line per engine: "Chrome sends audio to Google, Edge to Microsoft, Safari to
@@ -1720,7 +1720,7 @@ turned on while the files were put back, the desktop of a program with sudo stay
 
 Table `admin_events`: at, run_id, program_id, kind, category (`runs`, `security`, `admin`), actor, title, status, ms, tokens_in, tokens_out, cost, detail (JSON, at most 6,000 characters), size. Kinds: run_started, model_call, tool, file, approval, question, answer, rule, snapshot, trigger, machine, phone, suggestion, scorecard, run_ended, and change for an audit entry.
 
-Secrets are hidden before a text is cut and before it is stored (`admin/redact.py`): every value Cybertron keeps itself (keys of providers, secrets of resources and MCP servers, keys of the admin features; also base64 and URL encoded), text in the form of well-known keys, what stands behind names such as password or token, and the signature in a signed address. An ordinary word that is a password and was typed into a chat cannot be recognized. Only the first 200,000 characters of a text are looked at; what follows is never kept.
+Secrets are hidden before a text is cut and before it is stored (`admin/redact.py`): every value Cybertron keeps itself (keys of providers, secrets of resources and MCP servers, keys of the admin features; also base64 and URL encoded), text in the form of well-known keys, what stands behind names such as password or token, and the signature in a signed address; and everything that the redactor of the stored secrets knows (section 15, "In texts"). An ordinary word that is a password and was typed into a chat cannot be recognized. Only the first 200,000 characters of a text are looked at; what follows is never kept.
 
 Limits: 30 days (1 to 365), 200 MB (10 to 2,000) and 500,000 events; the oldest go first, checked every 200 events and every hour. SQLite reuses the freed space; the database file does not shrink by itself. While an upgrade runs nothing is written.
 
@@ -1834,7 +1834,7 @@ before, also files over 1 GB; what the snapshot had left out stays, with everyth
 
 *Files.* Paths are resolved by the program's tool daemon (`POST /v1/paths`: the entry itself, and where it leads to when links are followed), so links and the working directory count. A delete rule also asks before a file that exists is overwritten. Changing hidden files at the top of the home folder, or anything in `~/bin`, asks, because they can change what commands do; that also holds for rules about commands, websites and the shell. Connected tools (MCP) and the mouse and keyboard ask, because their effect cannot be read off the call.
 
-*Websites.* The addresses of `browser_navigate` and `browser_tabs`, and of `curl` and `wget`. Links that are clicked and pages that forward are not covered.
+*Websites.* The addresses of `browser_navigate`, `browser_tabs` and `secret_http_request`, and of `curl` and `wget`. Links that are clicked and pages that forward are not covered.
 
 *Cost.* Before every model call: what was used so far, plus the size of the next request. A model without a price asks once per run. An approval allows the same amount again. `admin_spend` holds the sums per day and program, also while the recorder is off. Calls that are on their way are counted with their estimate, so several programs together cannot pass the limit at once, and so is a call that was called off. The answer to the last call can go over the limit.
 
@@ -1893,7 +1893,7 @@ A trigger has a source, a task in the user's words, and a program or a team that
 | code push | every 3 min, the branches of a git server over https, as `git ls-remote` does; no redirects are followed |
 | web form | `POST /hook/<secret>` on the encrypted listener (13.7), form or JSON up to 64 KB; only the hash of the secret is kept |
 
-**From an event to a run.** An event becomes a row in a queue: at most 20 waiting for each trigger, what comes on top is dropped and listed, and what has waited for 24 hours is dropped. A trigger has one run at a time, and limits per hour (6, at most 60) and per day (24, at most 500). All triggers together start at most 60 runs an hour. Nothing starts while the kill switch is on, an upgrade runs, the program is paused, or the program is busy. A time that comes while the last run is not finished is skipped. A failing source is asked less and less often, up to every 4 hours, and its trigger is switched off after 10 failures in a row; also after 5 failed runs in a row.
+**From an event to a run.** An event becomes a row in a queue: at most 20 waiting for each trigger, what comes on top is dropped and listed, and what has waited for 24 hours is dropped. A trigger has one run at a time, and limits per hour (6, at most 60) and per day (24, at most 500). All triggers together start at most 60 runs an hour. Nothing starts while the kill switch is on, the stored secrets are locked, an upgrade runs, the program is paused, or the program is busy. A time that comes while the last run is not finished is skipped. A failing source is asked less and less often, up to every 4 hours, and its trigger is switched off after 10 failures in a row; also after 5 failed runs in a row.
 
 **What such a run may do.** What arrived was not written by the user. It reaches the model between two lines with a random mark, as information. That alone is no protection, so the server decides: in a run that a trigger started, only a fixed list of tools works without a question (reading, writing files that are not hidden and not in a `bin` folder, looking at the screen or the page, commands whose whole effect is known and that contact nobody). Everything else waits for an approval card, also in a program whose approvals are switched off, and the card says that a trigger started the work. A tool that is added to Cybertron later asks by default. Rules (13.4) apply on top.
 
@@ -1901,7 +1901,7 @@ What arrived stays in the conversation of the program after such a run. A later 
 
 **Limits.** A program can put files into the folder that it watches and so start itself again; only the limits stop that. The sender of an email can be faked. Who knows the address of a form can use it. Signatures of web hooks are not checked.
 
-Tables: `admin_triggers`, `admin_trigger_runs` (the contents of an event are deleted when its run starts or it is dropped; rows go after 30 days). Mail passwords and repository keys are kept like the keys of providers, never returned, and hidden in the recorder. Changing the mail server or the account needs the password again.
+Tables: `admin_triggers`, `admin_trigger_runs` (the contents of an event are deleted when its run starts or it is dropped; rows go after 30 days). Mail passwords and repository keys are never returned, and hidden in the recorder. They are not encrypted yet (section 15). Changing the mail server or the account needs the password again.
 
 Routes: GET, POST `/api/admin/triggers` (`name, kind, program_id | unit_id, task, config, secret, per_hour, per_day`); PUT, DELETE `/api/admin/triggers/{id}` (`enabled` too); POST `/api/admin/triggers/{id}/test` (looks at the source, starts nothing); POST `/api/admin/triggers/{id}/address` (form: a new address, shown once); GET `/api/admin/triggers/{id}/runs`. At most 50 triggers. SSE `admin.triggers`.
 
@@ -1969,110 +1969,6 @@ POST `/api/admin/phones/{id}/test` sends a test alert.
 
 Tables `admin_reviews` (20 for each program), `admin_suggestions` (200); setting `admin_suggestions_auto`. Routes: GET `/api/admin/suggestions`; PUT `/api/admin/suggestions/settings` (`auto`); POST `/api/admin/suggestions/review` (`program_id`), `/{id}/accept` (`hash`), `/{id}/reject`, `/{id}/undo`. SSE `admin.suggestions`.
 
-## 13. Stored secrets
-
-**What is a secret.** `providers.api_key`, the values of `providers.headers`, the values of `resources.env`, and the values of
-`headers` and `env` in `resources.mcp`. Names are not secret. Something typed into a URL, a location, notes, `mcp.args` or
-`extra_body` is not treated as a secret.
-
-**At rest** (`secretbox.py`, `vault.py`). Each value is a token `cybsec1:<key id>:<base64url(nonce + ciphertext + tag)>` in the
-column it always had: ChaCha20-Poly1305 (RFC 8439), with its purpose (`provider.api_key`, `resource.env:NAS_PASSWORD`, ...) as
-associated data, so that a token cannot be moved to another field. The cipher is written in Python, because nothing may be installed
-with pip and the standard library has none. It is checked against the vectors of the RFC; it does not run in constant time.
-
-- The *data key* encrypts the values. It is in `settings.secrets_keyring`, encrypted with the *store key*.
-- The *store key* is never in the database, on a command line, in a log or in an answer.
-
-| Where Cybertron runs | Store key |
-|---|---|
-| started by the Mac launcher | an item of the login keychain, service `io.github.mrlazerus.cybertron.secrets` |
-| started by `Start-Cybertron.ps1` in WSL mode | a file below `%LOCALAPPDATA%\Cybertron`, encrypted with DPAPI for the Windows user |
-| anywhere else (Linux without a launcher, a VM in ssh mode) | `systemd-creds` with the host key of systemd, which only root can read and which is on the same disk. A TPM is not used |
-
-The server is the user `cybertron` in the VM and reaches no keystore of the host. The launcher hands the key over through stdin
-after each start (`gridctl secrets-key`), root puts it into `/run/cybertron-secrets`, which is memory, and the server reads it there.
-A new grid begins with a key of `systemd-creds`; when the launcher's has come, the data key is encrypted with that one, and root's
-is deleted (`secrets-adopt`), after the change has reached the disk. Until then the data key is encrypted with both, so a restart in between,
-or a launcher that then brings another key, locks nothing. While the machine runs, the first key that arrives counts and another one is refused.
-
-Where `systemd-creds` does not work, there is no key of this machine and the first one is the launcher's. So root writes down the id of a key
-before it puts it into `/run` (`/etc/cybertron/secrets/pending.json`), and the server has every key of a keystore that the database depends on
-recorded (`secrets-adopt`, `store.json`), also when there is no other one to delete. As long as an id is written down, the launchers make no other key,
-root takes none and makes none of its own. The exception (`replaceable`): this machine had its own key when that one came, and has it now, so that it
-opens everything. When nothing is encrypted with a key of a keystore, the server has the note removed (`secrets-settle`). Starting over (`POST /api/secrets/reset`) always leads to a state
-in which a new key can come.
-
-| State (`GET /api/secrets`) | |
-|---|---|
-| `ready` | encrypts and decrypts |
-| `plain` | nothing is encrypted and there is no key: old values work, new secrets are refused (503, code `secrets_locked`) |
-| `locked` | there are encrypted values and not their key: they stay as they are, what needs them says so, new secrets are refused |
-
-Nothing makes a new key while encrypted values exist. Only `POST /api/secrets/reset`, after the user has confirmed it, gives up
-what cannot be read. Names of what has to be entered again are then in `lost`.
-
-**Migration.** At the start and whenever a key arrives; in one transaction, so an interruption leaves all or nothing; again and
-again without an effect. Afterwards the database is compacted and its WAL emptied (`secure_delete` is on), when no program is working or after an
-hour. When the disk is too full for that or the file is larger than 1 GiB, it is tried again every hour, and `compacted` in `GET /api/secrets` stays
-false: unused parts of the file can then still hold older values. The same goes for a copy. All of this also waits while an upgrade waits, and while the storage
-management (§4.6) works on the database or has a large write-ahead file left to copy back; its `full` counts as compacting too; while it copies the whole database, nothing is encrypted either. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
-API keys have to be entered again. The rollback of an upgrade does not need that, because it restores the database of that version.
-
-**Copies.** A database that is copied has tokens in it. The copy that the updater makes before an upgrade (§12) is never changed while the
-upgrade can still need it. In the first upgrade from a version without encryption it therefore holds the secrets as they were until the
-upgrade has ended; then the server encrypts them in it. There is no export of users, programs or diagnostics in this version. On another
-computer, a restored database is `locked`, and the secrets have to be entered again.
-
-**What a program gets.** The env file of a program is in `/run/cybertron-env/<slug>.env` (memory). `resources.delivery` decides for each resource:
-
-- NULL or `program`: its variables are in that file, and the program can read them. This is the default, and it is the only
-  way for command line tools, ssh, databases, file shares, signatures and secrets in a request body.
-- `server`: they are never in the file. Possible for a resource of any kind but `mcp` whose location is an http(s) address. Handing them over, or
-  another scheme, host or port in the location, needs the values again.
-
-With both, the tool `secret_http_request` (`secret_requests.py`) uses them without showing them. It is offered when the program has a resource with an
-http(s) location and variables, but not in a run that another program may only ask questions in. The model names the resource, a variable and how it is sent
-(bearer, basic, header, query); the server puts the value in.
-
-- Only to the scheme, host and port of the location. Redirects are reported, not followed. No cookies, no proxy, certificates are always checked.
-- Never a piece from the middle: `Range` and `If-Range` are refused, and the body of an answer 206 or with `Content-Range` is not shown, because
-  a secret that begins or ends outside of the piece could not be recognised.
-- The firewall of the program does not see this request, so the server checks the same: no public address with internet access off, a local
-  address only when `local_network` has it, never this machine. Each address of the name is checked, and the checked ones are used.
-- Access is looked up for every call, and again after an approval.
-- In "ask" mode every call is asked about. ALWAYS ALLOW is stored as `secret_http_request@<resource id>-<mark>`; the mark covers the name, owner
-  and address of the resource. It goes when one of them changes.
-- The answer comes back without the value, also when that is short (from 3 characters). A variable that is sent as the user name is taken out too,
-  unless it is called like one (`*_USER`, `*_LOGIN`). `Set-Cookie` is left out. A service that repeats what it was sent
-  can therefore be used to test guesses for a short secret, so these secrets should be long and random. Only UTF-8, Latin-1 and Windows-1252 are decoded as declared.
-
-MCP servers over HTTP and model providers are contacted by the server as before. A command MCP server gets its `env` and can read it.
-
-**In texts** (`common/cybertron_common/redact.py`, `secret_guard.py`). The values of stored secrets are replaced by `[secret NAME hidden]` in the chat, the Code tab, the
-history, events, approvals, the audit log, the log of the server, answers with errors, results of tools and `terminal.log`. Also found: base64 at any offset, hex,
-URL, JSON and HTML escapes, a token behind `Bearer`, lines of a PEM key, and in a URL the password, a user name that looks like a token (long and mixed,
-not words and numbers) and the values of parameters that are called like a secret (`api_key`, `token`, `sig`; for weaker names such as `key` only what looks like a
-token). Such parts are called after what they are: `NAME_password`, `NAME_user`, `NAME_parameter_api_key`. The log and the audit log do not say the name:
-`[secret hidden]`. Left alone, because replacing them would damage other text: values of fewer than 8 characters; everyday words such as `production`;
-paths; addresses, except for the secrets in them or when the name of the variable says that it is a secret; variables that are called like a user, host,
-region or id (`*_USER`, `*_HOST`, `*_ID`); and a single word under a name that does not sound like a secret (`NAS=correcthorse` is not replaced,
-`NAS_PASSWORD=correcthorse` is). Secrets that the program does not have, or may use but not see, are replaced in its texts from 16 characters on, those of others
-without the name: otherwise it could print a list of guesses and see which one disappears. What was stored earlier is gone through once,
-and again after a new secret. When the model writes the marker in `file_write`, `file_edit`, `browser_type` or `desktop_type`, the program's own value, or that part of it, is put
-in. What cannot be put back is refused, before anybody is asked: `[secret NAME hidden, encoded]`, `[secret hidden]`, a name that stands for more than one value,
-and a secret that the server keeps from the program. Writing it would destroy what stands there. In a shell command every marker is refused, because there the variable does it,
-and in `secret_http_request`, `browser_eval` and the tools of MCP servers, because those would pass it on.
-
-A message to another program and a dataset for the GPU (section 14) are refused when they contain a secret that the program can use.
-Values that only the server uses for it count from 16 characters on, because a refusal would confirm a guess. While such a secret is
-locked, both are refused, because nobody could tell.
-
-This is a net, not a wall: a program that has a value can change it into something that is not recognised. Not covered are files that the program writes,
-brain files, pictures, and values that were replaced or removed before the text was written.
-
-**What still exposes a value:** a variable with delivery `program`; the `env` of a command MCP server; a program with sudo, which is root and can read the memory of the
-server; whoever is root in the VM; any process of the user on the Mac or PC, which can ask the keystore as the launcher does.
-
 ## 14. Use GPU
 
 Programs can have models trained on the GPU of the computer that Cybertron runs on. The VM has no access to the GPU. A service on
@@ -2126,7 +2022,7 @@ take no `unit` and have no exception.
 - What the service would refuse is refused before the owner is asked: no room or time left today, a name that is taken, a model that
   the tool cannot work with, fewer examples than `batch_size`.
 - A dataset is copied first (`<data dir>/gpu-spool`), then checked: form and size (`hostgpu.check_dataset`, the same check that the
-  service makes), and whether it contains a secret that the program can use. While one of those is locked (section 13), nothing can
+  service makes), and whether it contains a secret that the program can use. While one of those is locked (section 15), nothing can
   be said about that, and the copy is refused. The owner approves the copy. Its content is never in arguments, messages or the audit log.
 
 - Datasets and results belong to a program by its slug and its time of creation (`created` in `workspace`), as its jobs do. A new
@@ -2292,6 +2188,119 @@ Under WSL `provision.sh` writes `[automount] ldconfig=false` and `[gpu] enabled=
 **Limits.** On Linux without such a computer
 around it, and wherever no launcher has been heard, the state is `unavailable` with a reason.
 
+## 15. Stored secrets
+
+**What is a secret.** `providers.api_key`, the values of `providers.headers`, the values of `resources.env`, and the values of
+`headers` and `env` in `resources.mcp`. Names are not secret. Something typed into a URL, a location, notes, `mcp.args` or
+`extra_body` is not treated as a secret.
+
+**At rest** (`secretbox.py`, `vault.py`). Each value is a token `cybsec1:<key id>:<base64url(nonce + ciphertext + tag)>` in the
+column it always had: ChaCha20-Poly1305 (RFC 8439), with its purpose (`provider.api_key`, `resource.env:NAS_PASSWORD`, ...) as
+associated data, so that a token cannot be moved to another field. The cipher is written in Python, because nothing may be installed
+with pip and the standard library has none. It is checked against the vectors of the RFC; it does not run in constant time.
+
+- The *data key* encrypts the values. It is in `settings.secrets_keyring`, encrypted with the *store key*.
+- The *store key* is never in the database, on a command line, in a log or in an answer.
+
+| Where Cybertron runs | Store key |
+|---|---|
+| started by the Mac launcher | an item of the login keychain, service `io.github.mrlazerus.cybertron.secrets` |
+| started by `Start-Cybertron.ps1` in WSL mode | a file below `%LOCALAPPDATA%\Cybertron`, encrypted with DPAPI for the Windows user |
+| anywhere else (Linux without a launcher, a VM in ssh mode) | `systemd-creds` with the host key of systemd, which only root can read and which is on the same disk. A TPM is not used |
+
+The server is the user `cybertron` in the VM and reaches no keystore of the host. The launcher hands the key over through stdin
+after each start (`gridctl secrets-key`), root puts it into `/run/cybertron-secrets`, which is memory, and the server reads it there.
+A new grid begins with a key of `systemd-creds`; when the launcher's has come, the data key is encrypted with that one, and root's
+is deleted (`secrets-adopt`), after the change has reached the disk. Until then the data key is encrypted with both, so a restart in between,
+or a launcher that then brings another key, locks nothing. While the machine runs, the first key that arrives counts and another one is refused.
+
+Where `systemd-creds` does not work, there is no key of this machine and the first one is the launcher's. So root writes down the id of a key
+before it puts it into `/run` (`/etc/cybertron/secrets/pending.json`), and the server has every key of a keystore that the database depends on
+recorded (`secrets-adopt`, `store.json`), also when there is no other one to delete. As long as an id is written down, the launchers make no other key,
+root takes none and makes none of its own. The exception (`replaceable`): this machine had its own key when that one came, and has it now, so that it
+opens everything. When nothing is encrypted with a key of a keystore, the server has the note removed (`secrets-settle`). Starting over (`POST /api/secrets/reset`) always leads to a state
+in which a new key can come.
+
+| State (`GET /api/secrets`) | |
+|---|---|
+| `ready` | encrypts and decrypts |
+| `plain` | nothing is encrypted and there is no key: old values work, new secrets are refused (503, code `secrets_locked`) |
+| `locked` | there are encrypted values and not their key: they stay as they are, what needs them says so, new secrets are refused |
+
+Nothing makes a new key while encrypted values exist. Only `POST /api/secrets/reset`, after the user has confirmed it, gives up
+what cannot be read. Names of what has to be entered again are then in `lost`.
+
+**Migration.** At the start and whenever a key arrives; in one transaction, so an interruption leaves all or nothing; again and
+again without an effect. Afterwards the database is compacted and its WAL emptied (`secure_delete` is on), when no program is working or after an
+hour. When the disk is too full for that or the file is larger than 1 GiB, it is tried again every hour, and `compacted` in `GET /api/secrets` stays
+false: unused parts of the file can then still hold older values. The same goes for a copy. All of this also waits while an upgrade waits, and while the storage
+management (§4.6) works on the database or has a large write-ahead file left to copy back; its `full` counts as compacting too; while it copies the whole database, nothing is encrypted either. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
+API keys have to be entered again. The rollback of an upgrade does not need that, because it restores the database of that version.
+
+**Copies.** A database that is copied has tokens in it. The copy that the updater makes before an upgrade (§12) is never changed while the
+upgrade can still need it. In the first upgrade from a version without encryption it therefore holds the secrets as they were until the
+upgrade has ended; then the server encrypts them in it. There is no export of users, programs or diagnostics in this version. On another
+computer, a restored database is `locked`, and the secrets have to be entered again.
+
+**What a program gets.** The env file of a program is in `/run/cybertron-env/<slug>.env` (memory). `resources.delivery` decides for each resource:
+
+- NULL or `program`: its variables are in that file, and the program can read them. This is the default, and it is the only
+  way for command line tools, ssh, databases, file shares, signatures and secrets in a request body.
+- `server`: they are never in the file. Possible for a resource of any kind but `mcp` whose location is an http(s) address. Handing them over, or
+  another scheme, host or port in the location, needs the values again.
+
+With both, the tool `secret_http_request` (`secret_requests.py`) uses them without showing them. It is offered when the program has a resource with an
+http(s) location and variables, but not in a run that another program may only ask questions in. The model names the resource, a variable and how it is sent
+(bearer, basic, header, query); the server puts the value in.
+
+- Only to the scheme, host and port of the location. Redirects are reported, not followed. No cookies, no proxy, certificates are always checked.
+- Never a piece from the middle: `Range` and `If-Range` are refused, and the body of an answer 206 or with `Content-Range` is not shown, because
+  a secret that begins or ends outside of the piece could not be recognised.
+- The firewall of the program does not see this request, so the server checks the same: no public address with internet access off, a local
+  address only when `local_network` has it, never this machine. Each address of the name is checked, and the checked ones are used.
+- Access is looked up for every call, and again after an approval.
+- In "ask" mode every call is asked about. ALWAYS ALLOW is stored as `secret_http_request@<resource id>-<mark>`; the mark covers the name, owner
+  and address of the resource. It goes when one of them changes.
+- The answer comes back without the value, also when that is short (from 3 characters). A variable that is sent as the user name is taken out too,
+  unless it is called like one (`*_USER`, `*_LOGIN`). `Set-Cookie` is left out. A service that repeats what it was sent
+  can therefore be used to test guesses for a short secret, so these secrets should be long and random. Only UTF-8, Latin-1 and Windows-1252 are decoded as declared.
+
+MCP servers over HTTP and model providers are contacted by the server as before. A command MCP server gets its `env` and can read it.
+
+**In texts** (`common/cybertron_common/redact.py`, `secret_guard.py`). The values of stored secrets are replaced by `[secret NAME hidden]` in the chat, the Code tab, the
+history, events, approvals, the audit log, the log of the server, answers with errors, results of tools and `terminal.log`. Also found: base64 at any offset, hex,
+URL, JSON and HTML escapes, a token behind `Bearer`, lines of a PEM key, and in a URL the password, a user name that looks like a token (long and mixed,
+not words and numbers) and the values of parameters that are called like a secret (`api_key`, `token`, `sig`; for weaker names such as `key` only what looks like a
+token). Such parts are called after what they are: `NAME_password`, `NAME_user`, `NAME_parameter_api_key`. The log and the audit log do not say the name:
+`[secret hidden]`. Left alone, because replacing them would damage other text: values of fewer than 8 characters; everyday words such as `production`;
+paths; addresses, except for the secrets in them or when the name of the variable says that it is a secret; variables that are called like a user, host,
+region or id (`*_USER`, `*_HOST`, `*_ID`); and a single word under a name that does not sound like a secret (`NAS=correcthorse` is not replaced,
+`NAS_PASSWORD=correcthorse` is). Secrets that the program does not have, or may use but not see, are replaced in its texts from 16 characters on, those of others
+without the name: otherwise it could print a list of guesses and see which one disappears. What was stored earlier is gone through once,
+and again after a new secret. When the model writes the marker in `file_write`, `file_edit`, `browser_type` or `desktop_type`, the program's own value, or that part of it, is put
+in. What cannot be put back is refused, before anybody is asked: `[secret NAME hidden, encoded]`, `[secret hidden]`, a name that stands for more than one value,
+and a secret that the server keeps from the program. Writing it would destroy what stands there. In a shell command every marker is refused, because there the variable does it,
+and in `secret_http_request`, `browser_eval`, `machine_job` and the tools of MCP servers, because those would pass it on. In a path it is refused
+too: the rules (13.4) and the user would have judged another path.
+
+A message to another program and a dataset for the GPU (section 14) are refused when they contain a secret that the program can use.
+Values that only the server uses for it count from 16 characters on, because a refusal would confirm a guess. While such a secret is
+locked, both are refused, because nobody could tell.
+
+**Together with the admin features (section 13).** Rules about web addresses are held against the address of the resource when a program uses
+`secret_http_request`. The background check also goes over the flight recorder, jobs, trigger runs, reviews and scores. A phone cannot approve a
+call in which a value was taken out. A program's job for another computer is refused when its text contains a secret that the program can use, or
+while one of those is locked; files that go along are not looked at. What a job says stays as it is until
+the job ends, and is cleaned then. While the key of a provider is locked, triggers, jobs for this computer, reviews and tests that need it wait.
+**Not encrypted** are the secrets that the admin features keep themselves: the password or key of a trigger, the private key for the log
+collector, the token of this computer as a worker (all in the database), and the key of the encrypted listener (a file with mode 0600).
+
+This is a net, not a wall: a program that has a value can change it into something that is not recognised. Not covered are files that the program writes,
+brain files, pictures, and values that were replaced or removed before the text was written.
+
+**What still exposes a value:** a variable with delivery `program`; the `env` of a command MCP server; a program with sudo, which is root and can read the memory of the
+server; whoever is root in the VM; any process of the user on the Mac or PC, which can ask the keystore as the launcher does.
+
 ## Deviations
 
 (add notes here)
@@ -2444,7 +2453,7 @@ around it, and wherever no launcher has been heard, the state is `unavailable` w
   **With network** it is `bash --noprofile --norc` with the system's `PATH` and without the variables that make programs load something; git gets
   `core.hooksPath=/dev/null`, no fsmonitor, no `ext::`, and everything in a repository's own settings that starts a command (alias, filter, sshCommand,
   credential.helper, editor, pager, ..), also in included files, is taken back to the user's global value (`gpg.ssh.program` to `ssh-keygen`, `gpg.x509.program` to `gpgsm`; `lfs.extension.*`, `imap.tunnel` and `sendemail.headerCmd` to `false`). Settings that git cannot read, and `.git` or `commondir` files that are not clear or over 8 KB, mean no network. `gc.recentObjectsHook` cannot be taken back: with it nothing runs with network. **No shell of the Code tab has the secrets of resources** in its environment; where one turns up in
-  a file, an output, a message, a command or an answer, the server takes it out before it is stored, shown or sent to a model, in the forms of section 13 ("In texts"); what was stored
+  a file, an output, a message, a command or an answer, the server takes it out before it is stored, shown or sent to a model, in the forms of section 15 ("In texts"); what was stored
   earlier is gone through as well. Ordinary values of a resource's variables of 8 characters or more become `***` in results. Unlike in the chat, the marker is never turned into the value
   again: a file or a command with it is refused, because the value would be in a file that a command can read. A call with a secret in it is carried out as the model wrote it, its card shows
   the marker, and a command with one has no "always allow". A rule that allows such a command is removed; one that asks or forbids stays as it is, with the value in it. Names of files stay
@@ -2457,7 +2466,7 @@ around it, and wherever no launcher has been heard, the state is `unavailable` w
   (6) **What this does not do**: a command with network is not in the sandbox, so it can open the resources' environment file like every other program of this user
   (a resource whose secrets only the server uses is not in it). An approved command with network runs what the project has (`package.json` scripts, a Makefile, a script file), and the agent may have
   written it. A program can open files without naming them, so a rule about files does not stop `make test`. Links are not followed when paths in a command are judged;
-  the sandbox does follow them. Only well-known commands that read whole folders are recognised. Secrets shorter than 8 characters (16 when only the server uses them), or in a form that section 13 does not list, are not
+  the sandbox does follow them. Only well-known commands that read whole folders are recognised. Secrets shorter than 8 characters (16 when only the server uses them), or in a form that section 15 does not list, are not
   taken out. While the secrets are locked, nobody knows their values, and a file that has one is shown as it is, as in the chat. With the home folder as project every command is a card, and a command cannot read new files at the top of it that it has just made. A restart of
   programd forgets what the files that run later looked like; only one during a command is reported. A command without network can still crash programd or the desktop by a fault
   of theirs, or slow them down (priority, CPU affinity). What needs unix sockets or `/dev/shm` fails without network (Python's `multiprocessing` with locks, pools or a `Manager`, Gradle's daemon). One folder in the home folder that the program itself may not read keeps every command from the network until it is removed or can be read. `npm` and others write to their caches in the home folder only with a card. A repository's own

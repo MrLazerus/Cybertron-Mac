@@ -31,7 +31,7 @@ from typing import Any
 from cybertron_common import hostgpu
 from cybertron_common.toolspecs import TOOL_CLASS
 
-from .. import __version__, serialize, team_tools
+from .. import __version__, secret_requests, serialize, team_tools
 from ..api_util import ApiError, as_bool, as_int, as_str, json_response, read_json
 from ..tools_server import SERVER_TOOL_NAMES
 from . import Feature, machines
@@ -56,7 +56,7 @@ FACILITY = {"security": 10, "admin": 13, "runs": 16}        # authpriv, log audi
 _HOST_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,252}[A-Za-z0-9])?|[0-9A-Fa-f:]{2,45}")
 _SAFE_NAME = re.compile(r"[^\x21-\x7e]")
 MAX_VALUE = 256                 # bytes of one value, so that a long one cannot push the rest out of the line
-KNOWN_TOOLS = frozenset({*TOOL_CLASS, *SERVER_TOOL_NAMES, *machines.TOOL_NAMES, *team_tools.TEAM_TOOL_NAMES, *hostgpu.TOOLS, "model_call"})
+KNOWN_TOOLS = frozenset({*TOOL_CLASS, *SERVER_TOOL_NAMES, *machines.TOOL_NAMES, *team_tools.TEAM_TOOL_NAMES, *hostgpu.TOOLS, secret_requests.NAME, "model_call"})
 WHAT = frozenset({"blocked", "deleted", "failed", "made", "proposed", "restored"})
 
 

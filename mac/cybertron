@@ -866,7 +866,7 @@ provision() {
 }
 
 # ---------------------------------------------------------------------------
-# The key of the stored secrets (SPEC section 13). It is in the login keychain; the VM keeps it
+# The key of the stored secrets (SPEC section 15). It is in the login keychain; the VM keeps it
 # in memory only, so it is handed over after every start. It goes through pipes and builtins:
 # never an argument, never in a file, a log or a trace.
 # ---------------------------------------------------------------------------

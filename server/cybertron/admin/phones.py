@@ -26,6 +26,8 @@ from . import Feature
 from .redact import clip
 from .rule_text import tidy
 
+MARKER = re.compile(r"\[secret (?:[\w.-]+ )?hidden")          # the value was taken out before the card was stored
+
 log = logging.getLogger("cybertron.admin.phones")
 
 KEEP_ALERTS = 200
@@ -99,7 +101,7 @@ class Phones(Feature):
         nonce = self._nonces.setdefault(number, secrets.token_urlsafe(16))
         rule = approval.get("rule")
         return {"id": number, "program_id": approval.get("program_id"), "program": self._name(approval.get("program_id")), "tool": approval.get("tool"),
-                "args": serialize.loads(text, {}), "cut": bool(approval.get("gpu")) or args != whole or len(json.dumps(args, ensure_ascii=False, default=str)) > ARGS_CHARS,
+                "args": serialize.loads(text, {}), "cut": bool(approval.get("gpu")) or args != whole or bool(MARKER.search(json.dumps(whole, ensure_ascii=False, default=str))) or len(json.dumps(args, ensure_ascii=False, default=str)) > ARGS_CHARS,
                 "why": self.admin.redactor.text(rule.get("text") or "") if isinstance(rule, dict) else "", "created_at": approval.get("created_at"), "nonce": nonce}
 
     def _open_approvals(self) -> list[dict]:

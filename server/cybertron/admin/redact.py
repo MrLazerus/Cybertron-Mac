@@ -1,9 +1,10 @@
 """Hiding secret values before anything is recorded or sent on (SPEC section 13.1).
 
-Two nets: every secret value that Cybertron itself keeps (keys of providers, secrets of resources and MCP
+Three nets. The first two: every secret value that Cybertron itself keeps (keys of providers, secrets of resources and MCP
 servers, and what the admin features store) is replaced wherever it turns up, also encoded; and text that has
 the form of a well-known kind of key is replaced although nobody told us about it. The second net has holes by
-nature: a password somebody typed into a chat looks like any other word.
+nature: a password somebody typed into a chat looks like any other word. And the redactor of the stored secrets
+(secret_guard.py), which also knows parts of them, such as the password in the address of a database.
 """
 
 from __future__ import annotations
@@ -56,9 +57,10 @@ def _forms(secret: str) -> list[str]:
 
 
 class Redactor:
-    def __init__(self, db: Any, more: Callable[[], list[str]] = list):
+    def __init__(self, db: Any, more: Callable[[], list[str]] = list, guard: Callable[[], Any] = lambda: None):
         self.db = db
         self.more = more
+        self.guard = guard          # -> secret_guard.Guard
 
     def known(self) -> team_tools.Secrets:
         """Read each time: a secret that was added a moment ago must be hidden too, and the tables are small."""
@@ -83,14 +85,20 @@ class Redactor:
                     add(value, str(name))
         for value in self.more():
             add(value, "admin")
-        return team_tools.Secrets(sorted(found.items(), key=lambda item: -len(item[0])))
+        known = team_tools.Secrets(sorted(found.items(), key=lambda item: -len(item[0])))
+        guard = self.guard()
+        known.parts = guard.of(None) if guard is not None else None     # of nobody in particular: it says no names
+        return known
 
     def text(self, text: str, known: team_tools.Secrets | None = None) -> str:
         if not text:
             return text
         if len(text) > MAX_TEXT:        # without the edge: a secret that the cut went through would not be recognized
             return self.text(text[:MAX_TEXT], known)[:-EDGE] + "… (%d characters in all)" % len(text)
-        text = team_tools.mask_whole(text, self.known() if known is None else known)
+        known = self.known() if known is None else known
+        text = team_tools.mask_whole(text, known)
+        if getattr(known, "parts", None):
+            text = known.parts.text(text)
         for pattern in _PATTERNS:
             text = pattern.sub(HIDDEN, text)
         text = _BEARER.sub(r"\1\2" + HIDDEN, text)

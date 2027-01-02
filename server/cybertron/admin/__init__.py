@@ -91,7 +91,7 @@ class Admin:
         self.ctx = ctx
         self.closing = False
         self._tasks: set[asyncio.Task] = set()
-        self.redactor = Redactor(ctx.db, self._feature_secrets)
+        self.redactor = Redactor(ctx.db, self._feature_secrets, lambda: getattr(ctx, "guard", None))
         self.features: list[Feature] = []
         from . import devices, machines, phones, recorder, rules, scorecards, snapshots, suggestions, syslog, triggers
 

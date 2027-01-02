@@ -20,7 +20,7 @@ from typing import Any, AsyncIterator
 
 from aiohttp import web
 
-from .. import serialize
+from .. import serialize, team_tools
 from ..api_util import ApiError, as_bool, as_str, json_response, path_int, read_json
 from ..programd_client import ProgramdError
 from ..tools_server import _fn, _result
@@ -121,8 +121,9 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
             self._ready.pop(device_id, None)
             for job in self.db.q("SELECT * FROM admin_jobs WHERE status IN ('sent','running') AND done_by=?", (device_id,)):
                 self._end(job, "failed", error="The machine was removed.")
-            self.db.x("UPDATE admin_jobs SET machine_id=NULL, status='failed', error='The machine was removed.', ended_at=? "
-                      "WHERE status='queued' AND machine_id=?", (serialize.now_iso(), device_id))
+            for job in self.db.q("SELECT * FROM admin_jobs WHERE status='queued' AND machine_id=?", (device_id,)):
+                self.db.x("UPDATE admin_jobs SET machine_id=NULL, status='failed', title=?, text=?, error='The machine was removed.', ended_at=? WHERE id=?",
+                          (self.admin.redactor.text(job["title"] or ""), self.admin.redactor.text(job["text"] or ""), serialize.now_iso(), job["id"]))
 
     # -- for the runs of this Cybertron, and of the worker ---------------------------------------------
     def task_started(self, task: dict, run_id: int) -> None:
@@ -202,8 +203,10 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
         if job["status"] not in OPEN:
             return
         self._break_off(job_id=job["id"])
-        self.db.x("UPDATE admin_jobs SET status=?, result=?, error=?, ended_at=? WHERE id=?",
-                  (status, self.admin.redactor.text(result)[:MAX_RESULT], self.admin.redactor.text(error)[:500], serialize.now_iso(), job["id"]))
+        clean = self.admin.redactor.text        # also what was asked for: see secret_guard._NOT_YET
+        job = {**job, "title": clean(job["title"] or ""), "text": clean(job["text"] or "")}
+        self.db.x("UPDATE admin_jobs SET status=?, title=?, text=?, result=?, error=?, ended_at=? WHERE id=?",
+                  (status, job["title"], job["text"], clean(result)[:MAX_RESULT], clean(error)[:500], serialize.now_iso(), job["id"]))
         words = {"done": "is done", "failed": "has failed", "cancelled": "was cancelled"}[status]
         self._note(job["id"], job["program_id"], status, "Job %d %s: %s" % (job["id"], words, job["title"]), status="" if status == "done" else status)
         event = self._ended.pop(job["id"], None)
@@ -251,7 +254,15 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
             device = next((d for d in self.machines() if d["name"].lower() == wanted.lower()), None) if wanted else None
             if wanted and device is None:
                 return _result(False, "There is no machine with this name. There are: %s." % ", ".join(d["name"] for d in self.machines()))
-            job = await self.add(**self._clean(args, "instructions"), machine_id=device["id"] if device else None, program_id=program["id"], asked_by=program["name"])
+            work = self._clean(args, "instructions")
+            secrets = team_tools.secrets_of(self.db, program["id"])
+            name = team_tools.secret_in("%s\n%s" % (work["title"], work["text"]), secrets)
+            if name is not None:
+                return _result(False, "Not sent: the job contains the value of %s. Never send secrets to another computer." % name)
+            if secrets.unreadable:
+                return _result(False, "Not sent: stored secrets that you can use are locked, so the job cannot be checked for them. "
+                                      "The user can see in Settings > Stored secrets what to do.")
+            job = await self.add(**work, machine_id=device["id"] if device else None, program_id=program["id"], asked_by=program["name"])
             return _result(True, "Job %d is waiting for a free machine. Ask for it later with machine_job_result." % job["id"])
         except ApiError as exc:
             return _result(False, exc.message)

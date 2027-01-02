@@ -1,4 +1,4 @@
-"""The stored secrets, encrypted (SPEC section 13).
+"""The stored secrets, encrypted (SPEC section 15).
 
 What is secret: the API key and the header values of a provider, the variables of a resource, and the headers and
 variables of an MCP server. Each value is replaced by a token of ``secretbox`` in the column it always had, so the

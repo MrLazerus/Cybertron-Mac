@@ -1,4 +1,4 @@
-"""``secret_http_request``: a program uses a secret of a resource without getting it (SPEC section 13).
+"""``secret_http_request``: a program uses a secret of a resource without getting it (SPEC section 15).
 
 The program says which resource, which of its variables and what to ask for; this server puts the value into the
 request, sends it, and gives back the answer without the value. The value can go to one place only: the web address
@@ -107,6 +107,13 @@ def _resources(ctx: Any, program_id: int) -> list[dict]:
 
 def usable(ctx: Any, program_id: int) -> bool:
     return bool(_resources(ctx, program_id))
+
+
+def address_of(ctx: Any, program_id: Any, name: Any) -> str:
+    """Where a request with the secrets of this resource goes: for the rules of the user. "" when there is no such resource."""
+    row = next((row for row in _resources(ctx, program_id) if row["name"] == name), None)
+    place = origin(row["location"]) if row is not None else None
+    return "%s://%s:%d/" % (place[0], "[%s]" % place[1] if ":" in place[1] else place[1], place[2]) if place else ""
 
 
 @dataclass

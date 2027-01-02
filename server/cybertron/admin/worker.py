@@ -23,6 +23,7 @@ import aiohttp
 from .. import __version__, serialize
 from ..api_util import ApiError, as_bool, as_str, json_response, read_json
 from ..programd_client import ProgramdError
+from .ask import program_locked
 
 log = logging.getLogger("cybertron.admin.worker")
 
@@ -191,7 +192,8 @@ class Worker:
 
     def _ready(self, cfg: dict) -> bool:
         runtime, pid = self.ctx.runtime, cfg.get("program_id")
-        return bool(cfg.get("on") and pid and self._job is None and not self.admin.may_start() and not runtime.routine_blocked(pid) and runtime.is_free(pid))
+        return bool(cfg.get("on") and pid and self._job is None and not self.admin.may_start() and not runtime.routine_blocked(pid) and runtime.is_free(pid)
+                    and not program_locked(self.ctx, pid))
 
     async def _round(self, cfg: dict) -> None:
         for row in self._unreported():

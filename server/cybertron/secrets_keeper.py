@@ -124,7 +124,7 @@ class Keeper:
     def _held(self) -> bool:
         """An upgrade works or waits, or storage.py works, or a large write-ahead file is still to be copied back."""
         storage = getattr(self.ctx, "storage", None)
-        return bool(self.ctx.updates.hold()) or (storage is not None and (storage.job is not None or storage.owed()))
+        return bool(self.ctx.updates.hold() or maintenance(self.ctx)) or (storage is not None and (storage.job is not None or storage.owed()))
 
     async def _drop_old_note(self) -> None:
         """Root has noted a key that was handed over and then never used here. If that key is lost, no other one would be

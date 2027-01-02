@@ -194,7 +194,10 @@ class WhoseTests(Case):
     async def test_the_keys_of_providers(self):
         key = fake_key()
         await self.call("POST", "/api/providers", {"name": "P2", "base_url": self.stub.base_url, "model": "m", "api_key": key}, expect=201)
-        self.assertIn("[secret hidden]", (await self.shell("echo " + key))["result"])
+        tool = await self.shell("echo " + key)
+        self.assertIn("belongs to Cybertron itself", tool["result"])        # a fixed rule of the admin features: it does not even run
+        self.assertIn("[secret hidden]", tool["args"]["command"])
+        self.assertEqual(self.ctx.guard.text("it is " + key, self.ctx.db.one("SELECT id FROM programs")["id"]), "it is [secret hidden]")       # where it turns up by itself
         self.nowhere(key)
 
     async def test_a_changed_secret_counts_at_once(self):

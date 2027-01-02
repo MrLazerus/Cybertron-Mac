@@ -23,7 +23,7 @@ from aiohttp import web
 from .. import serialize
 from ..api_util import ApiError, as_bool, as_int, as_str, json_response, maintenance, path_int, read_json
 from ..scheduler import ScheduleError, from_iso, next_run, parse_schedule, to_iso
-from . import ASK, GO, Feature, Verdict, shell_judge
+from . import ASK, GO, Feature, Verdict, ask, shell_judge
 from . import trigger_sources as sources
 from .trigger_sources import SourceError, line
 
@@ -239,7 +239,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
                 continue
             program_id, problem = self._target(trigger)
             if program_id is not None:
-                problem = self._limit(trigger)
+                problem = self._limit(trigger) or ask.program_locked(self.ctx, program_id)
                 if not problem and (self.ctx.runtime.routine_blocked(program_id) or not self.ctx.runtime.is_free(program_id)):
                     continue                            # paused, or busy with the user's own work
             if problem:
