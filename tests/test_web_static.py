@@ -180,6 +180,7 @@ class ModuleTests(unittest.TestCase):
                        "teams-model.js", "views/teams.js", "views/teams-org.js",
                        "views/teams-links.js", "views/teams-messages.js", "views/teams-needs.js",
                        "feature-toggle.js", "switch-texts.js", "gpu-texts.js", "views/gpu.js"):
+                       "views/code.js", "code-model.js", "code-view.js", "code-files.js", "code-dialogs.js"):
             self.assertIn(wanted, names)
 
     def test_static_imports_resolve(self):
@@ -310,6 +311,8 @@ API_ROUTES = [
     r"/api/storage", r"/api/storage/(measure|preview|cleanup|limit|compact|stop|settings)",
     r"/api/gpu", r"/api/gpu/(on|off|pause|resume|stop|test|clear-halt|converter|models|remove-install|ollama)",
     r"/api/gpu/(workspace|log|units)", r"/api/gpu/units/{}", r"/api/gpu/jobs/{}/{}/cancel",
+    r"/api/programs/{}/code", r"/api/programs/{}/code/(rules|file|sessions)", r"/api/programs/{}/code/sessions/{}",
+    r"/api/programs/{}/code/sessions/{}/(messages|stop|diff)",
 ]
 API_ROUTE_RES = [re.compile("^" + r.replace("{}", r"\{\}") + "$") for r in API_ROUTES]
 
@@ -392,6 +395,8 @@ class ApiContractTests(unittest.TestCase):
                       "approval.created", "approval.resolved", "grid.updated", "providers.updated",
                       "brain.updated", "resources.updated", "settings.updated", "storage.updated",
                       "teams.updated", "team.chain", "team.message", "gpu.updated"):
+                      "teams.updated", "team.chain", "team.message",
+                      "code.session", "code.session_deleted", "code.message", "code.delta", "code.changes"):
             self.assertIn(f"case '{event}':", store, f"store.js does not handle {event}")
 
     def test_rfb_usage_matches_novnc_13(self):

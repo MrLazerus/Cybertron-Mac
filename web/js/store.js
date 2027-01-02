@@ -6,7 +6,8 @@
 // 'teams' (state.teams, or anything GET /api/teams shows), the events 'team.chain' and 'team.message',
 // 'approvals', 'kill', 'conn', 'route', 'resync', 'brain' ({program_id}), 'resources' ({program_id};
 // null: the shared list), 'gpu' (something about Use GPU has changed; GET /api/gpu says what),
-// and the raw message events 'message.created' | 'message.delta' | 'message.updated'.
+// and the raw message events 'message.created' | 'message.delta' | 'message.updated', and those of the
+// Code tab: 'code.session' | 'code.session_deleted' | 'code.message' | 'code.delta' | 'code.changes'.
 
 import { normalizeSpeech } from './speech-model.js';
 
@@ -265,6 +266,13 @@ export function applyEvent(type, data) {
     case 'message.delta':
     case 'message.updated':
     case 'message.deleted':
+      emit(type, data);
+      break;
+    case 'code.session':
+    case 'code.session_deleted':
+    case 'code.message':
+    case 'code.delta':
+    case 'code.changes':
       emit(type, data);
       break;
     default:

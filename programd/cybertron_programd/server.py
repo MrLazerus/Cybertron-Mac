@@ -18,6 +18,7 @@ from cybertron_common import images as imagelib
 from cybertron_common.clipboard import MAX_TEXT_BYTES, ClipboardTextError, check_text_bytes
 
 from .clipboard import Clipboard, ClipboardError
+from .code import CodeTools
 from .config import Config
 from .files import PathOutsideHome, confine_to_home, list_entries
 from .mcp import McpBadRequest, McpGone, McpLimit, McpSupervisor
@@ -31,6 +32,7 @@ RUNNER_KEY: web.AppKey = web.AppKey("runner", ToolRunner)
 CONFIG_KEY: web.AppKey = web.AppKey("config", Config)
 MCP_KEY: web.AppKey = web.AppKey("mcp", McpSupervisor)
 CLIPBOARD_KEY: web.AppKey = web.AppKey("clipboard", Clipboard)
+CODE_KEY: web.AppKey = web.AppKey("code", CodeTools)
 
 
 def _err(status: int, message: str) -> web.Response:
@@ -94,8 +96,21 @@ async def handle_cancel(request: web.Request) -> web.Response:
     runner: ToolRunner = request.app[RUNNER_KEY]
     body = await _json_body(request)
     call_id = str(body.get("call_id") or "")
-    cancelled = await runner.cancel(call_id) if call_id else False
+    cancelled = (await runner.cancel(call_id) or await request.app[CODE_KEY].cancel(call_id)) if call_id else False
     return web.json_response({"ok": True, "cancelled": cancelled})
+
+
+async def handle_code(request: web.Request) -> web.Response:
+    """One step of the coding agent (code.py). Detached from the request like a tool call."""
+    code: CodeTools = request.app[CODE_KEY]
+    body = await _json_body(request)
+    call_id = str(body.get("call_id") or secrets.token_hex(8))
+    task = asyncio.ensure_future(code.run(call_id, body.get("op"), body.get("args")))
+    try:
+        return web.json_response(await asyncio.shield(task))
+    except asyncio.CancelledError:
+        await code.cancel(call_id)
+        raise
 
 
 async def handle_screenshot(request: web.Request) -> web.Response:
@@ -320,6 +335,8 @@ def create_app(cfg: Config) -> web.Application:
     app[RUNNER_KEY] = ToolRunner(cfg)
     app[MCP_KEY] = McpSupervisor(cfg)
     app[CLIPBOARD_KEY] = Clipboard(cfg)
+    app[CODE_KEY] = CodeTools(cfg)
+    app.router.add_post("/v1/code", handle_code)
     app.router.add_get("/v1/health", handle_health)
     app.router.add_post("/v1/tool", handle_tool)
     app.router.add_post("/v1/cancel", handle_cancel)
@@ -336,6 +353,7 @@ def create_app(cfg: Config) -> web.Application:
     async def _cleanup(app_: web.Application) -> None:
         await app_[MCP_KEY].close()
         await app_[RUNNER_KEY].close()
+        await app_[CODE_KEY].close()
 
     app.on_cleanup.append(_cleanup)
     return app
@@ -364,6 +382,7 @@ async def serve(cfg: Config, stop: asyncio.Event | None = None) -> None:
         # stop running commands first so in-flight /v1/tool requests can answer and close
         with contextlib.suppress(Exception):
             await app[RUNNER_KEY].shell.close()
+            await app[CODE_KEY].close()
         # MCP servers first of all release whoever waits in /v1/mcp/request
         with contextlib.suppress(Exception):
             await app[MCP_KEY].close()

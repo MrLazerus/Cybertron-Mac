@@ -155,6 +155,37 @@ def _normalize_result(data: Any) -> dict:
     }
 
 
+MAX_CODE_CHANGES = 100              # files in one answer of /v1/code (programd sends no more)
+MAX_CODE_TEXT = 300 * 1024          # chars of one file in it
+
+
+def _whole_text(value: Any) -> Any:
+    """Without halves of a surrogate pair, which is how a file name that is not UTF-8 arrives: no such text can be
+    stored."""
+    return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace") if isinstance(value, str) and not value.isascii() else value
+
+
+def _normalize_code(data: Any) -> dict:
+    """An answer of /v1/code: a tool result plus what it did to text files, rebuilt field by field."""
+    out = _normalize_result(data)
+    del out["images"]
+    out["text"] = _whole_text(out["text"])
+    out["meta"] = {key: _whole_text(value) for key, value in out["meta"].items()}
+    out["changes"] = []
+    raw = data.get("changes") if isinstance(data, dict) else None
+    for item in (raw if isinstance(raw, list) else [])[:MAX_CODE_CHANGES]:
+        path = item.get("path") if isinstance(item, dict) else None
+        if (not isinstance(path, str) or not path or len(path) > 4096 or path.startswith("/") or "\x00" in path
+                or ".." in path.split("/")):
+            continue
+        texts = [item.get(key) for key in ("before", "after")]
+        whole = all(t is None or (isinstance(t, str) and len(t) <= MAX_CODE_TEXT) for t in texts)
+        texts = [_whole_text(t) if whole else None for t in texts]
+        out["changes"].append({"path": _whole_text(path), "before": texts[0], "after": texts[1],
+                               "existed": item.get("existed") is True, "exists": item.get("exists") is True})
+    return out
+
+
 def _short_str(value: Any, limit: int) -> str:
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         return ""
@@ -344,6 +375,10 @@ class _RealBackend:
             json={"call_id": call_id, "name": name, "args": args},
         )
         return _normalize_result(data)
+
+    async def code(self, slug, call_id, op, args, timeout) -> dict:
+        return _normalize_code(await self._json(slug, "POST", "/v1/code", timeout=timeout, max_bytes=CAP_TOOL,
+                                                json={"call_id": call_id, "op": op, "args": args}))
 
     async def cancel(self, slug, call_id) -> dict:
         out = await self._json(slug, "POST", "/v1/cancel", timeout=10, json={"call_id": call_id})
@@ -675,6 +710,15 @@ class FakeBackend:
             return ok(f"(simulated desktop) {name} done")
         return {"ok": False, "text": f"unknown tool: {name}", "images": [], "meta": {}}
 
+    async def code(self, slug, call_id, op, args, timeout) -> dict:
+        from .code_fake import run          # late: only a simulated grid needs it
+
+        self._check_up(slug)
+        self.calls.append((slug, "code." + op, dict(args or {})))
+        if self.tool_delay:
+            await asyncio.sleep(self.tool_delay)
+        return _normalize_code(run(self, slug, op, args or {}))
+
     async def cancel(self, slug, call_id) -> dict:
         self.cancelled.append((slug, call_id))
         return {"ok": True, "cancelled": True}
@@ -843,6 +887,21 @@ class ProgramdClient:
                     error="unreachable",
                 )
             return tool_error(f"Tool daemon error: {exc.message}", error="programd", status=exc.status)
+
+    async def code(self, slug: str, call_id: str, op: str, args: dict | None = None, timeout: float = 60) -> dict:
+        """One step of the coding agent (programd's code.py): ``{"ok","text","meta","changes"}``. Like
+        ``call_tool`` it never raises for a daemon that fails: the reason is in ``text``."""
+        try:
+            return await self.backend.code(slug, call_id, op, args or {}, timeout)
+        except ProgramdError as exc:
+            if exc.status == 504:
+                await self.cancel(slug, call_id)
+            text = {404: "The program's tool service is from an older version of Cybertron. Stop its desktop and start "
+                         "it again, then retry.",
+                    503: "The program's desktop is not running or its tool daemon is not reachable. " + exc.message,
+                    504: "This took too long and was stopped."}.get(exc.status, f"Tool daemon error: {exc.message}")
+            return {"ok": False, "text": text, "changes": [],
+                    "meta": {"error": "unreachable" if exc.status in (404, 503) else "programd"}}
 
     async def cancel(self, slug: str, call_id: str) -> bool:
         """Ask programd to kill a running call. Returns False if it could not be told."""

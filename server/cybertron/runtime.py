@@ -1043,6 +1043,11 @@ class Runtime:
                 program = self._program(state.program_id) or {}
                 out.append({"id": state.program_id, "name": program.get("name") or str(state.program_id),
                             "status": self.status(state.program_id)["status"], "queued": len(state.queue)})
+        code = getattr(self.ctx, "code", None)
+        for program_id in code.busy() if code is not None else ():      # a session of the Code tab works
+            if all(item["id"] != program_id for item in out):
+                name = (self._program(program_id) or {}).get("name") or str(program_id)
+                out.append({"id": program_id, "name": name, "status": "working", "queued": 0})
         return sorted(out, key=lambda item: item["id"])
 
     def queued_programs(self) -> list[dict]:
@@ -1210,7 +1215,11 @@ class Runtime:
         """STOP. Messages from other programs then wait until the user releases them; otherwise the next one
         would start the program again at once."""
         self._tell_teams("user_stop", program_id, self.team_run_of(program_id))
+        code = getattr(self.ctx, "code", None)
+        halted = code.halt(program_id) if code is not None else []      # the session of the Code tab ends as well
         await self._stop(program_id)
+        if halted:
+            await code.kill(halted)
 
     async def _stop(self, program_id: int) -> None:
         state = self._states.get(program_id)
@@ -1406,7 +1415,8 @@ class Runtime:
             db.x("DELETE FROM history WHERE program_id=?", (program_id,))
             db.x("DELETE FROM message_images WHERE program_id=?", (program_id,))
             db.x("DELETE FROM messages WHERE program_id=?", (program_id,))
-            db.x("DELETE FROM approvals WHERE program_id=?", (program_id,))
+            # Those of the Code tab belong to its session, which goes on.
+            db.x("DELETE FROM approvals WHERE program_id=? AND tool NOT GLOB 'code_*'", (program_id,))
         state.images_ok.clear()         # row ids start over: nothing known about the next pictures
         state.image_bytes = None
         self._forget_details(program_id)
@@ -1441,10 +1451,15 @@ class Runtime:
             # Every run is halted in this same event-loop tick, before anything is awaited; only
             # then are the slow parts (programd round trips, runs unwinding) waited for, together.
             states = list(self._states.values())
+            code = getattr(self.ctx, "code", None)
+            halted = code.halt() if code is not None else []
             running = [(state, self._request_stop(state)) for state in states if state.run_id is not None]
             if running:
                 await asyncio.gather(*(self._finish_stop(state, call) for state, call in running),
                                      return_exceptions=True)
+            if halted:
+                with contextlib.suppress(Exception):
+                    await code.kill(halted)
             for state in states:
                 with contextlib.suppress(Exception):
                     if state.run_id is None:
@@ -1463,6 +1478,8 @@ class Runtime:
         self._publish("grid.updated", {"kill": on})
 
     async def program_deleted(self, program_id: int) -> None:
+        if getattr(self.ctx, "code", None) is not None:
+            await self.ctx.code.stop_program(program_id)
         state = self._states.get(program_id)
         if state is not None:
             state.deleted = True

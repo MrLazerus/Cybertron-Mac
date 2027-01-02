@@ -269,6 +269,10 @@ class ShellManager:
         })
         return env
 
+    def _argv(self, script: str) -> list[str]:
+        """How a shell_exec command is started; the Code tab puts something in front (code.py)."""
+        return [self.bash, "-lc", script]
+
     def _check_bash(self) -> None:
         if not os.access(self.bash, os.X_OK):
             raise ToolError("bash is not installed at /bin/bash on this machine.")
@@ -316,7 +320,7 @@ class ShellManager:
         try:
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    self.bash, "-lc", script,
+                    *self._argv(script),
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=write_fd,
                     stderr=asyncio.subprocess.STDOUT,

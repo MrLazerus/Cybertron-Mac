@@ -16,6 +16,8 @@ from aiohttp import web
 from . import (
     access, api_programs, api_brain, api_core, api_gpu, api_providers, api_resources, api_speech, api_storage, api_teams,
     api_update, auth, hostcheck, hostinfo, vnc,
+    access, api_programs, api_brain, api_code, api_core, api_providers, api_resources, api_speech, api_storage, api_teams, api_update,
+    auth, hostcheck, hostinfo, vnc,
 )
 from .api_util import ApiError, error_response, maintenance
 from .audit import Audit
@@ -23,6 +25,7 @@ from .programd_client import ProgramdClient
 from .programs import ProgramService
 from .brain import BrainStore
 from .brain_review import BrainReviewer
+from .code_agent import CodeService
 from .db import Database
 from .events import EventBus
 from .gpu import Gpu
@@ -105,6 +108,7 @@ class Ctx:
     teams: TeamService              # units, rules and who may send what to whom (teams.py)
     team_messages: TeamMessages     # the messages between programs: storing, delivering, stopping (team_messages.py)
     gpu: Gpu                        # training on the GPU of this computer (gpu.py)
+    code: CodeService               # the coding agent of the Code tab (code_agent.py)
     runtime: Any
     audit: Audit
     data_dir: Path
@@ -254,6 +258,7 @@ async def _on_startup(app: web.Application) -> None:
         log.exception("messages between programs could not be put in order; until they are, none are sent or delivered")
         ctx.team_messages.in_order = False
     await ctx.runtime.start()
+    ctx.code.start()
     ctx.programs.start()
     ctx.team_messages.start()
     ctx.storage.start()
@@ -309,7 +314,7 @@ async def _on_cleanup(app: web.Application) -> None:
         await ctx.review.close()
     except Exception:
         log.exception("review.close() failed")
-    for closer in (ctx.team_messages.close, ctx.runtime.close):     # no message may start a run while the others end
+    for closer in (ctx.team_messages.close, ctx.code.close, ctx.runtime.close):     # no message may start a run while the others end
         try:
             await closer()
         except Exception:
@@ -415,6 +420,7 @@ def create_app(
         env.get(hostcheck.ENV_VAR, "") if allowed_hosts is None else allowed_hosts
     )
     ctx.gpu = Gpu(ctx)
+    ctx.code = CodeService(ctx)
     ctx.runtime = (runtime_factory or _default_runtime_factory)(ctx)
 
     app = web.Application(
@@ -441,6 +447,7 @@ def create_app(
     api_speech.setup_routes(app)
     api_storage.setup_routes(app)
     api_teams.setup_routes(app)
+    api_code.setup_routes(app)
     api_update.setup_routes(app)
     api_gpu.setup_routes(app)
     vnc.setup_routes(app)

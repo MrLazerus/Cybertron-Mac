@@ -23,7 +23,7 @@ import unicodedata
 from cybertron_common import hostgpu, localnet
 from cybertron_common import images as imagelib
 
-from . import audience, serialize, teams
+from . import audience, code_store, serialize, teams
 from .api_util import ApiError, as_bool, as_int, as_str, maintenance, refuse_while_frozen, runtime_call
 from .programd_client import ProgramdError, image_mime
 from .gridctl import GridctlBusy, GridctlError
@@ -931,6 +931,7 @@ class ProgramService:
             audience.remove_program(db, program_id)
             # Out of every unit, rule and confirmation, for the same reason.
             teams.remove_program(db, program_id)
+            code_store.remove_program(db, program_id)
         env_file = getattr(self.ctx, "env_writing", {}).get(program_id)
         if env_file is not None:                # somebody is writing it: the next program starts with an empty one
             env_file.text, env_file.failed = "", False

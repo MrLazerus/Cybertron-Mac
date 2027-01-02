@@ -187,17 +187,21 @@ def attach_origins(db: Any, rows: list[dict]) -> list[dict]:
 
 def approval(row: dict) -> dict:
     """``row``: from ``approvals``, after ``attach_origins``."""
+    args = loads(row.get("args"), {})
+    # A card of the coding agent says which session and model ask, and why (code_agent.py).
+    code = args.pop("_code", None) if str(row.get("tool") or "").startswith("code_") else None
     return {
         "id": row["id"],
         "program_id": row.get("program_id"),
         "message_id": row.get("message_id"),
         "tool": row.get("tool") or "",
-        "args": loads(row.get("args"), {}),
+        "args": args,
         "status": row.get("status") or "pending",
         "origin": row.get("origin"),
         "to": row.get("to"),
         "gpu": row.get("gpu"),
         "created_at": row.get("created_at"),
+        **({"code": code} if code is not None else {}),
     }
 
 

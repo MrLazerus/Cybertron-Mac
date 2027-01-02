@@ -1,0 +1,916 @@
+"""The coding agent of the Code tab (SPEC "Deviations", Code tab): sessions, their runs, models and approvals.
+
+The agent is this process. It calls the model through the user's providers with the same client as the chat (llm.py),
+so a provider's key never gets near the program, and it has files read, changed and commands run by the program's tool
+daemon (``ctx.programd.code``), as the program's own user. What needs a card is decided in code_rules.py.
+
+One session of a program works at a time: two would change the same files. The chat is separate and can work at
+the same time. The kill switch, STOP, pausing the program and an upgrade count here as well: runtime.py calls
+``kill``, ``stop_program`` and ``busy``."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import posixpath
+import re
+import uuid
+from typing import Any
+
+import aiohttp
+
+from . import code_rules, code_store, code_tools, compact, serialize
+from .api_util import ApiError, refuse_while_frozen
+from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig, explain_error
+from .programd_client import ProgramdError
+from .runtime import _well_formed, clip_result, is_context_overflow, reasoning_fallback
+from .serialize import dumps, now_iso
+
+log = logging.getLogger("cybertron.code")
+
+MIN_CONTEXT = 64000
+STANDARD_CONTEXT = 64000        # what a provider has when nobody entered a number (api_providers.py)
+MAX_TEXT = 100_000              # one message of the user
+MAX_COMMAND = 20_000            # longer ones cannot be read on a card
+MAX_WRITE = 1_000_000
+CARD_TEXT = 20_000              # of a text shown on a card or kept with a tool card
+INSTRUCTIONS_MAX = 32 * 1024
+VIEW_MAX = 512 * 1024
+HELPER_STEPS = 25
+DELTA_S, PERSIST_S = 0.05, 2.0
+APPROVAL_TTL_S = 24 * 3600
+STOP_WAIT_S = 10
+PAUSE_LOOK_S = 0.5
+RESULT_WAIT_S = 3               # for what a stopped command has changed
+MAX_BAD_STEPS = 3
+TOOL_PREFIX = "code_"           # of approvals.tool; no tool of the chat is called like that
+# Characters that are not shown, or that change the order of the others: a card must show what is run.
+_UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]")
+
+DENIED = "The user said no to this. Do not try it another way; go on without it, or ask what to do instead."
+RULED_OUT = "A rule of the user does not allow this. Do not try it another way."
+PLAN_ONLY = "Not possible in plan mode: nothing is changed there. Describe the change in your plan."
+NOBODY = "Nobody answered the approval card, so this was not done."
+CANCELLED = "Stopped by the user before it finished."
+SKIPPED = "[Files that a rule of the user covers were left out. read_file tells you about a single one.]"
+CONTEXT_CUT = ("The conversation filled the model's context window before this call was complete, so it was not carried out. Earlier "
+               "conversation is being condensed. Make the call again, in smaller steps if it writes a lot.")
+INTERRUPTED = "The server restarted while this was running."
+
+
+class _Failed(Exception):
+    """The run cannot go on; the text is for the user."""
+
+
+class _Run:
+    def __init__(self, program_id: int, session_id: int):
+        self.program_id, self.session_id = program_id, session_id
+        self.task: asyncio.Task | None = None
+        self.live: _Stream | None = None
+        self.approval: tuple[int, asyncio.Future] | None = None
+        self.can_cut = True
+        self.home = ""
+        self.instructions = ""
+        self.accepting = True                   # False once it has looked for messages for the last time, or has to stop
+        self.full = False                       # the last answer was cut off because the context window was full
+
+
+class _Stream:
+    """One answer of the model while it arrives: a message that grows."""
+
+    def __init__(self, service: "CodeService", run: _Run):
+        self.service, self.run = service, run
+        self.text = {"content": "", "reasoning": ""}
+        self.sent = {"content": 0, "reasoning": 0}
+        self.mid: int | None = None
+        self.loop = asyncio.get_running_loop()
+        self.timer: asyncio.TimerHandle | None = None
+        self.saved = self.loop.time()
+
+    def on_delta(self, kind: str, text: str) -> None:
+        if kind not in self.text or not text:
+            return
+        self.text[kind] += text
+        if self.mid is None:
+            if not (self.text["content"].strip() or self.text["reasoning"].strip()):
+                return
+            self.run.live = self
+            self.mid = self.service._say(self.run.session_id, "assistant", "text", streaming=True)
+        if self.timer is None:
+            self.timer = self.loop.call_later(DELTA_S, self.flush)
+
+    def flush(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        if self.mid is None:
+            return
+        for kind, text in self.text.items():
+            start = self.sent[kind]
+            if len(text) > start:
+                self.sent[kind] = len(text)
+                self.service.ctx.events.publish("code.delta", {
+                    "program_id": self.run.program_id, "session_id": self.run.session_id, "message_id": self.mid,
+                    "field": kind, "text": text[start:], "offset": start})
+        if self.loop.time() - self.saved > PERSIST_S:
+            self.saved = self.loop.time()
+            self._store()
+
+    def _store(self) -> None:
+        self.service.db.x("UPDATE code_messages SET content=?, reasoning=? WHERE id=?",
+                          (_well_formed(self.text["content"]), _well_formed(self.text["reasoning"]), self.mid))
+
+    def finish(self, result: LLMResult | None = None) -> None:
+        self.flush()
+        self.run.live = None
+        if result is not None:
+            self.text = {"content": result.content or "", "reasoning": result.reasoning or ""}
+        if self.mid is None:
+            if any(t.strip() for t in self.text.values()):
+                self.service._say(self.run.session_id, "assistant", "text", self.text["content"], self.text["reasoning"])
+            return
+        self._store()
+        self.service._publish_message(self.mid)
+
+
+class CodeService:
+    def __init__(self, ctx: Any):
+        self.ctx = ctx
+        self.db = ctx.db
+        self.runs: dict[int, _Run] = {}             # program id -> the session that works
+        self._http: aiohttp.ClientSession | None = None
+        self._quirks: dict[tuple, set[str]] = {}
+        self._modes: dict[tuple, str] = {}
+        self._ratios: dict[tuple, float] = {}
+        self.backoff = 1.0
+
+    # -- lifecycle ------------------------------------------------------------------------------
+    def start(self) -> None:
+        """After a restart nothing runs. The runtime has expired the approvals already."""
+        for row in self.db.q("SELECT id FROM code_sessions WHERE status<>'idle' AND status<>'error'"):
+            self._close_tools(row["id"], INTERRUPTED)
+            self._say(row["id"], "system", "notice", "The server restarted while this session was working. Write a message to go on.")
+            self.db.x("UPDATE code_sessions SET status='idle', detail='' WHERE id=?", (row["id"],))
+        for row in self.db.q("SELECT DISTINCT session_id AS id FROM code_messages WHERE unread=1"):
+            code_store.take_unread(self.db, row["id"])
+
+    async def close(self) -> None:
+        await self._end(list(self.runs.values()))
+        if self._http is not None:
+            await self._http.close()
+
+    # -- what runtime.py and programs.py ask for ------------------------------------------------------
+    def busy(self) -> list[int]:
+        return sorted(self.runs)
+
+    def halt(self, program_id: int | None = None) -> list[_Run]:
+        """Stop at once, before anything is awaited. ``_end`` waits for it."""
+        runs = [run for pid, run in self.runs.items() if program_id in (None, pid)]
+        for run in runs:
+            run.accepting = False
+            if run.task is not None:
+                run.task.cancel()
+        return runs
+
+    async def _end(self, runs: list[_Run]) -> None:
+        for run in runs:
+            run.accepting = False
+            if run.task is not None:
+                run.task.cancel()
+        tasks = [run.task for run in runs if run.task is not None]
+        if tasks:
+            await asyncio.wait(tasks, timeout=STOP_WAIT_S)
+
+    async def stop_program(self, program_id: int) -> None:
+        await self._end(self.halt(program_id))
+
+    async def kill(self, halted: list[_Run]) -> None:
+        await self._end(halted)
+
+    # -- models and their context ------------------------------------------------------------------------
+    def models(self, program: dict) -> list[dict]:
+        """What can be picked: each provider with its model, and the program's own model setting."""
+        rows = self.db.q("SELECT * FROM providers ORDER BY is_default DESC, id")
+        out = [self._option(row, "") for row in rows if ProviderConfig.from_row(row).model]
+        own = self._own_choice(program)
+        if own is not None and own[1]:
+            option = self._option(*own)
+            if not any(o["provider_id"] == option["provider_id"] and o["model"] == option["model"] for o in out):
+                out.insert(0, option)
+        return out
+
+    def _own_choice(self, program: dict) -> tuple[dict, str] | None:
+        """The provider and model the chat of this program uses (as Runtime._provider_for)."""
+        row = (self.db.one("SELECT * FROM providers WHERE id=?", (program.get("provider_id"),))
+               or self.db.one("SELECT * FROM providers ORDER BY is_default=1 DESC, id LIMIT 1"))
+        if row is None:
+            return None
+        model = (program.get("model") or "").strip()
+        return row, model or ProviderConfig.from_row(row).model
+
+    @staticmethod
+    def _option(row: dict, model: str) -> dict:
+        cfg = ProviderConfig.from_row(row)
+        model = model or cfg.model
+        # The number in a provider's settings is about the model that is set there, not about others it offers.
+        size = row.get("context_tokens") if model == cfg.model else None
+        size = size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else None
+        # A new provider has the standard value until somebody enters the real one, and it is just the minimum here:
+        # whether anybody has looked it up cannot be told, so it counts as not known.
+        assumed = size == STANDARD_CONTEXT
+        size = None if assumed else size
+        return {"provider_id": row["id"], "provider_name": cfg.name, "protocol": cfg.protocol, "model": model,
+                "context_tokens": size, "assumed": assumed, "fits": None if size is None else size >= MIN_CONTEXT,
+                "is_default": bool(row.get("is_default"))}
+
+    def default_choice(self, program: dict) -> dict | None:
+        own = self._own_choice(program)
+        return self._option(*own) if own is not None and own[1] else None
+
+    def _check_model(self, option: dict, accepted: bool) -> None:
+        name = "%s (%s)" % (option["model"], option["provider_name"])
+        if option["fits"] is None and not accepted:
+            raise ApiError(409, "Cybertron does not know how much %s can read at once. Coding needs at least %s tokens. Use it "
+                                "only if you know that it has that much." % (name, f"{MIN_CONTEXT:,}"), code="context_unknown")
+        if option["fits"] is False:
+            raise ApiError(409, "%s can read %s tokens at once, and coding needs at least %s. Pick another model for this session."
+                           % (name, f"{option['context_tokens']:,}", f"{MIN_CONTEXT:,}"), code="context_too_small")
+
+    def _pick(self, program: dict, provider_id: Any, model: str, accepted: bool) -> dict:
+        if provider_id is None:
+            option = self.default_choice(program)
+            if option is None:
+                raise ApiError(409, "No model is set up yet. Add one in Settings > LLM Providers.", code="no_model")
+        else:
+            row = self.db.one("SELECT * FROM providers WHERE id=?", (provider_id,))
+            if row is None:
+                raise ApiError(404, "No such provider")
+            option = self._option(row, model)
+            if not option["model"]:
+                raise ApiError(409, "No model is chosen for this provider yet. Pick one in Settings > LLM Providers.", code="no_model")
+        self._check_model(option, accepted)
+        return option
+
+    # -- sessions ---------------------------------------------------------------------------------
+    def session(self, program_id: int, session_id: int) -> dict:
+        row = self.db.one("SELECT * FROM code_sessions WHERE id=? AND program_id=?", (session_id, program_id))
+        if row is None:
+            raise ApiError(404, "No such session")
+        return row
+
+    def create(self, program: dict, *, folder: str, mode: str, provider_id: Any, model: str, accepted: bool) -> dict:
+        option = self._pick(program, provider_id, model, accepted)
+        stamp = now_iso()
+        sid = self.db.x(
+            "INSERT INTO code_sessions(program_id, slug, program_created, title, folder, mode, provider_id, model, accepted, status, "
+            "detail, todos, created_at, updated_at) VALUES(?,?,?,'',?,?,?,?,?,'idle','','[]',?,?)",
+            (program["id"], program["slug"], program["created_at"], folder, mode, option["provider_id"], option["model"],
+             option["model"] if option["fits"] is None else None, stamp, stamp))
+        self.ctx.audit.log("user", "code.session", {"slug": program["slug"], "session": sid, "model": option["model"]})
+        self._publish_session(sid)
+        return code_store.session(self.session(program["id"], sid))
+
+    def update(self, program: dict, session_id: int, *, title: str | None, mode: str | None, provider_id: Any, model: str,
+               accepted: bool) -> dict:
+        row = self.session(program["id"], session_id)
+        values: dict[str, Any] = {}
+        if title is not None:
+            values["title"] = title
+        if mode is not None:
+            values["mode"] = mode
+        if provider_id is not None:
+            option = self._pick(program, provider_id, model, accepted)
+            values.update(provider_id=option["provider_id"], model=option["model"],
+                          accepted=option["model"] if option["fits"] is None else None)
+        if values:
+            self._set(row["id"], **values)
+        return code_store.session(self.session(program["id"], session_id))
+
+    async def delete(self, program: dict, session_id: int) -> None:
+        self.session(program["id"], session_id)
+        await self.stop(program["id"], session_id)
+        code_store.remove_session(self.db, session_id)
+        self.ctx.audit.log("user", "code.session_delete", {"slug": program["slug"], "session": session_id})
+        self.ctx.events.publish("code.session_deleted", {"program_id": program["id"], "session_id": session_id})
+
+    def messages(self, session_id: int, before: int | None, limit: int) -> tuple[list[dict], bool]:
+        rows = self.db.q("SELECT * FROM code_messages WHERE session_id=? AND id<? ORDER BY id DESC LIMIT ?",
+                         (session_id, before or 2**62, limit + 1))
+        live = next((run.live for run in self.runs.values() if run.session_id == session_id and run.live is not None), None)
+        out = []
+        for row in reversed(rows[:limit]):
+            streaming = live is not None and live.mid == row["id"]
+            if streaming:               # as far as it was sent, so that the next piece fits
+                row.update({kind: text[:live.sent[kind]] for kind, text in live.text.items()})
+            out.append(code_store.message(row, streaming))
+        return out, len(rows) > limit
+
+    async def send(self, program: dict, session_id: int, text: str) -> None:
+        row = self.session(program["id"], session_id)
+        run = self.runs.get(program["id"])
+        if run is not None and run.session_id == session_id and not run.accepting and run.task is not None:
+            await asyncio.wait({run.task}, timeout=STOP_WAIT_S)     # it is stopping: this is for the next run
+            row = self.session(program["id"], session_id)
+            program = self.db.one("SELECT * FROM programs WHERE id=?", (program["id"],)) or program
+            run = self.runs.get(program["id"])
+        if run is not None and run.session_id == session_id:
+            if not run.accepting:
+                raise ApiError(409, "This session is still stopping. Try again in a moment.", code="busy")
+            self.db.x("UPDATE code_messages SET unread=1 WHERE id=?", (self._say(session_id, "user", "text", text),))
+            return
+        if run is not None:
+            raise ApiError(409, "Another coding session of this program is working. Wait for it, or stop it first.", code="busy")
+        refuse_while_frozen(self.ctx)
+        if self._killed():
+            raise ApiError(409, "The kill switch is on. Turn it off before giving programs new work.")
+        updates = getattr(self.ctx, "updates", None)
+        held = updates.hold() if updates is not None else ""
+        if held:
+            raise ApiError(409, held)
+        if program.get("paused"):
+            raise ApiError(409, "This program is paused. Resume it first.")
+        self._provider(row)
+        if not row["title"]:
+            self._set(session_id, title=" ".join(text.split())[:80])
+        self._say(session_id, "user", "text", text)
+        code_store.add_history(self.db, session_id, {"role": "user", "content": text})
+        run = self.runs[program["id"]] = _Run(program["id"], session_id)
+        self._set(session_id, status="working", detail="")
+        run.task = asyncio.get_running_loop().create_task(self._work(run))
+        run.task.add_done_callback(lambda _: self._never_began(run))
+
+    async def stop(self, program_id: int, session_id: int) -> None:
+        run = self.runs.get(program_id)
+        if run is not None and run.session_id == session_id:
+            await self._end([run])
+
+    # -- small things ------------------------------------------------------------------------------
+    def _killed(self) -> bool:
+        return bool(getattr(self.ctx.runtime, "kill", False)) or str(self.db.get_setting("kill", "0")) == "1"
+
+    def _program(self, program_id: int) -> dict:
+        row = self.db.one("SELECT * FROM programs WHERE id=?", (program_id,))
+        if row is None:
+            raise _Failed("The program is gone.")
+        return row
+
+    def _set(self, session_id: int, **values: Any) -> None:
+        values["updated_at"] = now_iso()
+        self.db.x("UPDATE code_sessions SET %s WHERE id=?" % ", ".join(k + "=?" for k in values), (*values.values(), session_id))
+        self._publish_session(session_id)
+
+    def _publish_session(self, session_id: int) -> None:
+        row = self.db.one("SELECT * FROM code_sessions WHERE id=?", (session_id,))
+        if row is not None:
+            self.ctx.events.publish("code.session", {"program_id": row["program_id"], "session": code_store.session(row)})
+
+    def _say(self, session_id: int, role: str, kind: str, content: str = "", reasoning: str = "", tool: dict | None = None,
+             streaming: bool = False) -> int:
+        mid = self.db.x("INSERT INTO code_messages(session_id, role, kind, content, reasoning, tool, created_at) VALUES(?,?,?,?,?,?,?)",
+                        (session_id, role, kind, _well_formed(content), _well_formed(reasoning), dumps(tool) if tool else None, now_iso()))
+        self._publish_message(mid, streaming)
+        return mid
+
+    def _publish_message(self, mid: int, streaming: bool = False) -> None:
+        row = self.db.one("SELECT m.*, s.program_id FROM code_messages m JOIN code_sessions s ON s.id=m.session_id WHERE m.id=?", (mid,))
+        if row is not None:
+            self.ctx.events.publish("code.message", {"program_id": row["program_id"], "message": code_store.message(row, streaming)})
+
+    def _show_tool(self, mid: int, tool: dict) -> None:
+        self.db.x("UPDATE code_messages SET tool=? WHERE id=?", (dumps(tool), mid))
+        self._publish_message(mid)
+
+    def _close_tools(self, session_id: int, text: str) -> None:
+        for row in self.db.q("SELECT id, tool FROM code_messages WHERE session_id=? AND kind='tool' ORDER BY id DESC LIMIT 50", (session_id,)):
+            tool = serialize.loads(row["tool"], {})
+            if tool.get("status") in ("running", "awaiting_approval"):
+                self._show_tool(row["id"], {**tool, "status": "cancelled", "result": text})
+
+    def _provider(self, row: dict) -> dict:
+        """The provider's row for a session, checked again each time: its settings may have changed."""
+        provider = self.db.one("SELECT * FROM providers WHERE id=?", (row["provider_id"],))
+        if provider is None:
+            raise ApiError(409, "The model of this session is not set up any more. Pick another one.", code="no_model")
+        option = self._option(provider, row["model"] or "")
+        self._check_model(option, accepted=row["accepted"] == option["model"])
+        return provider
+
+    # -- a run -------------------------------------------------------------------------------------
+    async def _work(self, run: _Run) -> None:
+        sid = run.session_id
+        status, error = "idle", ""
+        try:
+            await self._prepare(run)
+            await self._loop(run)
+        except asyncio.CancelledError:
+            self._say(sid, "system", "notice", "Stopped.")
+        except (_Failed, ApiError) as exc:
+            status, error = "error", str(exc)
+        except Exception as exc:
+            log.exception("coding session %s failed", sid)
+            status, error = "error", "Something went wrong in Cybertron (%s). The log of the server has the details." % type(exc).__name__
+        finally:
+            # No await from here on: whoever is next finds everything in order.
+            run.accepting = False
+            if self.runs.get(run.program_id) is run:
+                del self.runs[run.program_id]
+            try:
+                self._close_tools(sid, CANCELLED)
+                code_store.take_unread(self.db, sid)        # not read any more, but part of the conversation
+                if error:
+                    self._say(sid, "system", "error", error)
+                self._set(sid, status=status, detail=error[:300])
+            except Exception:
+                log.exception("coding session %s could not be closed", sid)
+
+    def _never_began(self, run: _Run) -> None:
+        """A task that is cancelled before its first step does nothing at all, not even its ``finally``."""
+        if self.runs.get(run.program_id) is run:
+            del self.runs[run.program_id]
+            self._set(run.session_id, status="idle", detail="")
+
+    async def _prepare(self, run: _Run) -> None:
+        program, row = self._program(run.program_id), self._row(run)
+        opened = await self.ctx.programd.code(program["slug"], "code-%d-open" % run.session_id, "folder", {"folder": row["folder"]})
+        if not opened["ok"]:
+            raise _Failed("The project folder could not be opened. " + opened["text"])
+        run.home = str(opened["meta"].get("home") or "")[:300]
+        probe = await self.ctx.programd.code(program["slug"], "code-%d-probe" % run.session_id, "probe", {}, 30)
+        run.can_cut = probe["ok"] and probe["meta"].get("offline") is True
+        if not run.can_cut:
+            self._say(run.session_id, "system", "notice", "Commands cannot be cut off from the network on this system, so you are "
+                                                          "asked about every one of them.")
+        folder = row["folder"] or "."
+        real = opened["meta"].get("path")
+        places = [folder]
+        while places[-1] not in ("", "."):
+            places.append(posixpath.dirname(places[-1]) or ".")
+        for place in places:            # the nearest one counts
+            # Where it really is: a link in somebody else's project must not get around the rules about reading.
+            where = await self.ctx.programd.code(program["slug"], "code-%d-where" % run.session_id, "where", {"path": "AGENTS.md", "folder": place})
+            path = where["meta"].get("path")
+            if not where["ok"] or not isinstance(path, str) or where["meta"].get("exists") is not True:
+                continue
+            if code_rules.judge("read_file", rules=code_store.get_rules(self.db, program["id"]), ask_mode=False, path=path,
+                                folder=real if isinstance(real, str) else posixpath.normpath(folder)).effect != "allow":
+                self._say(run.session_id, "system", "notice", "AGENTS.md was not read: one of your rules covers it.")
+                break
+            text = (await self.read_file(program["slug"], path, INSTRUCTIONS_MAX) or {}).get("text")
+            if text and text.strip():
+                run.instructions = text
+                break
+
+    def _row(self, run: _Run) -> dict:
+        row = self.db.one("SELECT * FROM code_sessions WHERE id=?", (run.session_id,))
+        if row is None:
+            raise _Failed("The session is gone.")
+        return row
+
+    async def _gate(self, run: _Run) -> None:
+        """Wait here while the program is paused."""
+        paused = False
+        while self._program(run.program_id).get("paused"):
+            if not paused:
+                paused = True
+                self._set(run.session_id, status="paused", detail="The program is paused")
+            await asyncio.sleep(PAUSE_LOOK_S)
+        if paused:
+            self._set(run.session_id, status="working", detail="")
+
+    async def _loop(self, run: _Run) -> None:
+        bad = 0
+        limit = int(self._program(run.program_id).get("max_steps") or 80)
+        for _ in range(limit):
+            await self._gate(run)
+            code_store.take_unread(self.db, run.session_id)
+            row = self._row(run)
+            result = await self._model_step(run, row)
+            calls = self._record(run, result)
+            if not calls:
+                if run.full:
+                    self._say(run.session_id, "system", "notice", "The conversation filled the model's context window, so the answer was cut "
+                                                                  "off. It is condensed before the next step.")
+                elif (result.finish_reason or "").lower() in ("length", "max_tokens"):
+                    self._say(run.session_id, "system", "notice", "The answer was cut off at the model's output limit.")
+                run.accepting = code_store.has_unread(self.db, run.session_id)      # nothing is awaited from here to the end of the run
+                if run.accepting:
+                    continue
+                return
+            bad = bad + 1 if all(call["error"] for call in calls) else 0
+            if bad >= MAX_BAD_STEPS:
+                raise _Failed("The model keeps calling tools in a way that does not work. Try again, or pick another model.")
+            for call in calls:
+                await self._gate(run)
+                text = await self._tool(run, call)
+                code_store.add_history(self.db, run.session_id, {"role": "tool", "tool_call_id": call["id"], "content": text or "(no output)"})
+        self._say(run.session_id, "system", "notice", "Stopped after %d steps (the program's step limit). Write a message to go on." % limit)
+
+    # -- the model -----------------------------------------------------------------------------------
+    def _session(self) -> aiohttp.ClientSession:
+        if self._http is None or self._http.closed:
+            self._http = aiohttp.ClientSession()
+        return self._http
+
+    def _client(self, row: dict) -> tuple[LLMClient, str, tuple, int]:
+        """(client, model, what its habits are kept under, how much it can read at once)"""
+        found = self._provider(row)
+        provider = ProviderConfig.from_row(found)
+        model = row["model"] or provider.model
+        key = (provider.id, provider.base_url, model, json.dumps(provider.extra_body, sort_keys=True, default=str))
+        client = LLMClient(provider, session=self._session(), backoff_base=self.backoff, quirks=self._quirks.setdefault(key, set()))
+        # Not known: the user has said that it is at least the minimum.
+        return client, model, key, self._option(found, model)["context_tokens"] or MIN_CONTEXT
+
+    async def _ask(self, run: _Run, client: LLMClient, model: str, key: tuple, system: str, history: list[dict], tools: list[dict],
+                   on_delta: Any = None) -> LLMResult:
+        """One call, with the provider's rule about sending its reasoning back found out as in the chat."""
+        mode = self._modes.get(key, "all")
+        tried = {mode}
+        while True:
+            messages = [{"role": "system", "content": system}]
+            last_user = max((i for i, m in enumerate(history) if m.get("role") == "user"), default=-1)
+            for i, msg in enumerate(compact.sanitize(history)):
+                drop = mode == "none" or (mode == "run" and (i < last_user or not msg.get("tool_calls")))
+                messages.append({k: v for k, v in msg.items() if not (k.startswith("_") or (drop and k == "reasoning_content"))})
+            try:
+                result = await client.chat(messages, tools=tools, model=model, on_delta=on_delta)
+            except LLMError as exc:
+                following = reasoning_fallback(exc, mode, tried)
+                if following is None:
+                    raise
+                mode = following
+                tried.add(mode)
+                continue
+            self._modes[key] = mode
+            self._count(run, result, key, messages, tools)
+            return result
+
+    def _count(self, run: _Run, result: LLMResult, key: tuple, messages: list[dict], tools: list[dict]) -> None:
+        usage = result.usage or {}
+        numbers = [n if isinstance(n := usage.get(k), int) and n > 0 else 0 for k in ("prompt_tokens", "completion_tokens")]
+        self.db.x("UPDATE code_sessions SET prompt_tokens=COALESCE(prompt_tokens,0)+?, completion_tokens=COALESCE(completion_tokens,0)+? "
+                  "WHERE id=?", (*numbers, run.session_id))
+        estimate = compact.estimate_tokens(messages) + compact.estimate_tokens(tools)
+        if numbers[0] and estimate >= 2000:
+            self._ratios[key] = compact.clamp_ratio(numbers[0] / estimate)
+
+    def _too_full(self, client: LLMClient, key: tuple, size: int, system: str, history: list[dict], tools: list[dict]) -> None:
+        """It did not fit, so the estimate is too low: count more per text from now on (as Runtime._note_overflow)."""
+        estimate = sum(compact.estimate_tokens(part) for part in (system, history, tools))
+        room = size - min(client.cfg.max_output_tokens or compact.DEFAULT_OUTPUT_RESERVE, size // 2)
+        old = self._ratios.get(key, 1.0)
+        self._ratios[key] = compact.clamp_ratio(max(old * 1.25, 1.1 * room / max(estimate, 1)))
+
+    async def _shrink(self, client: LLMClient, model: str, key: tuple, size: int, system: str, history: list[dict], tools: list[dict],
+                      force: bool = False) -> tuple[list[dict], str]:
+        """The history so that it fits the model's context, as in the chat (compact.py)."""
+        cfg = client.cfg
+        overhead = compact.estimate_tokens(system) + compact.estimate_tokens(tools)
+        reserve = cfg.max_output_tokens or compact.DEFAULT_OUTPUT_RESERVE
+        ratio = self._ratios.get(key, 1.0)
+        if not force and not compact.needs_compaction(history, size, overhead, reserve, ratio):
+            return history, "none"
+
+        async def summarize(request: list[dict]) -> str:
+            cap = 8000 if cfg.protocol == "anthropic" else 2000
+            return (await client.chat(request, model=model, max_tokens=min(cfg.max_output_tokens or cap, cap))).content
+        return await compact.compact(history, size, summarize, overhead, force=force, reserve_tokens=reserve, ratio=ratio)
+
+    async def _model_step(self, run: _Run, row: dict) -> LLMResult:
+        client, model, key, size = self._client(row)
+        system = code_tools.system_prompt(self._program(run.program_id), row, run.home, run.instructions, run.can_cut)
+        tools = code_tools.PLAN_TOOLS if row["mode"] == "plan" else code_tools.TOOLS
+        for attempt in (0, 1):
+            history = code_store.history(self.db, run.session_id)
+            stream = _Stream(self, run)
+            try:
+                shorter, what = await self._shrink(client, model, key, size, system, history, tools, force=attempt > 0 or run.full)
+                if what != "none":
+                    code_store.replace_history(self.db, run.session_id, shorter)
+                    if what == "summarized":
+                        self._say(run.session_id, "system", "notice", "Earlier conversation was condensed to fit the model's context window.")
+                self._set(run.session_id, status="working", detail="thinking")
+                result = await self._ask(run, client, model, key, system, shorter, tools, stream.on_delta)
+                stream.finish(result)
+                run.full = (result.finish_reason or "").lower() == FINISH_CONTEXT
+                if run.full:
+                    self._too_full(client, key, size, system, shorter, tools)
+                return result
+            except LLMError as exc:
+                stream.finish()
+                if attempt == 0 and stream.mid is None and is_context_overflow(exc):
+                    self._too_full(client, key, size, system, history, tools)
+                    continue
+                raise _Failed(explain_error(exc, client.cfg, row["model"] or "")) from exc
+            except asyncio.CancelledError:
+                stream.finish()
+                raise
+        raise _Failed("The conversation does not fit this model's context window. Start a new session.")
+
+    def _calls(self, result: LLMResult) -> list[dict]:
+        calls, seen = [], set()
+        finish = (result.finish_reason or "").lower()
+        for n, raw in enumerate(result.tool_calls):
+            cid = raw["id"] if raw["id"] not in seen else "%s_%d" % (raw["id"], n)
+            seen.add(cid)
+            args: Any = {}
+            error = ""
+            try:
+                args = _well_formed(json.loads(raw.get("arguments") or "{}"))
+                if not isinstance(args, dict):
+                    args, error = {}, "The arguments must be a JSON object."
+            except (ValueError, RecursionError):
+                error = (CONTEXT_CUT if finish == FINISH_CONTEXT else "The output limit cut this call off, so it was not carried out. Make smaller steps, for example several edits "
+                         "instead of one large file." if finish in ("length", "max_tokens") else "The arguments were not valid JSON. Call the tool again.")
+            calls.append({"id": cid, "name": str(raw["name"]), "args": args, "error": error})
+        return calls
+
+    @staticmethod
+    def _turn(result: LLMResult, calls: list[dict]) -> dict:
+        msg: dict = {"role": "assistant", "content": _well_formed(result.content or "")}
+        if result.reasoning_native and result.reasoning:
+            msg["reasoning_content"] = _well_formed(result.reasoning)
+        if calls:
+            msg["tool_calls"] = [{"id": c["id"], "type": "function", "function": {
+                "name": c["name"], "arguments": json.dumps(c["args"], ensure_ascii=False)}} for c in calls]
+        return msg
+
+    def _record(self, run: _Run, result: LLMResult) -> list[dict]:
+        calls = self._calls(result)
+        if calls or (result.content or "").strip():
+            code_store.add_history(self.db, run.session_id, self._turn(result, calls))
+        return calls
+
+    # -- tools ------------------------------------------------------------------------------------
+    async def _tool(self, run: _Run, call: dict) -> str:
+        """Carry out one call, with its card. Returns what the model reads."""
+        name, args = call["name"], call["args"]
+        tool = {"name": name, "args": self._shown_args(args), "status": "running", "result": ""}
+        row = self._row(run)
+
+        def refuse(text: str, status: str = "error") -> str:
+            tool.update(status=status, result=text)
+            self._say(run.session_id, "tool", "tool", tool=tool)
+            return text
+        known = {t["function"]["name"] for t in code_tools.TOOLS}
+        if call["error"] or name not in known:
+            return refuse(call["error"] or "Unknown tool '%s'. There are: %s." % (name[:80], ", ".join(sorted(known))))
+        wrong = code_tools.check_args(name, args)
+        if wrong:
+            return refuse(wrong)
+        if name == "todo":
+            todos = code_tools.clean_todos(args["items"])
+            self._set(run.session_id, todos=dumps(todos))
+            return "The list has %d steps, %d of them done." % (len(todos), sum(t["status"] == "done" for t in todos))
+        if name == "explore":
+            return await self._explore(run, row, args["task"], tool)
+        program = self._program(run.program_id)
+        verdict, path, problem = await self._judge(run, program, row, name, args)
+        if problem:
+            return refuse(problem)
+        if verdict.effect == "deny":
+            return refuse(PLAN_ONLY if row["mode"] == "plan" and name in code_rules.EDIT_TOOLS else RULED_OUT, "denied")
+        mid = None
+        if verdict.effect == "ask":
+            tool.update(status="awaiting_approval", reason=verdict.reason, outside=verdict.outside)
+            mid = self._say(run.session_id, "tool", "tool", tool=tool)
+            answer = await self._approve(run, program, row, name, args, path, verdict, mid, tool)
+            if answer != "approved":
+                text = DENIED if answer == "denied" else NOBODY
+                tool.update(status="denied", result=text)
+                self._show_tool(mid, tool)
+                return text
+            tool.update(status="running", approved=True)
+            self._show_tool(mid, tool)          # before the gate: the card has been answered, also while the program is paused
+            await self._gate(run)
+        else:
+            mid = self._say(run.session_id, "tool", "tool", tool=tool)
+        self._set(run.session_id, status="working", detail=("%s %s" % (name, code_tools.summary(name, args)))[:200])
+        if name not in code_rules.READ_TOOLS:
+            self.ctx.audit.log("program:" + program["slug"], "code." + name, {
+                "session": run.session_id, "what": code_tools.summary(name, args), "network": verdict.outside})
+        result = await self._carry_out(run, program, row, name, args, path, verdict.outside)
+        if result["changes"]:
+            self._note_changes(run, result["changes"])
+            tool["files"] = [c["path"] for c in result["changes"]][:50]
+            if name in code_rules.EDIT_TOOLS:
+                first = result["changes"][0]
+                if first["after"] is not None and (first["before"] is not None or not first["existed"]):
+                    tool["diff"] = code_store.diff(first["before"] or "", first["after"], 200)
+        tool.update(status="ok" if result["ok"] else "error", result=clip_result(result["text"]))
+        code = result["meta"].get("exit_code")
+        if isinstance(code, int) and not isinstance(code, bool):
+            tool["exit_code"] = code
+        self._show_tool(mid, tool)
+        return _well_formed(result["text"])
+
+    def _note_changes(self, run: _Run, changes: list[dict]) -> None:
+        left_out = code_store.note_changes(self.db, run.session_id, changes)
+        if left_out:
+            self._say(run.session_id, "system", "notice", "%d changed files are not in the list of changes: it is full." % left_out)
+        self.ctx.events.publish("code.changes", {"program_id": run.program_id, "session_id": run.session_id})
+
+    @staticmethod
+    def _shown_args(args: dict) -> dict:
+        return {k: compact.clip_text(v, CARD_TEXT, "characters not shown") if isinstance(v, str) else v for k, v in args.items()
+                if isinstance(v, (str, int, float, bool))}
+
+    async def _judge(self, run: _Run, program: dict, row: dict, name: str, args: dict) -> tuple[code_rules.Verdict, str, str]:
+        """(verdict, the real path, what is wrong with the call)"""
+        rules = code_store.get_rules(self.db, program["id"])
+        path, command, none = "", "", code_rules.Verdict("deny")
+        folder = posixpath.normpath(row["folder"] or ".")
+        if name == code_rules.COMMAND:
+            command = args["command"]
+            if not command.strip():
+                return none, "", "command is empty."
+            if len(command) > MAX_COMMAND:
+                return none, "", "This command is too long to be checked. Write a script file and run that."
+            if _UNSEEN.search(command):
+                return none, "", "This command contains invisible or control characters. Write it without them."
+        else:
+            if len(args.get("content") or "") > MAX_WRITE or len(args.get("new") or "") > MAX_WRITE:
+                return none, "", "This text is too long for one call. Write it in parts."
+            where = await self.ctx.programd.code(program["slug"], "code-%d-where" % run.session_id, "where",
+                                                 {"path": args.get("path"), "folder": row["folder"]})
+            path = where["meta"].get("path")
+            if not where["ok"] or not isinstance(path, str):
+                return none, "", where["text"] or "The path could not be checked."
+            if isinstance(where["meta"].get("folder"), str):
+                folder = where["meta"]["folder"]        # as real as the path, so that rules from the project folder on fit
+        verdict = code_rules.judge(
+            name, rules=rules, ask_mode=(program.get("approval_mode") or "auto") == "ask", plan=row["mode"] == "plan", path=path,
+            folder=folder, command=command, network=args.get("network") is True, can_cut=run.can_cut)
+        return verdict, path, ""
+
+    async def _carry_out(self, run: _Run, program: dict, row: dict, name: str, args: dict, path: str,
+                         network: bool) -> dict:
+        op = {"read_file": "read", "list_files": "list", "find_files": "glob", "search": "grep", "edit_file": "edit",
+              "write_file": "write", code_rules.COMMAND: "exec"}[name]
+        send = {**args, "folder": row["folder"]}
+        timeout = 60.0
+        rules = code_rules.read_rules(code_store.get_rules(self.db, program["id"])) if op in ("glob", "grep") else []
+        send["read_rules"] = rules
+        if op != "exec":
+            send["expected"] = path             # what was judged, and shown on the card, is what is touched
+        else:
+            seconds = max(1, min(args.get("timeout_s") or code_tools.TIMEOUT_DEFAULT, code_tools.TIMEOUT_MAX))
+            send.update(timeout_s=seconds, network=network)
+            timeout = seconds + 60.0
+        call_id = "code-%d-%s" % (run.session_id, uuid.uuid4().hex)
+        asked = asyncio.ensure_future(self.ctx.programd.code(program["slug"], call_id, op, send, timeout))
+        try:
+            result = await asyncio.shield(asked)
+            return {**result, "text": result["text"] + "\n" + SKIPPED} if rules and result["ok"] else result
+        except asyncio.CancelledError:
+            # Stopped: the command behind it has to end too.
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(self.ctx.programd.cancel(program["slug"], call_id)), 5)
+            # And what it changed until then belongs in the list of changes.
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({asked}, timeout=RESULT_WAIT_S)
+            if not asked.done():
+                asked.cancel()
+            elif not asked.cancelled() and asked.exception() is None and asked.result()["changes"]:
+                self._note_changes(run, asked.result()["changes"])
+            raise
+
+    async def _explore(self, run: _Run, row: dict, task: str, tool: dict) -> str:
+        """A helper with its own conversation that only reads and searches. Nothing of it is kept but the card."""
+        client = self._client(row)[0]
+        full = False
+        program = self._program(run.program_id)
+        history: list[dict] = [{"role": "user", "content": task}]
+        tool["steps"] = []
+        mid = self._say(run.session_id, "tool", "tool", tool=tool)
+        self._set(run.session_id, status="working", detail="a helper is looking around")
+        allowed = {t["function"]["name"] for t in code_tools.HELPER_TOOLS}
+        answer, ok = "", False
+        try:
+            for step in range(HELPER_STEPS + 1):
+                await self._gate(run)
+                last = step == HELPER_STEPS
+                if last:
+                    history.append({"role": "user", "content": "That was the last look. Answer now with what you have found."})
+                row = self._row(run)                # checked each time, as for the agent itself
+                client, model, key, size = self._client(row)
+                history, _ = await self._shrink(client, model, key, size, code_tools.HELPER_PROMPT, history, code_tools.HELPER_TOOLS, full)
+                result = await self._ask(run, client, model, key, code_tools.HELPER_PROMPT, history, code_tools.HELPER_TOOLS)
+                full = (result.finish_reason or "").lower() == FINISH_CONTEXT
+                if full:
+                    self._too_full(client, key, size, code_tools.HELPER_PROMPT, history, code_tools.HELPER_TOOLS)
+                calls = self._calls(result)
+                if not calls or last:
+                    answer, ok = (result.content or "").strip(), bool((result.content or "").strip())
+                    break
+                history.append(self._turn(result, calls))
+                for call in calls:
+                    name, args = call["name"], call["args"]
+                    text = call["error"] or ("" if name in allowed else "You only have: %s." % ", ".join(sorted(allowed)))
+                    text = text or code_tools.check_args(name, args)
+                    if not text:
+                        verdict, path, text = await self._judge(run, program, row, name, args)
+                        # Nobody is asked on behalf of a helper: what needs a card, the agent has to do itself.
+                        text = text or ("" if verdict.effect == "allow" else RULED_OUT)
+                    if not text:
+                        tool["steps"] = (tool["steps"] + ["%s %s" % (name, code_tools.summary(name, args))])[-HELPER_STEPS * 2:]
+                        self._show_tool(mid, tool)
+                        text = (await self._carry_out(run, program, row, name, args, path, False))["text"]
+                    history.append({"role": "tool", "tool_call_id": call["id"], "content": _well_formed(text) or "(no output)"})
+        except LLMError as exc:
+            answer = "The helper could not finish: %s" % explain_error(exc, client.cfg, row["model"] or "")
+        answer = _well_formed(answer) or "The helper came back without an answer."
+        tool.update(status="ok" if ok else "error", result=clip_result(answer))
+        self._show_tool(mid, tool)
+        return answer
+
+    # -- approvals ----------------------------------------------------------------------------------
+    async def _approve(self, run: _Run, program: dict, row: dict, name: str, args: dict, path: str, verdict: code_rules.Verdict,
+                       mid: int, tool: dict) -> str:
+        provider = self.db.one("SELECT name FROM providers WHERE id=?", (row["provider_id"],)) or {}
+        shown = self._shown_args(args)
+        if path:
+            shown["path"] = "~/" + path         # where it really is, not what the model called it
+        shown["_code"] = {"session_id": run.session_id, "message_id": mid, "title": row["title"] or "", "model": row["model"] or "",
+                          "provider": provider.get("name") or "", "reason": verdict.reason, "outside": verdict.outside,
+                          "always": verdict.always, "resource": args.get("command") or path}
+        aid = self.db.x("INSERT INTO approvals(program_id, message_id, tool, args, status, created_at) VALUES(?,NULL,?,?,'pending',?)",
+                        (program["id"], TOOL_PREFIX + name, dumps(shown), now_iso()))
+        tool["approval_id"], tool["always"] = aid, verdict.always
+        self._show_tool(mid, tool)
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        run.approval = (aid, future)
+        self._publish_approval(aid, "created")
+        self._set(run.session_id, status="waiting_approval", detail=code_tools.summary(name, args))
+        try:
+            return await asyncio.wait_for(future, APPROVAL_TTL_S)
+        except asyncio.TimeoutError:
+            return "expired"
+        finally:
+            run.approval = None
+            if self.db.x("UPDATE approvals SET status='expired' WHERE id=? AND status='pending'", (aid,)):
+                self._publish_approval(aid, "resolved")
+
+    def _publish_approval(self, approval_id: int, what: str) -> None:
+        row = self.db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
+        if row is not None:
+            self.ctx.events.publish("approval." + what, {"approval": serialize.approval(row)})
+
+    @staticmethod
+    def owns(row: dict) -> bool:
+        return str(row.get("tool") or "").startswith(TOOL_PREFIX)
+
+    def resolve(self, row: dict, decision: str, always: bool) -> None:
+        run = self.runs.get(row["program_id"])
+        if run is None or run.approval is None or run.approval[0] != row["id"] or run.approval[1].done():
+            self.db.x("UPDATE approvals SET status='expired' WHERE id=?", (row["id"],))
+            self._publish_approval(row["id"], "resolved")
+            raise ApiError(409, "This approval is no longer needed; the run has ended.")
+        about = serialize.loads(row["args"], {}).get("_code") or {}
+        if always and decision == "approve":
+            if not about.get("always"):
+                raise ApiError(403, "\"Always allow\" is not possible for this. Approve it this once.")
+            self._add_rule(row, str(about.get("resource") or ""))
+        status = "approved" if decision == "approve" else "denied"
+        self.db.x("UPDATE approvals SET status=? WHERE id=?", (status, row["id"]))
+        self.ctx.audit.log("user", "approval." + decision, {"approval_id": row["id"], "program_id": row["program_id"], "tool": row["tool"],
+                                                            "session": run.session_id, "always": bool(always)})
+        self._publish_approval(row["id"], "resolved")
+        run.approval[1].set_result(status)
+
+    def _add_rule(self, row: dict, resource: str) -> None:
+        """Always allow: this command, or all editing (but for files that run later). Only a rule asks about reading."""
+        name = row["tool"][len(TOOL_PREFIX):]
+        if name == code_rules.COMMAND:
+            rule = {"action": "shell", "pattern": code_rules.exact(resource), "effect": "allow"}
+        else:
+            rule = {"action": "edit", "pattern": "*", "effect": "allow"}
+        rules = code_store.get_rules(self.db, row["program_id"])
+        if rule in rules:
+            return
+        if len(rules) >= code_rules.MAX_RULES or len(rule["pattern"]) > code_rules.MAX_PATTERN:
+            raise ApiError(409, "This cannot be kept as a rule (too long, or too many rules). Approve it this once.")
+        # In front, so that the user's own rules, which come later, still count more.
+        code_store.set_rules(self.db, self._program(row["program_id"]), [rule, *rules])
+
+    # -- files for the viewer ---------------------------------------------------------------------------
+    async def read_file(self, slug: str, path: str, limit: int = VIEW_MAX) -> dict | None:
+        """``{"path", "text", "size", "binary", "truncated"}``; None when there is no such file."""
+        data = bytearray()
+        try:
+            async with self.ctx.programd.open_file(slug, path) as stream:
+                async for chunk in stream.chunks():
+                    data += chunk
+                    if len(data) > limit:
+                        break
+                size = stream.size if stream.size is not None else len(data)
+        except ProgramdError as exc:
+            if exc.status in (400, 403, 404):
+                return None
+            raise ApiError(exc.status if exc.status in (503, 504) else 502, exc.message)
+        raw = bytes(data[:limit])
+        binary = b"\x00" in raw
+        return {"path": path, "text": "" if binary else raw.decode("utf-8", "replace"), "size": size, "binary": binary,
+                "truncated": len(data) > limit}

@@ -117,7 +117,10 @@ async def post_approval(request: web.Request) -> web.Response:
         raise ApiError(404, "No such approval")
     if row["status"] != "pending":
         raise ApiError(409, f"This approval is already {row['status']}")
-    await runtime_call(ctx.runtime.resolve_approval(approval_id, decision, always), "approval")
+    if ctx.code.owns(row):
+        ctx.code.resolve(row, decision, always)
+    else:
+        await runtime_call(ctx.runtime.resolve_approval(approval_id, decision, always), "approval")
     row = ctx.db.one("SELECT * FROM approvals WHERE id=?", (approval_id,)) or row
     return json_response({"ok": True, "approval": serialize.approval(*serialize.attach_origins(ctx.db, [row]))})
 

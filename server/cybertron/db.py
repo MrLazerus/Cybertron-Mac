@@ -22,6 +22,8 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
+from . import code_store
+
 SCHEMA_VERSION = 1
 
 # The write-ahead file (grid.db-wal). When it is larger than WAL_LARGE, copying it back is work for a process of
@@ -159,6 +161,7 @@ class Database:
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)
         self._conn.executescript(SCHEMA)
+        self._conn.executescript(code_store.SCHEMA)
         self._migrate()
         self._conn.execute(
             "INSERT OR IGNORE INTO settings(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),)
@@ -223,6 +226,8 @@ class Database:
         # team_* (teams.py, team_messages.py): an older version, which does not know these tables, may have
         # created or deleted programs on this database. They refer to nothing in the SQL sense, so that it can.
         self._reconcile_teams()
+        # code_* (code_store.py): the same.
+        self._reconcile_code()
 
     def _number_unplaced_programs(self) -> None:
         """Give every program without a position one after all placed programs, in id order. On the
@@ -273,6 +278,15 @@ class Database:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             teams.reconcile(_Raw(self._conn))
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
+
+    def _reconcile_code(self) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            code_store.reconcile(_Raw(self._conn))
         except BaseException:
             self._conn.execute("ROLLBACK")
             raise

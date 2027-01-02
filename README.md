@@ -514,6 +514,28 @@ on. It writes `~/brain-review/REPORT.md`, puts proposed restructured files in
 you apply what you agree with. **Review structure** in the BRAIN tab runs the same audit at any
 time.
 
+## Code tab
+
+The **CODE** tab of a program is a place for real coding work: the files of a project on the left, the file you are reading or what was
+changed in it in the middle, and a conversation with a coding agent on the right. It works in the style of
+[OpenCode](https://opencode.ai), but it is part of Cybertron: there is nothing to install or to sign in to.
+
+Press **New session**, choose a project folder in the program's home and a model, and say what should be done. The agent
+reads and searches the code, changes files, runs builds and tests, and shows each step. You can write more while it works.
+**Plan** mode only looks and proposes; **Build** mode does it. Earlier sessions stay in the list behind the session's name.
+
+- **Models**: it uses the models from Settings, LLM providers. The model needs a context size of at least 64,000 tokens. If it has less, the
+  tab says so and lists those that have enough. If Cybertron does not know the size, it asks you. A new provider has the value 64,000
+  until you enter the real one, so that counts as not known.
+- **Approvals**: inside the sandbox the program's approval mode counts. Anything that leaves Cybertron (pushing, publishing, downloading and
+  installing packages, any other use of the network) shows a card every time, with the program, the model and the reason.
+- **Rules**: under **Rules** you can allow, forbid or ask for single commands and files. A rule can forbid what leaves Cybertron, but not allow it.
+- **Instructions**: a file `AGENTS.md` in the project folder is read at the start of each run, for example to say how the tests are run.
+
+Commands that you were not asked about run without any network, not even to the program itself. So tests that open a port need your approval.
+Rules about files cover the agent's own file tools; a command can still read and change whatever the program may. And a command could leave something
+behind that runs later with network access, such as a git hook: look at the changes before you run things from the project yourself.
+
 ## Take control
 
 The desktop pane is view-only until you press **TAKE CONTROL**. From then on your mouse and

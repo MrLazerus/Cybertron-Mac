@@ -129,6 +129,8 @@ aiohttp server on the unix socket. JSON in/out.
   `ok:false` puts the error in `text`. Never raises to the wire. `text` is capped at ~16 000
   chars (keep head+tail, mark the cut).
 - `POST /v1/cancel` `{"call_id":str}` → kills the process group of a running shell call.
+- `POST /v1/code` `{"call_id":str,"op":str,"args":{}}` → `{"ok":bool,"text":str,"meta":{},"changes":[..]}`: files and commands for the
+  Code tab, as the program's own user. See Deviations "Code tab".
 - `GET /v1/screenshot?max_width=640&format=jpeg` → image bytes (used for thumbnails).
 - `GET /v1/files?path=` → `{"path":..,"entries":[{"name","type":"file|dir","size","mtime"}]}`;
   `GET /v1/file?path=` → bytes; `PUT /v1/file?path=` body bytes (default dir `~/.cybertron/inbox`).
@@ -666,6 +668,28 @@ POST /api/teams/escalations/{id}/close  close an item without an answer, or with
                                         ("closed"); the program is told in its inbox. 409 escalation_closed = delivered or closed already
 
 GET  /api/gpu …                         Use GPU, see 14
+GET  /api/programs/{id}/code            → {"sessions":[CodeSession],"models":[CodeModel],"default":CodeModel|null,"min_context_tokens":64000,
+                                          "default_folder":"code","rules":[CodeRule]}     see Deviations "Code tab"
+                                        CodeModel = {"provider_id","provider_name","protocol","model","context_tokens":int|null,"assumed":bool,
+                                          "fits":true|false|null,"is_default"}; null = not known
+                                        CodeRule = {"action":"read|edit|shell|*","pattern":str,"effect":"allow|ask|deny"}; the last that fits counts
+PUT  /api/programs/{id}/code/rules {"rules":[CodeRule]}   at most 100 → {"rules"}
+GET  /api/programs/{id}/code/file?path= → {"path","text","size","binary","truncated"}: at most 512 KiB of a file in the home folder
+POST /api/programs/{id}/code/sessions {"folder"?,"mode"?:"build|plan","provider_id"?,"model"?,"accept_unknown_context"?}   → 201 {"session"}
+                                        409 with a code: context_too_small, context_unknown (only without accept_unknown_context), no_model
+GET  /api/programs/{id}/code/sessions/{sid}?before=   → {"session","messages":[CodeMessage],"more":bool,"changes":[{"path","status":"added|changed|deleted","updated_at"}]}
+                                        the newest 300 messages, oldest first; before = older than this id
+                                        CodeSession = {"id","program_id","title","folder","mode","provider_id","model",
+                                          "status":"idle|working|waiting_approval|paused|error","status_detail","todos":[{"text","status":"open|doing|done"}],
+                                          "prompt_tokens","completion_tokens","created_at","updated_at"}
+                                        CodeMessage = {"id","session_id","role","kind":"text|tool|notice|error","content","reasoning","tool":{..}|null,
+                                          "streaming","created_at"}
+PUT  /api/programs/{id}/code/sessions/{sid} {"title"?,"mode"?,"provider_id"?,"model"?,"accept_unknown_context"?}   same codes → {"session"}
+DELETE /api/programs/{id}/code/sessions/{sid}   stops it first; files stay → {"ok":true}
+POST /api/programs/{id}/code/sessions/{sid}/messages {"text"}   → 202; while it works: read after the current step. 409 busy = another session of
+                                          this program works
+POST /api/programs/{id}/code/sessions/{sid}/stop   → {"ok":true}
+GET  /api/programs/{id}/code/sessions/{sid}/diff?path=   → {"path","status","known":bool,"hunks":[{"old","new","lines":[[" |-|+",text]]}],"added","removed","cut"}
 
 GET  /api/audit?limit=200&before=&actor=&action=   → {"entries":[{"id","at","actor":"user|program:<slug>|system","action","detail"}]}
                                         newest first; before = older than this id, action=team also finds team.send
@@ -692,6 +716,10 @@ GET  /api/events                        SSE, see 4.4
 | `resources.updated` | `{"program_id":int|null}` (null: the shared list; also sent when an MCP server's cached tool list or error changes) |
 | `storage.updated` | `{"programs":[id,..]}`: a clean-up has removed pictures or details of these programs; their messages have to be loaded again |
 | `gpu.updated` | `{}` (something that GET /api/gpu shows has changed; the page fetches it) |
+| `code.session` / `code.session_deleted` | `{"program_id","session":CodeSession}` / `{"program_id","session_id"}` |
+| `code.message` | `{"program_id","message":CodeMessage}` (new, or changed) |
+| `code.delta` | `{"program_id","session_id","message_id","field":"content|reasoning","text","offset"}` |
+| `code.changes` | `{"program_id","session_id"}` (the list of changed files is different) |
 | `team.message` | `{"id","chain_id","from_id","to_id","kind","state"}`: a message is new or its state has changed. No text; the page fetches it |
 | `team.chain` | `{"id","state":"open|done|closed"}` |
 | `teams.updated` | `{"revision":int,"enabled":bool,"needs_you":int}` (something that GET /api/teams shows has changed, also through a program, provider or MCP server; not for a new name of a program, which `program.updated` tells, nor for `exposure`, which changes with `team.message`, nor for `activity`, which changes with every call of a model) |
@@ -792,6 +820,17 @@ gpu_unit_hours(approval TEXT PRIMARY KEY, unit_id INTEGER, tool TEXT, state TEXT
          created_at TEXT, ended_at TEXT);
           -- one row per job that was approved for a unit, in seconds. ended_at NULL = it waits or runs, and the estimate counts;
           -- afterwards `used` counts, for 7 days. Rows go 30 days after the end
+-- Code tab (code_store.py)
+code_sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, program_id INTEGER, slug TEXT, program_created TEXT, title TEXT, folder TEXT,
+          mode TEXT, provider_id INTEGER, model TEXT, accepted TEXT, status TEXT, detail TEXT, todos TEXT,
+          prompt_tokens INTEGER DEFAULT 0, completion_tokens INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT);
+          -- accepted = the model whose unknown context size the user has accepted
+code_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, role TEXT, kind TEXT, content TEXT, reasoning TEXT, tool TEXT,
+          created_at TEXT, unread INTEGER DEFAULT 0);                   -- what the user sees; unread = not given to the model yet
+code_history(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, msg TEXT);       -- what the model gets
+code_changes(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, path TEXT, existed INTEGER, is_there INTEGER, old_text TEXT,
+          new_text TEXT, updated_at TEXT, UNIQUE(session_id, path));    -- before the session, and now
+code_rules(program_id INTEGER PRIMARY KEY, slug TEXT, program_created TEXT, rules TEXT);
 ```
 
 JSON columns: `headers`, `extra_body`, `allowed_tools`, `tool`, `msg`, `args`, `env`.
@@ -811,6 +850,7 @@ class Ctx:                      # app["ctx"]; built in app.py
     programs: ProgramService    # get(program_id) -> Program dict (serialized, incl. live status); publish(program_id) emits program.updated
     teams: TeamService          # units, rules and who may send what to whom (teams.py); refresh() after a change of reach
     team_messages: TeamMessages # storing, delivering and stopping messages between programs (team_messages.py)
+    code: CodeService           # the coding agent of the Code tab (code_agent.py); busy(), halt(), stop_program(), owns()/resolve() for its cards
     runtime: "Runtime"          # set by app.py after constructing Runtime(ctx)
     audit: Audit                # audit.log(actor, action, detail)
     updates: Updates            # upgrades from the web (§12): hold() -> why no new work may start, "" = it may; frozen() -> bool
@@ -951,7 +991,7 @@ Single page, Tron look (see `web/css/tron.css` seed tokens below). Layout:
 │ sidebar (260px)      │ centre                               │ computer pane (resizable)   │
 │  search              │  header: avatar name role status     │  "<NAME>'S COMPUTER" ● LIVE │
 │  program list:       │  tabs: CHAT · BRAIN · RESOURCES ·    │  [TAKE CONTROL]/[HAND BACK] │
-│   avatar name status │        ROUTINES · FILES · SETTINGS   │  [fullscreen] [restart] [x] │
+│   avatar name status │        ROUTINES·FILES·CODE·SETTINGS │  [fullscreen] [restart] [x] │
 │   last message       │  chat timeline (markdown, thinking   │  live desktop (noVNC canvas,│
 │  [+ NEW PROGRAM]     │   blocks, tool cards, approval cards)│   scaled to fit, view-only  │
 │                      │  composer  [STOP] [PAUSE]            │   until Take control)       │
@@ -1906,6 +1946,38 @@ around it, and wherever no launcher has been heard, the state is `unavailable` w
   (4) **Inbox**: each pasted image is also written to `~/.cybertron/inbox/paste-<UTC yyyymmdd-hhmmss>-<6 hex>.<ext>`, because many apps take only `image/png` from the clipboard, or no image. Nothing deletes these files. If saving fails the paste still counts: `saved_path: null`.
   (5) **Shortcut**: a capture-phase `keydown` listener around the canvas keeps the V from noVNC without `preventDefault`, so the browser fires its `paste` event (this also works on plain http, where `navigator.clipboard` does not exist). After the reply the UI presses Ctrl+V with `rfb.sendKey`, only if the same connection still has control and the desktop still has the focus. Without a paste event within 300 ms it does what the button does: `navigator.clipboard.read()`, else the dialog. Keys typed while an upload is under way reach the desktop before the paste.
   (6) **Latest copy wins**: after Ctrl+C / Ctrl+X in the desktop, or content placed with the button or dialog, the shortcut goes straight through and pastes the desktop's clipboard, until the browser window loses focus or something is copied elsewhere on the page. While this lasts the control bar shows "Ctrl+V: desktop's clipboard"; handing control back or stopping the desktop ends it too, and a send that finishes after the user left the window does not start it. A copy made from a menu inside the desktop is not noticed. On a Mac none of this applies: only Cmd+V is held back and Ctrl+V always reaches the desktop. Cmd+C there is not treated as a copy, because noVNC sends Cmd as Alt or Super and no copy happens.
+- **Code tab** — additions to §3, §4.3, §4.4, §4.5, §4.6, §5; nothing removed. A coding agent in the style of OpenCode (https://opencode.ai), built
+  into the control server. No code of OpenCode is used and nothing is installed. Code: `server/cybertron/code_agent.py` (sessions, runs, models,
+  cards), `code_rules.py` (what needs a card, pure logic), `code_tools.py` (tools and prompts), `code_store.py`, `api_code.py`, `code_fake.py`;
+  `programd/cybertron_programd/code.py`, `offline.py`; `web/js/views/code.js`, `code-*.js`, `web/css/code.css`.
+  (1) **Models**: the agent is the server. Every call goes through `LLMClient` with a row of `providers`, as in the chat (same retries, errors,
+  condensing). Nothing about a provider is sent to the program, and the agent has no tool to choose one.
+  (2) **Context**: a model needs 64,000 tokens (`MIN_CONTEXT`). It is checked when a session is created, when its model changes, with every message
+  and before every call. Below: refused, no way around it. Not known: only after `accept_unknown_context`. Not known is a model other than the one
+  set for the provider, and the value 64,000 itself (`assumed`), because a provider gets it when nobody enters a number.
+  (3) **Tools**: `read_file`, `list_files`, `find_files`, `search`, `edit_file`, `write_file`, `run_command`, `todo`, `explore` (a helper with its own
+  conversation and the four reading tools only; what would need a card is refused to it). Plan mode offers no edit tools, and every command is a
+  card. `AGENTS.md` is read from the project folder or the nearest folder above it, up to the home folder (32 KiB), unless a rule
+  about reading covers the file it really is. Searches leave out files that a deny or ask rule covers, and say so.
+  (4) **Cards**: order of the decision: a deny rule; leaves Cybertron → card, always; a file that something runs later (`.bashrc`, `.git/`, `.config/`, `.ssh/`, ..)
+  → card, always; plan mode; an ask or allow rule; the program's `approval_mode`. "Always allow" is offered for the last one only and adds a
+  rule in front of the others, for exactly this command, or for editing. Deny and ask rules about commands look at every part of a command line, and
+  also count for other ways to write it (`(rm x)`, `A=1 rm x`, `/bin/rm x`, `sh -c 'rm x'`, `xargs rm`, `find -exec rm`); a command that is put together while it runs, or a script, is not seen through. Allow rules mean just what they say. What was judged and shown is
+  what is touched: a path that leads somewhere else by the time of the approval is refused. The approval's `tool` is `code_<tool>`, its `message_id` null,
+  and it has `code: {"session_id","message_id","title","model","provider","reason","outside","always","resource"}`. The chat's approvals have no `code`.
+  (5) **Network**: a command without a card for the network runs behind a seccomp filter (`offline.py`) that every child inherits: no socket but netlink, so neither
+  the internet nor loopback nor a unix socket; no datagram socketpair, io_uring, ptrace or pidfd_getfd; a Landlock domain (Linux 5.19 or later)
+  that keeps it out of `/proc/<pid>/fd` and `/proc/<pid>/mem` of processes it has not started itself; `no_new_privs`, so sudo does nothing. The filter is checked before the
+  command starts, and if it cannot be installed nothing runs (exit 125). Where the system cannot do it at all, every command is a card. Recognising commands
+  such as `git push` by their text only serves to ask early: what it misses fails instead of getting out. An approved command runs once with the
+  program's usual network, under the program's firewall rules.
+  (6) **What this does not do**: rules about files cover the agent's file tools, not what a command reads or writes. A command without network can still write
+  a file that something else runs later with network (a git hook, `.bashrc`). Tests that open a port need a card. The chat's own `shell_exec` is as before.
+  (7) **Runs**: one session of a program works at a time; the chat can work next to it. STOP, pausing, the kill switch, an upgrade that waits, and deleting the program
+  count for it too, also for a command that is just about to start. A message sent while a run stops starts the next one. RESET leaves it alone. A restart ends a run with a notice and expires its card.
+  (8) **Storage**: new tables only, without references to others. An older version ignores them; `code_store.reconcile` removes at start what belongs to a program
+  that is gone. At most 500 changed files per session are kept, with their text up to a size limit; a file without text is listed without a diff.
+  (9) **Audit**: `code.session`, `code.session_delete`, `code.stop`, `code.rules`, `code.edit_file`, `code.write_file`, `code.run_command {"session","what","network"}`.
 - **Program teams** — additions to §4.3, §4.4, §4.5, §4.6; nothing removed. In §2 the sentence about ports on loopback is corrected: it promised more than nft can do, and `gridctl` is unchanged. Units with members and a manager, and rules about which program may send what to which other one. **Messages are off until the user switches them on (1): until then no program sees any of it or behaves differently because of it,** except that a paused unit pauses its programs. Code: `server/cybertron/team_policy.py` (the check, pure logic), `teams.py` (what is stored, `TeamService`), `api_teams.py`; the messages themselves: next entry. Only the user changes it, through the routes in §4.3, which have the same Host, Origin, session and `X-Cybertron` checks as every other one.
   (1) **The switch**: off until the user switches it on under Teams > Organisation. The dialog lists the links that will be active and the *open routes* (`teams.OPEN_ROUTES`: ports on the machine, shared temporary places, background jobs after Kill), which no rule for messages closes; the user has to tick that they know them, and `team.settings` in the audit log has `accepted_open_routes`. The list is empty once those routes are closed, and then nothing has to be ticked. `teams.UI_AVAILABLE` is a constant, `True` since there is a page to see and stop messages. Where it is `False`, `"enabled": true` is refused with `not_available` (also as a dry run), and a stored `team_enabled` has no effect. Switching off needs no revision and always works; a request that also has `limits` needs one. There is no setting and no environment variable for it on purpose.
   (2) **The check** (`Policy.decide(sender, receiver, kind, via)`), in this order: messages are off or something stored cannot be read → no; a deny rule covers the pair and the kind → no; no allow rule and no template covers it → no; the two differ in reach and the user has not confirmed it → no; the message may carry text of a third program (`via`) that may not reach the receiver → no; otherwise yes, with the rule or unit that allows it. A third program may not reach the receiver if a deny rule from it to the receiver lists any kind (unless what is sent is something it may send there itself; a reply counts as a note here), if the two differ in reach and the user has not confirmed it, or if it no longer exists. A deny rule in the other direction and a missing allow rule do not count here. Links, previews and "check a pair" use the same object and leave out the switch only.

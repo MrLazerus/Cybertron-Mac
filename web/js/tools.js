@@ -15,8 +15,22 @@ export function mcpTool(name) {
   return match ? { server: match[1], tool: match[2] } : null;
 }
 
+// Tools of the coding agent (the Code tab): icon and name. Their names start with code_ here and in approvals.
+const CODE_TOOLS = {
+  code_read_file: ['file', 'READ'],
+  code_list_files: ['folder', 'LIST'],
+  code_find_files: ['search', 'FIND FILES'],
+  code_search: ['search', 'SEARCH'],
+  code_edit_file: ['edit', 'EDIT'],
+  code_write_file: ['edit', 'WRITE'],
+  code_run_command: ['terminal', 'COMMAND'],
+  code_todo: ['list', 'STEPS'],
+  code_explore: ['eye', 'HELPER'],
+};
+
 export function toolIcon(name) {
   const tool = str(name);
+  if (Object.hasOwn(CODE_TOOLS, tool)) return CODE_TOOLS[tool][0];
   if (tool.startsWith('mcp__')) return 'plug';
   if (tool.startsWith('team_')) return 'team';
   if (tool.startsWith('shell_')) return 'terminal';
@@ -32,6 +46,7 @@ export function toolIcon(name) {
 }
 
 export function toolLabel(name) {
+  if (Object.hasOwn(CODE_TOOLS, str(name))) return CODE_TOOLS[name][1];
   const mcp = mcpTool(name);
   // The server reads like the other tool names; the tool keeps the spelling its server gave it.
   if (mcp) return `MCP ${mcp.server.replace(/_/g, ' ').toUpperCase()} · ${mcp.tool}`;
@@ -131,6 +146,22 @@ export function toolSummary(name, args, lengths = null) {
       break;
     case 'team_directory':
       text = 'whom it can write to';
+      break;
+    case 'code_run_command':
+      text = str(a.command);
+      break;
+    case 'code_read_file':
+    case 'code_list_files':
+    case 'code_edit_file':
+    case 'code_write_file':
+      text = str(a.path || 'the project folder');
+      break;
+    case 'code_find_files':
+    case 'code_search':
+      text = [str(a.pattern), a.path ? `in ${str(a.path)}` : '', a.include ? `(${str(a.include)})` : ''].filter(Boolean).join(' ');
+      break;
+    case 'code_explore':
+      text = str(a.task);
       break;
     default: {
       // Unknown tools and every MCP tool: the arguments as key=value.

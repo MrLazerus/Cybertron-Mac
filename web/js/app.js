@@ -344,7 +344,7 @@ async function boot() {
 function init() {
   pane = initComputerPane($('#computer'), app);
   initSidebar($('#sidebar'), { newProgram });
-  initApprovalsIndicator($('#btn-approvals'), { openProgram: (programId) => navigate({ view: 'program', programId, tab: 'chat' }) });
+  initApprovalsIndicator($('#btn-approvals'), { openProgram: (programId, tab = 'chat') => navigate({ view: 'program', programId, tab }) });
 
   gridBtn.addEventListener('click', () => {
     if (state.route.view === 'grid') navigate({ view: 'program', programId: defaultProgramId(), tab: 'chat' });

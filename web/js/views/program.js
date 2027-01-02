@@ -9,6 +9,7 @@ import { mountBrain } from './brain.js';
 import { mountResources } from './resources.js';
 import { mountRoutines } from './routines.js';
 import { mountFiles } from './files.js';
+import { mountCode } from './code.js';
 import { mountProgramSettings } from './programsettings.js';
 
 export const TABS = [
@@ -17,6 +18,7 @@ export const TABS = [
   { id: 'resources', label: 'Resources', mount: mountResources },
   { id: 'routines', label: 'Routines', mount: mountRoutines },
   { id: 'files', label: 'Files', mount: mountFiles },
+  { id: 'code', label: 'Code', mount: mountCode },
   { id: 'settings', label: 'Settings', mount: mountProgramSettings },
 ];
 
@@ -80,10 +82,14 @@ export function mountProgram(container, programId, tab, ctx) {
     alertEl.setAttribute('aria-label', alerts.length ? `Security warning: ${alerts.join(' ')}` : 'No warnings');
     alertEl.querySelector('.head-alert-label').textContent = alerts.length > 1 ? `${alerts.length} warnings` : 'Warning';
     document.title = `${program.name} · CYBERTRON`;
-    const pending = pendingApprovals(id).length;
-    const chatTab = tabLinks.get('chat');
-    chatTab.querySelector('.count')?.remove();
-    if (pending) add(chatTab, h('span', { class: 'count', text: String(pending) }));
+    // Each card is counted on the tab that shows it.
+    const pending = pendingApprovals(id);
+    const inCode = pending.filter((approval) => approval.code).length;
+    for (const [tabId, count] of [['chat', pending.length - inCode], ['code', inCode]]) {
+      const link = tabLinks.get(tabId);
+      link.querySelector('.count')?.remove();
+      if (count) add(link, h('span', { class: 'count', text: String(count) }));
+    }
   }
 
   function setTab(next) {
