@@ -313,10 +313,16 @@ export function rulesDialog({ programId, rules: saved, askMode }) {
         h('ul', { class: 'code-facts' },
           h('li', { text: askMode ? 'This program asks before every command and every change to a file. You can change that in its Settings tab, under approval mode.'
             : 'Commands and changes inside the sandbox run without asking. You can change that in the program’s Settings tab, under approval mode.' }),
-          h('li', { text: 'Anything that leaves Cybertron always asks: pushing, publishing, downloading and installing packages, and every other use of the network. A rule can forbid it, but not allow it.' })),
+          h('li', { text: 'Anything that leaves Cybertron always asks: pushing, publishing, downloading and installing packages, and every other use of the network. A rule can forbid it, but not allow it.' }),
+          h('li', { text: 'These always ask as well, whatever the rules say: reading saved keys and logins, changing files outside the project folder with a command, and changing files that other tools run later, such as start files of the shell and git hooks.' })),
         h('h3', { text: 'Your own rules' }),
-        h('p', { class: 'hint', text: 'The last rule that fits decides, so put general rules first and exceptions below. * stands for anything: “npm run *”, “src/*”, “*.env”. '
-          + 'Rules about files count for the agent’s own file tools. A command could still read or change a file.' }),
+        h('p', { class: 'hint', text: 'The last rule that fits decides, so put general rules first and exceptions below. * stands for anything: “npm run *”, “src/*”, “*.env”.' }),
+        h('details', { class: 'code-rules-more' }, h('summary', { text: 'What the rules cover, and what they do not' }), h('ul', { class: 'code-facts' },
+          h('li', { text: 'A rule about a command looks at every part of a line: after &&, inside sh -c, and behind sudo or env.' }),
+          h('li', { text: 'While you have a rule with “Ask me” or “Never” for commands, a line that Cybertron cannot read for certain asks you. Examples are names put together from variables, or a script that comes in from another command.' }),
+          h('li', { text: 'Rules about files count for the agent’s file tools, and for writing to a file with > or >>. A command that names such a file in another way asks you, also where the rule says “Never”: Cybertron cannot tell what the command does with it.' }),
+          h('li', { text: 'Allowing a command does not allow it to write files with > or >>. That needs its own rule for changing files.' }),
+          h('li', { text: 'A program that is started can open files without naming them. “make test” or a script may read a file that a rule forbids. To keep something from the agent for certain, do not put it in this program’s home folder.' }))),
         rows,
         h('div', null, button('Add a rule', { icon: 'plus', onClick: () => {
           rules.push({ action: 'shell', pattern: '', effect: 'ask' });
@@ -332,7 +338,7 @@ export function rulesDialog({ programId, rules: saved, askMode }) {
       error.textContent = problem;
       if (problem) return;
       try {
-        result = (await busy(save, () => api.put(`/api/programs/${programId}/code/rules`, { rules }))).rules;
+        result = (await busy(save, () => api.put(`/api/programs/${programId}/code/rules`, { rules, was: saved }))).rules;
         toast('The rules are saved. They count from the next step on.', { kind: 'ok' });
         modal.close();
       } catch (err) {

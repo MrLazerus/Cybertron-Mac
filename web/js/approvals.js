@@ -46,7 +46,7 @@ export function approvalActions(approvalId, toolName, origin = null, { always: m
   add(row,
     button('Approve', { icon: 'check', cls: 'approve', onClick: () => decide('approve', false) }),
     button('Deny', { icon: 'close', cls: 'danger', onClick: () => decide('deny', false) }),
-    mayKeep && alwaysOffered(origin) && !isGpuTool(toolName) ? button('Always allow', {
+    mayKeep && alwaysOffered(origin) && !isGpuTool(toolName) ? button(ALWAYS_LABEL[toolName] || 'Always allow', {
       icon: 'shield',
       cls: 'ghost',
       title: ALWAYS_TITLE[toolName] || `Approve and stop asking for ${toolName || 'this tool'} on this program`,
@@ -74,8 +74,11 @@ const ALWAYS_TITLE = {
   code_write_file: 'Approve, and stop asking about changes to files in this program’s Code tab',
 };
 
-/** A card of the coding agent in words: which program and model ask, for what, and why the user is asked. */
-export function approvalAbout(approval, program) {
+// It is about all files, not only the one on the card: that has to be on the button itself.
+const ALWAYS_LABEL = { code_edit_file: 'Always allow all file changes', code_write_file: 'Always allow all file changes' };
+
+/** A card of the coding agent in words: which program and model ask, for what, and why the user is asked. whole: with all the text of a file. */
+export function approvalAbout(approval, program, { whole = false } = {}) {
   const code = approval.code || {};
   const args = approval.args || {};
   const command = approval.tool === 'code_run_command';
@@ -85,10 +88,37 @@ export function approvalAbout(approval, program) {
     h('p', { class: 'approval-text' }, icon(code.outside ? 'globe' : 'shield'),
       h('span', { text: `${program?.name || 'The program'} wants to ${what}${code.outside ? ', outside the sandbox' : ''}. Allow it?` })),
     asker ? h('p', { class: 'hint', text: `Asked by the Code tab: ${asker}` }) : null,
-    h('pre', { class: 'tool-pre', text: command ? args.command || '' : args.path || toolSummary(approval.tool, args) }),
+    h('pre', { class: 'tool-pre', tabIndex: 0, text: command ? args.command || '' : args.path || toolSummary(approval.tool, args) }),
+    whole && !command ? fileText(approval.tool, args) : null,
+    code.cut ? warning('Only a part of this is shown', 'It is too long for a card, so the middle is left out. Deny it if you want to see all of it first, and ask the agent for smaller steps.') : null,
+    code.unseen ? warning('Characters that cannot be seen, or that change the order of the text', `${code.unseen}. They are written out here as ⟨U+…⟩. Somebody may want to hide something.`) : null,
     code.reason ? h('p', { text: code.reason }) : null,
     command && args.reason ? h('p', { class: 'hint', text: `The agent says: ${args.reason}` }) : null,
+    code.private ? h('p', { text: 'If you approve, this command can read the program’s own keys and logins.' }) : null,
+    code.wide ? h('p', { text: 'If you approve, this command can change files anywhere in the program’s home folder, not only in the project.' }) : null,
+    code.later?.length ? warning('These files changed since you were last asked. Other tools run or read them later:', null,
+      h('ul', { class: 'code-later' }, code.later.map((path) => h('li', null, h('code', { text: path })))),
+      h('p', { text: 'This command does not run what is in them, but something else could later, with network access. Have a look at them in the Code tab if you did not expect this.' })) : null,
+    code.lost ? warning('Cybertron lost track of an earlier command', 'The program’s tools stopped while a command was running, and started again. So changes that it made to files which other tools run later may not be listed here. Deny this if you did not expect that, and look at the files first.') : null,
+    code.addresses?.length ? warning('git sends things to, and gets them from, these addresses if this command uses it:', null,
+      h('ul', { class: 'code-later' }, code.addresses.map((line) => h('li', null, h('code', { text: line })))),
+      h('p', { text: 'They are in settings of git that may have changed. Check that you know them.' })) : null,
     code.outside ? h('p', { class: 'hint', text: 'If you approve, this one command runs with network access. You are asked again the next time.' }) : null);
+}
+
+const warning = (title, text, ...more) => h('div', { class: 'callout callout-warn' }, icon('warn'), h('div', null, h('strong', { text: title }), text ? h('p', { text }) : null, more));
+
+/** What a change to a file is about, from beginning to end. */
+export function fileText(tool, args) {
+  const part = (label, text, none) => {
+    const lines = (text || '').split('\n').length;
+    return [h('div', { class: 'label', text: label }), lines > 12 || (text || '').length > 1200
+      ? h('p', { class: 'hint', text: `${lines.toLocaleString('en-US')} ${lines === 1 ? 'line' : 'lines'}, ${text.length.toLocaleString('en-US')} characters. Scroll in the box to read all of it.` }) : null,
+    h('pre', { class: 'tool-pre', tabIndex: 0, text: text || none })];
+  };
+  if (tool === 'code_write_file') return part('The file would be', args.content, '(empty)');
+  if (tool !== 'code_edit_file') return null;
+  return [part(args.replace_all ? 'Replace every occurrence of' : 'Replace', args.old, ''), part('with', args.new, '(nothing)')];
 }
 
 /**
@@ -132,7 +162,7 @@ export function initApprovalsIndicator(btn, { openProgram }) {
             }),
             h('span', { class: 'muted small', text: relTime(approval.created_at) })),
           isGpuTool(approval.tool) ? gpuApproval(approval.gpu, approval.args, program?.name) : [
-            approval.code ? approvalAbout(approval, program) : h('div', { class: 'approval-tool' }, icon(toolIcon(approval.tool)),
+            approval.code ? approvalAbout(approval, program, { whole: true }) : h('div', { class: 'approval-tool' }, icon(toolIcon(approval.tool)),
               h('span', { class: 'label', text: toolLabel(approval.tool) }),
               h('span', { class: 'approval-args', text: toolSummary(approval.tool, approval.args) })),
             h('details', { class: 'approval-detail' }, h('summary', { text: 'Arguments' }),

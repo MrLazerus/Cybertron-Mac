@@ -1,4 +1,5 @@
-"""Routes of the Code tab (SPEC 4.3): coding sessions, their messages and changes, the rules, and a file to look at."""
+"""Routes of the Code tab (SPEC 4.3): coding sessions, their messages and changes, the rules, the switch, and files to
+look at and to edit."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from .code_agent import MAX_TEXT, MIN_CONTEXT
 
 DEFAULT_FOLDER = "code"
 PAGE = 300
+MAX_SAVE = 1_000_000
 MODES = ("build", "plan")
 
 
@@ -42,7 +44,17 @@ async def get_overview(request: web.Request) -> web.Response:
     rows = ctx.db.q("SELECT * FROM code_sessions WHERE program_id=? ORDER BY updated_at DESC, id DESC LIMIT 200", (program["id"],))
     return json_response({
         "sessions": [code_store.session(r) for r in rows], "models": ctx.code.models(program), "default": ctx.code.default_choice(program),
-        "min_context_tokens": MIN_CONTEXT, "default_folder": DEFAULT_FOLDER, "rules": code_store.get_rules(ctx.db, program["id"])})
+        "min_context_tokens": MIN_CONTEXT, "default_folder": DEFAULT_FOLDER, "rules": code_store.get_rules(ctx.db, program["id"]),
+        "heavy_coding": code_store.heavy(ctx.db, program["id"])})
+
+
+async def put_settings(request: web.Request) -> web.Response:
+    ctx, program = get_ctx(request), require_program(request)
+    data = await read_json(request)
+    if not isinstance(data.get("heavy_coding"), bool):
+        raise ApiError(400, "heavy_coding must be true or false")
+    await ctx.code.set_heavy(program, data["heavy_coding"])
+    return json_response({"heavy_coding": data["heavy_coding"]})
 
 
 async def post_session(request: web.Request) -> web.Response:
@@ -102,6 +114,8 @@ async def put_rules(request: web.Request) -> web.Response:
         rules = code_rules.clean(data.get("rules"))
     except ValueError as exc:
         raise ApiError(400, str(exc))
+    if "was" in data and data["was"] != code_store.get_rules(ctx.db, program["id"]):
+        raise ApiError(409, "The rules were changed somewhere else meanwhile. Open them again.", code="changed")
     code_store.set_rules(ctx.db, program, rules)
     ctx.audit.log("user", "code.rules", {"slug": program["slug"], "rules": len(rules)})
     return json_response({"rules": rules})
@@ -118,13 +132,33 @@ async def get_file(request: web.Request) -> web.Response:
     return json_response(found)
 
 
+async def put_file(request: web.Request) -> web.Response:
+    """Save what the user edited. Not for the agent: its changes go through code_agent.py and the rules."""
+    ctx, program = get_ctx(request), require_program(request)
+    data = await read_json(request)
+    path, text, version = data.get("path"), data.get("text"), data.get("version")
+    if not isinstance(path, str) or not path.strip() or len(path) > 4096 or "\x00" in path:
+        raise ApiError(400, "path is required")
+    if not isinstance(text, str) or len(text) > MAX_SAVE or "\x00" in text:
+        raise ApiError(400, "text must be a text of at most %d characters" % MAX_SAVE)
+    if version is not None and not isinstance(version, str):
+        raise ApiError(400, "version must be the one the file was read with, or null for a new file")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ApiError(400, "text holds characters that cannot be saved")
+    return json_response(await ctx.code.save_file(program, path, text, version))
+
+
 def setup_routes(app: web.Application) -> None:
     r = app.router
     base = r"/api/programs/{id:\d+}/code"
     one = base + r"/sessions/{sid:\d+}"
     r.add_get(base, get_overview)
     r.add_put(base + "/rules", put_rules)
+    r.add_put(base + "/settings", put_settings)
     r.add_get(base + "/file", get_file)
+    r.add_put(base + "/file", put_file)
     r.add_post(base + "/sessions", post_session)
     r.add_get(one, get_session)
     r.add_put(one, put_session)

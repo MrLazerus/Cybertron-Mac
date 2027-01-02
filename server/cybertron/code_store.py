@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 from typing import Any
 
 from . import serialize
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS code_history(id INTEGER PRIMARY KEY AUTOINCREMENT, se
 CREATE TABLE IF NOT EXISTS code_changes(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, path TEXT, existed INTEGER,
      is_there INTEGER, old_text TEXT, new_text TEXT, updated_at TEXT, UNIQUE(session_id, path));
 CREATE TABLE IF NOT EXISTS code_rules(program_id INTEGER PRIMARY KEY, slug TEXT, program_created TEXT, rules TEXT);
+CREATE TABLE IF NOT EXISTS code_settings(program_id INTEGER PRIMARY KEY, slug TEXT, program_created TEXT, heavy INTEGER DEFAULT 0, later TEXT, watch TEXT);
 CREATE INDEX IF NOT EXISTS idx_code_sessions_program ON code_sessions(program_id, id);
 CREATE INDEX IF NOT EXISTS idx_code_messages_session ON code_messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_code_history_session ON code_history(session_id, id);
@@ -39,7 +41,7 @@ MAX_DIFF_LINE = 2000
 def reconcile(db: Any) -> None:
     """Remove what belongs to no program any more, or to another one that had the same id."""
     same = "SELECT 1 FROM programs p WHERE p.id=%s.program_id AND p.slug=%s.slug AND p.created_at IS %s.program_created"
-    for table in ("code_sessions", "code_rules"):
+    for table in ("code_sessions", "code_rules", "code_settings"):
         if not db.q("SELECT 1 AS n FROM %s LIMIT 1" % table):
             continue                # nothing of ours yet: a database from long ago may lack columns of programs
         db.x("DELETE FROM %s WHERE NOT EXISTS (%s)" % (table, same % (table, table, table)))
@@ -52,6 +54,7 @@ def remove_program(db: Any, program_id: int) -> None:
         db.x("DELETE FROM %s WHERE session_id IN (SELECT id FROM code_sessions WHERE program_id=?)" % table, (program_id,))
     db.x("DELETE FROM code_sessions WHERE program_id=?", (program_id,))
     db.x("DELETE FROM code_rules WHERE program_id=?", (program_id,))
+    db.x("DELETE FROM code_settings WHERE program_id=?", (program_id,))
 
 
 def remove_session(db: Any, session_id: int) -> None:
@@ -70,6 +73,75 @@ def get_rules(db: Any, program_id: int) -> list[dict]:
 def set_rules(db: Any, program: dict, rules: list[dict]) -> None:
     db.x("INSERT OR REPLACE INTO code_rules(program_id, slug, program_created, rules) VALUES(?,?,?,?)",
          (program["id"], program["slug"], program["created_at"], serialize.dumps(rules)))
+
+
+# -- settings of a program ------------------------------------------------------------------------------
+def heavy(db: Any, program_id: int) -> bool:
+    """Has the user turned "Heavy coding" on for this program? Off until they do."""
+    row = db.one("SELECT heavy FROM code_settings WHERE program_id=?", (program_id,))
+    return bool(row and row["heavy"])
+
+
+def later(db: Any, program_id: int) -> list[str]:
+    """Files that run later and have changed since the user last let a command use the network."""
+    row = db.one("SELECT later FROM code_settings WHERE program_id=?", (program_id,))
+    return [p for p in serialize.loads(row["later"], []) if isinstance(p, str)] if row else []
+
+
+LOST = "lost"
+
+
+def watch(db: Any, program_id: int) -> str:
+    """Which start of the program's tools the list above is from. With "!" behind it a command has been sent whose answer has
+    not come. ``LOST``: that answer can never come, so what the command has changed is not known."""
+    row = db.one("SELECT watch FROM code_settings WHERE program_id=?", (program_id,))
+    return str(row["watch"] or "") if row else ""
+
+
+def watch_sent(state: str) -> str:
+    return LOST if state in (LOST, "!") else state if state.endswith("!") else state + "!"
+
+
+def watch_answered(state: str, instance: Any) -> str:
+    """After an answer. ``instance``: the start it comes from."""
+    if state == LOST or not isinstance(instance, str) or not re.fullmatch(r"\w{1,64}", instance):
+        return state
+    return instance if not state.endswith("!") or state in ("!", instance + "!") else LOST
+
+
+def set_setting(db: Any, program: dict, **values: Any) -> None:
+    """``heavy`` (0 or 1), ``later`` (a list) or ``watch`` (a text)."""
+    with db.tx():
+        db.x("INSERT OR IGNORE INTO code_settings(program_id, slug, program_created) VALUES(?,?,?)",
+             (program["id"], program["slug"], program["created_at"]))
+        for key, value in values.items():
+            db.x("UPDATE code_settings SET %s=? WHERE program_id=?" % {"heavy": "heavy", "later": "later", "watch": "watch"}[key],
+                 (serialize.dumps(value) if key == "later" else value, program["id"]))
+
+
+# -- characters that cannot be seen -----------------------------------------------------------------------
+# Not shown by a browser, or change the order of the others: what somebody reads would not be what is there.
+_UNSEEN = ("\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0e"
+           "\ufeff\uffa0\U000e0000-\U000e01ef")
+# This one makes a sign before it a coloured one, which is fine; behind anything else it is only hidden.
+_COLOUR = "(?<![#*0-9\u00a9\u00ae\u203c-\u3299\U0001f000-\U0001faff])\ufe0f"
+UNSEEN = re.compile("[%s]|%s" % (_UNSEEN, _COLOUR))
+UNSEEN_OR_RETURN = re.compile("[\r%s]|%s" % (_UNSEEN, _COLOUR))
+
+
+def visible(text: str) -> str:
+    """With a sign in the place of each of them."""
+    return UNSEEN.sub(lambda m: "\u27e8U+%04X\u27e9" % ord(m[0]), text)
+
+
+def unseen(*texts: Any) -> str:
+    """Which of them are in the texts, for a warning: "U+200B (2 times), U+202E"."""
+    found: dict[str, int] = {}
+    for text in texts:
+        for char in UNSEEN.findall(text) if isinstance(text, str) else ():
+            found[char] = found.get(char, 0) + 1
+    names = ["U+%04X%s" % (ord(c), " (%d times)" % n if n > 1 else "") for c, n in sorted(found.items())]
+    return ", ".join(names[:8]) + (" and others" if len(names) > 8 else "")
 
 
 # -- API objects ------------------------------------------------------------------------------------
@@ -129,7 +201,7 @@ def change_diff(row: dict) -> dict:
     existed, exists = bool(row["existed"]), bool(row["is_there"])
     known = (row["old_text"] is not None or not existed) and (row["new_text"] is not None or not exists)
     return {"path": row["path"], "status": _status(existed, exists), "known": known,
-            **(diff(row["old_text"] or "", row["new_text"] or "") if known else {"hunks": [], "added": 0, "removed": 0, "cut": False})}
+            **(diff(visible(row["old_text"] or ""), visible(row["new_text"] or "")) if known else {"hunks": [], "added": 0, "removed": 0, "cut": False})}
 
 
 def diff(old: str, new: str, max_lines: int = MAX_DIFF_LINES) -> dict:

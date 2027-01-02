@@ -669,14 +669,18 @@ POST /api/teams/escalations/{id}/close  close an item without an answer, or with
 
 GET  /api/gpu …                         Use GPU, see 14
 GET  /api/programs/{id}/code            → {"sessions":[CodeSession],"models":[CodeModel],"default":CodeModel|null,"min_context_tokens":64000,
-                                          "default_folder":"code","rules":[CodeRule]}     see Deviations "Code tab"
+                                          "default_folder":"code","rules":[CodeRule],"heavy_coding":bool}     see Deviations "Code tab"
                                         CodeModel = {"provider_id","provider_name","protocol","model","context_tokens":int|null,"assumed":bool,
                                           "fits":true|false|null,"is_default"}; null = not known
                                         CodeRule = {"action":"read|edit|shell|*","pattern":str,"effect":"allow|ask|deny"}; the last that fits counts
-PUT  /api/programs/{id}/code/rules {"rules":[CodeRule]}   at most 100 → {"rules"}
-GET  /api/programs/{id}/code/file?path= → {"path","text","size","binary","truncated"}: at most 512 KiB of a file in the home folder
+PUT  /api/programs/{id}/code/rules {"rules":[CodeRule],"was"?:[CodeRule]}   409 changed when they are not "was" any more; at most 100 → {"rules"}
+PUT  /api/programs/{id}/code/settings {"heavy_coding":bool}   the switch, off at first; off also stops a session at work → {"heavy_coding"}
+GET  /api/programs/{id}/code/file?path= → {"path","text","size","binary","truncated","version":str|null}: at most 512 KiB of a file in the home
+                                          folder; version null = cannot be edited (not UTF-8 text, or cut)
+PUT  /api/programs/{id}/code/file {"path","text","version":str|null}   null = a new file; at most 1,000,000 characters → {"path","version","size"};
+                                          409 changed = not the version that is there now
 POST /api/programs/{id}/code/sessions {"folder"?,"mode"?:"build|plan","provider_id"?,"model"?,"accept_unknown_context"?}   → 201 {"session"}
-                                        409 with a code: context_too_small, context_unknown (only without accept_unknown_context), no_model
+                                        409 with a code: context_too_small, context_unknown (only without accept_unknown_context), no_model, heavy_off
 GET  /api/programs/{id}/code/sessions/{sid}?before=   → {"session","messages":[CodeMessage],"more":bool,"changes":[{"path","status":"added|changed|deleted","updated_at"}]}
                                         the newest 300 messages, oldest first; before = older than this id
                                         CodeSession = {"id","program_id","title","folder","mode","provider_id","model",
@@ -687,7 +691,7 @@ GET  /api/programs/{id}/code/sessions/{sid}?before=   → {"session","messages":
 PUT  /api/programs/{id}/code/sessions/{sid} {"title"?,"mode"?,"provider_id"?,"model"?,"accept_unknown_context"?}   same codes → {"session"}
 DELETE /api/programs/{id}/code/sessions/{sid}   stops it first; files stay → {"ok":true}
 POST /api/programs/{id}/code/sessions/{sid}/messages {"text"}   → 202; while it works: read after the current step. 409 busy = another session of
-                                          this program works
+                                          this program works; 409 heavy_off
 POST /api/programs/{id}/code/sessions/{sid}/stop   → {"ok":true}
 GET  /api/programs/{id}/code/sessions/{sid}/diff?path=   → {"path","status","known":bool,"hunks":[{"old","new","lines":[[" |-|+",text]]}],"added","removed","cut"}
 
@@ -720,6 +724,7 @@ GET  /api/events                        SSE, see 4.4
 | `code.message` | `{"program_id","message":CodeMessage}` (new, or changed) |
 | `code.delta` | `{"program_id","session_id","message_id","field":"content|reasoning","text","offset"}` |
 | `code.changes` | `{"program_id","session_id"}` (the list of changed files is different) |
+| `code.settings` | `{"program_id","heavy_coding":bool}` |
 | `team.message` | `{"id","chain_id","from_id","to_id","kind","state"}`: a message is new or its state has changed. No text; the page fetches it |
 | `team.chain` | `{"id","state":"open|done|closed"}` |
 | `teams.updated` | `{"revision":int,"enabled":bool,"needs_you":int}` (something that GET /api/teams shows has changed, also through a program, provider or MCP server; not for a new name of a program, which `program.updated` tells, nor for `exposure`, which changes with `team.message`, nor for `activity`, which changes with every call of a model) |
@@ -831,6 +836,8 @@ code_history(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, msg TEXT)
 code_changes(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, path TEXT, existed INTEGER, is_there INTEGER, old_text TEXT,
           new_text TEXT, updated_at TEXT, UNIQUE(session_id, path));    -- before the session, and now
 code_rules(program_id INTEGER PRIMARY KEY, slug TEXT, program_created TEXT, rules TEXT);
+code_settings(program_id INTEGER PRIMARY KEY, slug TEXT, program_created TEXT, heavy INTEGER DEFAULT 0, later TEXT, watch TEXT);
+          -- later = changed files that something runs later, until a card for the network has shown them
 ```
 
 JSON columns: `headers`, `extra_body`, `allowed_tools`, `tool`, `msg`, `args`, `env`.
@@ -1948,8 +1955,9 @@ around it, and wherever no launcher has been heard, the state is `unavailable` w
   (6) **Latest copy wins**: after Ctrl+C / Ctrl+X in the desktop, or content placed with the button or dialog, the shortcut goes straight through and pastes the desktop's clipboard, until the browser window loses focus or something is copied elsewhere on the page. While this lasts the control bar shows "Ctrl+V: desktop's clipboard"; handing control back or stopping the desktop ends it too, and a send that finishes after the user left the window does not start it. A copy made from a menu inside the desktop is not noticed. On a Mac none of this applies: only Cmd+V is held back and Ctrl+V always reaches the desktop. Cmd+C there is not treated as a copy, because noVNC sends Cmd as Alt or Super and no copy happens.
 - **Code tab** — additions to §3, §4.3, §4.4, §4.5, §4.6, §5; nothing removed. A coding agent in the style of OpenCode (https://opencode.ai), built
   into the control server. No code of OpenCode is used and nothing is installed. Code: `server/cybertron/code_agent.py` (sessions, runs, models,
-  cards), `code_rules.py` (what needs a card, pure logic), `code_tools.py` (tools and prompts), `code_store.py`, `api_code.py`, `code_fake.py`;
-  `programd/cybertron_programd/code.py`, `offline.py`; `web/js/views/code.js`, `code-*.js`, `web/css/code.css`.
+  cards), `code_rules.py` (what needs a card, pure logic), `code_shell.py` (reads a command line), `code_tools.py` (tools and prompts), `code_store.py`, `api_code.py`, `code_fake.py`;
+  `programd/cybertron_programd/code.py`, `offline.py`, `code_guard.py` (files that run later, git settings), `code_files.py` (opens files without following links); `common/cybertron_common/code_paths.py` (the
+  lists of places); `web/js/views/code.js`, `code-*.js`, `web/css/code.css`.
   (1) **Models**: the agent is the server. Every call goes through `LLMClient` with a row of `providers`, as in the chat (same retries, errors,
   condensing). Nothing about a provider is sent to the program, and the agent has no tool to choose one.
   (2) **Context**: a model needs 64,000 tokens (`MIN_CONTEXT`). It is checked when a session is created, when its model changes, with every message
@@ -1959,25 +1967,52 @@ around it, and wherever no launcher has been heard, the state is `unavailable` w
   conversation and the four reading tools only; what would need a card is refused to it). Plan mode offers no edit tools, and every command is a
   card. `AGENTS.md` is read from the project folder or the nearest folder above it, up to the home folder (32 KiB), unless a rule
   about reading covers the file it really is. Searches leave out files that a deny or ask rule covers, and say so.
-  (4) **Cards**: order of the decision: a deny rule; leaves Cybertron → card, always; a file that something runs later (`.bashrc`, `.git/`, `.config/`, `.ssh/`, ..)
-  → card, always; plan mode; an ask or allow rule; the program's `approval_mode`. "Always allow" is offered for the last one only and adds a
+  (4) **Cards**: order of the decision: a deny rule; leaves Cybertron → card, always; credentials (`code_paths.PRIVATE`), a file that something runs later
+  (`.bashrc`, `.git/`, `bin/`, `.envrc`, ..), a command that writes outside the project folder, or any command while that is the home folder → card,
+  always; plan mode; an ask or allow rule; the program's `approval_mode`. "Always allow" is offered for the last one only and adds a
   rule in front of the others, for exactly this command, or for editing. Deny and ask rules about commands look at every part of a command line, and
-  also count for other ways to write it (`(rm x)`, `A=1 rm x`, `/bin/rm x`, `sh -c 'rm x'`, `xargs rm`, `find -exec rm`); a command that is put together while it runs, or a script, is not seen through. Allow rules mean just what they say. What was judged and shown is
+  also count for other ways to write it (`(rm x)`, `A=1 rm x`, `/bin/rm x`, `sh -c 'rm x'`, `xargs rm`, `find -exec rm`); redirections are taken out first and judged as changes to files, so an allow rule about a command does not cover them (`/dev/null` and
+  `2>&1` do not count). While there is a deny or ask rule about commands, a line that cannot be read for certain is a card: `$'..'`, braces, a variable or a
+  substitution as the command, a shell that reads its input, unknown wrappers, sums with names in them, text in quotes that holds `$(` or a backtick, deep nesting. A command that names a path with a deny or ask rule
+  about reading or editing is a card. Allow rules mean just what they say. A card about a file that runs later has the whole text; more than 20,000
+  characters are refused. Characters that are invisible or change the direction are written out as `⟨U+202E⟩`, in a path they make it a card, in a command it is refused. What was judged and shown is
   what is touched: a path that leads somewhere else by the time of the approval is refused. The approval's `tool` is `code_<tool>`, its `message_id` null,
-  and it has `code: {"session_id","message_id","title","model","provider","reason","outside","always","resource"}`. The chat's approvals have no `code`.
+  and it has `code: {"session_id","message_id","title","model","provider","reason","outside","always","resource","wide","private","unseen","later":[path],"addresses":[text],"cut","lost"}`. The chat's approvals have no `code`.
   (5) **Network**: a command without a card for the network runs behind a seccomp filter (`offline.py`) that every child inherits: no socket but netlink, so neither
   the internet nor loopback nor a unix socket; no datagram socketpair, io_uring, ptrace or pidfd_getfd; a Landlock domain (Linux 5.19 or later)
   that keeps it out of `/proc/<pid>/fd` and `/proc/<pid>/mem` of processes it has not started itself; `no_new_privs`, so sudo does nothing. The filter is checked before the
   command starts, and if it cannot be installed nothing runs (exit 125). Where the system cannot do it at all, every command is a card. Recognising commands
   such as `git push` by their text only serves to ask early: what it misses fails instead of getting out. An approved command runs once with the
-  program's usual network, under the program's firewall rules.
-  (6) **What this does not do**: rules about files cover the agent's file tools, not what a command reads or writes. A command without network can still write
-  a file that something else runs later with network (a git hook, `.bashrc`). Tests that open a port need a card. The chat's own `shell_exec` is as before.
+  program's usual network, under the program's firewall rules. The same Landlock domain (ABI 3 or later) lets a command without network write only in the project
+  folder, its own temporary folder, `~/.cache/cybertron-code`, `/dev` and `/dev/shm`, and keeps it from reading credentials and the resources' environment file.
+  A card that says so gives one command the whole home folder (`wide`) or the credentials (`private`). Writing anywhere else, such as `/tmp`, is refused with a hint.
+  **Nothing of it outlives the command**: `offline.py` stays as its parent (child subreaper, outside the filter), ends everything that is left, and goes on until nothing is, also when programd
+  has ended. The filter keeps signals, `prlimit` and signal owners (`F_SETOWN`) away from it and from programd. While one is at work (programd also looks in `/proc` for
+  one that an earlier programd started), no command gets the network. If it cannot do its work it ends itself with SIGKILL, and programd
+  refuses every command with network until the program is stopped and started again.
+  **With network** it is `bash --noprofile --norc` with the system's `PATH` and without the variables that make programs load something; git gets
+  `core.hooksPath=/dev/null`, no fsmonitor, no `ext::`, and everything in a repository's own settings that starts a command (alias, filter, sshCommand,
+  credential.helper, editor, pager, ..), also in included files, is taken back to the user's global value. `gc.recentObjectsHook` cannot be taken back: with it nothing runs with network. **No shell of the Code tab has the secrets of resources**; where one turns up in
+  a file or an output, the server blacks it out before it is stored or sent to a model. The user's own editor shows files as they are.
+  **Files that run later** (`code_guard.Watch`): after every command the home folder is compared (names, sizes, times; at most 2,000,000 entries or 20 s. What could
+  not be checked completely means that no command gets the network). Every file git takes settings from is among them, also included files, other working trees and folders a `.git` file leads to. The card lists the addresses in changed ones (`url.*`, `remote.*.url`, `http.*`; at most 20 and how many more), without passwords. A change counts as known after a card or the user's own save only.
+  `code_settings.watch` has the start of programd the list is from, and whether an answer is missing. If programd started anew while a command was running, the next card says so (`lost`) and lists the addresses of all repositories. Changes are a notice at once and are listed on the next card for the network; if more change while it is open, nothing runs.
+  (6) **What this does not do**: an approved command with network runs what the project has (`package.json` scripts, a Makefile, a script file), and the agent may have
+  written it. A program can open files without naming them, so a rule about files does not stop `make test`. Links are not followed when paths in a command are judged;
+  the sandbox does follow them. Only well-known commands that read whole folders are recognised. Secrets shorter than 8 characters or in another form (base64) are not
+  blacked out. With the home folder as project every command is a card, and a command cannot read new files at the top of it that it has just made. A restart of
+  programd forgets what the files that run later looked like; only one during a command is reported. A command without network can still crash programd or the desktop by a fault
+  of theirs, or slow them down (priority, CPU affinity). What needs unix sockets fails without network (Python's `multiprocessing.Manager`, Gradle's daemon). `npm` and others write to their caches in the home folder only with a card. A repository's own
+  sshCommand, aliases and helpers are never used with network; there is no card for them. Tests that open a port need a card. The chat's own `shell_exec` is as before.
   (7) **Runs**: one session of a program works at a time; the chat can work next to it. STOP, pausing, the kill switch, an upgrade that waits, and deleting the program
   count for it too, also for a command that is just about to start. A message sent while a run stops starts the next one. RESET leaves it alone. A restart ends a run with a notice and expires its card.
   (8) **Storage**: new tables only, without references to others. An older version ignores them; `code_store.reconcile` removes at start what belongs to a program
   that is gone. At most 500 changed files per session are kept, with their text up to a size limit; a file without text is listed without a diff.
-  (9) **Audit**: `code.session`, `code.session_delete`, `code.stop`, `code.rules`, `code.edit_file`, `code.write_file`, `code.run_command {"session","what","network"}`.
+  (9) **Audit**: `code.session`, `code.session_delete`, `code.stop`, `code.rules`, `code.edit_file`, `code.write_file`, `code.run_command {"session","what","network"}`, `code.heavy {"on"}`, `code.save {"path"}`.
+  (10) **Heavy coding**: the switch is per program, off at first, in `code_settings`. Off: 409 `heavy_off` for new sessions and messages, and what is at work stops.
+  Files, editor and changes do not depend on it. An older version does not know the table, and after going back and forth the value is still there.
+  (11) **Editor**: `web/js/code-editor.js`, a textarea with line numbers, colours and finds drawn behind it for the lines in view; no library. It saves through programd's
+  op `save`, confined to the home folder like every other file operation, with the sha256 of the file that was opened. `\r\n` is kept; mixed line ends are read-only.
 - **Program teams** — additions to §4.3, §4.4, §4.5, §4.6; nothing removed. In §2 the sentence about ports on loopback is corrected: it promised more than nft can do, and `gridctl` is unchanged. Units with members and a manager, and rules about which program may send what to which other one. **Messages are off until the user switches them on (1): until then no program sees any of it or behaves differently because of it,** except that a paused unit pauses its programs. Code: `server/cybertron/team_policy.py` (the check, pure logic), `teams.py` (what is stored, `TeamService`), `api_teams.py`; the messages themselves: next entry. Only the user changes it, through the routes in §4.3, which have the same Host, Origin, session and `X-Cybertron` checks as every other one.
   (1) **The switch**: off until the user switches it on under Teams > Organisation. The dialog lists the links that will be active and the *open routes* (`teams.OPEN_ROUTES`: ports on the machine, shared temporary places, background jobs after Kill), which no rule for messages closes; the user has to tick that they know them, and `team.settings` in the audit log has `accepted_open_routes`. The list is empty once those routes are closed, and then nothing has to be ticked. `teams.UI_AVAILABLE` is a constant, `True` since there is a page to see and stop messages. Where it is `False`, `"enabled": true` is refused with `not_available` (also as a dry run), and a stored `team_enabled` has no effect. Switching off needs no revision and always works; a request that also has `limits` needs one. There is no setting and no environment variable for it on purpose.
   (2) **The check** (`Policy.decide(sender, receiver, kind, via)`), in this order: messages are off or something stored cannot be read → no; a deny rule covers the pair and the kind → no; no allow rule and no template covers it → no; the two differ in reach and the user has not confirmed it → no; the message may carry text of a third program (`via`) that may not reach the receiver → no; otherwise yes, with the rule or unit that allows it. A third program may not reach the receiver if a deny rule from it to the receiver lists any kind (unless what is sent is something it may send there itself; a reply counts as a note here), if the two differ in reach and the user has not confirmed it, or if it no longer exists. A deny rule in the other direction and a missing allow rule do not count here. Links, previews and "check a pair" use the same object and leave out the switch only.

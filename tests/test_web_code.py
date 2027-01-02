@@ -77,6 +77,24 @@ const msg = (id, content = '', extra = {}) => ({ id, session_id: 1, role: 'assis
   check('the_end_counts', th.get(1).content === 'Hello.' && !th.get(1).streaming);
 }
 
+// --- the editor's parts ---------------------------------------------------------------------------------
+const e = await import(pathToFileURL(`${web}/js/code-editor.js`).href);
+const s = await import(pathToFileURL(`${web}/js/code-syntax.js`).href);
+same('ends', ['a\nb', 'a\r\nb\r\n', 'a\r\nb\n', 'a\rb', 'a'].map(e.splitEnds), [{ text: 'a\nb', crlf: false }, { text: 'a\nb\n', crlf: true }, null, null, { text: 'a', crlf: false }]);
+same('indent', ['a\n\tb', 'a\n  b', 'a\n    b', 'a', '/* a\n   b */\n  c\n    d'].map(e.indentOf), ['\t', '  ', '    ', '    ', '  ']);
+same('finds', [e.findAll('aXa xA', 'x'), e.findAll('aaa', 'aa'), e.findAll('a', ''), e.findAll('\u0130 x X', 'X')], [[1, 4], [0], [], [4]]);
+const colour = (name, ...lines) => { let state = ''; return lines.map((line) => { const r = s.colourLine(s.languageOf(name), line, state); state = r.state; check(`adds_up_${line}`, r.parts.map((p) => p[1]).join('') === line); return r.parts.filter((p) => p[0]).map((p) => p.join(':')); }); };
+same('colours_js', colour('a.js', 'const a = "x\\"//" // no', '/* a', 'b */ return 12', '`t', '\\` u` if'), [['word:const', 'text:"x\\"//"', 'comment:// no'], ['comment:/* a'], ['comment:b */', 'word:return', 'number:12'], ['text:`t'], ['text:\\` u`', 'word:if']]);
+const q3 = '"'.repeat(3);
+same('colours_py', colour('a.py', `def f(): ${q3}a`, 'if', `${q3} # x`), [['word:def', `text:${q3}a`], ['text:if'], [`text:${q3}`, 'comment:# x']]);
+same('colours_sh', colour('x.sh', 'echo a#b $# # c', 'if true'), [['comment:# c'], ['word:if']]);
+same('no_language', [s.languageOf('a.unknown'), s.languageOf('constructor'), s.languageOf('x.constructor')], [null, null, null]);
+{
+  const slow = Date.now();
+  for (const line of ['"'.repeat(4000), '\\'.repeat(4000), '<'.repeat(4000), '/*'.repeat(2000), '`\\'.repeat(2000)]) for (const name of ['a.js', 'a.html', 'a.py']) s.colourLine(s.languageOf(name), line);
+  check('no_slow_lines', Date.now() - slow < 1000);
+}
+
 // --- words ------------------------------------------------------------------------------------------
 same('asker', m.askerText({ title: 'Fix', model: 'big', provider: 'Cloud' }), '“Fix” · big (Cloud)');
 same('asker_none', m.askerText(null), '');
@@ -103,6 +121,7 @@ class El {
       placeholder: '', name: '', rows: 0, spellcheck: true, autocomplete: '' });
     const names = () => new Set(this.className.split(/\s+/).filter(Boolean));
     const put = (set) => { this.className = [...set].join(' '); };
+    Object.assign(this, { offsetWidth: 0, clientWidth: 0, selectionStart: 0, selectionEnd: 0 });
     this.classList = { add: (c) => put(names().add(c)), remove: (c) => { const s = names(); s.delete(c); put(s); }, contains: (c) => names().has(c),
       toggle: (c, on) => { const s = names(); if (on) s.add(c); else s.delete(c); put(s); } };
   }
@@ -125,6 +144,8 @@ class El {
   contains(node) { return node === this || this.childNodes.some((n) => n === node || (n instanceof El && n.contains(node))); }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   fire(type, extra = {}) { for (const fn of this.listeners[type] || []) fn({ type, target: this, currentTarget: this, preventDefault() {}, ...extra }); }
+  setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }
+  setRangeText(text, a, b) { this.value = this.value.slice(0, a) + text + this.value.slice(b); this.selectionStart = this.selectionEnd = a + text.length; }
   focus() { document.activeElement = this; } select() {} scrollIntoView() {}
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -144,6 +165,9 @@ const body = new El('body');
 globalThis.document = { body, activeElement: body, createElement: (t) => new El(t), createElementNS: (_, t) => new El(t), createTextNode: (t) => new TextNode(t),
   createDocumentFragment: () => new El('fragment'), getElementById: () => null, querySelectorAll: () => [], addEventListener() {} };
 globalThis.window = globalThis;
+const onWindow = new Map();
+globalThis.addEventListener = (type, fn) => onWindow.set(type, fn);
+globalThis.removeEventListener = (type) => onWindow.delete(type);
 globalThis.ResizeObserver = class { observe() {} disconnect() {} };
 globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
 globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
@@ -154,13 +178,17 @@ const small = option(1, 'Small', 32000), large = option(2, 'Large', 200000), mys
 const session = (id, extra = {}) => ({ id, program_id: 1, title: `S${id}`, folder: 'code', mode: 'build', provider_id: 2, model: 'm', status: 'idle', status_detail: '', todos: [],
   prompt_tokens: 0, completion_tokens: 0, created_at: '2027-01-01T00:00:00Z', updated_at: `2027-01-01T00:00:0${id}Z`, ...extra });
 const msg = (id, extra) => ({ id, session_id: 1, role: 'assistant', kind: 'text', content: '', reasoning: '', tool: null, streaming: false, created_at: '2027-01-01T00:00:00Z', ...extra });
-const overview = { sessions: [], models: [small, large, mystery], default: small, min_context_tokens: 64000, default_folder: 'code', rules: [] };
+const overview = { sessions: [], models: [small, large, mystery], default: small, min_context_tokens: 64000, default_folder: 'code', rules: [], heavy_coding: false };
+let disk = { path: 'code/a.py', text: 'one\n<b>two</b>\n', size: 15, binary: false, truncated: false, version: 'v1' };
 const page = { session: session(1), messages: [], more: false, changes: [] };
 const sent = [];
 const replies = {
   'GET /api/programs/1/code': () => overview,
   'GET /api/programs/1/files': () => ({ path: '/home/x', home: '/home/x', entries: [{ name: 'a.py', type: 'file', size: 3 }, { name: 'src', type: 'dir' }] }),
-  'GET /api/programs/1/code/file': () => ({ path: 'code/a.py', text: 'one\n<b>two</b>\n', size: 15, binary: false, truncated: false }),
+  'GET /api/programs/1/code/file': () => disk,
+  'PUT /api/programs/1/code/file': (data) => (data.version === disk.version ? (disk = { ...disk, text: data.text, version: `${disk.version}+` }, { path: data.path, version: disk.version, size: data.text.length })
+    : { status: 409, body: { error: 'changed', code: 'changed' } }),
+  'PUT /api/programs/1/code/settings': (data) => data,
   'POST /api/programs/1/code/sessions': () => ({ session: session(1) }),
   'GET /api/programs/1/code/sessions/1': () => page,
   'PUT /api/programs/1/code/sessions/1': (data) => ({ session: session(1, data) }),
@@ -173,7 +201,7 @@ globalThis.fetch = async (url, init) => {
   const key = `${init.method} ${url.split('?')[0]}`;
   const data = init.body ? JSON.parse(init.body) : undefined;
   sent.push([key, data]);
-  const reply = replies[key]?.(data);
+  const reply = await replies[key]?.(data);
   const failed = typeof reply?.status === 'number';
   const status = failed ? reply.status : reply ? 200 : 404;
   return new Response(JSON.stringify(failed ? reply.body : reply || { error: `nothing at ${key}` }), { status, headers: { 'Content-Type': 'application/json' } });
@@ -191,8 +219,16 @@ const dialog = () => body.children.filter((n) => n.tagName === 'DIALOG').at(-1);
 const posted = (key) => sent.filter(([k]) => k === key).map(([, d]) => d);
 const box = new El('div');
 let settingsOpened = '';
-const view = mountCode(box, 1, { openSettings: (tab) => { settingsOpened = tab; } });
+let went = null;
+const view = mountCode(box, 1, { openSettings: (tab) => { settingsOpened = tab; }, navigate: (route) => { went = route; } });
 await wait();
+check('off_says_where', box.textContent.includes('It is off.') && label(box, 'New session').hidden && box.all().find((n) => n.tagName === 'FORM').hidden, box.textContent);
+find(box, 'BUTTON', 'Open the program’s settings').fire('click');
+check('off_leads_to_the_settings', went?.tab === 'settings' && went.programId === 1);
+store.applyEvent('code.settings', { program_id: 2, heavy_coding: true });
+check('of_another_program', box.textContent.includes('It is off.'));
+store.applyEvent('code.settings', { program_id: 1, heavy_coding: true });
+overview.heavy_coding = true;
 check('start', box.textContent.includes('Before anything leaves Cybertron, it asks you.'), box.textContent);
 
 // --- a new session: the default model is too small ---
@@ -230,11 +266,19 @@ await wait();
 check('streamed', box.textContent.includes('Working') && box.textContent.includes('do <b>it</b>') && !box.textContent.includes('another program'));
 const args = { command: 'git push', reason: 'To share it' };
 const code = { session_id: 1, message_id: 3, title: 'S1', model: 'm', provider: 'Large', reason: 'git push sends commits to another server.', outside: true, always: false, resource: 'git push' };
-store.applyEvent('approval.created', { approval: { id: 5, program_id: 1, tool: 'code_run_command', args, status: 'pending', code } });
+const approval = { id: 5, program_id: 1, tool: 'code_run_command', args, status: 'pending', code };
+store.applyEvent('approval.created', { approval });
 const card = (tool) => store.applyEvent('code.message', { program_id: 1, message: msg(3, { role: 'tool', kind: 'tool', tool: { name: 'run_command', args, result: '', approval_id: 5, reason: code.reason, ...tool } }) });
 card({ status: 'awaiting_approval', outside: true, always: false });
 const text = box.textContent;
 check('card_says_who_what_why', ['Tester wants to run this command, outside the sandbox', 'm (Large)', 'git push', 'sends commits to another server', 'To share it'].every((t) => text.includes(t)), text);
+approval.code.later = ['~/.bashrc', '~/code/<i>x</i>'];
+approval.code.addresses = ['url.https://<b>.example/.insteadof = https://example.com/'];
+approval.code.cut = true;
+approval.code.lost = true;
+approval.code.unseen = 'U+202E';
+store.applyEvent('approval.created', { approval });
+check('card_lists_what_changed', ['~/.bashrc', '~/code/<i>x</i>', 'changed since you were last asked', 'U+202E', 'url.https://<b>.example/', 'Only a part of this is shown', 'lost track of an earlier command'].every((t) => box.textContent.includes(t)), box.textContent);
 check('no_always_for_outside', find(box, 'BUTTON', 'Approve') && find(box, 'BUTTON', 'Deny') && !find(box, 'BUTTON', 'Always allow'));
 find(box, 'BUTTON', 'Approve').fire('click');
 await wait();
@@ -264,6 +308,9 @@ await wait(20);
 check('reload_keeps_cards', box.contains(pushed) && pushed.open && !box.contains(first) && box.textContent.includes('New one'));
 card({ name: 'edit_file', args: { path: 'a.py', old: 'x', new: 'y', replace_all: true }, status: 'awaiting_approval', always: true });
 check('every_occurrence', box.textContent.includes('Replace every occurrence of'));
+check('always_says_all_files', find(box, 'BUTTON', 'Always allow all file changes') && !find(box, 'BUTTON', 'Always allow'));
+card({ name: 'write_file', args: { path: 'a.py', content: 'x\n'.repeat(1499) }, status: 'awaiting_approval' });
+check('long_text_says_so', box.textContent.includes('1,500 lines, 2,998 characters. Scroll'), box.textContent);
 
 // --- the list of sessions while one works ---
 find(box, 'BUTTON', 'S1').fire('click');
@@ -297,10 +344,153 @@ const file = box.all().find((n) => n.dataset.path === 'code/a.py');
 check('tree_marks_changes', file?.textContent.includes('Changed'), box.textContent);
 file.fire('click');
 await wait();
-check('file_is_text', box.textContent.includes('<b>two</b>'));
+const area = () => box.all().find((n) => n.className === 'ce-area');
+const type = (text) => { area().value = text; area().fire('input'); };
+const save = () => label(box, 'Contents of a.py').parentNode.parentNode.parentNode.fire('keydown', { key: 's', ctrlKey: true });
+const saveBtn = () => find(box, 'BUTTON', 'Save');
+await wait();
+check('file_is_in_the_editor', area()?.value === 'one\n<b>two</b>\n' && saveBtn().disabled && box.textContent.includes('<b>two</b>'), box.textContent);
+type('mine\n');
+check('not_saved_is_shown', !saveBtn().disabled && box.textContent.includes('● a.py'));
+let held = '';
+onWindow.get('beforeunload')({ preventDefault() { held = 'asked'; } });
+check('the_window_asks', held === 'asked');
+const leave = view.canLeave();
+await wait();
+check('leaving_asks', dialog().textContent.includes('Discard your changes to a.py?'));
+find(dialog(), 'BUTTON', 'Keep editing').fire('click');
+check('stays', await leave === false && area().value === 'mine\n');
+save();
+await wait();
+check('saved', disk.text === 'mine\n' && disk.version === 'v1+' && saveBtn().disabled && !box.textContent.includes('● a.py') && await view.canLeave() === true);
+// The agent changes it: a clean editor follows, a dirty one is not touched.
+disk = { ...disk, text: 'agent 1\n', version: 'v2' };
+store.applyEvent('code.changes', { program_id: 1, session_id: 1 });
+await wait(500);
+check('clean_follows', area().value === 'agent 1\n' && saveBtn().disabled, area().value);
+type('mine again\n');
+disk = { ...disk, text: 'agent 2\n', version: 'v3' };
+store.applyEvent('code.changes', { program_id: 1, session_id: 1 });
+await wait(500);
+check('dirty_is_told', area().value === 'mine again\n' && box.textContent.includes('changed meanwhile, by the agent'));
+saveBtn().fire('click');
+await wait();
+check('conflict_asks', dialog()?.textContent.includes('This file was changed meanwhile') && disk.text === 'agent 2\n');
+find(dialog(), 'BUTTON', 'Keep editing').fire('click');
+await wait();
+check('conflict_keeps', area().value === 'mine again\n' && !saveBtn().disabled && disk.text === 'agent 2\n');
+saveBtn().fire('click');
+await wait();
+find(dialog(), 'BUTTON', 'Save mine').fire('click');
+await wait();
+check('conflict_mine', disk.text === 'mine again\n' && saveBtn().disabled && !box.textContent.includes('changed meanwhile'));
+type('once more\n');
+disk = { ...disk, text: 'agent 3\r\nx\r\n', version: 'v4' };
+saveBtn().fire('click');
+await wait();
+find(dialog(), 'BUTTON', 'Load theirs').fire('click');
+await wait();
+check('conflict_theirs', area().value === 'agent 3\nx\n' && saveBtn().disabled, area().value);
+type('agent 4\nx\n');
+save();
+await wait();
+check('line_ends_stay', disk.text === 'agent 4\r\nx\r\n', JSON.stringify(disk.text));
 find(box, 'BUTTON', 'Changes').fire('click');
 await wait();
+check('editor_waits_behind_the_diff', !area());
 check('diff_is_text', box.textContent.includes('<i>y</i>') && box.textContent.includes('+1 −1'), box.textContent);
+
+find(box, 'BUTTON', 'File').fire('click');
+await wait();
+check('and_comes_back', area()?.value === 'agent 4\nx\n');
+
+// --- between a question and its answer ---
+const FILE = 'GET /api/programs/1/code/file', PUT = 'PUT /api/programs/1/code/file';
+const [getFile, putFile] = [replies[FILE], replies[PUT]];
+const changed = async () => { store.applyEvent('code.changes', { program_id: 1, session_id: 1 }); await wait(500); };
+const later = () => { const out = {}; out.promise = new Promise((resolve) => { out.answer = resolve; }); return out; };
+const row = () => box.all().find((n) => n.dataset.path === 'code/a.py');
+// The agent deletes the file while the user is writing in it.
+type('precious\n');
+page.changes = [{ path: 'code/a.py', status: 'deleted', updated_at: '' }];
+replies[FILE] = () => ({ status: 404, body: { error: 'no' } });
+await changed();
+check('deleted_keeps_the_text', area()?.value === 'precious\n' && box.textContent.includes('was deleted meanwhile'), box.textContent);
+find(box, 'BUTTON', 'Changes').fire('click');
+await wait();
+check('deleted_diff', !area() && box.textContent.includes('<i>y</i>'));
+find(box, 'BUTTON', 'File').fire('click');
+await wait();
+check('deleted_back_to_the_text', area()?.value === 'precious\n' && !saveBtn().disabled);
+saveBtn().focus();
+save();
+await wait();
+check('deleted_saved_again', disk.text === 'precious\r\n' && saveBtn().disabled && document.activeElement === area(), JSON.stringify(disk));
+await changed();
+check('deleted_shows_what_it_was', !area() && box.textContent.includes('<i>y</i>'), box.textContent);
+// It is there again, and the list of the session still says deleted.
+replies[FILE] = getFile;
+row().fire('click');
+await wait();
+check('there_again_opens', area()?.value === 'precious\n', box.textContent);
+// An answer from before a save comes after it.
+const slow = later();
+const old = { ...disk };
+replies[FILE] = () => slow.promise;
+label(box, 'Refresh the files').fire('click');
+await wait();
+type('newer\n');
+save();
+await wait();
+slow.answer(old);
+await wait();
+check('late_answer_is_dropped', area().value === 'newer\n' && saveBtn().disabled && !box.textContent.includes('changed meanwhile'), area().value);
+replies[FILE] = getFile;
+// A save that fails after the file was left does not touch what is open then.
+const refused = later();
+replies[PUT] = () => refused.promise;
+type('left\n');
+save();
+await wait();
+label(box, 'Close this file').fire('click');
+await wait();
+find(dialog(), 'BUTTON', 'Discard').fire('click');
+await wait();
+row().fire('click');
+await wait();
+type('another\n');
+refused.answer({ status: 409, body: { error: 'changed', code: 'changed' } });
+await wait();
+check('left_file_asks_nothing', !dialog() && area().value === 'another\n', dialog()?.textContent);
+// Typed while a new file is made.
+const making = later();
+replies[PUT] = () => making.promise;
+label(box, 'New file').fire('click');
+await wait();
+find(dialog(), 'BUTTON', 'Discard').fire('click');
+await wait();
+const nameBox = dialog().all().find((n) => n.tagName === 'INPUT');
+nameBox.value = 'b.py'; nameBox.fire('input');
+find(dialog(), 'BUTTON', 'Create').fire('click');
+dialog()?.all().find((n) => n.tagName === 'FORM')?.fire('submit');
+await wait();
+type('typed meanwhile\n');
+making.answer({ path: 'code/b.py', version: 'n1', size: 0 });
+await wait();
+check('new_file_asks_again', dialog()?.textContent.includes('Discard your changes to a.py?') && area().value === 'typed meanwhile\n', String(dialog()?.textContent));
+find(dialog(), 'BUTTON', 'Keep editing').fire('click');
+await wait();
+check('new_file_keeps', area().value === 'typed meanwhile\n');
+replies[PUT] = putFile;
+save();
+await wait();
+page.changes = [{ path: 'code/a.py', status: 'changed', updated_at: '' }];
+await changed();
+
+disk = { ...disk, text: 'a\r\nb\n', version: 'v5' };
+label(box, 'Refresh the files').fire('click');
+await wait();
+check('mixed_ends_are_only_read', !area() && box.textContent.includes('mixes different kinds of line ends'), box.textContent);
 
 // --- plan mode, steps, rules ---
 const pressed = () => ['Build', 'Plan'].map((t) => find(box, 'BUTTON', t).attrs['aria-pressed']).join();
@@ -329,7 +519,44 @@ const pattern = label(dialog(), 'Rule 1: which commands or files');
 pattern.value = 'npm run *'; pattern.fire('input');
 find(dialog(), 'BUTTON', 'Save rules').fire('click');
 await wait();
-check('rule_saved', JSON.stringify(posted('PUT /api/programs/1/code/rules').at(-1)) === '{"rules":[{"action":"shell","pattern":"npm run *","effect":"ask"}]}' && !dialog());
+check('rule_saved', JSON.stringify(posted('PUT /api/programs/1/code/rules').at(-1)) === '{"rules":[{"action":"shell","pattern":"npm run *","effect":"ask"}],"was":[]}' && !dialog());
+
+store.applyEvent('code.settings', { program_id: 1, heavy_coding: false });
+check('off_while_open', box.textContent.includes('Heavy coding is off') && box.all().find((n) => n.tagName === 'FORM').hidden);
+store.applyEvent('code.settings', { program_id: 1, heavy_coding: true });
+
+// --- the switch in the settings ---
+{
+  const { heavyCodingCard } = await mod('code-switch.js');
+  const subs = store.scope();
+  overview.heavy_coding = false;
+  const card2 = heavyCodingCard(1, subs, () => 'Tester');
+  await wait();
+  const input2 = card2.all().find((n) => n.type === 'checkbox');
+  check('switch_is_off', !input2.checked && !input2.disabled && card2.textContent.includes('Off: the coding agent does not run'));
+  const info = label(card2, 'What is Heavy coding?');
+  const about = card2.all().find((n) => n.id === info.attrs['aria-controls']);
+  check('info_is_closed', about.hidden && info.attrs['aria-expanded'] === 'false');
+  info.fire('click');
+  check('info_opens', !about.hidden && info.attrs['aria-expanded'] === 'true' && about.textContent.includes('works on its own'));
+  const before = sent.length;
+  input2.checked = true; input2.fire('change');
+  await wait();
+  check('switch_asks_first', dialog()?.textContent.includes('Turn on Heavy coding?') && !input2.checked && sent.length === before);
+  find(dialog(), 'BUTTON', 'Cancel').fire('click');
+  await wait();
+  check('switch_cancelled', !input2.checked && sent.length === before);
+  input2.checked = true; input2.fire('change');
+  await wait();
+  find(dialog(), 'BUTTON', 'Turn on').fire('click');
+  await wait();
+  check('switched_on', input2.checked && JSON.stringify(posted('PUT /api/programs/1/code/settings')) === '[{"heavy_coding":true}]');
+  input2.checked = false; input2.fire('change');
+  await wait();
+  check('off_without_a_question', !dialog() && !input2.checked && posted('PUT /api/programs/1/code/settings').length === 2);
+  subs.dispose();
+  overview.heavy_coding = true;
+}
 
 // --- the session goes, the tab goes ---
 store.applyEvent('code.session_deleted', { program_id: 1, session_id: 1 });
@@ -370,6 +597,12 @@ class CodeModelTests(unittest.TestCase):
 
 
 class CodeTabSourceTests(unittest.TestCase):
+    def test_line_height_is_the_same_in_both_places(self):
+        editor, css = source("code-editor.js"), (WEB / "css/code.css").read_text(encoding="utf-8")
+        line, pad = (re.search(r"const %s = (\d+);" % name, editor).group(1) for name in ("LINE", "PAD"))
+        self.assertIn("font: 12px/%spx var(--mono)" % line, css)
+        self.assertIn("padding: %spx var(--s3); background: none" % pad, css)
+
     def test_the_tab_is_next_to_the_others_and_they_stay(self):
         ids = re.findall(r"\{ id: '(\w+)', label: '\w+', mount:", source("views/program.js"))
         self.assertEqual(ids, ["chat", "brain", "resources", "routines", "files", "code", "settings"])
@@ -380,7 +613,7 @@ class CodeTabSourceTests(unittest.TestCase):
 
     def test_outside_actions_offer_no_always_allow(self):
         approvals = source("approvals.js")
-        self.assertIn("mayKeep ? button('Always allow'", approvals)
+        self.assertIn("mayKeep ? button(ALWAYS_LABEL[toolName] || 'Always allow'", approvals)
         self.assertIn("{ always: !approval.code || Boolean(approval.code.always) }", approvals)
         self.assertIn("{ always: Boolean(tool.always) }", source("code-view.js"))
 

@@ -7,7 +7,8 @@
 // 'approvals', 'kill', 'conn', 'route', 'resync', 'brain' ({program_id}), 'resources' ({program_id};
 // null: the shared list), 'gpu' (something about Use GPU has changed; GET /api/gpu says what),
 // and the raw message events 'message.created' | 'message.delta' | 'message.updated', and those of the
-// Code tab: 'code.session' | 'code.session_deleted' | 'code.message' | 'code.delta' | 'code.changes'.
+// Code tab: 'code.session' | 'code.session_deleted' | 'code.message' | 'code.delta' | 'code.changes'
+// | 'code.settings'.
 
 import { normalizeSpeech } from './speech-model.js';
 
@@ -273,6 +274,7 @@ export function applyEvent(type, data) {
     case 'code.message':
     case 'code.delta':
     case 'code.changes':
+    case 'code.settings':
       emit(type, data);
       break;
     default:

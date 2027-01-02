@@ -5,7 +5,13 @@
 The agent itself is in the control server (``server/cybertron/code_agent.py``), which decides what may run
 and asks the user. Here are the hands: files below the home folder, searching, and commands. A command runs
 without any network (``offline.py``) unless the server says ``network: true``, which it does only after an
-approval. When the network cannot be cut off, a command without that is refused, not run anyway.
+approval. When the network cannot be cut off, a command without that is refused, not run anyway. Without network
+it can change files only in the project folder, in a temporary folder and in a cache of its own, and cannot read
+passwords and keys; ``wide`` and ``private`` lift one of these each, again only after an approval.
+
+No command gets the secrets of the program's resources. One with network starts from a clean shell, so that what an
+earlier command left in start files, in ``~/bin`` or in the hooks of a repository does not run in it (code_guard.py). And
+nothing of a command without network is still running by then: offline.py ends all of it.
 
 ``changes`` is what the call did to text files: ``{"path", "before", "after"}``, with None for a file that
 was not there. ``path`` is relative to the home folder."""
@@ -15,19 +21,29 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
+import hashlib
+import json
 import os
+import secrets
+import shutil
+import signal
 import stat
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
+from cybertron_common.code_paths import PRIVATE, private
+
+from .code_files import HomeFiles
+from .code_guard import Watch, addresses, git_settings
 from .config import Config
-from .files import FileTools, PathOutsideHome, confine_to_home, list_entries
+from .files import PathOutsideHome, confine_to_home, list_entries
 from .offline import CHECK_OK
 from .result import ToolError, ToolResult, fail
-from .shell import ShellManager, terminate_group
+from .shell import ShellManager, _kill_group, terminate_group, wait_exit
 
 OFFLINE = Path(__file__).with_name("offline.py")
 SKIP_DIRS = frozenset({
@@ -46,7 +62,22 @@ REPLY_TEXT_CHARS = 1_200_000    # of all the texts in one answer: the server rea
 CANCEL_WAIT_S = 4               # for a command that is just being started
 EARLY_CANCELS = 100             # remembered, for calls that have not arrived yet
 
+MAX_LATER = 200                 # files that run later, named in one answer
+LATER_BYTES = 8000              # and of their names: the server takes only a small "meta"
+SAVE_BYTES = 2 * 1024 * 1024    # of a file the user saves in the editor
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Variables that make a shell, git or the loader of programs run something else first.
+_STEER = ("BASH_ENV", "ENV", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "IFS", "CDPATH", "NODE_OPTIONS", "PERL5OPT", "PERL5LIB", "RUBYOPT",
+          "RUBYLIB")
+_STEER_FAMILY = ("BASH_FUNC_", "GIT_", "LD_", "PYTHON")
+
 STOPPED = "Stopped before it was run."
+OFFLINE_END_S = 8               # for a stopped command without network; offline.py goes on after that if it has to
+LEFT_WAIT_S = 3
+LEFT_OVER = ("Not run: an earlier command without network could not be ended completely, and what is left of it could act through this one. "
+             "Ask the user to stop this program and start it again.")
+TOO_MANY = ("Not run: there are too many files in the home folder to check whether an earlier command left something that would run with network. "
+            "Remove folders that are not needed, such as build output, and try again.")
 
 
 class _TooMuch(Exception):
@@ -59,19 +90,55 @@ class CodeShell(ShellManager):
     def __init__(self, cfg: Config, offline: bool):
         super().__init__(cfg)
         self.offline = offline
+        self.kill_at_close = not offline
+        self.policy: dict = {}              # both are set just before each command
+        self.more_env: dict[str, str] = {}
 
     def _argv(self, script: str) -> list[str]:
-        plain = super()._argv(script)
+        if not self.offline:
+            return [self.bash, "--noprofile", "--norc", "-c", script]
         # -I -S: nothing in the program's home can get into the helper before the filter is in place.
-        return [sys.executable, "-I", "-S", str(OFFLINE), "--", *plain] if self.offline else plain
+        return [sys.executable, "-I", "-S", str(OFFLINE), json.dumps(self.policy), "--", *super()._argv(script)]
+
+    async def _terminate(self, proc: asyncio.subprocess.Process, pgid: int) -> None:
+        if not self.offline:
+            await terminate_group(proc, pgid)
+            return
+        _kill_group(pgid, signal.SIGTERM)       # never SIGKILL: offline.py has to end what the command has started
+        await wait_exit(proc, OFFLINE_END_S)
+
+    def _env(self, with_secrets: bool = False) -> dict[str, str]:
+        env = {k: v for k, v in super()._env(False).items() if k not in _STEER and not k.startswith(_STEER_FAMILY)}
+        env["GIT_PAGER"] = "cat"
+        if not self.offline:
+            env["PATH"] = SYSTEM_PATH
+        env.update(self.more_env)
+        return env
+
+
+def _still_ending() -> bool:
+    """Is an offline.py at work, perhaps one that an earlier programd has started?"""
+    for name in os.listdir("/proc") if sys.platform.startswith("linux") else ():
+        if name.isdigit():
+            with contextlib.suppress(OSError):
+                with open(f"/proc/{name}/cmdline", "rb") as fh:
+                    if fh.read(4096).split(b"\x00")[1:4] == [b"-I", b"-S", os.fsencode(OFFLINE)]:
+                        return True
+    return False
 
 
 class CodeTools:
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        self.instance = secrets.token_hex(8)    # the server notices by it that what is known here is from a new start
         self.home = Path(os.path.realpath(cfg.home))
         self._online = CodeShell(cfg, offline=False)
         self._offline = CodeShell(cfg, offline=True)
+        self.watch = Watch(self.home)
+        self.watch.env = {**self._online._env(), "HOME": str(self.home)}
+        self._temp = ""
+        self._left = False                  # may something of a command without network still be running?
+        self._writing = threading.Lock()
         self._searches: dict[str, asyncio.subprocess.Process] = {}
         self._can_cut: bool | None = None
         self._live: dict[str, threading.Event] = {}     # calls under way; set = it has to stop
@@ -134,6 +201,8 @@ class CodeTools:
         await asyncio.gather(*(self.cancel(call_id) for call_id in list(self._live)), return_exceptions=True)
         await self._online.close()
         await self._offline.close()
+        if self._temp:
+            await asyncio.to_thread(shutil.rmtree, self._temp, True)
 
     # -- paths -------------------------------------------------------------------------------------
     def _path(self, args: dict, key: str = "path", default: str | None = None) -> Path:
@@ -159,8 +228,11 @@ class CodeTools:
         return confine_to_home(self.home, raw if isinstance(raw, str) else "")
 
     def _hidden(self, path: Path, args: dict) -> bool:
-        """The user's rules about reading, for searches that come across many files: pairs of pattern and
-        "is it refused", the last one that matches counts. The same as code_rules.py in the server."""
+        """Files with passwords and keys, unless the user has approved this search of them. And the user's rules about
+        reading, for searches that come across many files: pairs of pattern and "is it refused", the last one that
+        matches counts. The same as code_rules.py in the server."""
+        if args.get("private") is not True and private(self.rel(path)):
+            return True
         rules = args.get("read_rules")
         if not isinstance(rules, list) or not rules:
             return False
@@ -178,11 +250,7 @@ class CodeTools:
         """The text of a small text file; None when there is none, or it is no such file."""
         try:
             # Never through a link: what a command put in the place of a file may point out of the home folder.
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-            with os.fdopen(fd, "rb") as fh:
-                real = os.readlink(f"/proc/self/fd/{fd}") if sys.platform.startswith("linux") else os.path.realpath(path)
-                if not real.startswith(str(self.home) + os.sep):
-                    return None
+            with os.fdopen(self._files()._open(path), "rb") as fh:
                 st = os.fstat(fh.fileno())
                 if not stat.S_ISREG(st.st_mode) or st.st_size > DIFF_FILE_BYTES:
                     return None
@@ -193,8 +261,8 @@ class CodeTools:
             return None
         return data.decode("utf-8", "replace")
 
-    def _files(self) -> FileTools:
-        return FileTools(self.cfg, lambda: self.home)
+    def _files(self) -> HomeFiles:
+        return HomeFiles(self.cfg, self.home)
 
     # -- operations --------------------------------------------------------------------------------
     async def _op_probe(self, call_id: str, args: dict, changes: list) -> ToolResult:
@@ -203,7 +271,7 @@ class CodeTools:
             self._can_cut, detail = False, ""
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    sys.executable, "-I", "-S", str(OFFLINE), "--check", stdin=asyncio.subprocess.DEVNULL,
+                    sys.executable, "-I", "-S", str(OFFLINE), json.dumps(self._policy({})), "--check", stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                 out, err = await asyncio.wait_for(proc.communicate(), 20)
                 self._can_cut = proc.returncode == 0 and out.decode("ascii", "replace").strip() == CHECK_OK
@@ -214,6 +282,86 @@ class CodeTools:
                 detail = "the check did not answer"
             return ToolResult(ok=True, text=detail, meta={"offline": self._can_cut})
         return ToolResult(ok=True, text="", meta={"offline": True})
+
+    # -- where a command may write -------------------------------------------------------------------
+    def _places(self) -> dict[str, str]:
+        """A temporary folder and a cache that only commands without network use. Not the caches of everybody: what is
+        in those is run by later commands with network."""
+        if not self._temp or not os.path.isdir(self._temp):
+            self._temp = os.path.realpath(tempfile.mkdtemp(prefix="cybertron-code-"))
+            self.watch.more = [self._temp]
+        places = {"TMPDIR": self._temp, "TMP": self._temp, "TEMP": self._temp}
+        cache = self.home / ".cache" / "cybertron-code"
+        with contextlib.suppress(OSError):
+            cache.mkdir(parents=True, exist_ok=True)
+            if os.path.realpath(cache) == str(cache):       # and not a link to somewhere else
+                places["XDG_CACHE_HOME"] = str(cache)
+        return places
+
+    def _policy(self, args: dict) -> dict:
+        places = self._places()
+        write = {places[k] for k in ("TMPDIR", "XDG_CACHE_HOME") if k in places}
+        write.add(str(self.home if args.get("wide") is True else self._folder(args)))
+        hide = {os.path.realpath(self.cfg.env_file)}
+        if args.get("private") is not True:
+            for name in PRIVATE:
+                hide |= {str(self.home / name), os.path.realpath(self.home / name)}
+        return {"home": str(self.home), "write": sorted(write), "hide": sorted(hide - {"/", str(self.home)})}
+
+    async def _op_later(self, call_id: str, args: dict, changes: list) -> ToolResult:
+        """Files that run later, and have changed. ``known``: those that the user has been shown, which are then left out.
+        ``about``: others that the next card names. For all that are settings of git: the addresses in them. ``all``: of
+        every repository, because it is not known what has changed."""
+        known = args.get("known")
+        self.watch.known([path for path in known if isinstance(path, str)] if isinstance(known, list) else [])
+        await asyncio.to_thread(self.watch.begin)
+        meta = await asyncio.to_thread(self._later)
+        about = args.get("about")
+        named = [p for p in [*meta["later"], *(about if isinstance(about, list) else [])] if isinstance(p, str)]
+        # A file that leads to other settings can have changed all of them.
+        everything = args.get("all") is True or any(p.rsplit("/", 1)[-1] in ("commondir", ".git") for p in named)
+        # Settings can be in any file that others include. What holds none gives no addresses.
+        settings = {str(p) for p in self.watch.configs} | self.watch.included
+        configs = self.watch.configs if everything else [p for p in (self.home / n for n in dict.fromkeys(named)) if str(p) in settings]
+        meta["addresses"] = await asyncio.to_thread(addresses, [p for p in configs if p.is_file()], self._online._env()) if configs else []
+        return ToolResult(ok=True, meta=meta)
+
+    def _later(self) -> dict:
+        found = self.watch.changed()
+        named: list[str] = []
+        room = LATER_BYTES
+        for path in found[:MAX_LATER]:
+            room -= len(json.dumps(path)) + 2
+            if room < 0:
+                break                   # the others are named the next time, when these are known
+            named.append(path)
+        return {"watch": self.instance, "later": named, "later_count": len(found), "later_partial": self.watch.partial or len(named) < min(len(found), 1)}
+
+    async def _op_save(self, call_id: str, args: dict, changes: list) -> ToolResult:
+        """The user's editor. ``version``: of the file as they got it; None when it must not be there yet."""
+        path, text, version = self._path(args), args.get("content"), args.get("version")
+        if not isinstance(text, str) or len(data := text.encode("utf-8")) > SAVE_BYTES:
+            raise ToolError("This is too long to be saved here.")
+
+        def save() -> ToolResult:
+            with self._writing:
+                return locked()
+
+        def locked() -> ToolResult:
+            now = None
+            try:
+                with os.fdopen(self._files()._open(path), "rb") as fh:
+                    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                        raise ToolError("This is not a file that can be edited.")
+                    now = hashlib.sha256(fh.read(SAVE_BYTES * 4)).hexdigest()
+            except FileNotFoundError:
+                pass
+            if now != version:
+                return ToolResult(ok=False, text="The file has changed since it was opened.", meta={"conflict": True, "version": now})
+            self._files().write(str(path), text)
+            self.watch.accept(self.rel(path))
+            return ToolResult(ok=True, meta={"version": hashlib.sha256(data).hexdigest(), "size": len(data)})
+        return await asyncio.to_thread(save)
 
     async def _op_where(self, call_id: str, args: dict, changes: list) -> ToolResult:
         """Where a path really is, with links followed: what the server's rules are asked about."""
@@ -343,18 +491,23 @@ class CodeTools:
         return ToolResult(ok=True, text="\n".join(shown) or "No matches.")
 
     async def _op_write(self, call_id: str, args: dict, changes: list) -> ToolResult:
-        return await self._change(self._path(args), changes, lambda tools, p: tools.write(p, args.get("content")))
+        return await self._change(args, changes, lambda tools, p: tools.write(p, args.get("content")))
 
     async def _op_edit(self, call_id: str, args: dict, changes: list) -> ToolResult:
-        return await self._change(self._path(args), changes, lambda tools, p: tools.edit(
+        return await self._change(args, changes, lambda tools, p: tools.edit(
             p, args.get("old"), args.get("new"), args.get("replace_all") is True))
 
-    async def _change(self, path: Path, changes: list, work) -> ToolResult:
+    async def _change(self, args: dict, changes: list, work) -> ToolResult:
+        path = self._path(args)
+
         def do() -> ToolResult:
-            existed, before = path.exists(), self._text(path)
-            result = work(self._files(), str(path))
-            self._note(changes, path, existed, before)
-            return result
+            with self._writing:
+                existed, before = path.exists(), self._text(path)
+                result = work(self._files(), str(path))
+                self._note(changes, path, existed, before)
+                if args.get("approved") is True:        # there was a card for it
+                    self.watch.accept(self.rel(path))
+                return result
         return await asyncio.to_thread(do)
 
     def _note(self, changes: list, path: Path, existed: bool, before: str | None) -> None:
@@ -376,7 +529,21 @@ class CodeTools:
             raise ToolError(f"The folder of this session is not there any more: {self.rel(folder)}")
         stop = self._live.get(call_id)
         before = await asyncio.to_thread(self._snapshot, folder, stop)
+        await asyncio.to_thread(self.watch.changed if network else self.watch.begin)        # all repositories there are now
         shell = self._online if network else self._offline
+        if network:
+            end = time.monotonic() + LEFT_WAIT_S
+            while (busy := bool(self._offline._running) or await asyncio.to_thread(_still_ending)) and time.monotonic() < end:
+                await asyncio.sleep(0.2)
+            if self._left or busy:
+                raise ToolError(LEFT_OVER)
+            if self.watch.partial:
+                raise ToolError(TOO_MANY)
+            more = await asyncio.to_thread(git_settings, self.watch.configs, shell._env())
+        else:
+            # npm would otherwise write to its folder in the home folder each time, and complain.
+            more = {**self._places(), "npm_config_logs_max": "0", "npm_config_update_notifier": "false"}
+        policy = {} if network else await asyncio.to_thread(self._policy, args)
         try:
             timeout = int(args.get("timeout_s") or 120)
         except (TypeError, ValueError):
@@ -384,9 +551,14 @@ class CodeTools:
         if stop is not None and stop.is_set():
             raise ToolError(STOPPED)
         try:
+            shell.policy, shell.more_env, shell.last_code = policy, more, 0         # read before exec() waits for anything
             result = await shell.exec(call_id, command, timeout, str(folder))
         finally:
+            # SIGTERM ends offline.py only before it has started anything. None: it is still at work, which is looked at later.
+            if not network and shell.last_code is not None and shell.last_code < 0 and shell.last_code != -signal.SIGTERM:
+                self._left = True       # offline.py did not get to the end
             await asyncio.to_thread(self._compare, folder, before, changes)
+        result.meta.update(await asyncio.to_thread(self._later))
         return result
 
     def _snapshot(self, folder: Path, stop: threading.Event | None = None) -> dict[Path, tuple] | None:

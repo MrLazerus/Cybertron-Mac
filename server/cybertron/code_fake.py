@@ -6,9 +6,12 @@ writes it, everything else only says that it was simulated."""
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import posixpath
 import re
 from typing import Any
+
+from cybertron_common.code_paths import private
 
 MAX_RESULTS = 200
 
@@ -39,6 +42,8 @@ def run(backend: Any, slug: str, op: str, args: dict) -> dict:
         refused = args.get("read_rules") or []
 
         def hidden(path: str) -> bool:
+            if args.get("private") is not True and private(rel(path)):
+                return True
             out = False
             for pattern, deny in refused:
                 if any(fnmatch.fnmatchcase(form, pattern) for form in (rel(path), rel(path, folder))):
@@ -58,6 +63,15 @@ def run(backend: Any, slug: str, op: str, args: dict) -> dict:
         return done(rel(folder), path=rel(folder), home=home)
     if op == "where":
         return done("", path=rel(path), exists=path in files or path in dirs, folder=rel(folder))
+    if op == "later":
+        return done("", later=[], later_partial=False, watch="simulated")
+    if op == "save":
+        now = hashlib.sha256(files[path][0]).hexdigest() if path in files else None
+        if now != args.get("version"):
+            return {**_error("The file has changed since it was opened."), "meta": {"conflict": True, "version": now}}
+        put(path, str(args.get("content") or ""))
+        changes.clear()
+        return done("", version=hashlib.sha256(files[path][0]).hexdigest())
     if op == "list":
         if path not in dirs:
             return _error(f"{rel(path)} is not a folder")
@@ -87,7 +101,7 @@ def run(backend: Any, slug: str, op: str, args: dict) -> dict:
             out = "(no output)"
         elif said:
             out = said[1].strip("'\"")
-        return done(f"exit code: 0\n{out}", exit_code=0)
+        return done(f"exit code: 0\n{out}", exit_code=0, watch="simulated")
     if op == "write":
         put(path, str(args.get("content") or ""))
         return done(f"Wrote {rel(path)}.")

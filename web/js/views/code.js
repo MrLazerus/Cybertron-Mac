@@ -25,6 +25,7 @@ export function mountCode(container, programId, ctx) {
   let session = null;
   let thread = createThread();
   let loadTurn = 0;
+  let changesTurn = 0; // of the list of changes: a late answer does not replace a newer one
   let destroyed = false;
   let history = null;
   let healTimer = 0;
@@ -84,7 +85,12 @@ export function mountCode(container, programId, ctx) {
   const usage = h('span', { class: 'hint code-usage' });
   const form = h('form', { class: 'composer' }, h('div', { class: 'composer-box' }, input, sendBtn),
     h('div', { class: 'composer-row' }, h('span', { class: 'hint composer-hint', text: 'Enter sends · Shift+Enter for a new line' }), h('span', { class: 'spacer' }), usage, stopBtn));
-  const talk = h('section', { class: 'code-talk', 'aria-label': 'Coding agent' }, h('div', { class: 'timeline-wrap' }, scroller, overlay, jump), todos, status, form);
+  const settingsLink = () => button('Open the program’s settings', { icon: 'settings', onClick: () => ctx.navigate({ view: 'program', programId: id, tab: 'settings' }) });
+  const offNote = h('div', { class: 'callout code-off', role: 'note', hidden: true }, icon('info'), h('div', null,
+    h('strong', { text: 'Heavy coding is off' }),
+    h('p', { text: 'You can read this session, but the agent does not work. Turn on Heavy coding in this program’s settings to go on.' }), settingsLink()));
+  const talk = h('section', { class: 'code-talk', 'aria-label': 'Coding agent' }, h('div', { class: 'timeline-wrap' }, scroller, overlay, jump), todos, status, offNote, form);
+  const heavy = () => Boolean(overview?.heavy_coding);
 
   const files = createFiles({ programId: id, session: () => session, onOpen: () => showHalf('files') });
   const main = h('div', { class: 'code-main' }, files.side, files.viewer, talk);
@@ -181,12 +187,16 @@ export function mountCode(container, programId, ctx) {
 
   function renderEmpty() {
     if (!overview) return;
-    if (!session) {
+    if (!heavy() && !session) {
+      overlayState(h('div', { class: 'empty-state' }, icon('terminal', 'big'), h('h2', { text: 'Coding agent' }),
+        h('p', { class: 'muted', text: 'An agent for real coding work in this program’s own sandbox. It is off. You turn it on with the switch “Heavy coding” in the program’s settings.' }),
+        h('p', { class: 'hint', text: 'You can read and edit the files of the program here either way.' }), settingsLink()));
+    } else if (!session) {
       overlayState(h('div', { class: 'empty-state' }, icon('terminal', 'big'), h('h2', { text: 'Coding agent' }),
         h('p', { class: 'muted', text: `An agent for real coding work in ${getProgram(id)?.name || 'this program'}’s own sandbox. It reads and changes files, runs builds and tests, and shows you each step.` }),
         h('p', { class: 'hint', text: 'It uses the models you have set up in Cybertron. Before anything leaves Cybertron, it asks you.' }),
         button('New session', { icon: 'plus', cls: 'primary', onClick: () => newSession() })));
-    } else if (!thread.list.length) {
+    } else if (!thread.list.length && heavy()) {
       overlayState(h('div', { class: 'empty-state' }, icon('terminal', 'big'), h('h2', { text: session.mode === 'plan' ? 'What should be planned?' : 'What should be done?' }),
         h('p', { class: 'muted', text: `The agent works in ${folderName(session.folder)}.` }),
         h('p', { class: 'hint', text: 'Put lasting instructions, such as how to run the tests, in a file called AGENTS.md in the project folder. The agent reads it at the start.' })));
@@ -200,12 +210,19 @@ export function mountCode(container, programId, ctx) {
     const provider = session && state.providers.find((p) => p.id === session.provider_id);
     modelText.textContent = session ? session.model || 'No model' : '';
     modelBtn.setAttribute('aria-label', session ? `Model: ${session.model || 'none'}${provider ? `, ${provider.name}` : ''}. Change` : 'Model');
+    modelBtn.title = session ? `The model of this session: ${session.model || 'none'}` : '';
     modelBtn.hidden = modeSeg.hidden = !session;
     modes.refresh();
-    form.hidden = !session;
+    form.hidden = !session || !heavy();
+    offNote.hidden = !session || !overview || heavy();
+    newBtn.hidden = Boolean(overview) && !heavy();
     const active = isActive(session);
     stopBtn.hidden = !active;
-    input.placeholder = active ? 'Write more: the agent reads it after its current step' : 'What should be built, fixed or explained?';
+    const hint = active ? 'Write more: the agent reads it after its current step' : 'What should be built, fixed or explained?';
+    if (input.placeholder !== hint) {
+      input.placeholder = hint;
+      grow(); // a longer one may need two lines
+    }
     usage.textContent = session && session.prompt_tokens ? `${shortCount(session.prompt_tokens)} tokens read · ${shortCount(session.completion_tokens)} written` : '';
     const line = statusLine(session);
     status.hidden = !line;
@@ -235,6 +252,7 @@ export function mountCode(container, programId, ctx) {
     overview = await api.get(base);
     sessions = overview.sessions;
     history?.refresh();
+    renderSession();
   }
 
   async function begin() {
@@ -273,12 +291,13 @@ export function mountCode(container, programId, ctx) {
       storage.set(lastKey, sid);
     }
     thread.expect();
+    const changed = (changesTurn += 1);
     try {
       const res = await api.get(one(sid));
       if (destroyed || turn !== loadTurn) return;
       thread.page(res.messages, res.more);
       takeSession(res.session);
-      files.setChanges(res.changes);
+      if (changed === changesTurn) files.setChanges(res.changes);
       renderThread({ keep: quiet });
     } catch (err) {
       if (destroyed || turn !== loadTurn) return;
@@ -426,10 +445,20 @@ export function mountCode(container, programId, ctx) {
       if (MODEL_CODES.has(err.data?.code) && session?.id === sid) {
         // The text stays in the box. With another model it is sent at once.
         if (await pickModel(errorText(err))) await send();
+      } else if (err.data?.code === 'heavy_off') {
+        setHeavy(false);
       } else {
         toastError(err, 'Not sent');
       }
     }
+  }
+
+  /** The switch in the program's settings was used, here or in another window. */
+  function setHeavy(on) {
+    if (!overview) return;
+    overview.heavy_coding = on;
+    renderSession();
+    renderEmpty();
   }
 
   async function stop() {
@@ -497,11 +526,15 @@ export function mountCode(container, programId, ctx) {
   subs.on('code.changes', (data) => {
     if (!mine(data) || data.session_id !== session.id) return;
     const sid = session.id;
+    const turn = (changesTurn += 1);
     api.get(withQuery(one(sid), { before: 1 })).then((res) => {
-      if (destroyed || session?.id !== sid) return;
+      if (destroyed || session?.id !== sid || turn !== changesTurn) return;
       files.setChanges(res.changes);
       files.refreshSoon();
     }, () => {});
+  });
+  subs.on('code.settings', (data) => {
+    if (data.program_id === id) setHeavy(data.heavy_coding);
   });
   subs.on('approvals', () => {
     // The card's text comes from the approval, which may arrive after the message.
@@ -513,15 +546,24 @@ export function mountCode(container, programId, ctx) {
     }, () => {});
   });
 
+  const beforeUnload = (e) => {
+    if (!files.dirty) return;
+    e.preventDefault();
+    e.returnValue = '';
+  };
+  window.addEventListener('beforeunload', beforeUnload);
+
   showHalf('talk');
   renderSession();
   begin();
 
   return {
+    canLeave: () => files.canLeave(),
     destroy() {
       keepDraft();
       destroyed = true;
       subs.dispose();
+      window.removeEventListener('beforeunload', beforeUnload);
       watcher.disconnect();
       clearTimeout(healTimer);
       if (frame) cancelAnimationFrame(frame);

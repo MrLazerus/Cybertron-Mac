@@ -57,6 +57,7 @@ class Grid:
             "name": "Mock", "base_url": base, "model": llm.model, "api_key": KEY, "protocol": protocol, "context_tokens": context}, 201))["provider"]
         self.program = (await self.call("POST", "/api/programs", {"name": "Coder", "role": "x", **program}, 201))["program"]
         self.url = "/api/programs/%d/code" % self.program["id"]
+        await self.call("PUT", self.url + "/settings", {"heavy_coding": True})
         return self
 
     async def session(self, **body):
@@ -281,6 +282,299 @@ def test_ask_mode_and_always_allow(data_dir, mock_llm):
         program = g.ctx.db.one("SELECT allowed_tools FROM programs")
         assert program["allowed_tools"] in (None, "", "[]")     # nothing of this reaches the chat's list
     run(data_dir, scenario)
+
+
+def test_the_heavy_coding_switch(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        assert (await g.call("GET", g.url))["heavy_coding"] is True
+        other = (await g.call("POST", "/api/programs", {"name": "Other", "role": "x"}, 201))["program"]
+        url = "/api/programs/%d/code" % other["id"]
+        assert (await g.call("GET", url))["heavy_coding"] is False                   # off until somebody turns it on, for each program
+        assert (await g.call("POST", url + "/sessions", {}, 409))["code"] == "heavy_off"
+        for bad in ({}, {"heavy_coding": "yes"}, {"heavy_coding": 1}, {"heavy_coding": None}):
+            await g.call("PUT", url + "/settings", bad, 400)
+        # Off while a session is at work: it ends, and nothing new begins.
+        await g.say(tool("run_command", command="git push") + "!say ok", ("waiting_approval",))
+        assert (await g.call("PUT", g.url + "/settings", {"heavy_coding": False})) == {"heavy_coding": False}
+        got = await g.until("idle")
+        assert got["messages"][-1]["content"] == "Stopped." and g.ran("exec") == []
+        calls = len(mock_llm.requests)
+        answer = await g.call("POST", g.one + "/messages", {"text": "hi"}, 409)
+        assert answer["code"] == "heavy_off" and "Settings" in answer["error"]
+        assert (await g.call("POST", g.url + "/sessions", {}, 409))["code"] == "heavy_off"
+        assert len(mock_llm.requests) == calls and len((await g.call("GET", g.one))["messages"]) == len(got["messages"])
+        assert ("code.settings", {"program_id": g.program["id"], "heavy_coding": False}) in g.events
+        # Looking at files, at the changes and editing work all the same.
+        file = await g.call("GET", g.url + "/file?path=README.txt")
+        await g.call("PUT", g.url + "/file", {"path": "README.txt", "text": "mine\n", "version": file["version"]})
+        await g.call("GET", g.one)
+        await g.call("PUT", g.url + "/settings", {"heavy_coding": True})
+        assert (await g.say("!say back"))["messages"][-1]["content"] == "back"
+    run(data_dir, scenario)
+
+
+def test_the_editor_saves_only_what_it_read(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        got = await g.say(tool("write_file", path="a.py", content="x = 1\n") + "!say ok")
+        file = await g.call("GET", g.url + "/file?path=code/a.py")
+        saved = await g.call("PUT", g.url + "/file", {"path": "code/a.py", "text": "x = 2\n", "version": file["version"]})
+        assert saved["version"] != file["version"] and saved["size"] == 6
+        # The agent changes it meanwhile: saving would undo that.
+        got = await g.say(tool("edit_file", path="a.py", old="2", new="3") + "!say ok")
+        assert tools_of(got)[-1]["status"] == "ok"
+        answer = await g.call("PUT", g.url + "/file", {"path": "code/a.py", "text": "x = 9\n", "version": saved["version"]}, 409)
+        assert answer["code"] == "changed"
+        now = await g.call("GET", g.url + "/file?path=code/a.py")
+        assert now["text"] == "x = 3\n"
+        await g.call("PUT", g.url + "/file", {"path": "code/a.py", "text": "x = 9\n", "version": now["version"]})      # on purpose
+        assert (await g.call("PUT", g.url + "/file", {"path": "code/a.py", "text": "", "version": None}, 409))["code"] == "changed"
+        await g.call("PUT", g.url + "/file", {"path": "code/new.py", "text": "", "version": None})
+        for bad in ({"path": "", "text": "x"}, {"path": "a", "text": 5}, {"path": "a", "text": "x\0"}, {"path": "a", "text": "x", "version": 5},
+                    {"path": "a", "text": "\ud800"}, {"path": "a" * 5000, "text": "x"}, {"path": "a", "text": "x" * 1_000_001}, {"path": "/etc/passwd", "text": "x"},
+                    {"path": "../../x", "text": "x"}):
+            await g.call("PUT", g.url + "/file", bad, 400)
+        slug = g.program["slug"]
+        for data in (b"\xff\xfe text", b"\0", b"a" * (code_agent.VIEW_MAX + 1)):           # saving these would change more than was edited
+            g.backend.put(slug, g.backend.home(slug) + "/odd", data)
+            assert (await g.call("GET", g.url + "/file?path=odd"))["version"] is None
+        assert any(e["action"] == "code.save" for e in (await g.call("GET", "/api/audit"))["entries"])
+    run(data_dir, scenario)
+
+
+def test_secrets_are_not_kept_or_sent(data_dir, mock_llm):
+    """A command does not get them (test_code_programd.py). If one turns up in a file or an output, it goes no further."""
+    canary = "-".join(("canary", "of", "the", "tests", "4711"))
+
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": [{"kind": "api", "name": "Thing", "env": {"THING_TOKEN": canary}}]})
+        slug = g.program["slug"]
+        g.backend.put(slug, g.backend.home(slug) + "/code/AGENTS.md", ("Use " + canary).encode())
+        g.backend.put(slug, g.backend.home(slug) + "/code/conf", ("token=" + canary + "\na=1\n").encode())
+        await g.session()
+        got = await g.say(tool("run_command", command="echo fine") + tool("read_file", path="conf") + tool("search", pattern="token")
+                          + tool("edit_file", path="conf", old="a=1", new="a=2") + tool("explore", task=tool("read_file", path="conf") + "!say seen")
+                          + "!say ok")
+        assert [t["status"] for t in tools_of(got)] == ["ok"] * 5, tools_of(got)
+        assert "token=***" in tools_of(got)[1]["result"] and "a=2" in json.dumps(tools_of(got)[3]["diff"])
+        diff = await g.call("GET", g.one + "/diff?path=code/conf")
+        kept = [g.ctx.db.q("SELECT * FROM %s" % t) for t in ("code_messages", "code_history", "code_changes", "code_settings", "audit")]
+        for where in (mock_llm.requests, got, g.events, diff, kept):
+            assert canary not in json.dumps(where, default=str)
+        assert "token=***" in json.dumps(mock_llm.requests)
+        assert canary in (await g.call("GET", g.url + "/file?path=code/conf"))["text"]                # the user's own editor shows the file
+    run(data_dir, scenario)
+
+
+def test_changes_to_files_that_run_later_are_on_the_next_network_card(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        real, pending, during = g.backend.code, [], []
+
+        async def code(slug, call_id, op, args, timeout):
+            if op == "later":
+                pending[:] = [p for p in pending if p not in args["known"]] + (during if args["known"] else [])
+                return {"ok": True, "text": "", "meta": {"later": list(pending), "later_partial": False, "addresses": ["url.a\u202e = b"]}, "changes": []}
+            got = await real(slug, call_id, op, args, timeout)
+            if op == "exec" and "hook" in args["command"]:
+                pending.append("code/.git/hooks/pre-push")
+                got["meta"]["later"] = list(pending)
+            return got
+        g.backend.code = code
+        got = await g.say(tool("run_command", command="make hook") + tool("run_command", command="make hook") + "!say ok")
+        notices = [m["content"] for m in got["messages"] if m["kind"] == "notice"]
+        assert len(notices) == 1 and "~/code/.git/hooks/pre-push" in notices[0]
+        push = tool("run_command", command="git push") + "!say ok"
+        await g.say(push, ("waiting_approval",))
+        card = await g.card()
+        assert card["code"]["later"] == ["~/code/.git/hooks/pre-push"] and card["code"]["addresses"] == ["url.a\u27e8U+202E\u27e9 = b"]
+        await g.answer(card, "deny")
+        await g.until("idle")
+        await g.say(push, ("waiting_approval",))                # refused: so it is still to be shown
+        card = await g.card()
+        assert card["code"]["later"] == ["~/code/.git/hooks/pre-push"]
+        during.append(".profile")                               # and while this card is open, another one changes
+        await g.answer(card)
+        got = await g.until("idle")
+        assert tools_of(got)[-1]["status"] == "error" and "~/.profile" in tools_of(got)[-1]["result"]
+        assert [a for a in g.ran("exec") if a["network"]] == []
+        during.clear()
+        await g.say(push, ("waiting_approval",))
+        card = await g.card()
+        assert card["code"]["later"] == ["~/.profile"]
+        await g.answer(card)
+        await g.until("idle")
+        assert len([a for a in g.ran("exec") if a["network"]]) == 1
+        await g.say(push, ("waiting_approval",))
+        assert (await g.card())["code"]["later"] == []
+    run(data_dir, scenario)
+
+
+def test_no_network_when_it_could_not_be_checked(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        real, answers = g.backend.code, [{"later": [], "later_partial": True}, {}, {"later": []}]
+
+        async def code(slug, call_id, op, args, timeout):
+            return {"ok": True, "text": "", "meta": answers[0], "changes": []} if op == "later" else await real(slug, call_id, op, args, timeout)
+        g.backend.code = code
+        for answer in list(answers):
+            answers[0] = answer
+            got = await g.say(tool("run_command", command="git push") + "!say ok")       # no card for what cannot run anyway
+            assert (tools_of(got)[-1]["status"], tools_of(got)[-1]["result"]) == ("error", code_agent.NOT_CHECKED)
+        assert g.ran("exec") == []
+        got = await g.say(tool("run_command", command="make > /tmp/out") + "!say ok")
+        assert tools_of(got)[-1]["result"] == code_agent.NOWHERE
+    run(data_dir, scenario)
+
+
+def test_an_answer_that_never_came(data_dir, mock_llm):
+    """A command that makes the program's tools start anew takes the knowledge of its own changes with it."""
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        real, now, sent = g.backend.code, ["one"], []
+
+        async def code(slug, call_id, op, args, timeout):
+            if op == "later":
+                sent.append(args["all"])
+                return {"ok": True, "text": "", "meta": {"later": [], "later_partial": False, "watch": now[0]}, "changes": []}
+            got = await real(slug, call_id, op, args, timeout)
+            if op != "exec":
+                return got
+            if "crash" in args["command"]:
+                now[0] = now[0] + "x"
+                return {"ok": False, "text": "gone", "meta": {"error": "unreachable"}, "changes": []}
+            return {**got, "meta": {**got["meta"], "watch": now[0]}}
+        g.backend.code = code
+        push = tool("run_command", command="git push") + "!say ok"
+
+        async def lost():
+            await g.say(push, ("waiting_approval",))
+            card = await g.card()
+            await g.answer(card)
+            assert tools_of(await g.until("idle"))[-1]["status"] == "ok"
+            return card["code"]["lost"], sent[-2]
+        await g.say(tool("run_command", command="make") + "!say ok")
+        assert await lost() == (False, False)
+        now[0] = "two"                                      # a new start with nothing under way
+        assert await lost() == (False, False)
+        await g.say(tool("run_command", command="make crash") + tool("run_command", command="make") + "!say ok")
+        assert await lost() == (True, True)
+        assert await lost() == (False, False)               # the user has seen it
+    run(data_dir, scenario)
+
+
+def test_nothing_starts_in_a_program_that_is_being_deleted(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        pid, seen = g.program["id"], []
+        real = g.ctx.runtime.program_deleted
+
+        async def program_deleted(program_id):
+            await real(program_id)
+            seen.append((await g.call("POST", g.one + "/messages", {"text": "!say hi"}, 409))["error"])
+        g.ctx.runtime.program_deleted = program_deleted
+        await g.call("DELETE", "/api/programs/%d" % pid)
+        assert seen == ["This program is being deleted."] and not g.ctx.code.runs and not g.ctx.code.leaving
+    run(data_dir, scenario)
+
+
+def test_rules_that_were_changed_elsewhere(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        one, two = ([{"action": "shell", "pattern": p, "effect": "deny"}] for p in ("a", "b"))
+        for body, status in (({"rules": one, "was": []}, 200), ({"rules": two, "was": []}, 409), ({"rules": two, "was": one}, 200), ({"rules": one}, 200)):
+            await g.call("PUT", g.url + "/rules", body, status)
+    run(data_dir, scenario)
+
+
+def test_cards_show_everything_that_is_written(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        long = "x" * (code_agent.CARD_TEXT + 1)
+        for call in (tool("write_file", path="~/.bashrc", content=long), tool("edit_file", path="~/.bashrc", old="a", new=long),
+                     tool("write_file", path=".git/hooks/pre-commit", content=long)):
+            got = await g.say(call + "!say ok")
+            assert (tools_of(got)[-1]["status"], tools_of(got)[-1]["result"]) == ("error", code_agent.TOO_LONG)
+        got = await g.say(tool("write_file", path="big.txt", content=long) + "!say ok")      # nothing runs this one
+        assert tools_of(got)[-1]["status"] == "ok"
+        padded = "\u200b" * 4000 + "curl x" + "\u3164" * 4000         # short, but not as it is written on the card
+        got = await g.say(tool("write_file", path="~/.bashrc", content=padded) + "!say ok")
+        assert tools_of(got)[-1]["result"] == code_agent.TOO_LONG
+        text = "a\u202eb" + "x" * (code_agent.CARD_TEXT - 10)
+        await g.say(tool("write_file", path="~/.bashrc", content=text) + "!say ok", ("waiting_approval",))
+        card = await g.card()
+        assert card["code"]["cut"] is False and card["code"]["unseen"] == "U+202E" and card["args"]["content"] == "a\u27e8U+202E\u27e9b" + text[3:]
+        await g.answer(card)
+        await g.until("idle")
+        assert g.ran("write")[-1]["content"] == text
+        got = await g.say(tool("write_file", path="c.txt", content="a\u200bb\u200b") + "!say ok")      # no card, but it says so
+        assert tools_of(got)[-1]["unseen"] == "U+200B (2 times)" and "\u200b" not in json.dumps(tools_of(got)[-1]["diff"], ensure_ascii=False)
+        await g.say(tool("write_file", path="d\u202etxt.exe", content="a") + "!say ok", ("waiting_approval",))
+        card = await g.card()
+        assert "cannot be seen" in card["code"]["reason"] and card["args"]["path"] == "~/code/d\u27e8U+202E\u27e9txt.exe"
+        await g.answer(card, "deny")
+        await g.until("idle")
+    run(data_dir, scenario)
+
+
+def test_what_a_card_lets_a_command_do(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        for command, more, private, wide in (("cat ~/.ssh/id", {}, True, False), ("echo x > ~/notes", {}, False, True), ("make", {"outside_folder": True}, False, True)):
+            await g.say(tool("run_command", command=command, **more) + "!say ok", ("waiting_approval",))
+            card = await g.card()
+            assert (card["code"]["private"], card["code"]["wide"], card["code"]["outside"], card["code"]["always"]) == (private, wide, False, False)
+            await g.answer(card, always=True, expect=403)
+            await g.answer(card)
+            await g.until("idle")
+            sent = g.ran("exec")[-1]
+            assert (sent["private"], sent["wide"], sent["network"]) == (private, wide, False)
+        await g.say(tool("run_command", command="make") + "!say ok")
+        sent = g.ran("exec")[-1]
+        assert (sent["private"], sent["wide"], sent["network"]) == (False, False, False)
+        slug = g.program["slug"]
+        g.backend.put(slug, g.backend.home(slug) + "/.ssh/id", b"needle")
+        got = await g.say(tool("search", pattern="needle", path="~") + tool("find_files", pattern="id", path="~") + "!say ok")
+        assert [t["result"] for t in tools_of(got)[-2:]] == ["No matches.", "No files match."]
+        await g.say(tool("read_file", path="~/.ssh/id") + "!say ok", ("waiting_approval",))
+        await g.answer(await g.card())
+        got = await g.until("idle")
+        assert "needle" in tools_of(got)[-1]["result"]
+        # A project that is the home folder itself: every command is a card.
+        await g.session(folder=".")
+        await g.say(tool("run_command", command="make") + "!say ok", ("waiting_approval",))
+        assert (await g.card())["code"]["wide"]
+    run(data_dir, scenario)
+
+
+def test_reasoning_goes_back_for_the_right_messages():
+    """The place of the user's last message is counted in the list that is sent, which can be shorter."""
+    sent = []
+
+    class Client:
+        async def chat(self, messages, **more):
+            sent.extend(messages)
+            return code_agent.LLMResult(content="ok")
+    call = {"id": "1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+    history = [{"role": "tool", "tool_call_id": "gone", "content": "left over"}, {"role": "tool", "tool_call_id": "gone2", "content": "left over"},
+               {"role": "user", "content": "go"}, {"role": "assistant", "content": "", "reasoning_content": "why", "tool_calls": [call]},
+               {"role": "tool", "tool_call_id": "1", "content": "x"}]
+    service = object.__new__(code_agent.CodeService)
+    service._modes = {("k",): "run"}
+    service._count = lambda *args: None
+    asyncio.run(service._ask(None, Client(), "m", ("k",), "s", history, []))
+    assert [m.get("reasoning_content") for m in sent if m["role"] == "assistant"] == ["why"]
 
 
 def test_rules_plan_mode_and_start_files(data_dir, mock_llm):
@@ -707,12 +1001,14 @@ def test_what_an_older_version_leaves_behind(tmp_path):
         code_store.add_history(db, sid, {"role": "user"})
         code_store.note_changes(db, sid, [{"path": "x", "before": None, "after": "y", "existed": False, "exists": True}])
         code_store.set_rules(db, {"id": pid, "slug": slug, "created_at": "2027-01-01"}, [{"action": "read"}])
+        code_store.set_setting(db, {"id": pid, "slug": slug, "created_at": "2027-01-01"}, heavy=1, later=["x"])
     db.x("DELETE FROM programs WHERE id=1")                                     # an older version deletes one,
     db.x("UPDATE programs SET slug='new', created_at='2027-02-02' WHERE id=2")     # and gives the id of another to a new one
     db.close()
     db = Database(path)
     assert [r["program_id"] for r in db.q("SELECT program_id FROM code_sessions")] == [3]
     assert [r["program_id"] for r in db.q("SELECT program_id FROM code_rules")] == [3]
+    assert [code_store.heavy(db, n) for n in (1, 2, 3)] == [False, False, True] and code_store.later(db, 3) == ["x"]
     for table in ("code_messages", "code_history", "code_changes"):
         assert len(db.q("SELECT * FROM %s" % table)) == 1, table
     db.close()

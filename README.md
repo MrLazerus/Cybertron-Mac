@@ -520,6 +520,14 @@ The **CODE** tab of a program is a place for real coding work: the files of a pr
 changed in it in the middle, and a conversation with a coding agent on the right. It works in the style of
 [OpenCode](https://opencode.ai), but it is part of Cybertron: there is nothing to install or to sign in to.
 
+**Turning it on.** The coding agent is off until you turn on **Heavy coding** in the program's **SETTINGS** tab. The i button next to the switch says
+what it means, and a dialog asks you to confirm. While it is off, you can still browse, read and edit the files in the CODE tab.
+
+**Editing files yourself.** Click a file to open it in the editor: line numbers, find (Ctrl/Cmd+F), undo, colours for common languages, save with
+Ctrl/Cmd+S. If the agent changed the file meanwhile, you are told and choose whose text stays. You are warned before you leave with unsaved
+changes. Tab indents; to leave the editor with the keyboard, press Escape and then Tab. Files over 512 KB, files that are not UTF-8 text and files with mixed
+line ends can only be read.
+
 Press **New session**, choose a project folder in the program's home and a model, and say what should be done. The agent
 reads and searches the code, changes files, runs builds and tests, and shows each step. You can write more while it works.
 **Plan** mode only looks and proposes; **Build** mode does it. Earlier sessions stay in the list behind the session's name.
@@ -529,12 +537,28 @@ reads and searches the code, changes files, runs builds and tests, and shows eac
   until you enter the real one, so that counts as not known.
 - **Approvals**: inside the sandbox the program's approval mode counts. Anything that leaves Cybertron (pushing, publishing, downloading and
   installing packages, any other use of the network) shows a card every time, with the program, the model and the reason.
+- **What always asks**: reading saved keys and logins (`~/.ssh`, `~/.aws`, `~/.netrc`, `~/.cybertron` and the like), commands that change files outside the
+  project folder, and changes to files that other tools run later (`.bashrc`, git hooks, `~/bin`, ..). Such a card shows the whole text, and
+  characters that cannot be seen are written out.
 - **Rules**: under **Rules** you can allow, forbid or ask for single commands and files. A rule can forbid what leaves Cybertron, but not allow it.
+  With a rule that forbids or asks, a command line that Cybertron cannot read for certain asks you. A command that names a file with such a rule asks you too.
 - **Instructions**: a file `AGENTS.md` in the project folder is read at the start of each run, for example to say how the tests are run.
 
-Commands that you were not asked about run without any network, not even to the program itself. So tests that open a port need your approval.
-Rules about files cover the agent's own file tools; a command can still read and change whatever the program may. And a command could leave something
-behind that runs later with network access, such as a git hook: look at the changes before you run things from the project yourself.
+Commands that you were not asked about run without any network, not even to the program itself. So tests that open a port need your approval. They can
+write only in the project folder, a temporary folder and a cache of their own, and cannot read saved keys and logins. If the project folder is the whole home folder,
+every command asks. Tools that talk to a helper process of their own, such as Gradle, may need your approval too. Commands never get the keys of the program's resources. An approved command runs once with network access, without the start files
+of the shell, without `~/bin`, and without the hooks, aliases and helpers of a git repository. If files that run later have changed, the next card for the network lists them,
+and the addresses that changed git settings name. Nothing that a command without network has started keeps running after it.
+
+**What this does not catch**
+
+- An approved command with network access runs what is in the project: `npm install` or `make` can start a script that the agent wrote before. Look at the
+  changes before you approve.
+- A program can open files without naming them. A rule about a file does not stop `make test` from reading it.
+- Keys of resources are blacked out in what the agent sees, but not when they are shorter than 8 characters or written in another form, such as base64.
+- With an extremely large home folder (about two million files) no command gets network access, because not everything can be checked.
+- After a restart of the program's desktop, changes from before the restart to files that run later are not reported. If it restarted while a command
+  was running, the next card for the network tells you that Cybertron lost track.
 
 ## Take control
 

@@ -111,12 +111,15 @@ class FileTools:
     def _oserror(exc: OSError, path: Path) -> ToolError:
         return ToolError(f"{path}: {exc.strerror or exc}")
 
+    def _open(self, p: Path) -> int:
+        return os.open(p, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+
     def _open_regular(self, p: Path):
         """Open `p` for reading and return (binary file object, stat). Only regular files are
         accepted, and the check is made on the open descriptor: O_NONBLOCK keeps the open
         itself from blocking on a FIFO that the path may have been swapped for."""
         try:
-            fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+            fd = self._open(p)
         except OSError as exc:
             if exc.errno == errno.EISDIR:
                 raise ToolError(f"{p} is a directory; use file_list") from exc

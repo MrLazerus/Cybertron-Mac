@@ -959,9 +959,14 @@ class ProgramService:
         review = getattr(ctx, "review", None)
         if review is not None:
             review.forget(program_id)
+        code = getattr(ctx, "code", None)
+        if code is not None:
+            code.leaving.add(program_id)
         try:
             await self._take_down(row, review)
         finally:
+            if code is not None:
+                code.leaving.discard(program_id)
             if self._messages is not None:
                 self._messages.stays(program_id)        # gone, or it lives on and is held
 

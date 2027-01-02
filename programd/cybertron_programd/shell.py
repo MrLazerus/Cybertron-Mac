@@ -255,10 +255,12 @@ class ShellManager:
         self._running: dict[str, _Running] = {}
         self._jobs: dict[str, _Job] = {}
         self._drains: list[_Drain] = []
+        self.last_code: int | None = 0      # of the last shell_exec; None: it has not ended yet
+        self.kill_at_close = True
 
     # ---- helpers ----------------------------------------------------------------------------
-    def _env(self) -> dict[str, str]:
-        env = self.cfg.child_env()
+    def _env(self, with_secrets: bool = True) -> dict[str, str]:
+        env = self.cfg.child_env(with_secrets)
         env.update({
             "TERM": "dumb",
             "PAGER": "cat",
@@ -272,6 +274,9 @@ class ShellManager:
     def _argv(self, script: str) -> list[str]:
         """How a shell_exec command is started; the Code tab puts something in front (code.py)."""
         return [self.bash, "-lc", script]
+
+    async def _terminate(self, proc: asyncio.subprocess.Process, pgid: int) -> None:
+        await terminate_group(proc, pgid)
 
     def _check_bash(self) -> None:
         if not os.access(self.bash, os.X_OK):
@@ -346,7 +351,7 @@ class ShellManager:
             self._running.pop(call_id, None)
             with contextlib.suppress(OSError):
                 os.close(read_fd)
-            await asyncio.shield(terminate_group(proc, running.pgid))
+            await asyncio.shield(self._terminate(proc, running.pgid))
             raise
         buf = _OutputBuffer()
         filt = _MarkerFilter(mark, end)
@@ -371,20 +376,21 @@ class ShellManager:
         try:
             if not await wait_exit(proc, timeout_s):
                 timed_out = True
-                await terminate_group(proc, running.pgid)
+                await self._terminate(proc, running.pgid)
             # The shell is gone; give the pipe a moment (background children may keep it open).
             try:
                 await asyncio.wait_for(asyncio.shield(reader), DRAIN_AFTER_EXIT_S)
             except asyncio.TimeoutError:
                 pass
         except asyncio.CancelledError:
-            await asyncio.shield(terminate_group(proc, running.pgid))
+            await asyncio.shield(self._terminate(proc, running.pgid))
             raise
         finally:
             # Runs on every path (normal exit, timeout, cancel): the pipe is either at EOF and
             # closed now, or handed to a detached drain that keeps reading it — never left
             # open and unread, which would freeze whichever child fills it next.
             detached = True
+            self.last_code = proc.returncode
             if reader.done():
                 transport.close()
                 if not reader.cancelled() and reader.exception() is not None:
@@ -470,7 +476,7 @@ class ShellManager:
         if not running:
             return False
         running.cancelled = True
-        await terminate_group(running.proc, running.pgid)
+        await self._terminate(running.proc, running.pgid)
         return True
 
     # ---- background jobs ------------------------------------------------------------------------
@@ -664,7 +670,7 @@ class ShellManager:
             deadline = time.monotonic() + CLOSE_GRACE_S
             while time.monotonic() < deadline and any(r.proc.returncode is None for r in running):
                 await asyncio.sleep(0.05)
-            for item in running:
+            for item in running if self.kill_at_close else ():
                 _kill_group(item.pgid, signal.SIGKILL)
         drains, self._drains = self._drains, []
         for drain in drains:

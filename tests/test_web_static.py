@@ -179,8 +179,9 @@ class ModuleTests(unittest.TestCase):
                        "update-texts.js", "views/updates.js", "info.js", "storage-texts.js", "views/storage.js",
                        "teams-model.js", "views/teams.js", "views/teams-org.js",
                        "views/teams-links.js", "views/teams-messages.js", "views/teams-needs.js",
-                       "feature-toggle.js", "switch-texts.js", "gpu-texts.js", "views/gpu.js"):
-                       "views/code.js", "code-model.js", "code-view.js", "code-files.js", "code-dialogs.js"):
+                       "feature-toggle.js", "switch-texts.js", "gpu-texts.js", "views/gpu.js",
+                       "views/code.js", "code-model.js", "code-view.js", "code-files.js", "code-dialogs.js",
+                       "code-editor.js", "code-syntax.js", "code-switch.js"):
             self.assertIn(wanted, names)
 
     def test_static_imports_resolve(self):
@@ -311,7 +312,7 @@ API_ROUTES = [
     r"/api/storage", r"/api/storage/(measure|preview|cleanup|limit|compact|stop|settings)",
     r"/api/gpu", r"/api/gpu/(on|off|pause|resume|stop|test|clear-halt|converter|models|remove-install|ollama)",
     r"/api/gpu/(workspace|log|units)", r"/api/gpu/units/{}", r"/api/gpu/jobs/{}/{}/cancel",
-    r"/api/programs/{}/code", r"/api/programs/{}/code/(rules|file|sessions)", r"/api/programs/{}/code/sessions/{}",
+    r"/api/programs/{}/code", r"/api/programs/{}/code/(rules|settings|file|sessions)", r"/api/programs/{}/code/sessions/{}",
     r"/api/programs/{}/code/sessions/{}/(messages|stop|diff)",
 ]
 API_ROUTE_RES = [re.compile("^" + r.replace("{}", r"\{\}") + "$") for r in API_ROUTES]

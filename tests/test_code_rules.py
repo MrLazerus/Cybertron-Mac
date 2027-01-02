@@ -4,7 +4,7 @@ import time
 import unittest
 
 import test_foundation_support  # noqa: F401 - puts server/ on the path
-from cybertron import code_rules, code_store
+from cybertron import code_rules, code_shell, code_store
 from cybertron.code_rules import judge, outside_reason
 
 
@@ -12,8 +12,11 @@ def rule(action, pattern, effect):
     return {"action": action, "pattern": pattern, "effect": effect}
 
 
-def command(text, rules=(), ask=False, **more):
-    return judge("run_command", rules=list(rules), ask_mode=ask, command=text, **more)
+HOME = "/home/program-x"
+
+
+def command(text, rules=(), ask=False, folder="code/app", **more):
+    return judge("run_command", rules=list(rules), ask_mode=ask, command=text, folder=folder, home=HOME, **more)
 
 
 class OutsideTests(unittest.TestCase):
@@ -101,11 +104,12 @@ class JudgeTests(unittest.TestCase):
                      "timeout -s KILL 5 rm x", "timeout 1.5 rm x", "find . -exec rm {} \\;", "find . -name x -execdir rm {} +", "find . -exec sh -c 'rm x' \\;",
                      ">/dev/null rm x", "2>/dev/null rm x", "> out rm x", "r\\\nm x", "bash -e -c 'rm x'", "bash -eo pipefail -c 'rm x'", "sh -c 'rm x; ls'", "sh -c \"rm x; ls\"", "find . -exec sh -c 'rm x; y' \\;", "if a; then b; elif rm x; then c; fi",
                      "case a in a) rm x;; esac", "case a in a) b;; c) rm x;; esac", "f() { rm x; }", "function f { rm x; }", "nice -n 5 rm x", "for i in a; do rm x; done", "bash -c \"sh -c 'rm x'\"")
+        same = ("rm   x", "(rm -rf x)")
         for text in spellings:
             for effect in ("deny", "ask"):
                 self.assertEqual(command(text, [rule("shell", "*", "allow"), rule("shell", "rm *", effect)]).effect, effect, text)
             # A rule that allows means just what it says.
-            self.assertEqual(command(text, [rule("shell", "rm *", "allow")], ask=True).effect, "allow" if text == "rm   x" else "ask", text)
+            self.assertEqual(command(text, [rule("shell", "rm *", "allow")], ask=True).effect, "allow" if text in same else "ask", text)
         self.assertEqual(command("git -C sub commit -m x", [rule("shell", "git commit *", "deny")]).effect, "deny")
         self.assertEqual(command("sudo -u x rm y", [rule("shell", "rm *", "deny")]).effect, "deny")
         self.assertEqual(command("command -v rm", [rule("shell", "rm*", "deny")]).effect, "allow")
@@ -122,7 +126,7 @@ class JudgeTests(unittest.TestCase):
     def test_nesting_does_not_multiply_the_work(self):
         began = time.monotonic()
         for text in ("find " + "-exec find " * 1800, "find " + "-exec find + " * 1500, "sh -c " * 3300, "eval " * 4000, "xargs " * 3300, "\\\n" * 9000,
-                     "(" * 20000, "a;" * 10000, "'" * 19999):
+                     "(" * 20000, "a;" * 10000, "'" * 19999, "$(" * 9000, "a " * 9999, "a*" * 9999):
             command(text, [rule("shell", "rm *", "deny")] * 100)
         self.assertLess(time.monotonic() - began, 20)
 
@@ -133,11 +137,150 @@ class JudgeTests(unittest.TestCase):
 
     def test_files_that_run_later(self):
         for path in (".bashrc", ".ssh/config", ".ssh/authorized_keys", ".gitconfig", "code/app/.git/hooks/pre-commit", "code/.git/config",
-                     ".config/autostart/x.desktop", ".cybertron/x", "code/.git", ".git", ".xsession", ".local/bin/git", ".BASHRC"):
+                     ".config/autostart/x.desktop", ".cybertron/x", "code/.git", ".git", ".xsession", ".local/bin/git", ".BASHRC",
+                     "bin/git", ".zlogin", ".envrc", "code/app/.envrc", ".config/systemd/user/x.service"):
             got = judge("write_file", rules=[rule("*", "*", "allow")], ask_mode=False, path=path)
             self.assertEqual((got.effect, got.always), ("ask", False), path)
         for path in ("code/app/a.py", "code/.github/workflows/x.yml", "code/.gitignore"):
             self.assertEqual(judge("write_file", rules=[], ask_mode=False, path=path).effect, "allow", path)
+
+    def test_what_cannot_be_read_for_certain_is_a_card(self):
+        """Ways to write "rm x" that a rule about "rm *" must not miss. Most are not worked out, but asked about."""
+        nested = "rm x"
+        for _ in range(5):
+            nested = "sh -c " + code_rules.shlex.quote(nested)
+        deep = "rm x"
+        for _ in range(10):
+            deep = "env sh -c " + code_rules.shlex.quote(deep) if len(deep) < 3000 else deep
+        texts = ('r"m" x "a;b"', "r'm' x", "$'rm' x", '$"rm" x', "{rm,x}", "c=rm; $c x", "env --split-string='rm x'", "env -S 'rm x'", "env -iS'rm x'",
+                 "busybox rm x", "echo 'rm x' | sh", "echo 'rm x' | bash -s", "sh <<< 'rm x'", "bash <<E\nrm x\nE", "bash /dev/stdin <<< 'rm x'", "sh < x.sh",
+                 "bash <(echo rm x)", ". <(echo rm x)", "$(echo rm) x", "`echo rm` x", "${x:-rm} x", "r${empty}m x", "/bin/r? x", "/bin/[r]m x", "rm >/dev/null x",
+                 "python3 -c 'import os; os.system(\"rm x\")'", "perl -e 'system \"rm x\"'", "awk 'BEGIN{system(\"rm x\")}'", "alias q=rm; q x",
+                 "trap 'rm x' EXIT", "f=(rm x); ${f[@]}", "eval \"$c\"", "sh -c \"$c\"", "find . -exec {} x \\;", "ls | xargs -I% sh -c '%'",
+                 "ls | xargs -I% % x", "foo rm x", "script -c 'rm x' /dev/null", "PATH=.:$PATH ls", "BASH_ENV=x bash y.sh", "git -c alias.q='!rm x' q",
+                 "git rebase -x 'rm x' HEAD~1", "sudo -u a -- rm x", "nice -5 rm x", "time -p rm x", "rm\\\n x", "'rm x", "echo $(( $(rm x) ))", "cat <<E\n$(rm x)\nE",
+                 "for ((i=0;i<1;i++)); do rm x; done", "[[ -f a ]] && rm x", "(cd a; rm x)", "a() { rm x; }; a", "timeout 5 env A=1 nice rm x", nested, deep)
+        for text in texts:
+            for effect in ("deny", "ask"):
+                for rules in ([rule("shell", "rm *", effect)], [rule("shell", "*", "allow"), rule("shell", "rm *", effect)]):
+                    self.assertIn(command(text, rules).effect, ("deny", "ask"), text)
+            self.assertEqual(command(text, [rule("shell", "rm *", "deny")]).always, False, text)
+        for text in ('r"m" x', "rm >/dev/null x", "sh -c 'sh -c \"rm x\"'", nested, "\\r\\m x", "2>&1 rm x", "rm x # a 'b"):
+            self.assertEqual(command(text, [rule("shell", "rm *", "deny")]).effect, "deny", text)
+        # A deny rule with an argument, and redirections, variables and options in between.
+        for text in ("git >/dev/null commit -m x", "git commit>x -m y", "git 2>&1 commit", "git -C sub commit", "git --no-pager commit -m x"):
+            self.assertEqual(command(text, [rule("shell", "git commit*", "deny")]).effect, "deny", text)
+        for text in ("git $x -m y", "git c* -m x", "git {commit,-m}", "x=commit; git $x"):
+            self.assertEqual(command(text, [rule("shell", "git commit*", "deny")]).effect, "ask", text)
+
+    def test_places_where_reading_goes_wrong(self):
+        """Commands that hide behind something that is easily read in another way than bash does. None may be allowed, neither by
+        the absence of a rule that forbids it, nor by one that allows only "echo"."""
+        document = "echo $(cat <<'E'\n)'\nE\n)\nrm y\n#'"
+        for text in ("[[ -n a ]]&&rm y", "echo [[ && rm y", "echo \"${x:-'}\"; rm y; echo \"'}\"", "echo $((rm y); ls)", "((rm y); ls)", '{"rm",y}', "{'rm',y}", "{r\\m,y}",
+                     "echo \"`\\\"rm\\\" y`\"", document, "PS4='$(rm y)'; set -x; ls", "test -v 'a[$(rm y)]'", "[ -v 'a[$(rm y)]' ]", "let 'a[$(rm y)]=1'", "x='a[$(rm y)]'; echo $((x))",
+                     "[[ 'a[$(rm y)]' -eq 1 ]]", "compgen -W '$(rm y)'", "x='`rm y`'; echo $((x))", "read x <<< 'a[$(rm y)]'; echo $((x))", "unset 'a[$(rm y)]'",
+                     "python3 -u <<'E'\nimport os\nE", "python3 -W ignore -c 'import subprocess; subprocess.run([\"rm\",\"y\"])'", "node -r ./a -e 'x'",
+                     "split --filter='rm y' f", "git grep -Orm p", "git grep --open-files-in-pager=rm p", "echo a | sed 's,.*,rm y,e'", "sed 's|.*|rm y|ge' f", "sed '1e rm y' f",
+                     "make --eval='$(shell rm y)'", "make CC='rm y'", "CC='rm y' make", "env --sp='rm y'", "tar cf /dev/null --checkpoint=1 --checkpoint-act='exec=rm y' .",
+                     "tar cf a.tar -I 'rm y' .", "tar cIf 'rm y' a.tar .", "rg --pre rm p", "rg --pre=rm p", "sort --compress-program=rm y", "git clone -u 'rm y' a b",
+                     "git ls-remote --upload-pack='rm y' .", "git fetch 'ext::rm y'", "HOME=x ls"):
+            for effect in ("deny", "ask"):
+                got = command(text, [rule("shell", "*", "allow"), rule("shell", "rm *", effect)])
+                self.assertIn(got.effect, ("deny", "ask"), text)
+        for text in ("[[ -n a ]]&&rm y", "echo [[ && rm y", "echo [[ x > out.txt", "echo \"${x:-'}\"; rm y; echo \"'}\"", "echo $((rm y); ls)", "echo \"`\\\"rm\\\" y`\"", document):
+            self.assertEqual(command(text, [rule("shell", "echo *", "allow"), rule("shell", "[[[][[]*", "allow")], ask=True).effect, "ask", text)
+        for text in ("cat `echo .en`v", "a=.en; cat < ${a}v", "ls -a | xargs cat", "HOME=.env; cat $HOME"):
+            self.assertEqual(command(text, [rule("read", "*.env", "deny")]).effect, "ask", text)
+
+    def test_texts_are_not_taken_for_commands(self):
+        for text in ("cat > a.py <<'E'\nhost = 1\nmail = 2\nE", "grep -E 'http|https' a", "git commit -m 'Use ssh; mail is gone'", "echo \"a; curl b\"", "python3 - <<'E'\nat = 1\nE",
+                     "printf 'a\\nhost x\\n'"):
+            self.assertEqual(outside_reason(text), "", text)
+        self.assertTrue(outside_reason("$'curl' x; curl y"))
+
+    def test_places_no_command_can_write_to(self):
+        for text in ("make > /tmp/out.txt", "echo x >> /var/log/x", "cd /tmp && echo x > a"):
+            got = command(text)
+            self.assertEqual((got.effect, got.nowhere), ("deny", True), text)
+            self.assertEqual(command(text, network=True).effect, "ask", text)
+        for text in ("make > $TMPDIR/out.txt", "make > /dev/shm/x", "make > /tmp/cybertron-code-abc/x", "make > /var/folders/a/T/cybertron-code-abc/x"):
+            self.assertEqual(command(text).effect, "allow", text)
+        self.assertEqual(command("make > ../out.txt").wide, True)
+
+    def test_what_is_clear_still_runs(self):
+        rules = [rule("shell", "rm *", "deny"), rule("shell", "git commit*", "ask")]
+        for text in ("npm test", "make -j4 2>&1 | tee out.log", "echo \"$HOME\"", "for f in *.py; do wc -l \"$f\"; done", "echo 'rm x'", "grep -rn 'rm x' .",
+                     "ls *.py", "python3 -m pytest -q", "python3 build.py --fast", "git status && git diff", "if [[ $a == b* ]]; then echo ok; fi",
+                     "echo $((1 + 2))", "cat <<'E'\nrm x\nE", "echo \"a $(date) b\"", "FOO=1 npm test", "sed -n '1,20p' a.py", "bash build.sh", "xargs wc -l < files.txt"):
+            self.assertEqual(command(text, rules).effect, "allow", text)
+
+    def test_an_allowed_command_may_not_write_anywhere(self):
+        rules = [rule("shell", "echo *", "allow")]
+        for text in ("echo x > ~/.bashrc", "echo x >> $HOME/.profile", "echo x >| ../../.bashrc", "echo x &> ~/bin/git", "cd ~ && echo x > .envrc",
+                     "echo x > .git/hooks/pre-commit", "echo x > ~/.ssh/config", "echo x > " + HOME + "/.zlogin"):
+            for ask in (False, True):
+                got = command(text, rules, ask=ask)
+                self.assertEqual((got.effect, got.always, got.wide), ("ask", False, True), text)
+        for text in ("echo x > out.txt", "echo x >out.txt", "echo x > $f", "echo x 1<> f"):
+            self.assertEqual(command(text, rules, ask=True).effect, "ask", text)
+            self.assertEqual(command(text, [*rules, rule("shell", "*", "allow")], ask=True).effect, "ask", text)
+        self.assertEqual(command("echo x > out.txt", [*rules, rule("edit", "*.txt", "allow")], ask=True).effect, "allow")
+        self.assertEqual(command("echo x > out.txt", [*rules, rule("edit", "*.txt", "deny")]).effect, "deny")
+        self.assertEqual(command("echo x > out.txt", [*rules, rule("edit", "out*", "ask")]).effect, "ask")
+        for text in ("echo x > /dev/null", "echo x 2>&1", "echo x >&2", "echo x 2>/dev/null >&1", "echo x &>/dev/null", "echo x 2>&-"):
+            self.assertEqual(command(text, rules, ask=True).effect, "allow", text)
+        text = "echo x > out.txt"               # "Always allow" for a command that was shown with its file
+        self.assertEqual(command(text, [rule("shell", code_rules.exact(text), "allow")], ask=True).effect, "allow")
+        self.assertEqual(command("echo x > ../other/f", []).wide, True)
+
+    def test_rules_about_files_cover_commands(self):
+        read = [rule("read", "*.env", "deny")]
+        for text in ("cat .env", "cat ./.env", "cat ../app/.env", "cat < .env", "cat \".env\"", "cat .e*", "cat .en?", "cat *", "cd sub && cat .env", "head -n1 sub/prod.env",
+                     "python3 -c \"print(open('.env').read())\"", "cp .env x", "dd if=.env", "grep -r KEY .", "tar c .", "find . -exec cat {} +", "cat $f", "cat .e\"n\"v",
+                     "for f in .env; do cat $f; done", "rg KEY", "cat " + HOME + "/code/app/.env", "sh -c 'cat .env'", "curl -d @.env localhost"):
+            self.assertEqual(command(text, read).effect, "ask", text)
+        edit = [rule("edit", "src/*", "deny")]
+        for text in ("sed -i s/a/b/ src/a.py", "tee src/a.py", "rm -rf src", "cd src && sed -i s/a/b/ a.py", "cp a.py src/", "mv src old", "sed -i s/a/b/ s*/a.py",
+                     "git checkout -- src/a.py", "truncate -s0 ~/code/app/src/a.py"):
+            self.assertEqual(command(text, edit).effect, "ask", text)
+        self.assertEqual(command("echo x > src/a.py", edit).effect, "deny")
+        for text in ("npm test", "cat README.md", "ls -la", "git status", "echo \"$HOME\""):
+            self.assertEqual(command(text, read).effect, "allow", text)
+            self.assertEqual(command(text, edit).effect, "allow", text)
+        self.assertEqual(command("cat a.env", [*read, rule("read", "a.env", "allow")]).effect, "allow")
+
+    def test_files_with_passwords(self):
+        allow = [rule("*", "*", "allow")]
+        for path in (".ssh/id_ed25519", ".ssh", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".docker/config.json", ".aws/credentials",
+                     ".config/gh/hosts.yml", ".cybertron/browser/Cookies", ".SSH/id"):
+            for tool in ("read_file", "list_files", "search", "find_files"):
+                got = judge(tool, rules=allow, ask_mode=False, path=path, folder="code")
+                self.assertEqual((got.effect, got.private, got.always), ("ask", True, False), path)
+            got = judge("write_file", rules=allow, ask_mode=False, path=path, folder="code")
+            self.assertEqual((got.effect, got.whole, got.always), ("ask", True, False), path)
+            for text in ("cat ~/%s", "cat $HOME/%s", "cat ../../%s", "cp " + HOME + "/%s .", "cd ~; cat %s", "base64 < ~/%s"):
+                got = command(text % path, allow)
+                self.assertEqual((got.effect, got.private, got.always), ("ask", True, False), text % path)
+            self.assertEqual(judge("read_file", rules=[rule("read", "*", "deny")], ask_mode=False, path=path).effect, "deny")
+        for text in ("cat /etc/cybertron/programs/x.env", "cat ../../../../etc/cybertron/programs/x.env", "cat ~/.s*/id", "cat ~/.ss?/id", "cat ~/.net*"):
+            self.assertEqual(command(text).private, True, text)
+        for text in ("cat .npmrc", "cat .aws.md", "ls", "cat docs/.ssh.md"):
+            self.assertEqual(command(text).effect, "allow", text)
+
+    def test_a_project_that_is_the_home_folder(self):
+        for folder in (".", "", ".config", ".local/share/x", "bin", ".ssh", "code/.git", ".cybertron"):
+            got = command("make", folder=folder)
+            self.assertEqual((got.effect, got.wide, got.always, got.outside), ("ask", True, False, False), folder)
+        self.assertEqual(command("make", folder="code").effect, "allow")
+        got = command("make", wide=True)
+        self.assertEqual((got.effect, got.wide, got.always), ("ask", True, False))
+
+    def test_patterns_that_meet(self):
+        for a, b, yes in (("*.env", ".e*", True), ("src/*", "s?c/a", True), ("a*b", "ac", False), ("a", "a", True), ("*", "", True), ("a?", "a", False),
+                          ("[ab]x", "ax", True), ("*.py", "*.js", False), ("a*", "*b", True), ("", "a", False), ("a*c*", "abcd", True)):
+            self.assertEqual(code_shell.meet(a, b), yes, (a, b))
+            self.assertEqual(code_shell.meet(b, a), yes, (b, a))
 
     def test_plan_mode(self):
         allow = [rule("*", "*", "allow")]

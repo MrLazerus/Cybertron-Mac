@@ -10,6 +10,7 @@ import { confirmDialog, promptDialog, toast, toastError } from '../modal.js';
 import { field, segmented, colorPicker, providerSelect, modelField } from '../forms.js';
 import { modelTestView } from '../model-choice.js';
 import { toolLabel } from '../tools.js';
+import { heavyCodingCard } from '../code-switch.js';
 
 export function mountProgramSettings(container, programId, ctx) {
   const subs = scope();
@@ -367,6 +368,7 @@ export function mountProgramSettings(container, programId, ctx) {
   const root = h('section', { class: 'program-settings scroll-view' },
     h('div', { class: 'view-inner' },
       form,
+      heavyCodingCard(id, subs, () => getProgram(id)?.name || 'this program'),
       h('div', { class: 'card stack' },
         h('h2', { text: 'Desktop' }),
         h('div', { class: 'desktop-row' }, icon('monitor'), desktopState, h('span', { class: 'spacer' }), startBtn, restartBtn, stopBtn),

@@ -2,7 +2,7 @@
 
 import { add, clockTime, fullTime, h, icon } from './dom.js';
 import { setMarkdown } from './markdown.js';
-import { approvalActions, approvalAbout } from './approvals.js';
+import { approvalActions, approvalAbout, fileText } from './approvals.js';
 import { toolIcon, toolLabel, toolStatusLabel, toolSummary } from './tools.js';
 import { diffRows, diffTotals, shownPath } from './code-model.js';
 
@@ -64,11 +64,8 @@ function toolMessage(message, ctx) {
   }
   if (tool.name === 'explore') add(body, h('p', { text: args.task || '' }));
   if (tool.diff) add(body, diffView(tool.diff, { label: args.path || 'Changes' }));
-  else if (waiting && tool.name === 'write_file') add(body, h('div', { class: 'label', text: 'The file would be' }), h('pre', { class: 'tool-pre', text: args.content || '(empty)' }));
-  else if (tool.name === 'edit_file' && (waiting || status !== 'ok')) {
-    add(body, h('div', { class: 'label', text: args.replace_all ? 'Replace every occurrence of' : 'Replace' }), h('pre', { class: 'tool-pre', text: args.old || '' }),
-      h('div', { class: 'label', text: 'with' }), h('pre', { class: 'tool-pre', text: args.new || '(nothing)' }));
-  }
+  else if ((waiting && tool.name === 'write_file') || (tool.name === 'edit_file' && (waiting || status !== 'ok'))) add(body, fileText(`code_${tool.name}`, args));
+  if (tool.unseen && !waiting) add(body, h('p', { class: 'hint', text: `This had characters that cannot be seen or that change the order of the text: ${tool.unseen}.` }));
   if (tool.steps?.length) {
     add(body, h('div', { class: 'label', text: 'Where the helper looked' }),
       h('ol', { class: 'code-steps' }, tool.steps.map((step) => h('li', { text: step }))));
@@ -99,7 +96,7 @@ function toolMessage(message, ctx) {
   const el = h('article', { class: 'msg msg-tool' }, card);
   if (waiting && tool.approval_id != null) {
     add(el, h('div', { class: 'approval-card' },
-      approvalAbout(ctx.approval(tool.approval_id) || { tool: `code_${tool.name}`, args, code: { reason: tool.reason, outside: tool.outside, always: tool.always, model: ctx.session.model } }, ctx.program),
+      approvalAbout(ctx.approval(tool.approval_id) || { tool: `code_${tool.name}`, args, code: { ...tool, model: ctx.session.model } }, ctx.program),
       approvalActions(tool.approval_id, `code_${tool.name}`, { always: Boolean(tool.always) })));
   }
   return el;
