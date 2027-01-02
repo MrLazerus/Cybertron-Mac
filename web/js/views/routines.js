@@ -3,6 +3,8 @@
 import { api, listOf, unwrap, errorText } from '../api.js';
 import { add, h, button, icon, clear, replace, relTime, ago, fullTime, busy } from '../dom.js';
 import { confirmDialog, toast, toastError } from '../modal.js';
+import { withInfo } from '../feature-toggle.js';
+import { SWITCH_INFO } from '../switch-texts.js';
 
 const EXAMPLES = [
   ['every 30m', 'Every 30 minutes'],
@@ -118,9 +120,9 @@ export function mountRoutines(container, programId) {
           }, h('code', { text: value }), h('span', { text: label })))),
         h('p', { class: 'hint', text: 'Either "every N m|h|d" or 5-field cron (minute hour day month weekday) in the grid VM\'s time zone. Routines are skipped while the program is paused or the kill switch is on.' })),
       h('label', { class: 'field' }, h('span', { class: 'label', text: 'Prompt' }), prompt),
-      h('label', { class: 'toggle-row' },
+      withInfo(h('label', { class: 'toggle-row' },
         h('span', { class: 'switch' }, enabled, h('span', { class: 'switch-track' })),
-        h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: 'Enabled' }))));
+        h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: 'Enabled' }))), 'Enabled', SWITCH_INFO.routine));
     schedule.id = 'routine-schedule';
 
     form.addEventListener('submit', async (e) => {

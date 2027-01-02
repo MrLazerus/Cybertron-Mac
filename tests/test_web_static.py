@@ -179,7 +179,7 @@ class ModuleTests(unittest.TestCase):
                        "update-texts.js", "views/updates.js", "info.js", "storage-texts.js", "views/storage.js",
                        "teams-model.js", "views/teams.js", "views/teams-org.js",
                        "views/teams-links.js", "views/teams-messages.js", "views/teams-needs.js",
-                       "feature-toggle.js"):
+                       "feature-toggle.js", "switch-texts.js"):
             self.assertIn(wanted, names)
 
     def test_static_imports_resolve(self):

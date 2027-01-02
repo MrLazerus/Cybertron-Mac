@@ -15,6 +15,8 @@ import { mountSharedResources } from './resources.js';
 import { mountStorage } from './storage.js';
 import { mountUpdates } from './updates.js';
 import { hostRows, pressureHint } from '../host-usage.js';
+import { withInfo } from '../feature-toggle.js';
+import { SWITCH_INFO } from '../switch-texts.js';
 import { INSECURE_MESSAGE, NO_BROWSER_ENGINE, DEFAULT_SPEECH, recognitionClass } from '../speech-model.js';
 
 const BLANK = { name: '', protocol: 'openai', base_url: '', model: '', has_key: false, headers: {}, verify_tls: true, vision: false, context_tokens: 64000, max_output_tokens: 8192, temperature: null, extra_body: {}, is_default: false };
@@ -77,9 +79,9 @@ function providersTab(container) {
     const modelsBtn = button('List models', { icon: 'list', cls: 'ghost small' });
     const delBtn = isNew ? null : button('Delete', { icon: 'trash', cls: 'ghost danger' });
 
-    const check = (input, title, hint) => h('label', { class: 'toggle-row' },
+    const check = (input, title, hint, info) => withInfo(h('label', { class: 'toggle-row' },
       h('span', { class: 'switch' }, input, h('span', { class: 'switch-track' })),
-      h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: title }), hint ? h('span', { class: 'hint', text: hint }) : null));
+      h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: title }), hint ? h('span', { class: 'hint', text: hint }) : null)), title, info);
 
     // Protocol: a radio group; the hints and placeholders that depend on it follow it.
     const baseUrlField = field('Base URL', baseUrl, { hint: ' ' });
@@ -230,7 +232,7 @@ function providersTab(container) {
         field('Name', name),
         baseUrlField),
       field('API key', apiKey, { hint: 'Stored on the grid VM only. Programs can never read it.' }),
-      p.has_key ? check(clearKey, 'Remove the stored key', '') : null,
+      p.has_key ? check(clearKey, 'Remove the stored key', '', SWITCH_INFO.clearKey) : null,
       h('div', { class: 'field' },
         h('div', { class: 'label-row' }, h('label', { class: 'label', for: 'provider-model', text: 'Default model' }), modelsBtn),
         model, modelList, noModel),
@@ -238,9 +240,9 @@ function providersTab(container) {
         field('Context tokens', context),
         field('Max output tokens', maxOut),
         temperatureField),
-      check(vision, 'Vision', 'The model accepts images: screenshots are sent to it.'),
-      check(verify, 'Verify TLS certificates', 'Disable only for a trusted endpoint with a self-signed certificate.'),
-      check(isDefault, 'Default provider', 'Used for new programs.'),
+      check(vision, 'Vision', 'The model accepts images: screenshots are sent to it.', SWITCH_INFO.vision),
+      check(verify, 'Verify TLS certificates', 'Disable only for a trusted endpoint with a self-signed certificate.', SWITCH_INFO.verifyTls),
+      check(isDefault, 'Default provider', 'Used for new programs.', SWITCH_INFO.defaultProvider),
       h('details', { class: 'advanced' },
         h('summary', { text: 'Advanced' }),
         field('Extra headers (JSON object)', headers, {

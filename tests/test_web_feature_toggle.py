@@ -6,9 +6,11 @@ the dialog around it, needs a real browser.
 
 from __future__ import annotations
 
+import re
 import unittest
 
-from test_web_updates import VIEW, _Harness
+from test_web_static import strip_js_comments
+from test_web_updates import VIEW, WEB, _Harness
 
 DOM = VIEW[:VIEW.index("// --- a server ---")]
 
@@ -99,6 +101,43 @@ class FeatureToggleTests(_Harness):
 
     def test_all(self):
         self.check_all(23)
+
+
+class EverySwitchTests(unittest.TestCase):
+    """No switch without an information button, also none that is added later."""
+
+    def sources(self):
+        for path in sorted((WEB / "js").rglob("*.js")):
+            yield path.relative_to(WEB / "js").as_posix(), strip_js_comments(path.read_text(encoding="utf-8"))
+
+    def test_every_switch_has_one(self):
+        found = {}
+        for name, text in self.sources():
+            switches = text.count("class: 'switch-track'")
+            if switches:
+                # (the switches that are built, the calls that give one a button; definitions do not count)
+                buttons = len(re.findall(r"(?<!function )\b(?:withInfo|infoButton)\(", text))
+                found[name] = (switches, buttons)
+        self.assertEqual(found, {
+            "feature-toggle.js": (1, 2),            # one in each of withInfo() and featureToggle()
+            "info.js": (1, 1),                      # infoToggle(), the switches of Settings > Storage
+            "views/brain.js": (1, 1), "views/resources.js": (4, 4), "views/routines.js": (1, 1),
+            "views/settings.js": (1, 1), "wizard.js": (2, 2)})
+
+    def test_the_texts(self):
+        text = (WEB / "js" / "switch-texts.js").read_text(encoding="utf-8")
+        names = re.findall(r"^  (\w+): \{$", text, re.M)
+        self.assertEqual(len(names), 12)
+        used = " ".join(source for name, source in self.sources() if name != "switch-texts.js")
+        for name in names:
+            self.assertIn("SWITCH_INFO.%s" % name, used)
+            entry = text[text.index("  %s: {" % name):]
+            entry = entry[:entry.index("\n  },")]
+            self.assertEqual(re.findall(r"^    (\w+):", entry, re.M), ["does", "changes", "off"], name)
+            self.assertLessEqual(len(entry.split()), 75, name)
+        words = re.sub(r"^//.*$", "", text, flags=re.M)
+        for word in (r"\bVM\b", r"\bLima\b", r"\bsocket", r"gridctl", r"provision", r"/etc", r"sudo [a-z/]", r"\bbridge\b"):
+            self.assertNotRegex(words, word)
 
 
 del _Harness        # or its empty base class is collected here too

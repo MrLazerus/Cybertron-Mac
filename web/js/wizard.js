@@ -6,6 +6,8 @@ import { add, h, button, icon, clear, replace, bytes, dropZone, readFileText } f
 import { avatar } from './avatars.js';
 import { state, on, upsertProgram } from './store.js';
 import { openModal, confirmDialog, toast } from './modal.js';
+import { withInfo } from './feature-toggle.js';
+import { SWITCH_INFO } from './switch-texts.js';
 import { field, segmented, colorPicker, providerSelect, modelField } from './forms.js';
 import { brainName, BRAIN_NAME_RE, BRAIN_ACCEPT, MAX_ZIP, ZIP_TOO_BIG, isZip, importZip, reportImports } from './views/brain.js';
 
@@ -139,11 +141,11 @@ export function openWizard({ navigate, openSettings }) {
   }
   const offProviders = on('providers', refreshProviders);
   const internetBox = h('input', { type: 'checkbox', checked: true, 'aria-describedby': 'wizard-net-hint' });
-  const internetRow = h('label', { class: 'toggle-row' },
+  const internetRow = withInfo(h('label', { class: 'toggle-row' },
     h('span', { class: 'switch' }, internetBox, h('span', { class: 'switch-track' })),
     h('span', { class: 'toggle-text' },
       h('span', { class: 'toggle-title', text: 'Internet access' }),
-      h('span', { class: 'hint', id: 'wizard-net-hint', text: 'Off: the firewall confines the program to its own machine from the start. You can change this later under Resources.' })));
+      h('span', { class: 'hint', id: 'wizard-net-hint', text: 'Off: the firewall confines the program to its own machine from the start. You can change this later under Resources.' }))), 'Internet access', SWITCH_INFO.wizardInternet);
   const stepMind = h('div', { class: 'wizard-step stack', hidden: true },
     noProvider,
     field('LLM provider', provider.node),
@@ -219,11 +221,11 @@ export function openWizard({ navigate, openSettings }) {
   });
   dropZone(drop, addUploads);
   const reviewBox = h('input', { type: 'checkbox', checked: true });
-  const reviewRow = h('label', { class: 'toggle-row' },
+  const reviewRow = withInfo(h('label', { class: 'toggle-row' },
     h('span', { class: 'switch' }, reviewBox, h('span', { class: 'switch-track' })),
     h('span', { class: 'toggle-text' },
       h('span', { class: 'toggle-title', text: 'Review brain structure on first start' }),
-      h('span', { class: 'hint', text: 'Once its desktop is up, the program reads its brain, unpacks uploaded archives and reports how to organise the files better. It changes nothing.' })));
+      h('span', { class: 'hint', text: 'Once its desktop is up, the program reads its brain, unpacks uploaded archives and reports how to organise the files better. It changes nothing.' }))), 'Review brain structure on first start', SWITCH_INFO.wizardReview);
   const stepBrain = h('div', { class: 'wizard-step stack', hidden: true },
     h('div', { class: 'field' }, h('span', { class: 'label', text: 'Starting identity' }), templateChips),
     identity,

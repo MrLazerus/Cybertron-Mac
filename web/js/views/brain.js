@@ -7,6 +7,8 @@ import { scope } from '../store.js';
 import { setMarkdown } from '../markdown.js';
 import { confirmDialog, promptDialog, openModal, toast, toastError } from '../modal.js';
 import { audienceChip, editAudience, LATER_HINT } from '../audience.js';
+import { infoButton } from '../feature-toggle.js';
+import { SWITCH_INFO } from '../switch-texts.js';
 
 export const BRAIN_NAME_RE = /^[A-Za-z0-9._ -]{1,80}\.md$/;
 const MAX_UPLOAD = 1024 * 1024;
@@ -260,10 +262,11 @@ export function mountBrain(container, programId, ctx = null) {
           onChange: (e) => patch(file, { enabled: e.currentTarget.checked }, e.currentTarget),
         }),
         h('span', { class: 'switch-track' }));
+      const about = infoButton(`the switch of ${file.name}`, SWITCH_INFO.brainFile);
       const del = button(`Delete ${file.name}`, { icon: 'trash', iconOnly: true, cls: 'ghost danger small', onClick: () => remove(file) });
       // Settings › Shared brain: who each file is shared with ("Shared with", saved on its own).
       const shareWith = sharedOnly && scopeName === 'shared' ? audienceChip(file.audience ?? null, () => chooseAudience(file)) : null;
-      add(row, open, h('div', { class: 'brain-controls' }, shareWith, modeSeg, enable, del));
+      add(row, open, h('div', { class: 'brain-controls' }, shareWith, modeSeg, enable, about.btn, del), about.panel);
       add(listEl, row);
     }
   }

@@ -258,6 +258,7 @@ progress::-moz-progress-bar { background: var(--cyan); }
 .feature-toggle { display: grid; min-width: 0; }
 .toggle-line { display: flex; gap: var(--s3); align-items: flex-start; justify-content: space-between; min-height: 44px; }
 .toggle-line > .toggle-row { flex: 1 1 auto; min-width: 0; padding: 12px 0; }
+.toggle-line > .tool-row { flex: 1 1 auto; min-width: 0; padding: 12px 0; }
 @media (forced-colors: active) {
   .switch-track { border-color: ButtonText; }
   .switch-track::after { background: ButtonText; forced-color-adjust: none; }

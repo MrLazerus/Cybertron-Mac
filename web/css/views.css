@@ -25,6 +25,7 @@
 .brain-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .brain-controls { display: flex; align-items: center; gap: var(--s2); }
 .brain-controls .seg { margin-right: auto; }
+.brain-row > .info-panel { grid-column: 1 / -1; }
 .brain-editor { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .editor-head { display: flex; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line-soft); flex-wrap: wrap; }
 .editor-title { display: flex; align-items: center; gap: var(--s2); flex: 1; min-width: 0; }

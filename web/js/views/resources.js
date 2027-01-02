@@ -10,6 +10,8 @@ import { add, h, button, icon, clear, replace, busy, ago, debounce } from '../do
 import { getProgram, programList, scope } from '../store.js';
 import { confirmDialog, toast, toastError } from '../modal.js';
 import { segmented } from '../forms.js';
+import { withInfo } from '../feature-toggle.js';
+import { SWITCH_INFO } from '../switch-texts.js';
 import { audienceChip, editAudience, LATER_HINT, normalizeAudience } from '../audience.js';
 import {
   KINDS, kindLabel, toDraft, toPayload, validateDrafts, mcpState, mcpFacts, MCP_STATUS_LABEL,
@@ -67,10 +69,10 @@ function eligiblePrograms(draft) {
   return ids === null ? programs : programs.filter((b) => ids.includes(b.id));
 }
 
-function toggleRow(input, title, hint = '', cls = '') {
-  return h('label', { class: 'toggle-row' },
-    h('span', { class: ['switch', cls] }, input, h('span', { class: 'switch-track' })),
-    h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: title }), hint ? h('span', { class: 'hint', text: hint }) : null));
+function toggleRow(input, title, hint, info) {
+  return withInfo(h('label', { class: 'toggle-row' },
+    h('span', { class: 'switch' }, input, h('span', { class: 'switch-track' })),
+    h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: title }), hint ? h('span', { class: 'hint', text: hint }) : null)), title, info);
 }
 
 /**
@@ -220,13 +222,13 @@ export function mountResourceEditor(container, options) {
             markDirty();
             refreshHead();
           });
-          return h('li', null, h('label', { class: 'tool-row' },
+          return h('li', null, withInfo(h('label', { class: 'tool-row' },
             h('span', { class: 'switch' }, input, h('span', { class: 'switch-track' })),
             h('span', { class: 'tool-text' },
               h('span', { class: 'tool-id mono', text: tool.name, title: tool.exposed_as ? `Programs call it ${tool.exposed_as}` : null }),
               tool.description ? h('span', { class: 'tool-desc', text: tool.description, title: tool.description }) : null,
               tool.note ? h('span', { class: 'hint', text: tool.note }) : null,
-              tool.changed ? changedTool(draft, tool) : null)));
+              tool.changed ? changedTool(draft, tool) : null)), tool.name, SWITCH_INFO.mcpTool));
         })),
         state.dropped ? h('p', { class: 'hint', text: `${state.dropped} more tool${state.dropped === 1 ? ' was' : 's were'} left out: a server may offer at most 64.` }) : null);
     }
@@ -308,7 +310,7 @@ export function mountResourceEditor(container, options) {
           label: 'Secret headers', addLabel: 'Add header', what: 'Header', namePlaceholder: 'Authorization', valuePlaceholder: 'Bearer …',
           hintText: 'Sent with every request to this server, for example an API key. Stored on the grid VM only; after you change the server address, enter the values again.',
         }),
-        toggleRow(verify, 'Verify TLS certificates', 'Disable only for a trusted server with a self-signed certificate.'),
+        toggleRow(verify, 'Verify TLS certificates', 'Disable only for a trusted server with a self-signed certificate.', SWITCH_INFO.verifyTls),
       ];
     } else {
       connection = [
@@ -347,7 +349,7 @@ export function mountResourceEditor(container, options) {
     const node = h('div', { class: 'mcp-block' },
       h('div', { class: 'mcp-row' },
         h('div', { class: 'field' }, h('span', { class: 'label', text: 'Connection' }), transport.node),
-        toggleRow(enabled, 'Enabled', 'Off: programs do not get this server\'s tools.')),
+        toggleRow(enabled, 'Enabled', 'Off: programs do not get this server\'s tools.', SWITCH_INFO.mcpEnabled)),
       connection,
       h('div', { class: 'mcp-row' },
         field('Timeout per call (seconds)', timeout, 'narrow'),
@@ -727,10 +729,10 @@ export function mountResources(container, programId, ctx = null) {
   const lanOff = h('p', { class: 'hint lan-off', text: 'Internet access is off, so this list has no effect: the program reaches nothing outside its own machine.', hidden: true });
   const access = h('div', { class: 'card access-card' },
     h('h2', { text: 'Access' }),
-    h('label', { class: 'toggle-row' },
+    withInfo(h('label', { class: 'toggle-row' },
       h('span', { class: 'switch' }, internet, h('span', { class: 'switch-track' })),
       h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: 'Internet access' }),
-        h('span', { class: 'hint', id: 'net-hint', text: 'Off: the firewall confines this program to its own machine. It cannot browse or download. HTTP MCP servers (its own and shared ones) still work, because Cybertron contacts them.' }))),
+        h('span', { class: 'hint', id: 'net-hint', text: 'Off: the firewall confines this program to its own machine. It cannot browse or download. HTTP MCP servers (its own and shared ones) still work, because Cybertron contacts them.' }))), 'Internet access', SWITCH_INFO.internet),
     h('div', { class: 'lan-block' },
       h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: 'Local network access' }),
         h('span', { class: 'hint', id: 'lan-hint', text: 'Programs cannot reach devices on your home or office network. Add an address here to allow one.' })),
@@ -738,10 +740,10 @@ export function mountResources(container, programId, ctx = null) {
       h('div', { class: 'lan-add' }, lanInput, lanAdd),
       h('p', { class: 'hint', id: 'lan-format', text: 'An address, a network or address:port, for example 192.168.1.20, 192.168.1.0/24 or 192.168.1.20:8080 (with a port: only that port). Up to 16 entries.' }),
       lanOff),
-    h('label', { class: 'toggle-row' },
+    withInfo(h('label', { class: 'toggle-row' },
       h('span', { class: 'switch switch-warn' }, sudo, h('span', { class: 'switch-track' })),
       h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: 'Sudo (root on the grid VM)' }),
-        h('span', { class: 'hint', id: 'sudo-hint', text: 'On: the program can install packages and change the whole VM, including other programs. Leave off unless needed.' }))));
+        h('span', { class: 'hint', id: 'sudo-hint', text: 'On: the program can install packages and change the whole VM, including other programs. Leave off unless needed.' }))), 'Sudo', SWITCH_INFO.sudo));
 
   const sudoLocked = h('p', { class: 'hint', text: 'Sudo is locked on this computer.', hidden: true });
   add(access, sudoLocked);
