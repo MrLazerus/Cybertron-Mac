@@ -396,7 +396,8 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
             await answer.write(held)
         except ProgramdError as exc:
             if answer.prepared:
-                self._end(job, "failed", error="The file %s could not be sent: %s" % (posixpath.basename(files[n]), exc))
+                await self.admin.after_maintenance()
+                self._end(self._job(job["id"]), "failed", error="The file %s could not be sent: %s" % (posixpath.basename(files[n]), exc))
                 if request.transport is not None:
                     request.transport.abort()           # so that the other side sees that the end is missing
                 return answer
@@ -423,6 +424,7 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
         except ProgramdError as exc:
             raise ApiError(502, "The file could not be written: %s" % exc) from exc
         if name not in have:
+            await self.admin.after_maintenance()
             self.db.x("UPDATE admin_jobs SET out_files=? WHERE id=?", (json.dumps([*have, name]), job["id"]))
         return json_response({"ok": True})
 

@@ -11,9 +11,9 @@ import { errorText } from '../api.js';
  * switch does, what it changes, and how to undo it. Returns {button, panel}; put the panel after the row.
  */
 export function infoButton(label, text) {
-  const panel = h('div', { class: 'info-panel', id: nextId('info'), role: 'note', hidden: true },
+  const panel = h('div', { class: 'admin-info-panel', id: nextId('info'), role: 'note', hidden: true },
     (Array.isArray(text) ? text : [text]).map((line) => h('p', { text: line })));
-  const btn = h('button', { type: 'button', class: 'info-btn', 'aria-label': `About: ${label}`, 'aria-expanded': 'false', 'aria-controls': panel.id },
+  const btn = h('button', { type: 'button', class: 'admin-info-btn', 'aria-label': `About: ${label}`, 'aria-expanded': 'false', 'aria-controls': panel.id },
     h('span', { class: 'info-mark', 'aria-hidden': 'true', text: 'i' }));
   const show = (open) => {
     panel.hidden = !open;
@@ -101,10 +101,10 @@ export function keepPlace(root, draw) {
   const now = document.activeElement;
   const focused = now && now !== root && root.contains(now) ? nameOf(now) : '';
   const opened = new Set(Array.from(root.querySelectorAll('details')).filter((d) => d.open).map((d) => nameOf(d.querySelector('summary'))));
-  const told = new Set(Array.from(root.querySelectorAll('.info-btn')).filter((b) => b.getAttribute('aria-expanded') === 'true').map(nameOf));
+  const told = new Set(Array.from(root.querySelectorAll('.admin-info-btn')).filter((b) => b.getAttribute('aria-expanded') === 'true').map(nameOf));
   draw();
   for (const item of root.querySelectorAll('details')) if (opened.has(nameOf(item.querySelector('summary')))) item.open = true;
-  for (const btn of root.querySelectorAll('.info-btn')) if (told.has(nameOf(btn))) btn.click();
+  for (const btn of root.querySelectorAll('.admin-info-btn')) if (told.has(nameOf(btn))) btn.click();
   if (focused) Array.from(root.querySelectorAll('button, input, select, textarea, summary')).find((n) => nameOf(n) === focused)?.focus({ preventScroll: true });
 }
 

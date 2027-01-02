@@ -231,6 +231,9 @@ class Storage:
         review = getattr(self.ctx, "review", None)
         if review is not None and review.imports_running():
             return "Brain files are being imported. Try again when that has finished."
+        admin = getattr(self.ctx, "admin", None)
+        if admin is not None and admin.busy():
+            return admin.busy()
         busy = self._busy()
         if busy:
             return "%s %s unfinished work (working, waiting for your answer, or paused). Try again when %s finished." % (
@@ -479,9 +482,10 @@ class Storage:
         self.db.before_write = None
         self.ctx.audit.release()
         if self._closing:
-            return
+            return                          # Admin.close writes what it holds
         runtime = self.ctx.runtime
-        for what in (getattr(getattr(self.ctx, "mcp", None), "save_later", None), getattr(runtime, "start_queued", None),
+        for what in (getattr(getattr(self.ctx, "admin", None), "maintenance_over", None),
+                     getattr(getattr(self.ctx, "mcp", None), "save_later", None), getattr(runtime, "start_queued", None),
                      getattr(getattr(runtime, "scheduler", None), "poke", None)):
             if what is not None:
                 try:

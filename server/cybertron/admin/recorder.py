@@ -12,10 +12,10 @@ import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 from .. import serialize
-from ..api_util import ApiError, as_bool, as_int, get_ctx, json_response, path_int, query_int, query_text, read_json
+from ..api_util import ApiError, as_bool, as_int, get_ctx, json_response, maintenance, path_int, query_int, query_text, read_json
 from . import Feature, prices
 from .redact import clip
 
@@ -31,6 +31,7 @@ PRUNE_EVERY = 200               # events
 PRUNE_BATCH = 1000
 PAGE_EVENTS = 500
 CHAIN_EVENTS = 3000
+MAX_HELD = 2000                 # events kept in memory while storage.py copies the database; no program works then
 ROW_COST = 200                  # bytes of a row besides its texts, roughly
 
 SECURITY = ("auth.", "security.", "grid.kill", "approval.", "rules.", "devices.", "phones.", "machines.", "syslog.", "recorder.",
@@ -133,6 +134,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
         self._totals: list[int] | None = None          # events and their size; None: not counted yet
         self._told: dict[Any, float] = {}
         self._settings: dict | None = None
+        self._held: list[tuple[Callable, tuple]] = []
 
     # -- settings --------------------------------------------------------------------------------
     def settings(self) -> dict:
@@ -152,6 +154,27 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
 
     # -- writing ---------------------------------------------------------------------------------
     def note(self, kind: str, **facts: Any) -> None:
+        if not self._hold(self._note, kind, facts, serialize.now_iso()):
+            self._note(kind, facts)
+
+    def _hold(self, write: Callable, *args: Any) -> bool:
+        if not maintenance(self.ctx):
+            return False
+        if len(self._held) < MAX_HELD:
+            self._held.append((write, args))
+        else:
+            log.warning("an event was not recorded: there are too many while the database is being copied")
+        return True
+
+    def write_held(self) -> None:
+        held, self._held = self._held, []
+        for write, args in held:
+            try:
+                write(*args)
+            except Exception:
+                log.exception("the flight recorder could not take an event that it had kept")
+
+    def _note(self, kind: str, facts: dict, at: str = "") -> None:
         category = "runs"
         if kind in ("rule", "phone", "machine"):
             category = "security"
@@ -167,12 +190,14 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
         money = prices.cost(self.db, facts.get("provider_id"), str(facts.get("model") or ""), tokens_in, tokens_out) \
             if kind == "model_call" else None
         self._store(kind, category, str(facts.get("actor") or ""), title, status, detail, facts.get("run_id"), facts.get("program_id"),
-                    _count(facts.get("ms")), tokens_in, tokens_out, money)
+                    _count(facts.get("ms")), tokens_in, tokens_out, money, at)
 
     def audited(self, actor: str, action: str, detail: Any, at: str = "") -> None:
         """``at``: when it happened. That can be minutes ago, when the database was being copied (audit.py)."""
         if action.startswith("tool."):
             return                              # the runtime notes these itself, with their result
+        if self._hold(self.audited, actor, action, detail, at):
+            return                              # there were too many for audit.py to keep
         category = "security" if action.startswith(SECURITY) else "admin"
         data = serialize.loads(detail, {}) if isinstance(detail, str) else detail
         data = data if isinstance(data, dict) else {"text": detail}

@@ -9,17 +9,17 @@
 .admin-toggle-title { display: inline-flex; align-items: center; gap: var(--s2); }
 .admin-toggle-title > label { cursor: pointer; }
 .admin-empty { text-align: center; padding: var(--s5); }
-.info-btn { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--cyan); }
-.info-btn:hover:not(:disabled) { background: rgba(0, 229, 255, 0.1); }
-.info-btn[aria-expanded="true"] .info-mark { background: var(--cyan); color: var(--bg); }
+.admin-info-btn { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--cyan); }
+.admin-info-btn:hover:not(:disabled) { background: rgba(0, 229, 255, 0.1); }
+.admin-info-btn[aria-expanded="true"] .info-mark { background: var(--cyan); color: var(--bg); }
 .info-mark { display: grid; place-items: center; width: 17px; height: 17px; border: 1px solid currentColor; border-radius: 50%; font: italic 700 11px Georgia, serif; text-transform: none; letter-spacing: 0; }
-.info-panel { display: grid; gap: var(--s2); padding: var(--s3) var(--s4); border: 1px solid var(--line-soft); border-left: 2px solid var(--cyan); border-radius: var(--radius); background: var(--inset); font-size: 12.5px; line-height: 1.55; max-width: 70ch; }
-.info-panel[hidden] { display: none; }
+.admin-info-panel { display: grid; gap: var(--s2); padding: var(--s3) var(--s4); border: 1px solid var(--line-soft); border-left: 2px solid var(--cyan); border-radius: var(--radius); background: var(--inset); font-size: 12.5px; line-height: 1.55; max-width: 70ch; }
+.admin-info-panel[hidden] { display: none; }
 .approval-rule { color: var(--yellow); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
-@media (pointer: coarse) { .info-btn { width: 40px; height: 40px; } }
+@media (pointer: coarse) { .admin-info-btn { width: 40px; height: 40px; } }
 @container view (max-width: 680px) { .admin-page { padding: var(--s4) var(--s3); } }
 /* Addresses, paths and names of models can be long and without a space. */
-.admin-toggle-title > label, .admin-toggle-text > .hint, .admin-page .callout p, .info-panel p, .modal-text, .modal-body > .hint { overflow-wrap: anywhere; }
+.admin-toggle-title > label, .admin-toggle-text > .hint, .admin-page .callout p, .admin-info-panel p, .modal-text, .modal-body > .hint { overflow-wrap: anywhere; }
 .admin-toggle-title > label, .admin-page .callout > p, .admin-page .callout > div { min-width: 0; }
 .admin-page .callout > .icon { flex: none; }
 /* Settings has more sections than fit in one row. On a narrow screen they stay in one row that shows its scroll bar. */

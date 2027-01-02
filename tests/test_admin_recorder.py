@@ -85,6 +85,17 @@ class RecorderTests(unittest.IsolatedAsyncioTestCase):
                 hidden = self.h.ctx.admin.redactor.text("out: " + text)
                 self.assertLess(len(hidden), 30, (before, after, hidden))
 
+    async def test_the_signature_of_an_address_is_hidden(self):
+        hide = self.h.ctx.admin.redactor.text
+        for name in ("sig", "signature", "X-Amz-Signature", "X-Goog-Signature"):
+            self.assertEqual(hide("get https://example.com/f?a=1&%s=abc%%2Fdef%%3D&b=2 now" % name),
+                             "get https://example.com/f?a=1&%s=[hidden]&b=2 now" % name)
+        self.assertEqual(hide(r'"https://example.com/f?a=1\u0026X-Amz-Signature=abcdef\u0026b=2"'),
+                         r'"https://example.com/f?a=1\u0026X-Amz-Signature=[hidden]\u0026b=2"')
+        self.assertNotIn("abcdef", hide("https://example.com/go?to=https%3A%2F%2Fx.example%2Ff%3Fsig%3Dabcdef%26b%3D2"))
+        for text in ("https://example.com/f?design=abcdef&signal=abcdef", "sig=abcdef", "the signature = mine"):
+            self.assertEqual(hide(text), text)
+
     async def test_half_a_secret_is_not_kept_either(self):
         key = fake_key("b2")
         for length in range(1480, 1502, 3):

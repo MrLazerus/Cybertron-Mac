@@ -37,6 +37,8 @@ _NAMED = re.compile(r"""(?ix)
      ["']?\s*(?:=|:|\s=>\s)\s*)          # NAME=  "name": ...
     (?:"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s"',;&|)}\]]{3,})""")
 _OPTION = re.compile(r"(?i)(--?(?:password|passwd|secret|token|api-key|apikey)(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|\S+)")
+_SIGNED = re.compile(r"(?i)((?:[?&](?:amp;)?|\\u0026|%3F|%26)(?:sig|signature|x-(?:amz|goog)-signature)(?:=|%3D))"
+                     r"[^&\s\"'<>#\\]{3,}")          # of a signed address, also inside JSON or another address
 _SECRET_KEY = re.compile(r"(?i)password|passwd|passphrase|secret|api[_-]?key|access[_-]?key|private[_-]?key|"
                          r"^(?:auth(?:orization)?|cookie|token|[\w-]*[_-]token)$")
 
@@ -93,6 +95,7 @@ class Redactor:
             text = pattern.sub(HIDDEN, text)
         text = _BEARER.sub(r"\1\2" + HIDDEN, text)
         text = _URL_LOGIN.sub(r"\1" + HIDDEN + "@", text)
+        text = _SIGNED.sub(r"\1" + HIDDEN, text)
         text = _OPTION.sub(r"\1" + HIDDEN, text)
         return _NAMED.sub(r"\1" + HIDDEN, text)
 

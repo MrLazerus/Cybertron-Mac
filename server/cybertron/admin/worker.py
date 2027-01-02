@@ -154,6 +154,7 @@ class Worker:
             except Gone:
                 self._set("removed", "The other Cybertron does not know this machine any more. Pair it again.")
                 await self._stop_job()
+                await self.admin.after_maintenance()
                 self._save(token="", on=False)
                 continue
             except ApiError as exc:
@@ -204,6 +205,7 @@ class Worker:
                     if exc.code == "waiting" or exc.status not in (400, 404, 409, 413, 422):
                         raise
                     log.warning("the other Cybertron does not take the result of job %s: %s", row["remote_id"], exc.message)     # nor will it later
+                await self.admin.after_maintenance()
                 self.db.x("UPDATE admin_work SET reported=1 WHERE id=?", (row["id"],))
         if not cfg.get("on") and not self._unreported():
             return
@@ -230,6 +232,7 @@ class Worker:
                 await self._cancel(number)
         job = answer.get("job")
         if ready and isinstance(job, dict):
+            await self.admin.after_maintenance()        # it may have begun after the question was asked
             self._accept(cfg, job)
         elif not ready:
             await self._pause(1.0)
@@ -271,6 +274,7 @@ class Worker:
                         await self._answer(answer)
                     await self.ctx.programd.write_file(program["slug"], "%s/%s" % (folder, name), _limited(answer.content.iter_chunked(65536)))
             end = self._ends[row_id] = asyncio.get_running_loop().create_future()
+            await self.admin.after_maintenance()        # no work is taken while the database is being copied
             about = "These files belong to the job, in %s: %s\n\n" % (folder, ", ".join(files)) if files else ""
             await self.ctx.runtime.submit(pid, "Job from %s: %s" % (cfg.get("address"), title), source="trigger",
                                           llm_text=JOB_TEXT % (text, about, folder), task={"feature": "machines", "id": row_id})
@@ -295,12 +299,15 @@ class Worker:
             if self.admin.closing:
                 raise
         finally:
-            self._ends.pop(row_id, None)
-            self._job = None
-            if not self.admin.closing:
-                self.db.x("UPDATE admin_work SET status=?, result=?, error=?, ended_at=? WHERE id=?",
-                          (status, self.admin.redactor.text(result)[:20_000], self.admin.redactor.text(error)[:500], serialize.now_iso(), row_id))
-                self._poke()
+            try:
+                await self.admin.after_maintenance()
+            finally:                            # the server can stop during that wait: what is done stays done
+                self._ends.pop(row_id, None)
+                self._job = None
+                if not self.admin.closing or (status == "done" and not self.admin.frozen()):
+                    self.db.x("UPDATE admin_work SET status=?, result=?, error=?, ended_at=? WHERE id=?",
+                              (status, self.admin.redactor.text(result)[:20_000], self.admin.redactor.text(error)[:500], serialize.now_iso(), row_id))
+                    self._poke()
 
     async def _send_results(self, cfg: dict, number: int, slug: str, folder: str) -> str:
         """Returns what has to be added to the result when something stayed here."""
@@ -326,6 +333,7 @@ class Worker:
             return
         if row["status"] == "running":
             await self._stop_job()
+        await self.admin.after_maintenance()
         self.db.x("UPDATE admin_work SET reported=1 WHERE id=?", (row["id"],))
 
     async def _stop_job(self) -> None:

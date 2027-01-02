@@ -28,10 +28,12 @@ from urllib.parse import urlencode
 from aiohttp import web
 
 from .. import serialize
-from ..api_util import ApiError, as_bool, as_str, error_response, json_response, path_int, read_json
+from ..api_util import ApiError, as_bool, as_str, error_response, json_response, maintenance, path_int, read_json
 from . import Feature
 
 log = logging.getLogger("cybertron.admin.devices")
+
+JOB_FILES = re.compile(r"/v1/work/[0-9]+/(?:files|results)/[^/]+")      # machines.py
 
 LINK_PORT = 7718
 KINDS = {"phone": "phone", "machine": "machine"}
@@ -227,7 +229,11 @@ CREATE TABLE IF NOT EXISTS admin_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, k
     async def _guard(self, request: web.Request, handler: Callable) -> web.StreamResponse:
         if self._open >= MAX_REQUESTS:
             return error_response(503, "Too many requests at the same time.")
-        if not self.admin.may_write():
+        copying = maintenance(self.ctx)
+        # As in the browser, the kill switch ends the copying. The files of a job go on: they are not in the database.
+        if copying and request.path != "/v1/kill" and not JOB_FILES.fullmatch(request.path):
+            return error_response(503, "Cybertron is tidying its data file. Try again in a few minutes.")
+        if not copying and not self.admin.may_write():
             return error_response(503, "Cybertron is being upgraded. Try again in a few minutes.")
         if self._blocked(request.remote or ""):
             return error_response(429, "Too many wrong tries. Wait a minute.")
@@ -289,7 +295,7 @@ CREATE TABLE IF NOT EXISTS admin_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, k
         now = time.monotonic()
         last = self._seen.get(device_id)
         self._seen[device_id] = now
-        if last is None or now - last > 60:
+        if (last is None or now - last > 60) and not maintenance(self.ctx):       # a phone that stays connected must not end the copying
             self.db.x("UPDATE admin_devices SET last_seen=? WHERE id=?", (serialize.now_iso(), device_id))
 
     def online(self, device_id: int) -> bool:
@@ -312,6 +318,8 @@ CREATE TABLE IF NOT EXISTS admin_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, k
                 "info": info if isinstance(info, dict) else {}, "created_at": row["created_at"], "last_seen": row["last_seen"], "online": self.online(row["id"])}
 
     def _forget_waiting(self) -> None:
+        if maintenance(self.ctx):
+            return
         now = time.monotonic()
         for device_id, since in list(self._waiting_since.items()):
             if now - since > WAIT_SECONDS:

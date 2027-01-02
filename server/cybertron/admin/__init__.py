@@ -20,6 +20,7 @@ import asyncio
 import logging
 from typing import Any, Callable, Coroutine, NamedTuple
 
+from ..api_util import maintenance
 from .redact import Redactor
 
 log = logging.getLogger("cybertron.admin")
@@ -131,6 +132,7 @@ class Admin:
                 log.exception("%s could not start", feature.name)
 
     async def close(self) -> None:
+        self.maintenance_over()
         self.closing = True
         for feature in reversed(self.features):
             try:
@@ -161,12 +163,30 @@ class Admin:
         if getattr(self.ctx.runtime, "kill", False):
             return "The kill switch is on."
         updates = getattr(self.ctx, "updates", None)
-        return updates.hold() if updates is not None else ""
+        return (updates.hold() if updates is not None else "") or maintenance(self.ctx)
 
     def may_write(self) -> bool:
-        """False while an upgrade works on the database: what is written then can be lost."""
+        """False while an upgrade works on the database: what is written then can be lost. And while storage.py copies
+        it: a write would end that."""
+        return not self.closing and not self.frozen() and not maintenance(self.ctx)
+
+    def frozen(self) -> bool:
+        """An upgrade works on the database."""
         updates = getattr(self.ctx, "updates", None)
-        return not self.closing and not (updates is not None and updates.frozen())
+        return updates is not None and updates.frozen()
+
+    async def after_maintenance(self) -> None:
+        """Wait until storage.py has copied the database. For work that is under way and has a result to store."""
+        while maintenance(self.ctx) and not self.closing:
+            await asyncio.sleep(0.2)
+
+    def maintenance_over(self) -> None:
+        """Called by storage.py when everything may be written again."""
+        self.recorder.write_held()
+
+    def busy(self) -> str:
+        """Why storage.py should not copy the database now, in words for the page; "" when it may."""
+        return "The files of a program are being put back to a snapshot. Try again when that has finished." if self.snapshots.restoring() else ""
 
     def log(self, actor: str, action: str, detail: Any = "") -> None:
         """Every change of a setting goes through here: into the audit log, and from there to the recorder."""

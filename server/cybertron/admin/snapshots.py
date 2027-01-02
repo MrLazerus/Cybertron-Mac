@@ -192,6 +192,9 @@ class Snapshots(Feature):
         return await self._make(self.db.one("SELECT * FROM programs WHERE id=?", (program_id,)), "auto", why, run_id)
 
     # -- going back --------------------------------------------------------------------------------
+    def restoring(self) -> bool:
+        return bool(self._restoring)
+
     def _working(self, program_id: int) -> bool:
         ask = getattr(self.ctx.runtime, "is_working", None)          # a runtime of a test may have no runs
         return bool(ask is not None and ask(program_id)) and program_id not in self._parked

@@ -1633,13 +1633,18 @@ routes are below `/api/admin/` and get every check of `/api/` from `auth_middlew
 the session in password mode, and the freeze during an upgrade. Programs cannot reach them (firewall, section 2). Every change is written to
 the audit log and to the flight recorder. New data is only in tables and settings that begin with `admin_`, which an older version ignores.
 
+**Together with Storage (section 4.6).** While `storage.py` copies the database in one go, every write would end that. So `may_start` and
+`may_write` say no then, as during an upgrade; work that is under way and has a result to store waits (`after_maintenance`); what the flight
+recorder is told is kept in memory and written afterwards with its own time (`maintenance_over`); and other devices get 503, except for the
+kill switch, which ends the copying as it does in the browser, and the files of a job, which are not in the database. The copying does not start while files are put back to a snapshot (`Admin.busy`).
+
 ### 13.1 Flight recorder
 
 `admin/recorder.py`, page `web/js/admin/recorder.js`. The runtime tells it about every step (`Admin.note`), the audit log about every entry (`audit.listener`). It writes one row per event and never starts, repeats or changes anything: a replay is a walk over stored rows in the page.
 
 Table `admin_events`: at, run_id, program_id, kind, category (`runs`, `security`, `admin`), actor, title, status, ms, tokens_in, tokens_out, cost, detail (JSON, at most 6,000 characters), size. Kinds: run_started, model_call, tool, file, approval, question, answer, rule, snapshot, trigger, machine, phone, suggestion, scorecard, run_ended, and change for an audit entry.
 
-Secrets are hidden before a text is cut and before it is stored (`admin/redact.py`): every value Cybertron keeps itself (keys of providers, secrets of resources and MCP servers, keys of the admin features; also base64 and URL encoded), text in the form of well-known keys, and what stands behind names such as password or token. An ordinary word that is a password and was typed into a chat cannot be recognized. Only the first 200,000 characters of a text are looked at; what follows is never kept.
+Secrets are hidden before a text is cut and before it is stored (`admin/redact.py`): every value Cybertron keeps itself (keys of providers, secrets of resources and MCP servers, keys of the admin features; also base64 and URL encoded), text in the form of well-known keys, what stands behind names such as password or token, and the signature in a signed address. An ordinary word that is a password and was typed into a chat cannot be recognized. Only the first 200,000 characters of a text are looked at; what follows is never kept.
 
 Limits: 30 days (1 to 365), 200 MB (10 to 2,000) and 500,000 events; the oldest go first, checked every 200 events and every hour. SQLite reuses the freed space; the database file does not shrink by itself. While an upgrade runs nothing is written.
 

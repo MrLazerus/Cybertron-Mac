@@ -226,6 +226,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
             summary = "The model did not answer in time."
         finally:
             self._working.discard(number)
+            await self.admin.after_maintenance()
             if self.admin.may_write():
                 self.db.x("UPDATE admin_reviews SET status=?, summary=? WHERE id=?", (status, summary, review))
                 self.db.x("DELETE FROM admin_reviews WHERE program_id=? AND id NOT IN (SELECT id FROM admin_reviews WHERE program_id=? ORDER BY id DESC LIMIT 20)", (number, number))
@@ -244,6 +245,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
         facts = json.dumps({"instructions": self.admin.redactor.text(text), "record": self._material(runs)}, ensure_ascii=False)
         result, _ = await ask.ask(row, model, [{"role": "system", "content": PROMPT}, {"role": "user", "content": facts}], max_tokens=4000, timeout=300)
         answer = ask.json_in(result.content)
+        await self.admin.after_maintenance()
         if not isinstance(answer, dict) or not isinstance(answer.get("edits"), list):
             return "failed", "The model did not answer in the form that was asked for. A larger model may do better."
         if not self.admin.may_write() or self.db.one("SELECT id FROM programs WHERE id=? AND slug=? AND created_at IS ?", (

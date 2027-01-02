@@ -66,6 +66,44 @@ class JobTests(Cluster):
         self.assertEqual(self.ran(), [], "nothing ran here")
         await wait_until(lambda: self.ctx.db.q("SELECT 1 FROM history WHERE msg LIKE '%Job 1 on another computer is done%'"), 5)
 
+    async def test_the_result_arrives_although_the_database_is_being_copied_when_it_is_sent(self):
+        await self.join()
+        self.other.stub.script += [step("file_write", path="work/1/results/sum.txt", content="6"), {"content": "6 apples."}]
+        seen, send = [], self.worker._send_results
+
+        async def slow(*args):
+            self.ctx.storage._copying = True             # as storage.py does while it copies
+            self.ctx.db.before_write = lambda: seen.append("write")
+            sending = asyncio.ensure_future(send(*args))
+            await asyncio.sleep(0.6)
+            seen.append("over")
+            self.ctx.storage._copying, self.ctx.db.before_write = False, None
+            return await sending
+        self.worker._send_results = slow
+        done = await self.ended((await self.job(program_id=self.pid))["id"])
+        self.assertEqual((done["status"], done["result"], done["out_files"], done["error"]), ("done", "6 apples.", ["sum.txt"], ""))
+        self.assertEqual(seen, ["over"], "nothing was written while it was copied")
+
+    async def test_what_is_done_stays_done_when_the_worker_stops_while_it_copies(self):
+        await self.join()
+        self.other.stub.script += [{"content": "42"}]
+        send, sent = self.worker._send_results, asyncio.Event()
+
+        async def then_copy(*args):
+            added = await send(*args)
+            self.other.ctx.storage._copying = True
+            sent.set()
+            return added
+        self.worker._send_results = then_copy
+        await self.job()
+        await asyncio.wait_for(sent.wait(), 10)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.other.ctx.db.one("SELECT status FROM admin_work")["status"], "running")
+        self.other.ctx.storage._copying = False         # storage.close(), and right after it Admin.close()
+        await self.other.admin.close()
+        row = self.other.ctx.db.one("SELECT status, result FROM admin_work")
+        self.assertEqual((row["status"], row["result"]), ("done", "42"))
+
     async def test_a_program_asks_for_one_and_the_user_decides(self):
         await self.join()
         self.other.stub.script += [{"content": "42"}]

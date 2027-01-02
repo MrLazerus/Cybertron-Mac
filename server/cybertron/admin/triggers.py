@@ -21,7 +21,7 @@ from typing import Any
 from aiohttp import web
 
 from .. import serialize
-from ..api_util import ApiError, as_bool, as_int, as_str, json_response, path_int, read_json
+from ..api_util import ApiError, as_bool, as_int, as_str, json_response, maintenance, path_int, read_json
 from ..scheduler import ScheduleError, from_iso, next_run, parse_schedule, to_iso
 from . import ASK, GO, Feature, Verdict, shell_judge
 from . import trigger_sources as sources
@@ -159,7 +159,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
 
     def _failed(self, trigger: dict, problem: str) -> None:
         row = self.db.one("SELECT failures, problem FROM admin_triggers WHERE id=?", (trigger["id"],))
-        if row is None:
+        if row is None or maintenance(self.ctx):        # not now: the next look finds the same
             return
         failures = (row["failures"] or 0) + 1
         self._due[trigger["id"]] = time.monotonic() + min(MAX_PAUSE_S, EVERY_S[trigger["kind"]] * 2 ** min(failures, 12))

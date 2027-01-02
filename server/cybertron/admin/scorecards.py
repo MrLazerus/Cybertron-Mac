@@ -186,12 +186,14 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
                     continue                    # a program has begun to work: this question is asked again later
                 broken = 0
             results.append({"kind": question.kind, "title": question.title, "own": question.own, **done})
+            await self.admin.after_maintenance()
             if not self.admin.may_write():
                 return                          # an upgrade: what is stored goes on afterwards
             self.db.x("UPDATE admin_scores SET results=?, tokens_in=tokens_in+?, tokens_out=tokens_out+? WHERE id=?",
                       (json.dumps(results), done.get("in", 0), done.get("out", 0), number))
             self._tell()
         facts = await self._machine_facts(provider, row["model"])
+        await self.admin.after_maintenance()
         self.db.x("UPDATE admin_scores SET facts=? WHERE id=?", (json.dumps(facts), number))
         self._finish(number, "done")
 
