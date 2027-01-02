@@ -102,8 +102,10 @@ class TestCliFile(unittest.TestCase):
         for number, line in enumerate(code_lines(cli_text()), 1):
             if re.match(r"\s*(say|info|warn|err|die|step|printf)\b", line.strip()) and "brew" in line:
                 continue      # messages may tell the user about brew
+            if re.match(r'GPU_(RUNTIME|RUNTIME_RUN|VENV_RUN)="\$GPU_(DIR|RUNTIME)/', line):
+                continue      # the paths of the private Python that Use GPU installs below $CT_HOME/gpu
             if "python" in line:
-                # the one Python use: register-provider.py runs INSIDE the VM, fed on stdin
+                # the one other use: register-provider.py runs INSIDE the VM, fed on stdin
                 self.assertEqual(line.strip(), 'guest python3 - "$@" < "$script"', line)
             for pattern, why in banned.items():
                 self.assertIsNone(re.search(pattern, line), "line %d uses %s: %s" % (number, why, line))
@@ -373,6 +375,7 @@ class TestCliDry(unittest.TestCase):
             "STUB_LOG": str(self.log),
             "CYBERTRON_NO_OPEN": "1",
             "CYBERTRON_LIMA_FALLBACKS": "",      # never fall back to a real Homebrew Lima
+            "CYBERTRON_NO_HELPER": "1",          # leave no background process behind
         }
         env.update(extra)
         return env
@@ -405,7 +408,7 @@ class TestCliDry(unittest.TestCase):
         proc = self.run_cli("help")
         self.assertEqual(proc.returncode, 0)
         for word in ("install", "start", "stop", "restart", "status", "open", "upgrade", "resources",
-                     "autostart", "logs", "shell", "uninstall", "local-llm", "Exit codes"):
+                     "autostart", "logs", "shell", "uninstall", "local-llm", "gpu", "Exit codes"):
             self.assertIn(word, proc.stdout)
         self.assertIn("Lima pin", self.run_cli("version").stdout)
 
@@ -893,7 +896,8 @@ class TestVersionOptions(unittest.TestCase):
     def run_script(self, script, path=None):
         env = {"HOME": str(self.ct_home.parent), "PATH": path or "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin,
                "CYBERTRON_HOME": str(self.ct_home), "STUB_LOG": str(self.log), "STUB_STATE": "Running", "CLI": str(CLI),
-               "CYBERTRON_NO_OPEN": "1", "CYBERTRON_LIMA_FALLBACKS": "", "REPO_DIR": str(self.repo)}
+               "CYBERTRON_NO_OPEN": "1", "CYBERTRON_LIMA_FALLBACKS": "", "CYBERTRON_NO_HELPER": "1",
+               "REPO_DIR": str(self.repo)}
         return subprocess.run([SYSTEM_BASH, "-c", 'source "$CLI"; ' + script], env=env, capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=60)
 

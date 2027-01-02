@@ -23,16 +23,16 @@ MOCK_PORT ?= 8099
 AUTH ?= none
 FAKE_PASSWORD ?= cybertron-dev
 
-PY_DIRS := common server programd scripts tests
+PY_DIRS := common server programd hostgpu scripts tests
 SH_DIRS := vm scripts windows mac
 
 .PHONY: test test-mac-live lint run-fake smoke-fake clean
 
 test:
-	PYTHONPATH="$$PWD/common:$$PWD/server:$$PWD/programd:$$PWD/scripts" $(PY) -m pytest
+	PYTHONPATH="$$PWD/common:$$PWD/server:$$PWD/programd:$$PWD/hostgpu:$$PWD/scripts" $(PY) -m pytest
 
 test-mac-live:
-	CYBERTRON_LIVE_MAC=1 PYTHONPATH="$$PWD/common:$$PWD/server:$$PWD/programd:$$PWD/scripts" $(PY) -m pytest -o addopts="-q -p no:cacheprovider" -s tests/test_mac_live.py
+	CYBERTRON_LIVE_MAC=1 PYTHONPATH="$$PWD/common:$$PWD/server:$$PWD/programd:$$PWD/hostgpu:$$PWD/scripts" $(PY) -m pytest -o addopts="-q -p no:cacheprovider" -s tests/test_mac_live.py
 
 lint:
 	@dirs=""; for d in $(PY_DIRS); do if [ -d "$$d" ]; then dirs="$$dirs $$d"; fi; done; \

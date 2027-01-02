@@ -9,6 +9,7 @@ with [Lima](https://lima-vm.io) (Apple's Virtualization framework). The Mac only
 | `cybertron` | The launcher: install, start, stop, status, resources, local-llm, uninstall, ... |
 | `lima.yaml.in` | The VM definition (what the VM may see of the Mac; see [Security model](#security-model)) |
 | `local-llm-models.json` | Recommended Ollama models by spare memory, for `cybertron local-llm` |
+| `gpu-install.json`, `gpu-models.json` | What [Use GPU](#use-gpu) may install and download, and nothing else |
 | `register-provider.py` | Runs inside the VM: adds, tests and removes the local-model provider, checks the programs that use it |
 | `cybertron.icns`, `make-icon.sh` | The app icon and the developer script that makes it |
 
@@ -83,6 +84,7 @@ with its full name). `cybertron help` lists everything.
 | `open [--print]` | Opens the UI as an app window of Chrome, Edge, Brave or Chromium if one is installed (in its own profile with `--browser-profile own`), else in the default browser. `--print` only shows the command. Always `http://127.0.0.1:<port>/`, never `localhost`: Lima forwards only IPv4, and `localhost` tries `[::1]` first, where another app on the Mac could listen |
 | `resources [...]` | Shows or changes CPUs, memory and disk (see [Scaling](#scaling)) |
 | `local-llm [...]` | A model on this Mac with Ollama (see [below](#a-local-model-ollama-on-the-mac)) |
+| `gpu [...]` | Training jobs on this Mac's GPU, for an administrator (see [Use GPU](#use-gpu)); everybody else uses Settings |
 | `upgrade [--fast] [--restart-programs] [--allow-downgrade] [--yes]` | Run from the updated Cybertron folder: copies it into the VM and provisions again. `--fast` skips the package updates. Programs, their data and settings are kept (see [Upgrading](#upgrading)) |
 | `autostart on\|off\|status` | Start the grid when you log in (a LaunchAgent; off by default) |
 | `logs [--server\|--vm\|--install\|--launcher] [-f]` | The server's journal, Lima's VM logs, the last install, the app's own log |
@@ -134,7 +136,8 @@ Everything Cybertron keeps is in `~/.cybertron`:
 | `~/.cybertron/lima-dist/` | Only if Lima was downloaded |
 | `~/.cybertron/local-llm` | Only after `cybertron local-llm`: the model, its alias, context and memory estimate, provider id and name |
 | `~/.cybertron/browser-profile/` | Only with `--browser-profile own`: the browser profile the UI opens in (its session and cache, nothing else) |
-| `~/.cybertron/logs/` | Install, Lima, app and autostart logs |
+| `~/.cybertron/gpu/` | [Use GPU](#use-gpu): its marks and record; after it was turned on also a private Python with its packages, models, datasets and results |
+| `~/.cybertron/logs/` | Install, Lima, app, autostart and GPU logs |
 
 Outside it: `~/Applications/Cybertron.app`, and with autostart on
 `~/Library/LaunchAgents/io.github.mrlazerus.cybertron.grid.plist`. After `cybertron local-llm`,
@@ -282,6 +285,91 @@ them (`ollama rm <model>`; Ollama itself: quit it and move Ollama.app to the Tra
 
 A program with `allow sudo` is root in the VM and can reach Ollama (and pull or delete models),
 but still nothing else on the Mac.
+
+## Use GPU
+
+Programs can ask to train a model on this Mac's GPU. **It is not in this version yet**: the two lists
+below are empty, so Settings says so and nothing can be installed. This section describes the part on
+the Mac.
+
+It is turned on in the UI (Settings > Use GPU), with no terminal and no password. Every job still
+asks first. It needs an Apple chip and 16 GB of memory.
+
+**How a click reaches the Mac.** While the grid runs, one helper (`cybertron gpu-helper`, started by
+`start`, the app and autostart) asks the VM over Lima's own ssh connection whether there is a
+request. No port is opened for it. A request is one of nine fixed words with an id, a one-time
+number and at most a model name or a SHA-256. It cannot name a package, an address, a path or a
+command; what does not fit is dropped and noted. "Off" works always; without the helper nothing
+stays on.
+
+**What runs.** A Python service of its own, in a private Python below `~/.cybertron/gpu`. It talks to
+the grid through one Unix socket (again over Lima's ssh connection) with a key made anew each time,
+checks every approval again, runs one job at a time in a sandbox and keeps a record in which each
+line carries the hash of the one before. It is turned off when a program with `allow sudo` runs,
+when the grid stops, and when the grid does not answer for 10 minutes.
+
+| Command | |
+|---|---|
+| `gpu`, `gpu status [--json]` | State, job, helper, lock |
+| `gpu on [--yes]`, `gpu off` | As in Settings |
+| `gpu pause`, `gpu resume` | A running job ends at its last save and goes on from there |
+| `gpu test [--conformance]` | Tests this Mac; `--conformance` checks the rules of the service one by one, in a temporary folder of its own (best while no job runs) |
+| `gpu stop-all`, `gpu clear` | Ends everything at once, also when something hangs; nothing starts again before `gpu clear` (or the same in Settings) |
+| `gpu lock`, `gpu unlock` | Locked: Settings shows no switch, and the Mac takes no request but off |
+| `gpu log [--last N] [--verify]` | The record; `--verify` checks its chain, and against the macOS log as far back as that goes |
+| `gpu models [add\|remove NAME]` | The models of the list |
+| `gpu remove` | Off, and removes the Python, the packages and the converter; models, results and the record stay |
+
+An administrator of the Mac can lock it for every user: `sudo mkdir -p /Library/Cybertron && sudo touch
+/Library/Cybertron/lock-gpu`. Only an administrator can undo that.
+
+`stop` and `restart` ask first when a job runs (`--yes` answers). An `upgrade` pauses the job, and it
+goes on afterwards. `uninstall --keep-vm` keeps models, results, the record and a lock; `uninstall`
+deletes them.
+
+**Limits to know.** While it is locked, an upgrade in the web UI does not reach the files on the Mac;
+run `cybertron upgrade` from the folder instead. The sandbox uses `sandbox-exec`, which Apple calls
+deprecated; the test before every start shows whether it still works. Whoever is logged in to this
+Mac as you can change the record; `--verify` then notices it only as far as the macOS log still has
+the witness lines.
+
+### The two lists of Use GPU
+
+Both are part of a release and of its signature. Nothing outside them is ever downloaded. Every
+`size` (bytes) and `sha256` has to be taken from the file itself, never from a web page. `released`
+stays `false` until that was done for every file and a real Mac passed `gpu test`.
+
+`gpu-install.json` has two lists, `install` and `converter`, of
+
+```
+{"name": "a-z0-9-", "title": "...", "version": "...", "size_mb": 0, "files": [
+  {"kind": "runtime|wheel|folder", "name": "file name", "url": "https://...", "size": 0, "sha256": "..."}]}
+```
+
+- `runtime`: a `.tar.gz` with exactly one top folder, `python/`, in it `bin/python3`.
+- `wheel`: also `"package"` and `"version"`; every dependency has to be listed, because pip runs
+  without the network and without looking for dependencies.
+- `folder` (only in `converter`): a `.tar.gz` with exactly one top folder, `converter/`.
+
+`gpu-models.json` has `models`:
+
+```
+{"name": "a-z0-9-", "title": "...", "billions": 0.0, "bits": 4, "size_mb": 0, "license": "...",
+ "files": [{"name": "file name", "url": "https://... (with the exact revision)", "size": 0, "sha256": "..."}]}
+```
+
+`billions` may be a fraction; the other numbers are whole. A title has only letters, digits, spaces
+and `().,+_-`, at most 80.
+
+### The files on the Mac after an upgrade in the UI
+
+The helper takes them from the VM (`gridctl gpu-host-bundle`) as a tar of exactly two files:
+`host-bundle.tar` and `host-bundle.tar.sig`, a signature of the release key (`ssh-keygen -Y sign -n
+cybertron-host-bundle`). It is used only if the signature, the SHA-256 that was confirmed in
+Settings, every file name and the version (not older) are right. In `host-bundle.tar` are ordinary
+files only, without folder entries: `VERSION`, `cybertron`, `gpu-install.json`, `gpu-models.json`,
+`hostgpu/cybertron_common/{__init__,hostgpu}.py`, `hostgpu/cybertron_hostgpu/...`, and if wanted
+`release-signers`, `lima.yaml.in`, `cybertron.icns`, `local-llm-models.json`, `register-provider.py`.
 
 ## Uninstall
 

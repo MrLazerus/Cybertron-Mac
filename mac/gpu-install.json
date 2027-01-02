@@ -1,0 +1,7 @@
+{
+  "format": 1,
+  "released": false,
+  "about": "What 'Use GPU' installs on a Mac, and nothing else. See 'The two lists of Use GPU' in mac/README.md. released stays false until every version, size and SHA-256 was taken from the files themselves.",
+  "install": [],
+  "converter": []
+}

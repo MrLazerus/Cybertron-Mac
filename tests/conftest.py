@@ -1,6 +1,6 @@
 """Shared pytest setup for CYBERTRON.
 
-* puts ``common/``, ``server/``, ``programd/`` and ``scripts/`` on ``sys.path``;
+* puts ``common/``, ``server/``, ``programd/``, ``hostgpu/`` and ``scripts/`` on ``sys.path``;
 * points every CYBERTRON_* directory override at a throw-away session directory and turns on
   ``CYBERTRON_FAKE=1`` *before* any test module imports ``cybertron_common.paths`` (which reads
   the environment at import time), so no test can touch /etc, /run or /var/lib;
@@ -30,7 +30,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-for _sub in ("scripts", "programd", "server", "common"):
+for _sub in ("scripts", "hostgpu", "programd", "server", "common"):
     _path = str(REPO_ROOT / _sub)
     if _path not in sys.path:
         sys.path.insert(0, _path)

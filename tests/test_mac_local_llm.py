@@ -133,7 +133,11 @@ class TestCliStatic(unittest.TestCase):
         self.assertIn('llm_ssh -O forward -R "$LLM_FORWARD"', link)
         self.assertIn('"sshd"', link)          # the listener must be ours, not a squatter's
         self.assertIn('-O cancel -R "$LLM_FORWARD"', link)
-        self.assertEqual(len(re.findall(r"-R ", self.code)), 3)    # forward, cancel on squatter, unlink
+        self.assertEqual(self.code.count('-R "$LLM_FORWARD"'), 3)  # forward, cancel on squatter, unlink
+        # The only other link is the one of Use GPU: from a socket to a socket, with no port at either end.
+        self.assertEqual(len(re.findall(r"(?<!cp )-R ", self.code)), 3 + self.code.count('-R "$GPU_FORWARD"'))
+        self.assertIn('GPU_FORWARD="$GPU_VM_SOCK:$GPU_SOCK"', self.text)
+        self.assertRegex(self.text, r'GPU_VM_SOCK="/[a-z/.-]+"\nGPU_SOCK="\$GPU_RUN/[a-z.]+"\n')
         self.assertNotIn("-L ", self.code)
         self.assertNotRegex(self.code, r"hostLoopback *=")         # the VM keeps host loopback closed
         self.assertNotIn("0.0.0.0", self.code)
@@ -250,7 +254,7 @@ class TestLocalLlmDry(unittest.TestCase):
         env = {
             "HOME": str(self.home), "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin,
             "CYBERTRON_HOME": str(self.ct), "STUB_LOG": str(self.log), "CYBERTRON_NO_OPEN": "1",
-            "CYBERTRON_LIMA_FALLBACKS": "", "CYBERTRON_OLLAMA_URL": api,
+            "CYBERTRON_LIMA_FALLBACKS": "", "CYBERTRON_NO_HELPER": "1", "CYBERTRON_OLLAMA_URL": api,
             "CYBERTRON_OLLAMA_FALLBACKS": str(self.ollama_dir / "ollama") if ollama else "",
         }
         return subprocess.run([SYSTEM_BASH, str(CLI), "local-llm"] + list(args), env=env, capture_output=True,
@@ -352,7 +356,7 @@ class TestRelinkAndStatus(unittest.TestCase):
         env = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin,
                "CYBERTRON_HOME": str(self.ct), "STUB_LOG": str(self.log), "CYBERTRON_NO_OPEN": "1",
                "CYBERTRON_LIMA_FALLBACKS": "", "CYBERTRON_OLLAMA_URL": "http://127.0.0.1:9",
-               "CYBERTRON_OLLAMA_FALLBACKS": ""}
+               "CYBERTRON_NO_HELPER": "1", "CYBERTRON_OLLAMA_FALLBACKS": ""}
         env.update(extra)
         return env
 
@@ -813,7 +817,7 @@ class TestGuide(unittest.TestCase):
         env = {
             "HOME": str(self.tmp), "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin, "CYBERTRON_HOME": str(self.ct),
             "STUB_LOG": str(self.log), "STUB_STATE": "Running", "STUB_PYTHON": sys.executable, "CYBERTRON_NO_OPEN": "1",
-            "CYBERTRON_LIMA_FALLBACKS": "", "STUB_CURL": '{"version":"0.9.1"}', "STUB_TAG": "qwen3.8:27b-q4_K_M",
+            "CYBERTRON_LIMA_FALLBACKS": "", "CYBERTRON_NO_HELPER": "1", "STUB_CURL": '{"version":"0.9.1"}', "STUB_TAG": "qwen3.8:27b-q4_K_M",
             "STUB_SS": 'LISTEN 0 128 127.0.0.1:11434 0.0.0.0:* users:(("sshd",pid=900,fd=9))',
             "CYBERTRON_OLLAMA_URL": "http://127.0.0.1:%d" % self.api.server_address[1],
             "CYBERTRON_OLLAMA_FALLBACKS": str(self.ollama_dir / "ollama"),
