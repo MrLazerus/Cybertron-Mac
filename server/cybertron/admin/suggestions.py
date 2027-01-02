@@ -13,7 +13,9 @@ import difflib
 import hashlib
 import json
 import logging
+import os
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -48,6 +50,45 @@ WARNINGS = (
 )
 
 
+CARE = re.compile(r"(?i)\b(ask|asks|asking|only|never|not|don.?t|always|before|careful|carefully|risky|irreversible|limit|limits|confirm|check|approval|permission|unless)\b")
+# Invisible or empty to look at, though Unicode does not call them format characters.
+_BLANK = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+
+
+def _unseen(ch: str) -> bool:
+    return ch not in "\n\t" and (unicodedata.category(ch) in ("Cf", "Cc", "Co", "Cn", "Cs", "Zl", "Zp") or _BLANK.match(ch) is not None)
+
+
+def hides(text: str) -> bool:
+    """Is there something in it that a person would not see on the page?"""
+    return any(_unseen(ch) for ch in text)
+
+
+def visible(text: str) -> str:
+    return "".join("\u27e8U+%04X\u27e9" % ord(ch) if _unseen(ch) else ch for ch in text)
+
+
+def warnings_of(find: str, replace: str) -> list[str]:
+    out = [words for pattern, words in WARNINGS if pattern.search(replace)]
+    lost = {word.lower() for word in CARE.findall(find)} - {word.lower() for word in CARE.findall(replace)}
+    if lost or any(pattern.search(find) and not pattern.search(replace) for pattern, _ in WARNINGS[1:4]):
+        out.append("It takes away something that keeps the program careful.")
+    elif find and not replace.strip():
+        out.append("It removes a part of the instructions.")
+    return out
+
+
+def taken_back(before: str, after: str, text: str) -> str | None:
+    """``text`` without the change that made ``after`` out of ``before``. None when its place, with what stands around it,
+    is not there exactly once any more."""
+    left = len(os.path.commonprefix([before, after]))
+    right = len(os.path.commonprefix([before[left:][::-1], after[left:][::-1]]))
+    around = after[max(0, left - 40):left], after[len(after) - right:][:40]
+    new, old = after[left:len(after) - right], before[left:len(before) - right]
+    place = around[0] + new + around[1]
+    return text.replace(place, around[0] + old + around[1]) if place and text.count(place) == 1 else None
+
+
 def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
@@ -62,7 +103,7 @@ def applied(text: str, find: str, replace: str) -> str | None:
 def difference(before: str, after: str) -> list[dict]:
     """[{"kind": same | out | in | gap, "text"}], with three lines around each change."""
     out = []
-    for line in list(difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=3))[2:]:
+    for line in list(difflib.unified_diff(visible(before).splitlines(), visible(after).splitlines(), lineterm="", n=3))[2:]:
         kind = {"-": "out", "+": "in", "@": "gap"}.get(line[:1], "same")
         out.append({"kind": kind, "text": "" if kind == "gap" else line[1:]})
     return out
@@ -115,7 +156,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
                 continue
             self._due.discard(number)
             program = self.db.one("SELECT * FROM programs WHERE id=?", (number,))
-            last = self._last(number)
+            last = self.db.one("SELECT at FROM admin_reviews WHERE program_id=? ORDER BY id DESC LIMIT 1", (number,))       # failed ones cost money, too
             if program is None or (last is not None and (from_iso(last["at"]) or datetime.now(timezone.utc)) > datetime.now(timezone.utc) - PAUSE):
                 continue
             if self._open_count(number) < MAX_OPEN and self._bad_runs(number):
@@ -199,25 +240,27 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
         answer = ask.json_in(result.content)
         if not isinstance(answer, dict) or not isinstance(answer.get("edits"), list):
             return "failed", "The model did not answer in the form that was asked for. A larger model may do better."
-        if not self.admin.may_write() or self.db.one("SELECT id FROM programs WHERE id=?", (program["id"],)) is None:
+        if not self.admin.may_write() or self.db.one("SELECT id FROM programs WHERE id=? AND slug=? AND created_at IS ?", (
+                program["id"], program["slug"], program["created_at"])) is None:
             return "failed", "Interrupted."
         kept = 0
         known = {(r["find"], r["replacement"]) for r in self.db.q("SELECT find, replacement FROM admin_suggestions WHERE program_id=?", (program["id"],))}
         for edit in answer["edits"][:MAX_EDITS]:
             if not isinstance(edit, dict) or not all(isinstance(edit.get(key), str) for key in ("find", "replace", "reason")):
                 continue
-            find, replace = edit["find"], self.admin.redactor.text(edit["replace"])
+            find, replace = edit["find"], self.admin.redactor.text(edit["replace"].replace("\ufe0f", ""))      # only changes the look of an emoji
             after = applied(text, find, replace)
-            if after is None or after == text or len(replace) > MAX_EDIT_CHARS or len(find) > MAX_EDIT_CHARS or (find, replace) in known or (not find and not replace.strip()):
+            if after is None or after == text or len(replace) > MAX_EDIT_CHARS or len(find) > MAX_EDIT_CHARS or (find, replace) in known or hides(replace) or (not find and not replace.strip()):
                 continue                # also what the user has rejected before
             self.db.x("INSERT INTO admin_suggestions(program_id, review_id, at, status, find, replacement, reason, model) VALUES(?,?,?,'open',?,?,?,?)",
-                      (program["id"], review, serialize.now_iso(), find, replace, self.admin.redactor.text(" ".join(edit["reason"].split()))[:500], model))
+                      (program["id"], review, serialize.now_iso(), find, replace, self.admin.redactor.text(" ".join(visible(edit["reason"]).split()))[:500], model))
+            known.add((find, replace))
             kept += 1
         self.db.x("DELETE FROM admin_suggestions WHERE program_id=? AND status<>'open' AND id NOT IN (SELECT id FROM admin_suggestions WHERE program_id=? ORDER BY id DESC LIMIT ?)",
                   (program["id"], program["id"], KEEP))
         if kept:
             self.admin.note("suggestion", program_id=program["id"], suggestion_id=None, what="proposed", text="%s: %d suggested changes to its instructions" % (program["name"], kept))
-        summary = self.admin.redactor.text(" ".join(str(answer.get("summary") or "").split()))[:600]
+        summary = self.admin.redactor.text(" ".join(visible(str(answer.get("summary") or "")).split()))[:600]
         return "done", summary + ("" if kept else " No change is suggested.")
 
     def _tell(self) -> None:
@@ -238,9 +281,9 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
             text = self._read(row["program_id"]) if text is None else text
             after = applied(text, row["find"], row["replacement"])
             out.update(fits=after is not None, hash=digest(text), diff=difference(text, after) if after is not None else [],
-                       warnings=[words for pattern, words in WARNINGS if pattern.search(row["replacement"])])
+                       warnings=warnings_of(row["find"], row["replacement"]))
         else:
-            out["diff"] = [{"kind": kind, "text": line} for kind, part in (("out", row["find"]), ("in", row["replacement"])) for line in part.splitlines()]
+            out["diff"] = [{"kind": kind, "text": line} for kind, part in (("out", row["find"]), ("in", row["replacement"])) for line in visible(part).splitlines()]
         return out
 
     async def get_suggestions(self, request: web.Request) -> web.Response:
@@ -319,8 +362,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
         if digest(text) == row["after_hash"]:
             old = row["before"]
         else:                                           # something else was changed since: take back only this part
-            old = text.replace(row["replacement"].strip("\n") if not row["find"] else row["replacement"], row["find"]) \
-                if row["replacement"].strip() and text.count(row["replacement"].strip("\n") if not row["find"] else row["replacement"]) == 1 else None
+            old = taken_back(row["before"], applied(row["before"], row["find"], row["replacement"]) or "", text)
         if old is None:
             raise ApiError(409, "The instructions were changed at this place since then. Change them by hand in the Brain tab.")
         self._write(row, old)

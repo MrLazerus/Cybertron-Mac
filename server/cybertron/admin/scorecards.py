@@ -22,7 +22,7 @@ from aiohttp import web
 
 from .. import portguard, serialize
 from ..api_util import ApiError, as_bool, as_int, as_str, json_response, path_int, read_json
-from ..llm import LLMError, ProviderConfig, explain_error
+from ..llm import FINISH_CONTEXT, LLMError, ProviderConfig, explain_error
 from . import Feature, ask, prices
 from . import score_tasks as tasks
 
@@ -48,19 +48,22 @@ def role_of(text: str) -> str:
 
 
 # -- numbers --------------------------------------------------------------------------------------------
-def wilson(good: int, count: int) -> tuple[float, float, float]:
+SURE, VERY_SURE = 1.96, 2.5     # 95 % for one comparison; 98.8 % each when four are made at once, so 95 % for all
+
+
+def wilson(good: int, count: int, z: float = SURE) -> tuple[float, float, float]:
     """(share, lowest, highest) with 95 % certainty."""
     if count <= 0:
         return 0.0, 0.0, 1.0
-    z, p = 1.96, good / count
+    p = good / count
     middle = (p + z * z / (2 * count)) / (1 + z * z / count)
     half = z * math.sqrt(p * (1 - p) / count + z * z / (4 * count * count)) / (1 + z * z / count)
     return p, max(0.0, middle - half), min(1.0, middle + half)
 
 
-def weigh(tally: dict[str, tuple[int, int]], weights: dict[str, float]) -> tuple[float, float, float] | None:
+def weigh(tally: dict[str, tuple[int, int]], weights: dict[str, float], z: float = SURE) -> tuple[float, float, float] | None:
     """The same for several kinds of work together. None when one of them was not tested."""
-    parts = [(w, *wilson(*tally.get(kind, (0, 0)))) for kind, w in weights.items()]
+    parts = [(w, *wilson(*tally.get(kind, (0, 0)), z)) for kind, w in weights.items()]
     if any(tally.get(kind, (0, 0))[1] == 0 for kind in weights):
         return None
     value = sum(w * p for w, p, _, _ in parts)
@@ -161,6 +164,10 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
             if self._why:
                 await asyncio.sleep(self.poll)
                 continue
+            provider = self._provider(row)      # read again: it can change or go during a test
+            if provider is None:
+                self._finish(number, "failed", "Its provider was deleted or changed.")
+                return
             question = asked[len(results)]
             try:
                 done = await self._ask(number, provider, row["model"], question)
@@ -204,13 +211,16 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
             result, ms = task.result()
         except asyncio.TimeoutError:
             return {"ok": False, "said": "No answer within %d minutes." % (ANSWER_S // 60)}
+        cut = result.finish_reason in ("length", FINISH_CONTEXT)
         try:
-            good: bool | None = bool(await asyncio.to_thread(question.check, result))
+            good: bool | None = None if cut else bool(await asyncio.to_thread(question.check, result))
         except tasks.Unjudged:
             good = None
         said = result.content or ", ".join("%s(%s)" % (c["name"], c["arguments"]) for c in result.tool_calls)
+        if cut:
+            said = "[Cut off at the longest answer that is allowed here] " + said
         out = {"ok": good, "said": self.admin.redactor.text(said[:600]), "ms": ms, "in": int(result.usage.get("prompt_tokens") or 0), "out": int(result.usage.get("completion_tokens") or 0)}
-        if question.wants_call:
+        if question.wants_call and not cut:
             out["call"] = tasks.well_formed(result, question.tools)
         return out
 
@@ -280,10 +290,10 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
         judged = [r for r in serialize.loads(row["results"], []) if r["ok"] is not None and (own or not r.get("own"))]
         return {kind: (sum(r["ok"] for r in judged if r["kind"] == kind), sum(r["kind"] == kind for r in judged)) for kind in tasks.KINDS}
 
-    def versus(self, a: dict, b: dict, weights: dict[str, float]) -> int:
+    def versus(self, a: dict, b: dict, weights: dict[str, float], z: float = SURE) -> int:
         """1: a is better, -1: b is, 0: too close to call. Tasks of the user count only when both got the same ones."""
         own = a["own"] == b["own"]
-        one, two = weigh(self.tally(a, own), weights), weigh(self.tally(b, own), weights)
+        one, two = weigh(self.tally(a, own), weights, z), weigh(self.tally(b, own), weights, z)
         return 0 if one is None or two is None or a["version"] != b["version"] else compare(one, two)
 
     def _tested(self) -> list[dict]:
@@ -297,7 +307,8 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
         mine = self._last(provider_id, model)
         score = weigh(self.tally(mine[0]), weights) if mine else None
         if score is None:
-            return {"label": "unknown", "text": "%s has not been tested yet." % model, "role": role}
+            return {"label": "unknown", "role": role, "text": "%s has not been tested yet." % model if not mine else
+                    "No answer of %s to one kind of work could be judged, so nothing can be said about it as %s." % (model, title)}
         better = [row for row in self._tested() if row["id"] != mine[0]["id"] and self.versus(row, mine[0], weights) > 0]
         percent = {"role": role, "percent": round(score[0] * 100), "low": round(score[1] * 100), "high": round(score[2] * 100)}
         if score[0] < .5:
@@ -352,12 +363,13 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
             if new and old and self.versus(new[0], old[0], ROLES[p["role"]][1]) < 0:
                 out.append({"program_id": p["id"], "model": p["model"], "text": "%s now uses %s. For its role as %s that model did worse in the tests than %s, which it used before."
                             % (p["name"], p["model"], ROLES[p["role"]][0], before[1])})
+        noted = serialize.loads(self.db.get_setting("admin_scorecards_noted"), [])
         for row in self._tested():
             tests = self._last(row["provider_id"], row["model"], 2)
-            if len(tests) == 2:
-                worse = [kind for kind in tasks.KINDS if self.versus(tests[0], tests[1], {kind: 1.0}) < 0]
+            if len(tests) == 2 and tests[0]["id"] not in (noted if isinstance(noted, list) else []):
+                worse = [kind for kind in tasks.KINDS if self.versus(tests[0], tests[1], {kind: 1.0}, VERY_SURE) < 0]
                 if worse:
-                    out.append({"program_id": None, "model": row["model"], "text": "%s did worse than in its test before, in: %s." % (row["model"], ", ".join(worse))})
+                    out.append({"program_id": None, "test": tests[0]["id"], "model": row["model"], "text": "%s did worse than in its test before, in: %s." % (row["model"], ", ".join(worse))})
         return out
 
     # -- the page --------------------------------------------------------------------------------------
@@ -413,7 +425,7 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
         results = serialize.loads(row["results"], [])
         out = {key: row[key] for key in ("id", "provider_id", "model", "status", "rounds", "total", "error", "created_at", "ended_at", "tokens_in", "tokens_out")}
         timed = [r for r in results if r.get("ms")]
-        rates = [r["out"] * 1000 / r["ms"] for r in timed if r.get("out")]
+        rates = [r["out"] * 1000 / r["ms"] for r in timed if r.get("out", 0) >= 50]     # in a short one the reading takes the time
         calls = [r["call"] for r in results if "call" in r]
         kinds = {}
         for kind, (good, count) in self.tally(row).items():
@@ -494,7 +506,12 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
         return json_response({"auto": on})
 
     async def _dismiss(self, request: web.Request) -> web.Response:
-        number = str((await read_json(request)).get("program_id"))
+        body = await read_json(request)
+        if type(body.get("test")) is int:
+            noted = serialize.loads(self.db.get_setting("admin_scorecards_noted"), [])
+            self.db.set_setting("admin_scorecards_noted", json.dumps([*(noted if isinstance(noted, list) else []), body["test"]][-200:]))
+            return json_response({"ok": True})
+        number = str(body.get("program_id"))
         seen = self._seen()
         if number in seen:
             seen[number]["before"] = None

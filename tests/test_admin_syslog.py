@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import ssl
 import unittest
+from unittest import mock
 
 from admin_tls_support import OPENSSL, Authority, Collector, until
 from test_foundation_support import Harness
@@ -46,6 +48,20 @@ class FormatTests(unittest.TestCase):
             self.assertIsNotNone(LINE.fullmatch(raw), raw)
             self.assertNotIn(b"\n", raw)
             self.assertNotIn(b"\x1b", raw)
+
+    def test_names_others_have_chosen_are_contents(self):
+        for kind, name in (("change", "my secret plan"), ("tool", "diary_of_ann"), ("tool", "mcp__ann__read_diary")):
+            raw = syslog.message(event(kind=kind, title="t", detail={"name": name, "action": "program.create", "what": "ann wrote this"}), "g", False)
+            for word in (b"ann", b"plan", b"diary"):
+                self.assertNotIn(word, raw)
+            self.assertIn(name.encode(), syslog.message(event(kind=kind, detail={"name": name}), "g", True))
+        self.assertIn(b'tool="shell_exec"', syslog.message(event(kind="tool", detail={"name": "shell_exec"}), "g", False))
+
+    def test_a_long_value_cuts_only_itself(self):
+        nasty = '"' * 9000
+        raw = syslog.message(event(program=nasty, actor=nasty, kind="change", detail={"action": nasty}, title="x" * 9000), "g" * 300, True)
+        self.assertIsNotNone(LINE.fullmatch(raw), raw[:300])
+        self.assertLessEqual(len(raw), syslog.MAX_LINE)
 
     def test_length(self):
         raw = syslog.message(event(title="ä" * 20000), "g", True)
@@ -190,6 +206,56 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again.one("SELECT COUNT(*) AS n FROM admin_syslog_queue")["n"], kept)
         await col.start(port)
         await until(lambda: "n7" in self.numbers(col))
+
+    async def test_contents_are_taken_back_from_what_waits(self):
+        col = await self.collector()
+        port = col.port
+        await col.stop()
+        for change in ({"contents": False}, {"host": "127.0.0.1"}):
+            await self.save(self.body(col, contents=True))
+            self.tick(5)
+            self.assertIsNotNone(self.h.ctx.db.one("SELECT 1 AS x FROM admin_syslog_queue WHERE instr(more, 'n5')"))
+            await self.save(change)
+            self.assertIsNone(self.h.ctx.db.one("SELECT 1 AS x FROM admin_syslog_queue WHERE instr(more, 'n5') OR instr(line, 'n5')"))
+            row = self.h.ctx.db.one("SELECT COUNT(*) AS n, SUM(size) AS size FROM admin_syslog_queue")
+            self.assertEqual(self.log.queued(), (row["n"], row["size"]))
+        await self.save({"contents": False})
+        await col.start(port)
+        await until(lambda: self.log.queued()[0] == 0)
+        self.assertNotIn("n5", self.numbers(col))
+
+    async def test_a_line_that_was_not_confirmed_stays(self):
+        col = await self.collector()
+        with mock.patch.object(syslog, "unconfirmed", lambda writer: 1 << 30):
+            await self.save(self.body(col, contents=True))
+            self.tick(1)
+            await until(lambda: "n1" in self.numbers(col))
+            await asyncio.sleep(0.6)
+            self.assertGreater(self.log.queued()[0], 0)
+            with mock.patch.object(syslog, "STUCK", 0.1):
+                await until(lambda: self.log.status()["error"])
+        await until(lambda: self.log.queued()[0] == 0)
+
+    async def test_what_the_other_side_does_not_read_counts_as_unconfirmed(self):
+        release = asyncio.Event()
+
+        async def deaf(reader, writer):
+            writer.transport.pause_reading()
+            await release.wait()
+            writer.close()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*self.pair)
+        server = await asyncio.start_server(deaf, "127.0.0.1", 0, ssl=context)
+        self.addCleanup(server.close)
+        self.addCleanup(release.set)
+        _, writer = await self.log._connect({**syslog.DEFAULTS, "host": "localhost", "port": server.sockets[0].getsockname()[1], "ca": self.ca.pem})
+        self.addCleanup(writer.close)
+        await asyncio.sleep(0.1)
+        self.assertEqual(syslog.unconfirmed(writer), 0)
+        writer.write(b"x" * 30_000_000)
+        await asyncio.sleep(0.2)
+        self.assertGreater(syslog.unconfirmed(writer), 1_000_000)
+        release.set()
 
     async def test_a_full_queue_drops_the_oldest_and_says_so(self):
         col = await self.collector()

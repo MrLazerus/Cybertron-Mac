@@ -204,10 +204,10 @@ export function mountScorecards(container) {
       return h('div', { class: 'score-active' }, h('div', null, h('p', { text: `Testing ${test.model}` }), h('p', { class: 'hint', text })), stop);
     }), data.warnings.map((w) => {
       const seen = button('Got it', { cls: 'small', onClick: () => act(seen, async () => {
-        await api.post('/api/admin/scorecards/seen', { program_id: w.program_id });
+        await api.post('/api/admin/scorecards/seen', w.test ? { test: w.test } : { program_id: w.program_id });
         await read();
       }) });
-      return h('div', { class: 'callout callout-warn' }, icon('warn'), h('p', { text: w.text }), w.program_id == null ? null : seen);
+      return h('div', { class: 'callout callout-warn' }, icon('warn'), h('p', { text: w.text }), seen);
     }));
   }
 

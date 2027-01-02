@@ -325,7 +325,7 @@ class FakeBackend:
             lists = {name: [p.removeprefix(home) for p in paths[:100]] for name, paths in
                      (("back_files", back), ("changed_files", changed), ("gone_files", gone))}
             return {"ok": True, "back": len(back), "changed": len(changed), "gone": len(gone), **lists}
-        safety = make("safety", "Before going back to the snapshot of %s" % found["at"], None)
+        safety = make("safety", "Before going back to the snapshot of %s" % found["at"], None) if "without" not in args else {"id": None}
         tree.clear()
         tree.update(then)
         dirs.clear()

@@ -1,8 +1,9 @@
 """Forwarding of flight recorder events to a log collector (SPEC section 13.2): RFC 5424 messages over TLS, RFC 5425.
 
 Syslog has no receipt. A line that was written to the connection can still be lost when the connection breaks, so a
-line stays in the queue until the connection has lived on for SETTLE seconds, and is sent again after a break. A
-collector can therefore get a line twice, never silently none; every event has an id (``uid``) to tell.
+line stays in the queue until the other machine has confirmed the bytes (TCP does) and the connection has lived on for
+SETTLE seconds, and is sent again after a break. A collector can therefore get a line twice; every event has an id
+(``uid``) to tell. Only what a collector took in and lost by itself is gone.
 
 There is no unencrypted way (no UDP, no plain TCP): anyone on the network could read and forge the lines.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -19,14 +21,19 @@ import re
 import secrets
 import socket
 import ssl
+import struct
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
 from typing import Any
 
-from .. import __version__, serialize
+from cybertron_common.toolspecs import TOOL_CLASS
+
+from .. import __version__, serialize, team_tools
 from ..api_util import ApiError, as_bool, as_int, as_str, json_response, read_json
-from . import Feature
+from ..tools_server import SERVER_TOOL_NAMES
+from . import Feature, machines
 
 log = logging.getLogger("cybertron.admin.syslog")
 
@@ -41,11 +48,15 @@ SETTLE = 5.0                    # a connection that lives this long after a line
 CONNECT_SECONDS = 10.0
 RETRY = (2.0, 300.0)
 IDLE_CLOSE = 600.0
+STUCK = 60.0                    # nothing was confirmed for so long: the other side is gone, whatever the system says
 BATCH = 100
 SD = "cybertron@32473"          # 32473: the number RFC 5612 sets aside for examples; Cybertron has none of its own
 FACILITY = {"security": 10, "admin": 13, "runs": 16}        # authpriv, log audit, local0
 _HOST_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,252}[A-Za-z0-9])?|[0-9A-Fa-f:]{2,45}")
 _SAFE_NAME = re.compile(r"[^\x21-\x7e]")
+MAX_VALUE = 256                 # bytes of one value, so that a long one cannot push the rest out of the line
+KNOWN_TOOLS = frozenset({*TOOL_CLASS, *SERVER_TOOL_NAMES, *machines.TOOL_NAMES, *team_tools.TEAM_TOOL_NAMES, "model_call"})
+WHAT = frozenset({"blocked", "deleted", "failed", "made", "proposed", "restored"})
 
 
 # -- messages ------------------------------------------------------------------------------------
@@ -60,7 +71,7 @@ def clean(text: Any) -> str:
 
 
 def _param(name: str, value: Any) -> str:
-    text = clean(value).encode("utf-8", "replace").decode("utf-8")
+    text = clean(value).encode("utf-8", "replace")[:MAX_VALUE].decode("utf-8", "ignore")
     for ch in '\\"]':
         text = text.replace(ch, "\\" + ch)
     return '%s="%s"' % (name, text)
@@ -74,16 +85,23 @@ def severity(event: dict) -> int:
     return 5 if event.get("category") == "security" else 6
 
 
+def _tool(name: Any) -> str:
+    """The name of a tool. Those of MCP servers are chosen by others and models make names up, so they are content."""
+    if not name:
+        return ""
+    return str(name) if name in KNOWN_TOOLS else "mcp" if str(name).startswith("mcp__") else "other"
+
+
 def plain_text(event: dict) -> str:
     """What happened, without any content: no command, path, question, answer or name that a user or model has typed."""
     detail = event.get("detail") or {}
     kind = event.get("kind")
-    name = str(detail.get("name") or "")
+    name = _tool(detail.get("name"))
     words = {"run_started": "Run started", "run_ended": "Run ended", "model_call": "Model call", "tool": "Tool " + name, "file": "File changed by " + name,
              "approval": "Approval for " + name, "question": "Question to the user", "answer": "Answer of the user",
              "change": "Change: %s" % (detail.get("action") or ""), "test": "Test event from Cybertron",
              "dropped": "%s older events were dropped, because the queue for the log collector was full" % detail.get("count")}
-    text = words.get(str(kind), "%s %s" % (str(kind or "event").capitalize(), detail.get("what") or "")).strip()
+    text = words.get(str(kind), "%s %s" % (str(kind or "event").capitalize(), detail["what"] if detail.get("what") in WHAT else "")).strip()
     return text + (" (%s)" % event["status"] if event.get("status") else "")
 
 
@@ -96,13 +114,16 @@ def message(event: dict, hostname: str, contents: bool) -> bytes:
         if value not in (None, "", 0) or (key == "cost" and value == 0.0 and event.get("kind") == "model_call"):
             params.append(_param(key, value))
     detail = event.get("detail") or {}
-    for key in ("name", "action", "what"):
-        if detail.get(key):
-            params.append(_param({"name": "tool"}.get(key, key), detail[key]))
+    if event.get("kind") in ("tool", "file", "approval") and detail.get("name"):
+        params.append(_param("tool", _tool(detail["name"])))
+    if event.get("kind") == "change" and detail.get("action"):
+        params.append(_param("action", detail["action"]))
+    if detail.get("what") in WHAT:
+        params.append(_param("what", detail["what"]))
     text = plain_text(event)
     if contents:
         text = "%s: %s %s" % (text, event.get("title") or "", json.dumps(detail, ensure_ascii=False, separators=(",", ":")))
-    head = "<%d>1 %s %s cybertron %d %s [%s %s] " % (
+    head = "<%d>1 %s %s cybertron %d %s [%s %s] " % (             # always far below MAX_LINE: only the text is cut
         pri, _name(event.get("at"), 32), _name(hostname, 255), os.getpid(), _name(event.get("kind"), 32), SD, " ".join(params))
     raw = head.encode("utf-8", "replace") + b"\xef\xbb\xbf" + clean(text).encode("utf-8", "replace")
     if len(raw) > MAX_LINE:
@@ -172,10 +193,37 @@ def explain(exc: BaseException, cfg: dict) -> str:
     return "The connection to %s broke off." % where
 
 
+def _watch(sock: Any) -> None:
+    """Let the system notice when the other machine is gone without a word."""
+    with contextlib.suppress(OSError, AttributeError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for option, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3), ("TCP_USER_TIMEOUT", 30_000)):
+            if hasattr(socket, option):
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, option), value)
+
+
+def unconfirmed(writer: Any) -> int:
+    """Bytes the other machine has not confirmed: in our own buffers, or in those of the system."""
+    transport = writer.transport
+    waiting = transport.get_write_buffer_size()
+    below = getattr(getattr(transport, "_ssl_protocol", None), "_transport", None)       # under the encryption
+    if below is not None:
+        waiting += below.get_write_buffer_size()
+    sock = writer.get_extra_info("socket")
+    try:
+        if sys.platform.startswith("linux"):
+            waiting += struct.unpack("i", fcntl.ioctl(sock.fileno(), 0x5411, b"\0" * 4))[0]     # SIOCOUTQ
+        elif sys.platform == "darwin":
+            waiting += sock.getsockopt(socket.SOL_SOCKET, 0x1024)                               # SO_NWRITE
+    except (OSError, AttributeError, struct.error):
+        pass                            # closed already; the reader notices
+    return waiting
+
+
 class Syslog(Feature):
     name = "syslog"
     SCHEMA = """
-CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, line BLOB, size INTEGER)"""
+CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, line BLOB, more BLOB, size INTEGER)"""
 
     def __init__(self, admin: Any):
         super().__init__(admin)
@@ -184,7 +232,7 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
         self._changed = asyncio.Event()
         self._writer: asyncio.StreamWriter | None = None
         self._sending = False
-        self._size: int | None = None
+        self._totals: list[int] | None = None   # lines and bytes in the queue; None: not counted yet
         self._last_error = ""
         self._last_sent = ""
         self._pause = RETRY[0]
@@ -213,32 +261,36 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
         """Called by the recorder for every event, after secrets were hidden."""
         cfg = self.config()
         if self.wants(event.get("category") or "") and self.admin.may_write():
-            self._put(message({**event, "uid": secrets.token_hex(8)}, self.hostname, cfg["contents"]))
+            event = {**event, "uid": secrets.token_hex(8)}
+            self._put(message(event, self.hostname, False), message(event, self.hostname, True) if cfg["contents"] else None)
             self._wake.set()
 
     def queued(self) -> tuple[int, int]:
-        row = self.db.one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS size FROM admin_syslog_queue") or {}
-        return int(row.get("n") or 0), int(row.get("size") or 0)
+        if self._totals is None:
+            row = self.db.one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS size FROM admin_syslog_queue") or {}
+            self._totals = [int(row.get("n") or 0), int(row.get("size") or 0)]
+        return self._totals[0], self._totals[1]
 
-    def _put(self, raw: bytes) -> None:
-        size = len(raw) + 40
-        if self._size is None:
-            self._size = self.queued()[1]
+    def _put(self, raw: bytes, more: bytes | None = None) -> None:
+        """``more``: the same line with its contents. Both are kept, so that the contents can still be taken back."""
+        size = len(raw) + len(more or b"") + 40
+        count, used = self.queued()
         cap = self.config()["max_mb"] * 1024 * 1024
         gone = 0
+        self._totals = None                     # counted again when this is cut off
         with self.db.tx():
-            while self._size + size > cap:
+            while used + size > cap:
                 rows = self.db.q("SELECT id, size FROM admin_syslog_queue ORDER BY id LIMIT 50")
                 if not rows:
                     break
                 for row in rows:
                     self.db.x("DELETE FROM admin_syslog_queue WHERE id=?", (row["id"],))
-                    self._size -= row["size"]
+                    used -= row["size"]
                     gone += 1
-                    if self._size + size <= cap:
+                    if used + size <= cap:
                         break
-            self.db.x("INSERT INTO admin_syslog_queue(line, size) VALUES(?,?)", (raw, size))
-            self._size += size
+            self.db.x("INSERT INTO admin_syslog_queue(line, more, size) VALUES(?,?,?)", (raw, more, size))
+        self._totals = [count - gone + 1, used + size]
         if gone:
             first, self._dropped = not self._dropped, self._dropped + gone      # counted first: the entry comes back here
             self._save_dropped()
@@ -276,8 +328,10 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
 
     async def _connect(self, cfg: dict) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         context = await asyncio.to_thread(make_context, cfg)
-        return await asyncio.wait_for(asyncio.open_connection(
+        found = await asyncio.wait_for(asyncio.open_connection(
             cfg["host"], cfg["port"], ssl=context, server_hostname=cfg["host"], ssl_handshake_timeout=CONNECT_SECONDS), CONNECT_SECONDS)
+        _watch(found[1].get_extra_info("socket"))
+        return found
 
     async def _loop(self) -> None:
         self._pause = self.retry[0]
@@ -309,25 +363,32 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
         reader, self._writer = await self._connect(cfg)
         writer = self._writer
         ended = asyncio.ensure_future(self._until_end(reader))
-        sent: list[tuple[int, float]] = []              # (highest id, when), not removed from the queue yet
-        last, idle_since = 0, time.monotonic()
+        sent: list[tuple[int, float, int]] = []         # (highest id, when, bytes up to it), not removed from the queue yet
+        last, idle_since, total = 0, time.monotonic(), 0
         try:
             self._report_dropped()
             while not self._changed.is_set():
-                rows = self.db.q("SELECT id, line FROM admin_syslog_queue WHERE id>? ORDER BY id LIMIT ?", (last, BATCH))
+                rows = self.db.q("SELECT id, line, more FROM admin_syslog_queue WHERE id>? ORDER BY id LIMIT ?", (last, BATCH))
                 if rows and not self.admin.may_write():
                     await asyncio.sleep(1)          # an upgrade works on the database; what is sent now would be sent again
                     continue
                 if rows:
                     for row in rows:
-                        writer.write(frame(bytes(row["line"])))
+                        raw = frame(bytes(row["more"] if row["more"] is not None and cfg["contents"] else row["line"]))
+                        writer.write(raw)
+                        total += len(raw)
                     await asyncio.wait_for(writer.drain(), 30)
                     last = rows[-1]["id"]
-                    sent.append((last, time.monotonic()))
+                    sent.append((last, time.monotonic(), total))
                     idle_since = time.monotonic()
                 if ended.done():
                     raise ended.exception() or ConnectionResetError("closed by the collector")
                 while sent and time.monotonic() - sent[0][1] >= self.settle and self.admin.may_write():
+                    # Encrypted bytes are more than plain ones, so this errs on the side of sending twice.
+                    if total - sent[0][2] < unconfirmed(writer):
+                        if time.monotonic() - sent[0][1] > STUCK:
+                            raise asyncio.TimeoutError
+                        break
                     self._settled(sent.pop(0)[0])
                 if not sent and time.monotonic() - idle_since > IDLE_CLOSE:
                     return
@@ -349,8 +410,11 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
             pass
 
     def _settled(self, last: int) -> None:
-        self.db.x("DELETE FROM admin_syslog_queue WHERE id<=?", (last,))
-        self._size, self._pause = None, self.retry[0]
+        count, used = self.queued()
+        with self.db.tx():
+            row = self.db.one("SELECT COALESCE(SUM(size), 0) AS size FROM admin_syslog_queue WHERE id<=?", (last,)) or {"size": 0}
+            gone = self.db.x("DELETE FROM admin_syslog_queue WHERE id<=?", (last,))
+        self._totals, self._pause = [count - gone, used - row["size"]], self.retry[0]
         fresh = bool(self._last_error) or not self._last_sent
         self._last_error, self._last_sent = "", serialize.now_iso()
         if fresh:
@@ -452,6 +516,10 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
             self.admin.log("user", "syslog.settings", entry)        # so that the collector hears of it, if it is there
         self.db.set_setting(SETTING, json.dumps(new))
         self._cfg = None
+        if not new["contents"] or new["host"] != old["host"]:
+            # What was agreed to was this collector, for as long as the switch is on. It holds for what still waits, too.
+            self.db.x("UPDATE admin_syslog_queue SET size=size-length(more), more=NULL WHERE more IS NOT NULL")
+            self._totals = None
         if new["on"] or not old["on"]:
             self.admin.log("user", "syslog.settings", entry)
         self._last_error = ""
@@ -471,7 +539,7 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
     async def _clear(self, request: Any) -> Any:
         await read_json(request, allow_empty=True)
         gone = self.db.x("DELETE FROM admin_syslog_queue")
-        self._size, self._dropped = None, 0
+        self._totals, self._dropped = None, 0
         self._save_dropped()
         self.admin.log("user", "syslog.queue_cleared", {"count": gone})
         return json_response({"ok": True, "removed": gone})

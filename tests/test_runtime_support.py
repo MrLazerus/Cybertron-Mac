@@ -297,7 +297,7 @@ def json_reply(spec: dict) -> dict:
         message["tool_calls"] = [{"id": c["id"], "type": "function",
                                   "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]
     return {"id": "chatcmpl-stub", "object": "chat.completion", "model": "stub-model",
-            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
+            "choices": [{"index": 0, "message": message, "finish_reason": spec.get("finish") or ("tool_calls" if calls else "stop")}],
             "usage": spec.get("usage") or {"prompt_tokens": 11, "completion_tokens": 7}}
 
 

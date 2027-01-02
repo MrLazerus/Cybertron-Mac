@@ -130,6 +130,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
     def __init__(self, admin: Any):
         super().__init__(admin)
         self._since_prune = 0
+        self._totals: list[int] | None = None          # events and their size; None: not counted yet
         self._told: dict[Any, float] = {}
         self._settings: dict | None = None
 
@@ -193,11 +194,13 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
         at = at or serialize.now_iso()
         event_id = None
         if settings["on"]:
+            size = len(text.encode("utf-8", "replace")) + len(title) + ROW_COST
             event_id = self.db.x(
                 "INSERT INTO admin_events(at, run_id, program_id, kind, category, actor, title, status, ms, tokens_in, tokens_out, cost, "
                 "detail, size) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (at, run_id, program_id, kind, category, actor, title, status, ms, tokens_in, tokens_out, money, text,
-                 len(text.encode("utf-8", "replace")) + len(title) + ROW_COST))
+                (at, run_id, program_id, kind, category, actor, title, status, ms, tokens_in, tokens_out, money, text, size))
+            if self._totals is not None:
+                self._totals = [self._totals[0] + 1, self._totals[1] + size]
             self._since_prune += 1
             if self._since_prune >= PRUNE_EVERY:
                 self.prune()
@@ -229,21 +232,36 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
         self._since_prune = 0
         if not self.admin.may_write():
             return
+        if self._totals is None:
+            row = self.db.one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS size FROM admin_events") or {}
+            self._totals = [int(row.get("n") or 0), int(row.get("size") or 0)]
         settings = self.settings()
         before = (datetime.now(timezone.utc) - timedelta(days=settings["days"])).strftime("%Y-%m-%dT%H:%M:%S")
         for _ in range(50):
-            if self.db.x("DELETE FROM admin_events WHERE id IN (SELECT id FROM admin_events WHERE at < ? ORDER BY at LIMIT ?)",
-                         (before, PRUNE_BATCH)) < PRUNE_BATCH:
+            if self._drop("SELECT id FROM admin_events WHERE at < ? ORDER BY at LIMIT ?", (before, PRUNE_BATCH)) < PRUNE_BATCH:
                 break
         for _ in range(500):
-            total = self.db.one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS size FROM admin_events") or {"n": 0, "size": 0}
-            if total["size"] <= settings["max_mb"] * 1024 * 1024 and total["n"] <= MAX_ROWS:
+            if self._totals[1] <= settings["max_mb"] * 1024 * 1024 and self._totals[0] <= MAX_ROWS:
                 break
-            self.db.x("DELETE FROM admin_events WHERE id IN (SELECT id FROM admin_events ORDER BY id LIMIT ?)", (PRUNE_BATCH,))
+            if not self._drop("SELECT id FROM admin_events ORDER BY id LIMIT ?", (PRUNE_BATCH,)):
+                break
+
+    def _drop(self, which: str, params: tuple) -> int:
+        """Delete these events, and take them off the totals. Counting all of them each time would hold everything up."""
+        with self.db.tx():
+            row = self.db.one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS size FROM admin_events WHERE id IN (%s)" % which, params) or {}
+            gone = self.db.x("DELETE FROM admin_events WHERE id IN (%s)" % which, params) if row.get("n") else 0
+        if self._totals is not None:
+            self._totals = [self._totals[0] - gone, self._totals[1] - int(row.get("size") or 0)]
+        return gone
 
     # -- life ------------------------------------------------------------------------------------
     async def start(self) -> None:
         if self.admin.may_write():
+            # Of programs that an older version of Cybertron has deleted, which did not know this table.
+            for row in self.db.q("SELECT DISTINCT program_id AS id FROM admin_events WHERE program_id IS NOT NULL AND program_id NOT IN "
+                                 "(SELECT id FROM programs)"):
+                self.program_deleted(row["id"], "")
             # Runs that the last stop of the server cut off have no ending yet.
             for run in self.db.q(
                     "SELECT r.id, r.program_id, r.status FROM runs r WHERE r.status<>'running' AND r.id IN (SELECT run_id FROM admin_events "
@@ -262,6 +280,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
     def program_deleted(self, program_id: int, slug: str) -> None:
         self.db.x("DELETE FROM admin_events WHERE program_id=? AND kind<>'change'", (program_id,))
         self.db.x("UPDATE admin_events SET program_id=NULL WHERE program_id=?", (program_id,))
+        self._totals = None
 
     # -- reading ---------------------------------------------------------------------------------
     @staticmethod
@@ -425,6 +444,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
         get_ctx(request)
         await read_json(request, allow_empty=True)
         gone = self.db.x("DELETE FROM admin_events")
+        self._totals = None
         self.admin.log("user", "recorder.cleared", {"events": gone})
         self.ctx.events.publish("admin.recorder", {"run_id": None, "program_id": None})
         return json_response({"ok": True, "removed": gone})

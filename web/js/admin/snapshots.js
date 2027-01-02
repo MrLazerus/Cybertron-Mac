@@ -31,6 +31,13 @@ function fileList(title, files, total) {
     h('ul', { class: 'snap-files mono' }, files.map((name) => h('li', { text: name })), total > files.length ? h('li', { class: 'hint', text: `and ${total - files.length} more` }) : null));
 }
 
+/** Going back when the present files cannot be kept. */
+async function dropAndGo(program, snap, run) {
+  if (await confirmDialog({ title: 'Go back without keeping the files of now?',
+    message: `Everything ${program.name} has made or changed since ${fullTime(snap.at)} is deleted for good. This cannot be undone. If the program is working, it is stopped first.`,
+    confirmLabel: 'Delete and go back', danger: true })) await run();
+}
+
 /** What would change, and the question. */
 async function askRestore(program, snap, onStarted) {
   const shown = h('div', { class: 'stack', role: 'status' }, h('p', { class: 'hint', text: 'Comparing the files…' }));
@@ -44,6 +51,11 @@ async function askRestore(program, snap, onStarted) {
     actions: [cancel, go],
   });
   let working = false;
+  const start = async (keep) => {
+    await api.post(`/api/admin/snapshots/${program.id}/${snap.id}/restore`, { stop: working, keep });
+    modal.close();
+    onStarted();
+  };
   try {
     const data = await api.get(`/api/admin/snapshots/${program.id}/${snap.id}/changes`);
     working = data.working;
@@ -55,14 +67,14 @@ async function askRestore(program, snap, onStarted) {
     if (working && !none) go.querySelector('.btn-label').textContent = 'Stop it and go back';
     go.disabled = none;
   } catch (err) {
-    replace(shown, resultLine('error', 'The files could not be compared', err.message));
+    // Too many or too large files must not be able to block the way back.
+    working = true;
+    const without = button('Go back without keeping them', { cls: 'danger', onClick: () => dropAndGo(program, snap, () => act(without, () => start(false))) });
+    replace(shown, resultLine('error', 'The files could not be compared', err.message),
+      h('p', { text: 'You can still go back. The files as they are now are then not kept, because they cannot be.' }), h('div', null, without));
     return;
   }
-  go.addEventListener('click', () => act(go, async () => {
-    await api.post(`/api/admin/snapshots/${program.id}/${snap.id}/restore`, { stop: working });
-    modal.close();
-    onStarted();
-  }));
+  go.addEventListener('click', () => act(go, () => start(true)));
 }
 
 /** The list for one program. Returns {node, destroy}. */
@@ -100,6 +112,15 @@ function programCard(programId) {
       h('div', { class: 'snap-actions' }, button('Go back', { icon: 'reset', cls: 'small', title: `Go back to ${fullTime(snap.at)}`, onClick: () => askRestore(program(), snap, read) }), remove));
   }
 
+  function withoutKeeping(data) {
+    const snap = data.snapshots.find((s) => s.id === data.result.id);
+    const go = button('Go back without keeping the files of now', { cls: 'danger small', onClick: () => dropAndGo(program(), snap, () => act(go, async () => {
+      await api.post(`/api/admin/snapshots/${programId}/${snap.id}/restore`, { stop: true, keep: false });
+      await read();
+    })) });
+    return h('div', null, go);
+  }
+
   let turn = 0;
   let restoring = false;
   const poll = () => {
@@ -132,7 +153,8 @@ function programCard(programId) {
     }) });
     replace(status, data.unfinished ? h('div', { class: 'callout callout-warn' }, icon('warn'), h('div', null,
       h('p', { text: 'Going back was cut off before it was done, so the files are a mixture of old and new.' }),
-      finish)) : data.result ? resultLine(data.result.ok && !data.result.failed ? 'ok' : data.result.ok ? 'warn' : 'error', data.result.ok ? 'Done' : 'That did not work', data.result.text) : null);
+      h('p', { text: 'The program does not work until this is finished, or until you go back to another snapshot.' }), finish)) : data.result ? resultLine(data.result.ok && !data.result.failed ? 'ok' : data.result.ok ? 'warn' : 'error', data.result.ok ? 'Done' : 'That did not work', data.result.text) : null,
+    !data.unfinished && data.result && !data.result.ok && data.snapshots.some((s) => s.id === data.result.id) ? withoutKeeping(data) : null);
     keepPlace(list, () => replace(list, data.snapshots.map(row)));
     none.hidden = data.snapshots.length > 0;
     used.textContent = `Snapshots of this program use ${bytes(data.bytes)} of at most ${bytes(data.settings.max_mb * 1024 * 1024)}.`;

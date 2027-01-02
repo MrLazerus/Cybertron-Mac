@@ -177,8 +177,56 @@ class GoingBackTests(SnapshotCase):
             found = await real(cmd, args, stdin)
             return {**found, "unfinished": number} if cmd == "snapshot-list" else found
         self.vm.run = run
-        await self.admin.snapshots._finish_interrupted()
+        task = asyncio.ensure_future(self.admin.snapshots._finish_interrupted())
+        self.addCleanup(task.cancel)
         await wait_until(lambda: any(call[0] == "snapshot-restore" for call in self.vm.calls), 5)
+
+    async def test_no_work_with_a_mixture_of_files(self):
+        number = await self.make()
+        real, broken = self.vm.run, [True]
+
+        async def run(cmd, args, stdin):
+            found = await real(cmd, args, stdin)
+            return {**found, "unfinished": number} if cmd == "snapshot-list" and broken[0] else found
+        self.vm.run = run
+        self.vm.fail["snapshot-restore"] = "the files could not be worked on to the end"
+        await self.call("POST", "%s/%s/restore" % (self.root, number), {}, expect=202)
+        self.assertFalse((await self.restored())["ok"])
+        asked = len(self.stub.requests)
+        await self.say("go", step("file_write", path="a.txt", content="1"), DONE)
+        await self.quiet()
+        self.assertEqual((len(self.stub.requests), self.ran()), (asked, []))
+        self.assertEqual(self.ctx.db.one("SELECT status FROM runs ORDER BY id DESC LIMIT 1")["status"], "error")
+        del self.vm.fail["snapshot-restore"]
+        broken[0] = False
+        await self.say("go", DONE)                  # the next run finishes it first
+        await self.quiet()
+        self.assertGreater(len(self.stub.requests), asked)
+        self.assertEqual(self.admin.snapshots._unfinished, {})
+
+    async def test_work_that_arrives_while_it_stops_does_not_count(self):
+        number = await self.make()
+        await self.call("PUT", self.url, {"approval_mode": "ask"})
+        await self.say("go", step("file_write", path="a.txt", content="1"))
+        await self.pending()
+        real = self.ctx.runtime.stop
+
+        async def stop(pid):
+            await real(pid)
+            await self.say("more", DONE)            # and its run waits for the restore
+            await wait_until(lambda: pid in self.admin.snapshots._parked, 5)
+        self.ctx.runtime.stop = stop
+        await self.call("POST", "%s/%s/restore" % (self.root, number), {"stop": True}, expect=202)
+        self.assertTrue((await self.restored())["ok"])
+        await self.quiet()
+
+    async def test_without_keeping(self):
+        self.grid.put("scout", HOME + "/a.txt", b"old")
+        number = await self.make()
+        self.grid.put("scout", HOME + "/a.txt", b"new")
+        await self.call("POST", "%s/%s/restore" % (self.root, number), {"keep": False}, expect=202)
+        self.assertEqual(((await self.restored())["safety"], self.text("a.txt")), (None, "old"))
+        self.assertEqual(len(await self.listed()), 1)
 
     async def test_gone_or_wrong(self):
         gone = "20270101-000000-0000"

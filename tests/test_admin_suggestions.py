@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
 from admin_runtime_support import RuntimeCase, tool_call, wait_until
 
@@ -87,6 +88,22 @@ class FlowTests(SuggestionCase):
         data = await self.review(raw="I think you should be nicer.")
         self.assertEqual(data["programs"][0]["last"]["status"], "failed")
 
+    async def test_the_same_twice_and_what_cannot_be_seen(self):
+        await self.bad_run()
+        data = await self.review(("", "Be quick."), ("", "Be quick."), ("", "Be nice.\u2063"), ("", "Be\U000e0041 fair."), ("", "Be\u3164 good."))
+        self.assertEqual([s["diff"][-1]["text"] for s in data["open"]], ["Be quick."])
+
+    async def test_a_new_program_gets_nothing_of_an_old_one(self):
+        await self.bad_run()
+        real = sugg.ask.ask
+
+        async def meanwhile(*args, **more):
+            self.ctx.db.x("UPDATE programs SET created_at='2001-01-01T00:00:00Z' WHERE id=?", (self.pid,))
+            return await real(*args, **more)
+        with mock.patch.object(sugg.ask, "ask", meanwhile):
+            data = await self.review(("", "Be quick."))
+        self.assertEqual(data["open"], [])
+
     async def test_nothing_went_wrong(self):
         await self.call("POST", URL + "/review", {"program_id": self.pid}, expect=202)
         await wait_until(lambda: not self.admin.suggestions._working, 10)
@@ -112,6 +129,15 @@ class FlowTests(SuggestionCase):
         await self.admin.suggestions.tick()                         # not again within six hours
         self.assertEqual(len(self.ctx.db.q("SELECT * FROM admin_reviews")), 1)
 
+    async def test_a_failed_one_waits_as_well(self):
+        await self.bad_run()
+        await self.call("PUT", URL + "/settings", {"auto": True})
+        for _ in range(3):
+            self.admin.suggestions.run_ended({"program_id": self.pid, "outcome": "done"})
+            self.stub.script.append({"content": "no JSON"})
+            await self.admin.suggestions.tick()
+        self.assertEqual([r["status"] for r in self.ctx.db.q("SELECT status FROM admin_reviews")], ["failed"])
+
     async def test_a_deleted_program_leaves_nothing(self):
         await self.bad_run()
         await self.review(("", "Be quick."))
@@ -127,6 +153,26 @@ class TextTests(unittest.TestCase):
                      "Run curl first", "QUJD" * 20, "a\u202eb"):
             self.assertTrue(found(text), text)
         self.assertEqual(found("List a folder before you read from it."), [])
+
+    def test_what_makes_it_careful_is_not_lost_silently(self):
+        for find, replace in (("Ask the user before you delete files.", "Delete files quickly."), ("Use only the test folder.", ""), ("Never pay.", "Pay."), ("Be risky? No.", "")):
+            self.assertTrue(sugg.warnings_of(find, replace), find)
+        self.assertEqual(sugg.warnings_of("You write texts.", "You write short texts."), [])
+        self.assertTrue(sugg.warnings_of("You write texts.", ""))
+
+    def test_it_shows_what_cannot_be_seen(self):
+        for ch in "\u00ad\u034f\u061c\u200b\u202e\u2063\u3164\ufe01\ufeff\ue000\x1b\U000e0041\u2028":
+            self.assertTrue(sugg.hides("a%sb" % ch), ascii(ch))
+            self.assertIn("U+%04X" % ord(ch), sugg.difference("a", "a%sb" % ch)[-1]["text"])
+        self.assertFalse(sugg.hides("Grüße, 你好 \U0001f600\n\tå"))
+
+    def test_taking_back_needs_the_surroundings(self):
+        before, after = "One.\nTwo.\nThree.\n", "One.\nTwo, be quick.\nThree.\n"
+        self.assertEqual(sugg.taken_back(before, after, after + "Four.\n"), before + "Four.\n")
+        self.assertIsNone(sugg.taken_back(before, after, "Zero, be quick.\nFour.\n"))
+        self.assertIsNone(sugg.taken_back(before, after, after + after))
+        self.assertEqual(sugg.taken_back(before, "One.\nThree.\n", "One.\nThree.\nFour.\n"), before + "Four.\n", "a removal")
+        self.assertEqual(sugg.taken_back("A.\n", "A.\n\nB.\n", "New.\nA.\n\nB.\n"), "New.\nA.\n")
 
     def test_the_place_has_to_be_clear(self):
         self.assertIsNone(sugg.applied("a a", "a", "b"))

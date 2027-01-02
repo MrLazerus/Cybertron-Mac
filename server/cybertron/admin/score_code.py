@@ -3,8 +3,9 @@
 The server holds every key and every conversation, so code from a model is never executed in it. This reads the syntax
 tree and does by itself what the tree says, for the part of the language that such a small function needs: numbers,
 texts, lists, loops, functions. There are no imports, no attributes besides a list of harmless methods, no files and no
-way to an object of the server. Steps and memory are counted. What it does not know is ``Unjudged`` and counts neither
-for nor against the model.
+way to an object of the server. Steps and memory are counted, and all of it happens in a process of its own, with limits
+of the system and no secrets in it: a single comparison can take for ever without being a step. What it does not know is
+``Unjudged`` and counts neither for nor against the model.
 """
 
 from __future__ import annotations
@@ -13,6 +14,9 @@ import ast
 import builtins as python
 import operator
 import re
+import subprocess
+import sys
+import textwrap
 from typing import Any, Callable
 
 MAX_SOURCE = 20_000
@@ -21,6 +25,7 @@ MAX_CELLS = 3_000_000           # characters and elements made in all
 MAX_SIZE = 200_000              # in one text or list
 MAX_BITS = 20_000               # in one number
 MAX_DEPTH = 40
+CPU_SECONDS, WALL_SECONDS, CHILD_BYTES = 5, 15, 512 * 1024 * 1024
 
 
 class Unjudged(Exception):
@@ -433,6 +438,8 @@ class Interpreter:
         left = self._eval(node.left, scope)
         for op, right_node in zip(node.ops, node.comparators):
             right = self._eval(right_node, scope)
+            if isinstance(op, (ast.In, ast.NotIn)) and isinstance(right, range) and type(left) is not int:
+                raise Unjudged("range")         # Python would try every number
             self._step((_length(left) + _length(right)) // 50)
             if not _COMPARE[type(op)](left, right):
                 return False
@@ -584,16 +591,30 @@ def _weight(value: Any) -> int:
     return total
 
 
-def code_in(answer: str) -> str:
-    """The code of an answer: the longest fenced block, or all of it."""
-    blocks = re.findall(r"```[A-Za-z0-9]*[ \t]*\n(.*?)```", answer, re.S)
-    return max(blocks, key=len) if blocks else answer
+def code_in(answer: str, name: str = "") -> str:
+    """The code of an answer: the longest fenced block, if possible of those that define the function, or all of it."""
+    answer = answer.replace("\r\n", "\n")
+    blocks = [textwrap.dedent(found[1]) for found in re.findall(r"(?ms)^[ \t]*(```+|~~~+)[^\n`]*\n(.*?)(?:^[ \t]*\1|\Z)", answer)]
+    right = [block for block in blocks if name and re.search(r"(?m)^def %s\b" % re.escape(name), block)]
+    return max(right or blocks, key=len) if blocks else answer
 
 
 def passes(answer: str, name: str, cases: list[tuple[tuple, Any]]) -> bool:
-    """Does the function give the right result for every case? Raises Unjudged."""
+    """Does the function give the right result for every case? Raises Unjudged. Waits for a process, so not for the event loop."""
     try:
-        program = Interpreter(code_in(answer))
+        done = subprocess.run([sys.executable, "-I", "-S", __file__], input=repr((code_in(answer, name), name, cases)).encode("utf-8", "replace"),
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=WALL_SECONDS, env={}, cwd="/", check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise Unjudged("took too long") from exc
+    if done.stdout.strip() not in (b"right", b"wrong"):
+        raise Unjudged("too much, or not known here")
+    return done.stdout.strip() == b"right"
+
+
+def judge(source: str, name: str, cases: list[tuple[tuple, Any]]) -> bool:
+    """What the process does."""
+    try:
+        program = Interpreter(source)
         for args, right in cases:
             value = program.call(name, *_copy(args))
             if isinstance(value, _VIEWS):
@@ -611,3 +632,22 @@ def _copy(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return type(value)(_copy(v) for v in value)
     return dict(value) if isinstance(value, dict) else value
+
+
+def _main() -> None:
+    import resource
+    for what, most in ((resource.RLIMIT_CPU, CPU_SECONDS), (resource.RLIMIT_AS, CHILD_BYTES), (resource.RLIMIT_CORE, 0), (resource.RLIMIT_FSIZE, 0)):
+        try:
+            resource.setrlimit(what, (most, most))
+        except (ValueError, OSError):
+            pass                        # a Mac does not know all of them
+    source, name, cases = ast.literal_eval(sys.stdin.buffer.read().decode("utf-8"))
+    try:
+        word = "right" if judge(source, name, cases) else "wrong"
+    except (Unjudged, MemoryError, RecursionError):
+        word = "unjudged"
+    sys.stdout.write(word)
+
+
+if __name__ == "__main__":
+    _main()

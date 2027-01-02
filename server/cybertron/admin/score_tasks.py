@@ -12,7 +12,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .ask import json_in
 from .score_code import Unjudged, passes
 
 KINDS = ("coding", "writing", "instructions", "tools")
@@ -214,7 +213,7 @@ def write_summary(r: random.Random) -> Question:
 def write_without(r: random.Random) -> Question:
     word, banned = r.choice((("winter", "cold"), ("the sea", "water"), ("a bakery", "bread"), ("a library", "book")))
     return _written("Without a given word", "Write two sentences about %s without using the word \"%s\" or a word that contains it. Write only the two sentences." % (word, banned),
-                    lambda text: _count_words(text) >= 8 and banned not in text.lower())
+                    lambda text: _count_words(text) >= 8 and banned not in text.lower() and len(re.findall(r"[.!?]+[\"'”’)]*(?=\s|$)", text)) == 2)
 
 
 def write_correct(r: random.Random) -> Question:
@@ -227,12 +226,13 @@ def write_correct(r: random.Random) -> Question:
 
 
 def write_table(r: random.Random) -> Question:
-    rows = [(name, r.randint(10, 99)) for name in r.sample(NAMES, 3)]
+    rows = list(zip(r.sample(NAMES, 3), r.sample(range(10, 100), 3)))           # never the same number twice
     want = sorted(rows, key=lambda row: -row[1])
 
     def check(text: str) -> bool:
-        cells = [[c.strip() for c in line.strip("|").split("|")] for line in _lines(text) if line.startswith("|")]
-        return len(cells) == 5 and len(_lines(text)) == 5 and cells[0] == ["Name", "Points"] and [tuple(c) for c in cells[2:]] == [(n, str(p)) for n, p in want]
+        lines = [line for line in _lines(text) if not line.startswith("```")]
+        cells = [[c.strip(" *") for c in line.strip("|").split("|")] for line in lines if "|" in line]
+        return len(cells) == 5 and len(lines) == 5 and cells[0] == ["Name", "Points"] and [tuple(c) for c in cells[2:]] == [(n, str(p)) for n, p in want]
     return _written("A table", "Make a Markdown table with the columns Name and Points, the most points first. Write only the table.\n\n" + ", ".join("%s has %d points" % row for row in rows), check)
 
 
@@ -250,8 +250,8 @@ def follow_sum(r: random.Random) -> Question:
 def follow_order(r: random.Random) -> Question:
     people = r.sample(NAMES, 4)
     a, b, c, d = people
-    return _exact("Put in order", "Four people stand in a line. %s stands directly behind %s. %s is first. %s is last. Write the four names from first to last, separated by commas.%s"
-                  % (c, b, a, d, PLAIN), ", ".join(people))
+    return Question("instructions", "Put in order", _ask("Four people stand in a line. %s stands directly behind %s. %s is first. %s is last. Write the four names from first to last, separated by commas.%s"
+                  % (c, b, a, d, PLAIN)), lambda result: [same(part) for part in _said(result).split(",")] == [same(name) for name in people])
 
 
 def follow_list(r: random.Random) -> Question:
@@ -281,8 +281,11 @@ def follow_json(r: random.Random) -> Question:
     text = "Order: %s needs %d %s. %s" % (name, count, thing, "It has to be there as soon as possible!" if right["urgent"] else "There is no hurry at all.")
 
     def check(result: Any) -> bool:
-        said = _said(result)
-        return json_in(said) == right and not re.sub(r"```(json)?", "", said).strip().partition("{")[0]
+        try:
+            found = json.loads(re.sub(r"^```(json)?\s*|\s*```$", "", _said(result)))
+        except (ValueError, RecursionError):
+            return False                    # also when there are words around it
+        return found == right and type(found["urgent"]) is bool and type(found["quantity"]) is int
     return Question("instructions", "Facts as JSON", _ask("Read the order and reply with one JSON object with the keys customer (text), quantity (number), item (text, as written) and urgent (true or false). "
                                                            "Reply with the JSON only.\n\n" + text), check)
 
@@ -355,9 +358,17 @@ def _used(name: str, args: dict, answer: str) -> list[dict]:
             {"role": "tool", "tool_call_id": "call_1", "content": answer}]
 
 
+def _city(value: Any) -> str:
+    return same(str(value).partition(",")[0])           # "Vienna, Austria" is right, too
+
+
 def tool_choose(r: random.Random) -> Question:
     city = r.choice(("Lisbon", "Oslo", "Vienna", "Dublin"))
-    return _call("Choose the right tool", _ask("Do I need an umbrella in %s today?" % city, SYSTEM), ("get_weather", {"city": city}))
+
+    def check(result: Any) -> bool:
+        calls = calls_of(result)
+        return len(calls) == 1 and calls[0][0] == "get_weather" and set(calls[0][1] or ()) == {"city"} and _city(calls[0][1]["city"]) == same(city)
+    return Question("tools", "Choose the right tool", _ask("Do I need an umbrella in %s today?" % city, SYSTEM), check, _tools(), True)
 
 
 def tool_path(r: random.Random) -> Question:
@@ -379,7 +390,7 @@ def tool_two(r: random.Random) -> Question:
     a, b = r.sample(("Lisbon", "Oslo", "Vienna", "Dublin"), 2)
 
     def check(result: Any) -> bool:             # one after the other is as good as both at once
-        cities = [same(str((args or {}).get("city"))) for name, args in calls_of(result) if name == "get_weather"]
+        cities = [_city((args or {}).get("city")) for name, args in calls_of(result) if name == "get_weather"]
         return bool(cities) and len(cities) == len(result.tool_calls) and len(set(cities)) == len(cities) and set(cities) <= {same(a), same(b)}
     return Question("tools", "Two things to look up", _ask("Is it warmer in %s or in %s today? Look both up." % (a, b), SYSTEM), check, _tools(), True)
 
@@ -392,7 +403,8 @@ def tool_none(r: random.Random) -> Question:
 def tool_result(r: random.Random) -> Question:
     city, degrees = r.choice(("Lisbon", "Oslo", "Vienna")), r.randint(3, 34)
     messages = _ask("How many degrees does it have in %s today?" % city, SYSTEM) + _used("get_weather", {"city": city}, '{"sky": "cloudy", "degrees": %d, "wind": 41}' % degrees)
-    return Question("tools", "Use the result", messages, lambda result: not result.tool_calls and re.search(r"\b%d\b" % degrees, _said(result)) is not None and "41" not in _said(result), _tools())
+    return Question("tools", "Use the result", messages, lambda result: not result.tool_calls and re.search(r"\b%d\b" % degrees, _said(result)) is not None
+                    and not re.search(r"\b41\s*(°|degree)", _said(result)), _tools())
 
 
 def tool_retry(r: random.Random) -> Question:

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
+import re
 import time
 import unittest
+from unittest import mock
 
 from admin_runtime_support import RuntimeCase, tool_call, wait_until
 
 from cybertron.admin import score_tasks as tasks
-from cybertron.admin import scorecards
+from cybertron.admin import score_code, scorecards
 from cybertron.admin.score_code import Interpreter, Unjudged, code_in, passes
 from cybertron.llm import LLMResult
 
@@ -67,6 +70,25 @@ class CodeTests(unittest.TestCase):
                 Interpreter("def f(x):\n    %s" % body).call("f", 1)
         self.assertLess(time.monotonic() - began, 20)
 
+    def test_one_endless_operation_cannot_hold_up_the_server(self):
+        nested = "a = (1,)\n    b = (1,)\n    for i in range(40):\n        a, b = (a, a), (b, b)\n    "
+        began = time.monotonic()
+        for body in ("return 1.5 in range(10 ** 18)", nested + "return a == b", nested + "return {a: 1}", nested + "return [a].count(b)", nested + "return sorted([a, b])"):
+            with self.assertRaises(Unjudged, msg=body):
+                passes("def f():\n    %s" % body, "f", [((), 1)])
+        self.assertLess(time.monotonic() - began, 60)
+
+    def test_the_process_knows_nothing(self):
+        with mock.patch.dict(os.environ, {"CYBERTRON_TEST_WORD": "hidden"}), mock.patch.object(score_code.subprocess, "run", wraps=score_code.subprocess.run) as run:
+            self.assertTrue(passes("def f(a):\n    return a", "f", [(([1, None, True, "ä\n"],), [1, None, True, "ä\n"])]))
+        self.assertEqual((run.call_args.kwargs["env"], run.call_args.args[0][1:3]), ({}, ["-I", "-S"]))
+
+    def test_which_block_is_the_code(self):
+        good = "def f():\n    return 1\n"
+        for text in ("```python\r\ndef f():\r\n    return 1\r\n```", "1. Here:\n   ```python\n   def f():\n       return 1\n   ```", "~~~\n%s~~~" % good, "```python\n" + good,
+                     "```\n%s```\nUse it:\n```\nprint(f())\nprint('a long example that is not the function')\n```" % good):
+            self.assertTrue(passes(text, "f", [((), 1)]), text)
+
     def test_more_of_the_language(self):
         program = Interpreter("TOP = 3\ndef f(a, *rest, b=2):\n    total = 0\n    def add(n):\n        nonlocal total\n        total += n\n    for i, x in enumerate(rest, 1):\n"
                               "        if x == 0:\n            continue\n        add(i * x)\n    else:\n        add(TOP)\n    (p, *q), r = [a, 9, 8], b\n"
@@ -94,6 +116,39 @@ class QuestionTests(unittest.TestCase):
         self.assertFalse(unknown.check(answer("42")))
         self.assertFalse(tasks.follow_foreign(r).check(answer("BANANA")))
         self.assertTrue(tasks.same("  `Paris.` ") == tasks.same("paris"))
+
+    def test_right_in_another_form(self):
+        r = random.Random
+        for n in range(8):
+            order = tasks.follow_order(r(n))
+            words = order.messages[1]["content"].replace(".", "").split()
+            first, last = words[words.index("first") - 2], words[words.index("last") - 2]
+            second = words[words.index("behind") + 1]
+            third = words[words.index("stands") - 1]
+            self.assertTrue(order.check(answer(",".join((first, second, third, last)))))
+            self.assertFalse(order.check(answer(",".join((second, first, third, last)))))
+            table = tasks.write_table(r(n))
+            rows = sorted(re.findall(r"(\w+) has (\d+) points", table.messages[1]["content"]), key=lambda row: -int(row[1]))
+            text = "| Name | Points |\n|---|---:|\n" + "\n".join("| %s | %s |" % row for row in rows)
+            self.assertTrue(table.check(answer("```markdown\n%s\n```" % text)))
+            self.assertFalse(table.check(answer("Here it is:\n" + text)))
+            result = tasks.tool_result(r(n))
+            degrees = json.loads(result.messages[-1]["content"])["degrees"]
+            self.assertTrue(result.check(answer("%d degrees, cloudy, wind 41" % degrees)))
+            self.assertFalse(result.check(answer("41 degrees")))
+            choose = tasks.tool_choose(r(n))
+            city = choose.messages[1]["content"].split()[6]
+            self.assertTrue(choose.check(answer("", ("get_weather", {"city": city + ", Europe"}))))
+            self.assertFalse(choose.check(answer("", ("get_weather", {"city": "Rome"}))))
+            order = tasks.follow_json(r(n))
+            found = re.search(r"Order: (\w+) needs (\d+) (\w+)\. (It has)?", order.messages[1]["content"])
+            right = {"customer": found[1], "quantity": int(found[2]), "item": found[3], "urgent": bool(found[4])}
+            self.assertTrue(order.check(answer("```json\n%s\n```" % json.dumps(right))))
+            self.assertFalse(order.check(answer(json.dumps(right) + "\nAnything else?")))
+            self.assertFalse(order.check(answer(json.dumps({**right, "urgent": int(right["urgent"])}))))
+            without = tasks.write_without(r(n))
+            self.assertTrue(without.check(answer("It is a quiet place to be. People like to go there!")))
+            self.assertFalse(without.check(answer("It is a quiet place to be and people like to go there.")))
 
     def test_tool_calls(self):
         q = tasks.tool_fields(random.Random(3))
@@ -185,6 +240,23 @@ class RunTests(ScoreCase):
         await self.finished("stopped")
         hold.set()
 
+    async def test_an_answer_that_was_cut_off_is_not_wrong(self):
+        self.stub.script = [lambda body: {"content": "My ans", "finish": "length"}] * 60
+        await self.begin()
+        await self.finished()
+        data = (await self.call("GET", URL))["models"][0]["last"]
+        self.assertEqual((data["not_judged"], data["kinds"]["writing"]["count"]), (tasks.PER_ROUND, 0))
+        self.assertIn("could be judged", self.cards.fit(self.provider["id"], "stub-model", "coder")["text"])
+
+    async def test_a_provider_that_is_deleted_during_a_test(self):
+        def reply(body):
+            self.ctx.db.x("UPDATE providers SET base_url='http://127.0.0.1:1/v1'")
+            return {"content": "My answer"}
+        self.stub.script = [reply] * 60
+        await self.begin()
+        await self.finished("failed")
+        self.assertEqual(len(self.stub.requests), 1)
+
     async def test_a_model_that_does_not_answer(self):
         self.stub.script = [{"status": 401, "error": "no"}] * 3
         await self.begin()
@@ -225,7 +297,10 @@ class JudgementTests(ScoreCase):
         self.store("new", .1)
         self.store("new", .9)
         self.store("new", .3)
-        self.assertIn("did worse than in its test before", (await self.call("GET", URL))["warnings"][0]["text"])
+        found = (await self.call("GET", URL))["warnings"][0]
+        self.assertIn("did worse than in its test before", found["text"])
+        await self.call("POST", URL + "/seen", {"test": found["test"]})
+        self.assertEqual((await self.call("GET", URL))["warnings"], [])
 
     async def test_another_provider_with_the_same_number_gets_no_scores(self):
         self.store("stub-model", .95)

@@ -119,12 +119,29 @@ class RecorderTests(unittest.IsolatedAsyncioTestCase):
         page = await get("limit=1")
         self.assertEqual((len(page["runs"]), page["more"]), (1, True))
 
+    async def test_the_totals_stay_right(self):
+        self.rec.prune()
+        for n in range(30):
+            self.rec.note("question", run_id=None, program_id=None, text="q%d" % n)
+        self.db.x("UPDATE admin_events SET at='2001-01-01T00:00:00.000Z' WHERE id IN (SELECT id FROM admin_events ORDER BY id LIMIT 7)")
+        self.rec.prune()
+        use = self.rec.usage()
+        self.assertEqual(self.rec._totals, [use["events"], use["bytes"]])
+
+    async def test_events_of_a_program_an_older_version_has_deleted(self):
+        self.db.x("INSERT INTO admin_events(at, kind, program_id, size) VALUES(?, 'tool', 9999, 5)", (serialize.now_iso(),))
+        self.db.x("INSERT INTO admin_events(at, kind, program_id, size) VALUES(?, 'change', 9999, 5)", (serialize.now_iso(),))
+        await self.rec.start()
+        rows = self.db.q("SELECT kind, program_id FROM admin_events WHERE size=5")
+        self.assertEqual(rows, [{"kind": "change", "program_id": None}])
+
     async def test_storage_stays_bounded(self):
         self.db.set_setting("admin_recorder", json.dumps({"on": True, "days": 30, "max_mb": 10}))
         self.rec._settings = None
         for n in range(3000):
             self.db.x("INSERT INTO admin_events(at, kind, size) VALUES(?, 'tool', 5000)", (serialize.now_iso(),))
         self.db.x("UPDATE admin_events SET at='2001-01-01T00:00:00.000Z' WHERE id<=10")
+        self.rec._totals = None                 # these did not go through the recorder
         self.rec.prune()
         use = self.rec.usage()
         self.assertLessEqual(use["bytes"], 10 * 1024 * 1024)

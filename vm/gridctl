@@ -125,7 +125,7 @@ ROOT = os.environ.get("GRIDCTL_ROOT", "").rstrip("/") if DRY else ""
 MUTATING = frozenset(
     "program-create program-delete desktop-start desktop-stop desktop-restart program-env "
     "program-sudo program-internet program-localnet firewall-sync firewall-check "
-    "update-wait update-cancel update-apply update-web feature-lock gpu-link devices-check snapshot-restore".split()
+    "update-wait update-cancel update-apply update-web feature-lock gpu-link devices-check".split()  # snapshot-restore takes the lock itself, for the short parts
 )
 
 USAGE = """usage: gridctl <command> [args]
@@ -164,7 +164,8 @@ USAGE = """usage: gridctl <command> [args]
   snapshot-create <slug> auto|manual <max_mb>    (keep the program's files as they are now; why, as JSON, on stdin)
   snapshot-list <slug>      (read-only)
   snapshot-compare <slug> <id>                   (what going back would change; read-only)
-  snapshot-restore <slug> <id> <max_mb>          (stops the program, keeps its files as they are, goes back, starts it)
+  snapshot-restore <slug> <id> <max_mb> [without]   (stops the program, keeps its files as they are, goes back, starts
+                                                     it; "without": what was made since is deleted and not kept)
   snapshot-delete <slug> <id>
   list
   storage-usage             how much the home folders of the programs take up (read-only, numbers only)
@@ -1892,6 +1893,7 @@ def cmd_program_create(slug: str, display: int, internet=None) -> dict:
             cmd += ["--user-group"]
         run(cmd + [user])
         created = True
+        forget_snapshots(slug)          # left behind when an older version of Cybertron deleted the program
     if not DRY:
         entry = user_entry(user)
         if not entry:
@@ -2016,10 +2018,7 @@ def cmd_program_delete(slug: str) -> dict:
         note("remove %s" % program_dev_dir(slug))
         if files_are_real():
             remove_tree(program_dev_dir(slug))
-    if os.path.lexists(P(SNAPSHOT_DIR + "/" + slug)):       # a new program of this name must not find them
-        note("remove the snapshots of %s" % slug)
-        if files_are_real():
-            remove_tree(P(SNAPSHOT_DIR + "/" + slug))
+    forget_snapshots(slug)
     firewall = firewall_soft()
     return {"ok": True, "slug": slug, "removed_user": removed_user, "firewall": firewall}
 
@@ -2028,6 +2027,7 @@ def cmd_desktop(action: str, slug: str) -> dict:
     require_conf(slug)
     if action != "stop":
         refuse_sudo_beside_gpu(slug)
+        refuse_during_restore(slug)
     if action == "start":
         firewall_ensure(slug)
         ensure_program_tmp(slug)
@@ -2590,19 +2590,63 @@ def cmd_snapshot_create(slug: str, kind: str, max_mb: int) -> dict:
     return with_snapshots(slug, lambda store: store.create(kind, max_mb, head if isinstance(head, dict) else {}))
 
 
-def cmd_snapshot_restore(slug: str, number: str, max_mb: int) -> dict:
+def cmd_snapshot_restore(slug: str, number: str, max_mb: int, force: bool) -> dict:
+    """Copying can take long, and the other programs must not wait for it: the lock of gridctl is held only while units are
+    stopped and started and while the files change. The store has a lock of its own for all of it."""
+    held = []
+
+    def hold() -> None:
+        held.append(acquire_lock())
+        refuse_during_update("snapshot-restore")        # one may have begun since
+
+    def release() -> None:
+        while held:
+            lock = held.pop()
+            if lock is not None:
+                lock.close()
+
     def job(store) -> dict:
         store.entries(number)               # fails before the program is stopped
-        running = unit_state(unit_desktop(slug)) not in ("inactive", "failed")
+        running = store.mark(number, unit_state(unit_desktop(slug)) not in ("inactive", "failed"))
         try:
-            stop_units(slug)
-            return store.restore(number, max_mb)
+            try:
+                hold()
+                stop_units(slug)
+            finally:
+                release()
+            return store.restore(number, max_mb, force, hold)
         finally:
-            if running:
-                firewall_ensure(slug)
-                ensure_program_tmp(slug)
-                start_units(slug)
+            if not held:
+                held.append(acquire_lock())
+            try:
+                if running and read_conf(slug):         # it may have been deleted meanwhile
+                    firewall_ensure(slug)
+                    ensure_program_tmp(slug)
+                    start_units(slug)
+                store.settle()
+            finally:
+                release()
     return with_snapshots(slug, job)
+
+
+def refuse_during_restore(slug: str) -> None:
+    """The desktop must not start while the files of the program are being put back."""
+    folder = P(SNAPSHOT_DIR + "/" + slug)
+    if not os.path.exists(folder + "/restore.json"):
+        return
+    with open(folder + "/lock", "a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise GridError("the files of this program are being put back right now; try again when that is done")
+
+
+def forget_snapshots(slug: str) -> None:
+    """A new program of this name must not find them."""
+    if os.path.lexists(P(SNAPSHOT_DIR + "/" + slug)):
+        note("remove the snapshots of %s" % slug)
+        if files_are_real():
+            remove_tree(P(SNAPSHOT_DIR + "/" + slug))
 
 
 def cmd_list() -> dict:
@@ -3454,8 +3498,10 @@ def dispatch(command: str, args: list) -> dict:
         number = check_snapshot_id(args[1])
         return with_snapshots(check_slug(args[0]), lambda store: store.compare(number))
     if command == "snapshot-restore":
-        need(args, 3)
-        return cmd_snapshot_restore(check_slug(args[0]), check_snapshot_id(args[1]), check_snapshot_mb(args[2]))
+        if len(args) == 4 and args[3] != "without":
+            raise UsageError("expected: without")
+        need(args, 4 if len(args) == 4 else 3)
+        return cmd_snapshot_restore(check_slug(args[0]), check_snapshot_id(args[1]), check_snapshot_mb(args[2]), len(args) == 4)
     if command == "snapshot-delete":
         need(args, 2)
         number = check_snapshot_id(args[1])
