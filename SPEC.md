@@ -1697,7 +1697,7 @@ nowhere, and the parent checks every path that arrives.
 
 **The store** is `/var/lib/cybertron-snapshots/<slug>` (0700, root). Contents are kept once, compressed, under their
 SHA-256; a snapshot is a list of entries. A file is read again only when its size, mtime, ctime or inode has changed; a
-program cannot set its ctime. `gridctl program-delete` and uninstalling remove the store, and so
+program cannot set its ctime. Files that changed in the last two minutes, and all files when going back, are always read. `gridctl program-delete` and uninstalling remove the store, and so
 does `program-create` for a new account, because an older version of Cybertron does not know the store.
 
 **Left out**, and left alone by a restore: `.cache`, the trash, the browser profile and `terminal.log`; pipes, sockets and
@@ -1716,10 +1716,10 @@ space, the new one is refused and everything else stays. Only a safety snapshot 
 3. A safety snapshot is taken, so that going back can be undone. Files and folders that the program has locked (`chmod 000`) are opened for it, so nothing can withdraw from this.
 4. Everything new is written to `~/.cybertron-restore`. Until all of it is there and its SHA-256 is right, nothing has changed.
 5. The journal notes that changes begin. Then files are deleted and moved into place, one rename each.
-6. The desktop starts when it ran before, and the journal goes. The chat and the history of the program say what happened.
+6. The journal notes that the files are done. The desktop starts when it ran before, and the journal goes. The chat and the history of the program say what happened.
 
-Cut off in step 5, the files are a mixture. The journal then blocks new snapshots and every run of
-the program, and the restore is run again when the server starts, after a while, before the next run, or with "Finish it" on
+Cut off in step 5, the files are a mixture. The journal then blocks new snapshots, the desktop and every
+run of the program, and the restore is run again when the server starts, after a while, before the next run, or with "Finish it" on
 the page. Going back to another snapshot also ends it. That is safe: what is right already is not touched. The journal and the
 "everything is ready before anything changes" order are taken from the upgrade (section 12); its code works on the
 installation and the database as a whole, so it is not shared. Both commands are refused while an upgrade copies.
@@ -1727,7 +1727,7 @@ The lock of gridctl is held only while units stop and start and while files chan
 
 **Without keeping the present.** A program can fill its home until no snapshot of it is possible. The page then offers to go
 back without one, in a dialog of its own. Everything the snapshot does not have is then deleted first, without being listed
-before, also files over 1 GB; what the snapshot had left out stays. This cannot be undone.
+before, also files over 1 GB; what the snapshot had left out stays, with everything in it. All of the snapshot is read and checked before. This cannot be undone.
 
 **Settings**: `admin_snapshots` = `{"auto": true, "max_mb": 2048}`. Nothing else is in the database.
 

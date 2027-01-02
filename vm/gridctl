@@ -2559,8 +2559,8 @@ def check_snapshot_mb(value: str) -> int:
     return int(value)
 
 
-def with_snapshots(slug: str, job):
-    """Run job(store) while nobody else works on the snapshots of this program."""
+def with_snapshots(slug: str, job, impatient=None):
+    """Run job(store) while nobody else works on the snapshots of this program. ``impatient``: called when that takes long."""
     require_conf(slug)
     module = snapshot_module()
     who = None
@@ -2572,7 +2572,7 @@ def with_snapshots(slug: str, job):
     elif not ROOT:
         return {"ok": True}
     try:
-        with module.Store(P(SNAPSHOT_DIR), slug, P(home_dir(slug)), who) as store:
+        with module.Store(P(SNAPSHOT_DIR), slug, P(home_dir(slug)), who, impatient=impatient) as store:
             return job(store)
     except module.SnapshotError as exc:
         raise GridError(str(exc))
@@ -2605,28 +2605,53 @@ def cmd_snapshot_restore(slug: str, number: str, max_mb: int, force: bool) -> di
             if lock is not None:
                 lock.close()
 
-    def job(store) -> dict:
-        store.entries(number)               # fails before the program is stopped
-        running = store.mark(number, unit_state(unit_desktop(slug)) not in ("inactive", "failed"))
+    def stop() -> None:
         try:
-            try:
-                hold()
-                stop_units(slug)
-            finally:
-                release()
-            return store.restore(number, max_mb, force, hold)
+            hold()
+            stop_units(slug)
         finally:
-            if not held:
-                held.append(acquire_lock())
+            release()
+
+    def start() -> None:
+        if not held:
+            held.append(acquire_lock())
+        try:
+            if read_conf(slug):             # it may have been deleted meanwhile
+                firewall_ensure(slug)
+                ensure_program_tmp(slug)
+                start_units(slug)
+        finally:
+            release()
+
+    def job(store) -> dict:
+        nonlocal started
+        store.entries(number)               # fails before the program is stopped
+        running = store.mark(number, ran)
+        started = True                      # from here on the desktop is looked after below
+        try:
+            stop()
+            return store.restore(number, max_mb, force, hold, release)
+        finally:
             try:
-                if running and read_conf(slug):         # it may have been deleted meanwhile
-                    firewall_ensure(slug)
-                    ensure_program_tmp(slug)
-                    start_units(slug)
+                if running and not store.mixed():       # nobody works with a mixture of old and new files
+                    start()
                 store.settle()
             finally:
                 release()
-    return with_snapshots(slug, job)
+
+    require_conf(slug)
+    ran, started = unit_state(unit_desktop(slug)) not in ("inactive", "failed"), False
+    stopped = []
+
+    def impatient() -> None:
+        """A snapshot is being made, and that is work of a process which the program can stop. It ends with the program."""
+        stopped.append(True)
+        stop()
+    try:
+        return with_snapshots(slug, job, impatient)
+    finally:
+        if stopped and ran and not started:
+            start()
 
 
 def refuse_during_restore(slug: str) -> None:
@@ -2634,6 +2659,9 @@ def refuse_during_restore(slug: str) -> None:
     folder = P(SNAPSHOT_DIR + "/" + slug)
     if not os.path.exists(folder + "/restore.json"):
         return
+    pending = read_json_file(SNAPSHOT_DIR + "/" + slug + "/restore.json")
+    if pending.get("begun") is True and pending.get("done") is not True:
+        raise GridError("going back to a snapshot was cut off, so the files of this program are a mixture; finish that first")
     with open(folder + "/lock", "a") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

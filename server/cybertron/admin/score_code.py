@@ -67,7 +67,8 @@ _VIEWS = (type({}.keys()), type({}.values()), type({}.items()))
 
 
 class _Scope:
-    def __init__(self, parent: "_Scope | None" = None):
+    def __init__(self, parent: "_Scope | None" = None, loop: bool = False):
+        self.loop = loop                    # of a comprehension: := binds outside of it
         self.names: dict[str, Any] = {}
         self.outer: set[str] = set()        # nonlocal and global names
         self.parent = parent
@@ -237,6 +238,19 @@ class Interpreter:
             self._bind(node.target, self._eval(node.value, scope), scope)
 
     def _do_AugAssign(self, node: Any, scope: _Scope) -> None:
+        if isinstance(node.target, ast.Subscript):          # a[f()] += 1 calls f once
+            if isinstance(node.target.slice, ast.Slice):
+                raise Unjudged("slice")
+            holder, at = self._eval(node.target.value, scope), self._index(node.target.slice, scope)
+            if type(holder) not in (list, dict):
+                raise TypeError("cannot be changed")
+            old, value = holder[at], self._eval(node.value, scope)
+            if type(old) is list and isinstance(node.op, ast.Add):
+                old.extend(self._items(value))
+                self._kept(old)
+            else:
+                holder[at] = self._binary(type(node.op), old, value)
+            return
         old, value = self._eval(node.target, scope), self._eval(node.value, scope)
         if type(old) is list and isinstance(node.op, ast.Add):
             old.extend(self._items(value))          # the same list goes on, as in Python
@@ -400,6 +414,8 @@ class Interpreter:
 
     def _get_NamedExpr(self, node: Any, scope: _Scope) -> Any:
         value = self._eval(node.value, scope)
+        while scope.loop and scope.parent is not None:
+            scope = scope.parent
         self._bind(node.target, value, scope)
         return value
 
@@ -497,7 +513,7 @@ class Interpreter:
         return self._kept("".join(out))
 
     def _comprehension(self, node: Any, scope: _Scope, take: Callable[[_Scope], None]) -> None:
-        inner = _Scope(scope)
+        inner = _Scope(scope, loop=True)
 
         def level(number: int) -> None:
             if number == len(node.generators):

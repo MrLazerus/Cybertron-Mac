@@ -164,6 +164,8 @@ class JobTests(Cluster):
         from cybertron.admin import machines
         machines.MAX_REPORT, old = 200, machines.MAX_REPORT
         self.addCleanup(setattr, machines, "MAX_REPORT", old)
+        self.addCleanup(setattr, machines, "POLL_SECONDS", machines.POLL_SECONDS)
+        machines.POLL_SECONDS = 1           # lost jobs are looked for when a question begins
         self.other.stub.script += [{"content": "x" * 500}]
         job = await self.job()
         await wait_until(lambda: self.other.ctx.db.one("SELECT reported FROM admin_work WHERE status='done'") == {"reported": 1}, 10)

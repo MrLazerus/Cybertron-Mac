@@ -8,7 +8,8 @@ from datetime import datetime
 
 from test_foundation_support import Harness
 
-from cybertron.admin import prices
+from cybertron import team_tools
+from cybertron.admin import prices, rules
 from cybertron.admin.rule_text import compile_rule, preview, problem
 from cybertron.admin.shell_judge import judge
 
@@ -436,3 +437,9 @@ class StoredTests(unittest.TestCase):
     def test_a_check_survives_json(self):
         for text in ("never delete anything outside Projects", "Ask me before installing software", "Only visit example.com", "Never work on weekends"):
             self.assertEqual(problem(json.loads(json.dumps(check(text)))), "")
+
+
+class TeamToolTests(unittest.TestCase):
+    def test_every_tool_that_writes_to_another_program_is_in_the_group(self):
+        self.assertEqual(set(rules.GROUP_PREFIX["team"]), set(team_tools.SENDING_TOOLS))
+        self.assertIn("team_task", rules.GROUP_PREFIX["team"])

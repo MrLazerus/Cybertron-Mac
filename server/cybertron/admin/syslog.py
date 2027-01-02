@@ -516,7 +516,7 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
             self.admin.log("user", "syslog.settings", entry)        # so that the collector hears of it, if it is there
         self.db.set_setting(SETTING, json.dumps(new))
         self._cfg = None
-        if not new["contents"] or new["host"] != old["host"]:
+        if not new["contents"] or any(new[key] != old[key] for key in ("host", "port", "ca", "verify")):
             # What was agreed to was this collector, for as long as the switch is on. It holds for what still waits, too.
             self.db.x("UPDATE admin_syslog_queue SET size=size-length(more), more=NULL WHERE more IS NOT NULL")
             self._totals = None

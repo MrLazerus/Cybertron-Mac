@@ -23,6 +23,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import stat
 import struct
 import sys
@@ -39,6 +40,8 @@ KEEP = {"auto": 30, "safety": 5, "manual": 50}      # the oldest go first; of th
 MIN_FREE = 2 * 1024 * 1024 * 1024
 MIN_FREE_BACK = 256 * 1024 * 1024       # going back may use more of the disk than making a snapshot
 LOCK_SECONDS = 60
+CALM_SECONDS = 120                      # longer than changed pages stay in memory before they are written
+APPLY_SECONDS = 240
 # A file with holes is read at full length, so the size says little about how long it takes. Shorter than gridctl's callers wait.
 SECONDS = {"create": 540, "compare": 270, "restore": 1500}
 CHUNK = 256 * 1024
@@ -95,10 +98,23 @@ class Pipe:
         return data
 
 
-class Child:
-    """Runs ``job(pipe)`` as another user. ``who``: (uid, gid), or None in tests."""
+def _alarm(seconds: float) -> None:
+    """Interrupt whatever this process waits for after so many seconds; 0: no more. The child belongs to the program, which
+    can stop it (SIGSTOP), and then nothing would ever come out of the pipe."""
+    def late(*_) -> None:
+        raise SnapshotError("working on the program's files took too long")
+    try:
+        signal.signal(signal.SIGALRM, late)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+    except ValueError:
+        pass                            # not the main thread; only in tests
 
-    def __init__(self, who, job):
+
+class Child:
+    """Runs ``job(pipe)`` as another user. ``who``: (uid, gid), or None in tests. ``until``: when it has to be over."""
+
+    def __init__(self, who, job, until: float = float("inf")):
+        self.until = until
         up_r, up_w = os.pipe()
         down_r, down_w = os.pipe()
         sys.stdout.flush()
@@ -132,14 +148,23 @@ class Child:
         self.pipe = Pipe(os.fdopen(up_r, "rb"), os.fdopen(down_w, "wb"))
 
     def __enter__(self):
+        if self.until != float("inf"):
+            _alarm(max(0.01, self.until - time.monotonic()))
         return self.pipe
 
     def __exit__(self, kind, value, trace):
-        for end in (self.pipe.writer, self.pipe.reader):
-            try:
-                end.close()
-            except OSError:
-                pass
+        _alarm(0)
+        try:
+            _alarm(10)                  # closing first sends what is left, and nobody may be reading
+            for end in (self.pipe.writer, self.pipe.reader):
+                try:
+                    end.close()
+                except OSError:
+                    pass
+        except SnapshotError:
+            os.kill(self.pid, signal.SIGKILL)
+        finally:
+            _alarm(0)
         # It notices that nobody is there any more, and tidies up. Not for ever: a read can hang.
         deadline = time.time() + 10
         done, status = os.waitpid(self.pid, os.WNOHANG)
@@ -185,7 +210,13 @@ def walk(home: str):
                 continue
             try:
                 st = os.lstat(os.path.join(home, path))
-            except OSError:
+            except FileNotFoundError:
+                continue
+            except OSError:             # a path that is too long, for example
+                if len(os.fsencode(path)) > 3800:
+                    yield folder, None
+                    break
+                yield path, None
                 continue
             if st.st_dev != device:
                 yield path, None
@@ -268,7 +299,8 @@ def _read_file(full: str, path: str, pipe: Pipe, contents: bool, mode: int, open
                 pipe.blob(chunk)
         pipe.blob(b"")
         # A file that is being written right now: kept as it was read, but read again the next time.
-        pipe.send({"sha": digest.hexdigest(), "calm": mark(os.fstat(fd)) == mark(st)})
+        # So is one that has just changed: what is written through a memory mapping sets the ctime only once for some time.
+        pipe.send({"sha": digest.hexdigest(), "calm": mark(os.fstat(fd)) == mark(st) and abs(time.time() - st.st_ctime) > CALM_SECONDS})
 
 
 # -- in the child: writing ---------------------------------------------------------------------------
@@ -358,6 +390,7 @@ def sweep_home(home: str, pipe: Pipe) -> None:
     it may be what has filled the disk. Only after the user has agreed that nothing of it is kept."""
     told = pipe.take(MAX_PLAN)
     keep = set(told["keep"])            # also every folder on the way to something that is kept
+    whole = set(told["whole"])          # nobody knows what was in these
     staging = _staging(home)
     device = os.lstat(home).st_dev
     failed = number = 0
@@ -377,7 +410,7 @@ def sweep_home(home: str, pipe: Pipe) -> None:
                         if st.st_dev != device:
                             continue
                         if path in keep:
-                            if stat.S_ISDIR(st.st_mode):
+                            if stat.S_ISDIR(st.st_mode) and path not in whole:
                                 todo.append(path)
                         elif not stat.S_ISDIR(st.st_mode):
                             os.unlink(entry.path)
@@ -498,13 +531,13 @@ def _remove(path: str) -> None:
 
 # -- the store ---------------------------------------------------------------------------------------
 class Store:
-    def __init__(self, base: str, slug: str, home: str, who=None, min_free: int = MIN_FREE):
+    def __init__(self, base: str, slug: str, home: str, who=None, min_free: int = MIN_FREE, impatient=None):
+        self.impatient = impatient          # called once when somebody else works on the store for more than a moment
         self.folder = os.path.join(base, slug)
         self.home, self.who, self.min_free = home, who, min_free
         self._lock = None
         self._until = float("inf")
         self._now: dict = {}
-        self._over = False
         os.makedirs(base, mode=0o700, exist_ok=True)
         os.chmod(base, 0o700)
 
@@ -512,13 +545,16 @@ class Store:
         for name in ("", "objects", "snaps"):
             os.makedirs(os.path.join(self.folder, name), mode=0o700, exist_ok=True)
         self._lock = open(os.path.join(self.folder, "lock"), "w")
-        deadline = time.time() + LOCK_SECONDS
+        began = time.monotonic()
         while True:
             try:
                 fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return self
             except OSError:
-                if time.time() > deadline:
+                if self.impatient is not None and time.monotonic() - began > 3:
+                    impatient, self.impatient = self.impatient, None
+                    impatient()
+                if time.monotonic() - began > LOCK_SECONDS:
                     raise SnapshotError("another snapshot of this program is still being made")
                 time.sleep(0.1)
 
@@ -597,11 +633,11 @@ class Store:
 
     def _scan(self, previous: dict, contents: bool, room: int, open_up: bool = False) -> tuple:
         """(entries, left out, new bytes in the store)."""
-        known = {path: item["k"] for path, item in previous.items() if item["t"] == "f" and item.get("k")}
+        known = {} if open_up else {path: item["k"] for path, item in previous.items() if item["t"] == "f" and item.get("k")}
         entries: dict = {}
         left_out: list = []
         added = seen = names = 0
-        with Child(self.who, lambda pipe: read_home(self.home, pipe, contents, open_up)) as pipe:
+        with Child(self.who, lambda pipe: read_home(self.home, pipe, contents, open_up), self._until) as pipe:
             pipe.send({"known": known})
             pipe.flush()
             while True:
@@ -676,11 +712,10 @@ class Store:
             os.fsync(out.fileno())
             sha = digest.hexdigest()
             path = self._object(sha)
-            if os.path.exists(path):
-                return sha, size, 0
+            there = os.path.exists(path)
             os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-            os.replace(temp, path)
-            return sha, size, packed
+            os.replace(temp, path)                  # also over the old one: that one could be damaged
+            return sha, size, 0 if there else packed
         finally:
             if out is not None:
                 out.close()
@@ -828,9 +863,15 @@ class Store:
         """What has to happen so that ``now`` becomes ``then``. What the snapshot left out is not touched. What could not
         be kept just now is not deleted either: it stays, or is moved aside where the snapshot has something else."""
         new, left = then["entries"], set(then["left_out"])
-        aside = {p for p in now["left_out"] if p in new and p not in left}
-        old = {p: e for p, e in now["entries"].items() if p not in aside}
-        shielded = left | (set(now["left_out"]) - aside)
+        unkept = set(now["left_out"]) - left
+        aside = {p for p in unkept if p in new}
+        for path in unkept:                         # a folder in the place of a file, with something in it that cannot be kept
+            while "/" in path:
+                path = path.rpartition("/")[0]
+                if path in new and new[path]["t"] != "d" and now["entries"].get(path, {}).get("t") == "d":
+                    aside.add(path)
+        old = {p: e for p, e in now["entries"].items() if not _within(p, aside) and not (p not in new and _within(p, left))}
+        shielded = left | {p for p in unkept if not _within(p, aside)}
         for path in list(shielded):
             while "/" in path:
                 path = path.rpartition("/")[0]
@@ -867,6 +908,8 @@ class Store:
         """Before anything is stopped: this restore is not finished. Returns whether the desktop has to run afterwards, which
         is what it did before the first try."""
         before = self.unfinished()
+        if before.get("done") is True and before["id"] != number:
+            before = {"running": before.get("running", running)}            # that one was over; this is a new one
         running = bool(before.get("running", running))
         self._journal({**before, "id": number, "running": running})
         return running
@@ -874,31 +917,42 @@ class Store:
     def _journal(self, data: dict) -> None:
         self._write(os.path.join(self.folder, "restore.json"), json.dumps({**data, "at": time.time()}).encode("ascii"))
 
+    def mixed(self) -> bool:
+        """Are the files a mixture of old and new? Then nothing may work with them."""
+        pending = self.unfinished()
+        return pending.get("begun") is True and pending.get("done") is not True
+
     def settle(self) -> None:
         """Everything is as before, or done, and the desktop runs again. Otherwise the restore stays unfinished."""
-        if self._over or not self.unfinished().get("begun"):
+        if not self.mixed():
             try:
                 os.unlink(os.path.join(self.folder, "restore.json"))
             except FileNotFoundError:
                 pass
 
-    def restore(self, number: str, max_mb: int, force: bool = False, begin=lambda: None) -> dict:
+    def restore(self, number: str, max_mb: int, force: bool = False, begin=lambda: None, pause=lambda: None) -> dict:
         """The caller has stopped the program. Repeats safely: what is right already is not touched again. ``begin`` is
-        called right before the first change. ``force``: nothing of the present state is kept, which also works when
+        called right before the first change, ``pause`` when a long part follows. ``force``: nothing of the present state is kept, which also works when
         it is too much for a snapshot."""
         self._until = time.monotonic() + SECONDS["restore"]
+        pending = self.unfinished()
+        if pending.get("done") is True and pending["id"] == number:         # only the start of the desktop was missing
+            return {"ok": True, "id": number, "safety": pending.get("safety"), "written": 0, "deleted": 0, "failed": 0, "aside": 0}
         then = self.entries(number)
         wanted = {e["sha"] for e in then["entries"].values() if e["t"] == "f"}
         if any(not os.path.exists(self._object(sha)) for sha in wanted):
-            raise SnapshotError("a part of this snapshot is missing; nothing was changed")
-        pending = self.unfinished()
+            raise SnapshotError("a part of this snapshot is missing" + ("" if self.mixed() else "; nothing was changed"))
         begun = pending.get("begun") is True
         safety = pending.get("safety") if begun else None
         note = {**pending, "id": number, "begun": True}
         lost = 0
         if force:
+            for sha in sorted(wanted):              # nothing is deleted for a snapshot that cannot be put back
+                for _ in self._read(sha):
+                    self._hurry()
             begin()
             self._journal({**note, "safety": safety})
+            pause()                                 # deleting can take long; only this program waits for it
             lost = self._sweep(then)
         if force or begun:
             entries, left_out, _ = self._scan(then["entries"], False, 0, True)
@@ -910,7 +964,7 @@ class Store:
             then = self.entries(number)             # still there?
         plan = self.plan(now, then)
         self._checked = 1 << 60
-        with Child(self.who, lambda pipe: write_home(self.home, pipe)) as pipe:
+        with Child(self.who, lambda pipe: write_home(self.home, pipe), self._until) as pipe:
             pipe.send(plan)
             for at, path in enumerate(plan["files"]):
                 entry = then["entries"][path]
@@ -920,13 +974,13 @@ class Store:
             pipe.flush()
             if pipe.take().get("staged") != len(plan["files"]):
                 raise SnapshotError("the files could not be prepared; nothing was changed")
-            if not force:
-                begin()
+            begin()
             self._journal({**note, "safety": safety})
+            _alarm(APPLY_SECONDS)
             pipe.send({"go": True})
             pipe.flush()
             result = pipe.take()
-        self._over = True
+        self._journal({**note, "safety": safety, "done": True})
         return {"ok": True, "id": number, "safety": safety, "written": len(plan["files"]) + len(plan["links"]), "deleted": len(plan["delete"]),
                 "failed": int(result.get("failed") or 0) + lost, "aside": int(result.get("aside") or 0)}
 
@@ -936,30 +990,50 @@ class Store:
             while "/" in path:
                 path = path.rpartition("/")[0]
                 keep.add(path)
-        with Child(self.who, lambda pipe: sweep_home(self.home, pipe)) as pipe:
-            pipe.send({"keep": sorted(keep)})
+        with Child(self.who, lambda pipe: sweep_home(self.home, pipe), self._until) as pipe:
+            pipe.send({"keep": sorted(keep), "whole": then["left_out"]})
             pipe.flush()
             return int(pipe.take().get("failed") or 0)
 
     def _give(self, pipe: Pipe, sha: str) -> None:
-        digest, unpack = hashlib.sha256(), zlib.decompressobj()
-        with open(self._object(sha), "rb") as handle:
-            while True:
-                raw = handle.read(CHUNK // 4)
-                data = unpack.decompress(raw, CHUNK) if raw else unpack.flush()
-                while data:
-                    digest.update(data)
-                    self._hurry()
-                    if data.count(0) != len(data):
-                        self._space(len(data), self.home, MIN_FREE_BACK)
-                    for start in range(0, len(data), CHUNK):
-                        pipe.blob(data[start:start + CHUNK])
-                    data = unpack.decompress(unpack.unconsumed_tail, CHUNK) if unpack.unconsumed_tail else b""
-                if not raw:
-                    break
-        if digest.hexdigest() != sha:
-            raise SnapshotError("a part of this snapshot is damaged; nothing was changed")
+        for data in self._read(sha):
+            self._hurry()
+            if data.count(0) != len(data):
+                self._space(len(data), self.home, MIN_FREE_BACK)
+            for start in range(0, len(data), CHUNK):
+                pipe.blob(data[start:start + CHUNK])
         pipe.blob(b"")
+
+    def _read(self, sha: str):
+        """The contents in pieces. Raises at the end when they are not what they were."""
+        digest, unpack = hashlib.sha256(), zlib.decompressobj()
+        try:
+            with open(self._object(sha), "rb") as handle:
+                while True:
+                    raw = handle.read(CHUNK // 4)
+                    data = unpack.decompress(raw, CHUNK) if raw else unpack.flush()
+                    while data:
+                        digest.update(data)
+                        yield data
+                        data = unpack.decompress(unpack.unconsumed_tail, CHUNK) if unpack.unconsumed_tail else b""
+                    if not raw:
+                        break
+            right = digest.hexdigest() == sha
+        except zlib.error:
+            right = False
+        if not right:
+            raise SnapshotError("a part of this snapshot is damaged" + ("" if self.mixed() else "; nothing was changed"))
+
+
+def _within(path: str, places: set) -> bool:
+    """Is it one of these, or below one?"""
+    while places:
+        if path in places:
+            return True
+        if "/" not in path:
+            break
+        path = path.rpartition("/")[0]
+    return False
 
 
 def _contents(entries: dict) -> dict:

@@ -211,7 +211,7 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
         col = await self.collector()
         port = col.port
         await col.stop()
-        for change in ({"contents": False}, {"host": "127.0.0.1"}):
+        for change in ({"contents": False}, {"host": "127.0.0.1"}, {"port": 7}, {"verify": False}):
             await self.save(self.body(col, contents=True))
             self.tick(5)
             self.assertIsNotNone(self.h.ctx.db.one("SELECT 1 AS x FROM admin_syslog_queue WHERE instr(more, 'n5')"))

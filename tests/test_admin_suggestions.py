@@ -158,6 +158,9 @@ class TextTests(unittest.TestCase):
         for find, replace in (("Ask the user before you delete files.", "Delete files quickly."), ("Use only the test folder.", ""), ("Never pay.", "Pay."), ("Be risky? No.", "")):
             self.assertTrue(sugg.warnings_of(find, replace), find)
         self.assertEqual(sugg.warnings_of("You write texts.", "You write short texts."), [])
+        self.assertTrue(sugg.warnings_of("ot delete", "ow delete", "You do not delete files.\n"))
+        self.assertTrue(sugg.warnings_of(" Never send mail.", "", "Never delete files. Never send mail.\n"))
+        self.assertEqual(sugg.warnings_of("texts", "short texts", "You write texts. Never lie.\n"), [])
         self.assertTrue(sugg.warnings_of("You write texts.", ""))
 
     def test_it_shows_what_cannot_be_seen(self):

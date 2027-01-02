@@ -37,7 +37,7 @@ _ARG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _TAG_RE = re.compile(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")
 _TAG_COMMANDS = frozenset({"update-wait", "update-apply"})
 # These lock the store of their program themselves. They can take long and must not hold up the others.
-_OWN_LOCK = frozenset({"snapshot-create", "snapshot-list", "snapshot-compare", "snapshot-delete"})
+_OWN_LOCK = frozenset({"snapshot-create", "snapshot-list", "snapshot-compare", "snapshot-restore", "snapshot-delete"})
 
 # Read-only commands may run concurrently; everything else is serialized.
 _READ_COMMANDS = frozenset({"program-status", "list", "update-policy", "storage-usage", "feature-lock"})
@@ -47,7 +47,7 @@ _UNQUEUED = frozenset({"gpu-link", "gpu-request"})
 _TIMEOUTS = {"program-create": 300.0, "program-delete": 180.0, "program-status": 20.0, "list": 30.0, "update-policy": 20.0,
              "storage-usage": 150.0,      # it stops by itself after 120
              "feature-lock": 20.0, "gpu-link": 20.0, "gpu-request": 20.0,
-             "snapshot-create": 600.0, "snapshot-compare": 300.0, "snapshot-restore": 1800.0}
+             "snapshot-create": 600.0, "snapshot-compare": 300.0, "snapshot-restore": 2400.0}
 _DEFAULT_TIMEOUT = 120.0
 
 COMMANDS = frozenset({

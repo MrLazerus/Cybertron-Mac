@@ -204,6 +204,20 @@ class GoingBackTests(SnapshotCase):
         self.assertGreater(len(self.stub.requests), asked)
         self.assertEqual(self.admin.snapshots._unfinished, {})
 
+    async def test_no_work_while_nobody_knows(self):
+        number = await self.make()
+        self.vm.fail["snapshot-restore"] = self.vm.fail["snapshot-list"] = "another snapshot of this program is still being made"
+        self.admin.snapshots._begin(self.ctx.db.one("SELECT * FROM programs WHERE id=?", (self.pid,)), number, "")
+        await wait_until(lambda: self.pid not in self.admin.snapshots._restoring, 10)
+        asked = len(self.stub.requests)
+        await self.say("go", DONE)
+        await self.quiet()
+        self.assertEqual(len(self.stub.requests), asked)
+        self.vm.fail.clear()
+        await self.say("go", DONE)
+        await self.quiet()
+        self.assertGreater(len(self.stub.requests), asked)
+
     async def test_work_that_arrives_while_it_stops_does_not_count(self):
         number = await self.make()
         await self.call("PUT", self.url, {"approval_mode": "ask"})

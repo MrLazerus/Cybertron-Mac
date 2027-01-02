@@ -56,6 +56,7 @@ class Snapshots(Feature):
         self._restoring: dict[int, asyncio.Event] = {}  # program -> set when it may work again
         self._results: dict[int, dict] = {}             # program -> how the last restore ended
         self._unfinished: dict[int, str] = {}           # program -> the restore that left a mixture of old and new files
+        self._unknown: set[int] = set()                 # programs whose store did not answer: it could be unfinished, or going on
         self._parked: dict[int, int] = {}               # program -> runs in wait(): they work on nothing
         self._checked: asyncio.Event | None = None      # set when _unfinished is known
 
@@ -86,6 +87,12 @@ class Snapshots(Feature):
                 self._checked.set()
         pause = RETRY_S[0]
         while True:
+            for pid in list(self._unknown):
+                program = self.db.one("SELECT * FROM programs WHERE id=?", (pid,))
+                if program is None:
+                    self._unknown.discard(pid)
+                elif pid not in self._restoring:
+                    await self._look(program)
             for pid in list(self._unfinished):
                 self._finish(pid)
             await asyncio.sleep(pause)
@@ -97,7 +104,9 @@ class Snapshots(Feature):
             number = (await self.ctx.gridctl.run("snapshot-list", program["slug"])).get("unfinished")
         except GridctlError as exc:
             log.warning("the snapshots of program %s could not be read: %s", program["id"], exc)
+            self._unknown.add(program["id"])
             return
+        self._unknown.discard(program["id"])
         if number:
             self._unfinished[program["id"]] = str(number)
         else:
@@ -115,6 +124,7 @@ class Snapshots(Feature):
     def program_deleted(self, program_id: int, slug: str) -> None:
         self._results.pop(program_id, None)             # gridctl program-delete removes the store
         self._unfinished.pop(program_id, None)
+        self._unknown.discard(program_id)
 
     def run_ended(self, run: dict) -> None:
         self._last.pop(run.get("run_id"), None)
@@ -127,6 +137,10 @@ class Snapshots(Feature):
             if self._checked is not None and not self._checked.is_set():
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._checked.wait(), CHECK_WAIT_S)
+            if program_id in self._unknown and program_id not in self._restoring:
+                program = self.db.one("SELECT * FROM programs WHERE id=?", (program_id,))
+                if program is not None:
+                    await self._look(program)
             if program_id in self._unfinished:
                 self._finish(program_id)
             while (event := self._restoring.get(program_id)) is not None:
@@ -134,6 +148,9 @@ class Snapshots(Feature):
             if program_id in self._unfinished:
                 return ("Going back to a snapshot was cut off, so the files of this program are a mixture of old and new, and finishing it did "
                         "not work. Open the Snapshots tab of this program and finish it, or go back to another snapshot.")
+            if program_id in self._unknown:
+                return ("The snapshots of this program could not be read, so it is not known whether going back to one is still under way. "
+                        "Try again in a few minutes.")
             return ""
         finally:
             self._parked[program_id] -= 1
@@ -200,6 +217,7 @@ class Snapshots(Feature):
             asked = True
             done = await self.ctx.gridctl.run("snapshot-restore", program["slug"], number, self.settings()["max_mb"], *(() if keep else ("without",)))
             self._unfinished.pop(pid, None)
+            self._unknown.discard(pid)
             failed = int(done.get("failed") or 0)
             text = "The files are back as they were. %d written, %d removed." % (done.get("written", 0), done.get("deleted", 0))
             if failed:

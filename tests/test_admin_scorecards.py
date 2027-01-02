@@ -83,6 +83,10 @@ class CodeTests(unittest.TestCase):
             self.assertTrue(passes("def f(a):\n    return a", "f", [(([1, None, True, "ä\n"],), [1, None, True, "ä\n"])]))
         self.assertEqual((run.call_args.kwargs["env"], run.call_args.args[0][1:3]), ({}, ["-I", "-S"]))
 
+    def test_once_means_once(self):
+        program = Interpreter("def f():\n    n, stack = [0, 0, 0], [1, 2]\n    n[stack.pop()] += 1\n    kept = [y for x in [1, 2, 3] if (y := x * 2) > 2]\n    return [n, stack, kept, y]")
+        self.assertEqual(program.call("f"), [[0, 0, 1], [1], [4, 6], 6])
+
     def test_which_block_is_the_code(self):
         good = "def f():\n    return 1\n"
         for text in ("```python\r\ndef f():\r\n    return 1\r\n```", "1. Here:\n   ```python\n   def f():\n       return 1\n   ```", "~~~\n%s~~~" % good, "```python\n" + good,

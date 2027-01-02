@@ -412,6 +412,111 @@ class BlockedTests(SnapshotCase):
         self.assertEqual(os.listdir(self.home / "deep/er"), ["pipe"])
 
 
+class SecondReviewTests(SnapshotCase):
+    def store_of(self, **more):
+        return snap.Store(str(self.store.parent), "scout", str(self.home), min_free=0, **more)
+
+    def test_a_child_that_is_stopped_does_not_hold_everything_up(self):
+        real = snap.read_home
+
+        def stopped(*args):
+            os.kill(os.getpid(), snap.signal.SIGSTOP)
+            real(*args)
+        began = snap.time.monotonic()
+        with mock.patch.object(snap, "read_home", stopped), mock.patch.dict(snap.SECONDS, {"create": 0.5}), self.store_of() as store:
+            with self.assertRaisesRegex(snap.SnapshotError, "too long"):
+                store.create("auto", 100, {})
+        self.assertLess(snap.time.monotonic() - began, 30)
+        self.create()
+
+    def test_a_restore_does_not_wait_for_what_the_program_holds_up(self):
+        called = []
+        with self.store_of():
+            second = self.store_of(impatient=lambda: called.append(1))
+            with mock.patch.object(snap, "LOCK_SECONDS", 4), self.assertRaises(snap.SnapshotError):
+                second.__enter__()
+            second._lock.close()
+        self.assertEqual(called, [1])
+
+    def test_a_folder_with_a_pipe_in_the_place_of_a_file(self):
+        number = self.create()["id"]
+        (self.home / "Projects/one.txt").unlink()
+        (self.home / "Projects/one.txt").mkdir()
+        os.mkfifo(self.home / "Projects/one.txt/pipe")
+        self.put("Projects/one.txt/more", "x")
+        done = self.restore(number)
+        self.assertEqual((done["failed"], done["aside"], (self.home / "Projects/one.txt").read_text()), (0, 1, "one"))
+        self.assertEqual(sorted(os.listdir(self.home / "Projects/one.txt.before-going-back")), ["more", "pipe"])
+
+    def test_a_change_that_leaves_no_trace_is_seen_by_a_restore(self):
+        path = self.put("Projects/one.txt", "AAA")
+        with mock.patch.object(snap, "mark", lambda st: [1, 2, 3, 4]), mock.patch.object(snap, "CALM_SECONDS", -1), self.store_of() as store:
+            number = store.create("manual", 100, {})["id"]
+            path.write_text("BBB")
+            done = store.restore(number, 100)
+            self.assertEqual(path.read_text(), "AAA")
+            entry = store.entries(done["safety"])["entries"]["Projects/one.txt"]
+            self.assertEqual(b"".join(store._read(entry["sha"])), b"BBB")
+
+    def test_a_file_that_has_just_changed_is_read_again(self):
+        number = self.create()["id"]
+        with self.store_of() as store:
+            self.assertNotIn("k", store.entries(number)["entries"]["Projects/one.txt"])
+
+    def test_nothing_is_deleted_for_a_snapshot_that_is_damaged(self):
+        number = self.create()["id"]
+        self.put("New/thing.txt", "new")
+        self.objects()[0].write_bytes(b"no zlib at all")
+        self.put("Projects/one.txt", "changed")
+        self.put("Projects/deep/two.sh", "changed, too", 0o755)
+        before = look(self.home)
+        for more in ((), ("without",)):
+            self.assertIn("damaged; nothing was changed", self.fails("snapshot-restore", "scout", number, "100", *more))
+            self.assertEqual(look(self.home), before)
+        self.assertIsNone(self.ok("snapshot-list", "scout")["unfinished"])
+
+    def test_what_was_in_a_folder_nobody_could_read_stays(self):
+        then = {"entries": {"d": {"t": "d", "m": 0}}, "left_out": ["d"]}
+        now = {"entries": {"d": {"t": "d", "m": 0, "o": True}, "d/a": {"t": "f", "m": 384, "sha": "x"}}, "left_out": []}
+        with self.store_of() as store:
+            self.assertEqual(store.plan(now, then)["delete"], [])
+            self.put("d/a", "mine")
+            self.put("e", "goes")
+            self.assertEqual(store._sweep(then), 0)
+        self.assertEqual(look(self.home), {"d": ("dir", 0o755), "d/a": ("file", 0o644, b"mine")})
+
+    def test_a_path_that_is_too_long_blocks_nothing(self):
+        here = os.getcwd()
+        os.chdir(self.home)
+        try:
+            for _ in range(30):
+                os.mkdir("x" * 200)
+                os.chdir("x" * 200)
+        finally:
+            os.chdir(here)
+        number = self.create()["id"]
+        self.put("Projects/one.txt", "changed")
+        self.restore(number)
+        self.assertEqual((self.home / "Projects/one.txt").read_text(), "one")
+
+    def test_no_desktop_with_a_mixture_and_no_second_time_when_it_is_done(self):
+        number = self.create()["id"]
+        self.put("Projects/one.txt", "changed")
+        with self.store_of() as store, mock.patch.object(snap, "_place", lambda *_: os._exit(9)), self.assertRaises(snap.SnapshotError):
+            store.restore(number, 100)
+        self.assertIn("mixture", self.fails("desktop-start", "scout"))
+        with self.store_of() as store:
+            self.assertTrue(store.mixed())
+            store.restore(number, 100)
+            self.assertFalse(store.mixed())             # switched off here, before the desktop was started
+        self.put("Projects/one.txt", "newer work")
+        self.restore(number)
+        self.assertEqual((self.home / "Projects/one.txt").read_text(), "newer work")
+        self.assertIsNone(self.ok("snapshot-list", "scout")["unfinished"])
+        self.restore(number)
+        self.assertEqual((self.home / "Projects/one.txt").read_text(), "one")
+
+
 class WhenItGoesWrongTests(SnapshotCase):
     def store_of(self):
         return snap.Store(str(self.store.parent), "scout", str(self.home), min_free=0)

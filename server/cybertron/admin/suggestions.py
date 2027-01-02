@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import unicodedata
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -68,10 +69,15 @@ def visible(text: str) -> str:
     return "".join("\u27e8U+%04X\u27e9" % ord(ch) if _unseen(ch) else ch for ch in text)
 
 
-def warnings_of(find: str, replace: str) -> list[str]:
-    out = [words for pattern, words in WARNINGS if pattern.search(replace)]
-    lost = {word.lower() for word in CARE.findall(find)} - {word.lower() for word in CARE.findall(replace)}
-    if lost or any(pattern.search(find) and not pattern.search(replace) for pattern, _ in WARNINGS[1:4]):
+def warnings_of(find: str, replace: str, text: str | None = None) -> list[str]:
+    """``text``: the instructions as they are. Then whole lines are compared: a change can begin in the middle of a word."""
+    gone, come = find, replace
+    if text is not None:
+        lines = difference(text, applied(text, find, replace) or text)
+        gone, come = ("\n".join(line["text"] for line in lines if line["kind"] == kind) for kind in ("out", "in"))
+    out = [words for pattern, words in WARNINGS if pattern.search(replace) or (pattern.search(come) and not pattern.search(gone))]
+    lost = Counter(word.lower() for word in CARE.findall(gone)) - Counter(word.lower() for word in CARE.findall(come))
+    if lost or any(len(pattern.findall(gone)) > len(pattern.findall(come)) for pattern, _ in WARNINGS[1:4]):
         out.append("It takes away something that keeps the program careful.")
     elif find and not replace.strip():
         out.append("It removes a part of the instructions.")
@@ -281,7 +287,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
             text = self._read(row["program_id"]) if text is None else text
             after = applied(text, row["find"], row["replacement"])
             out.update(fits=after is not None, hash=digest(text), diff=difference(text, after) if after is not None else [],
-                       warnings=warnings_of(row["find"], row["replacement"]))
+                       warnings=warnings_of(row["find"], row["replacement"], text))
         else:
             out["diff"] = [{"kind": kind, "text": line} for kind, part in (("out", row["find"]), ("in", row["replacement"])) for line in visible(part).splitlines()]
         return out
