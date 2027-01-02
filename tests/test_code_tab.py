@@ -30,8 +30,10 @@ class Grid:
     def __init__(self, data):
         self.data = data
 
-    async def start(self):
+    async def start(self, prepare=None):
         self.app = create_app(data_dir=self.data, fake=True, auth_mode="none")
+        if prepare:
+            prepare(self)
         self.ctx = self.app["ctx"]
         self.ctx.code.backoff = 0.01
         code_agent.RESULT_WAIT_S = 0.2
@@ -107,9 +109,9 @@ def tools_of(got):
     return [m["tool"] for m in got["messages"] if m["kind"] == "tool"]
 
 
-def run(data_dir, scenario):
+def run(data_dir, scenario, prepare=None):
     async def main():
-        grid = await Grid(data_dir).start()
+        grid = await Grid(data_dir).start(prepare)
         try:
             await scenario(grid)
         finally:
@@ -932,6 +934,10 @@ def test_reasoning_goes_back_for_the_right_messages():
     service = object.__new__(code_agent.CodeService)
     service._modes = {("k",): "run"}
     service._count = lambda *args: None
+
+    async def counted(run, client, model, estimate, call):
+        return await call
+    service._counted = counted
     asyncio.run(service._ask(None, Client(), "m", ("k",), "s", history, []))
     assert [m.get("reasoning_content") for m in sent if m["role"] == "assistant"] == ["why"]
 

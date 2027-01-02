@@ -116,7 +116,8 @@ class GalleryTests(TemplateCase):
         self.assertIsNone(out["problem"])
         self.assertEqual((len(out["teams"]), len(out["groups"])), (15, 4))
         self.assertEqual(out["programs"], {"free": 64, "max": 64})
-        self.assertEqual(out["hooks"], {"code_tab": {"available": False, "teams": ["software-engineering"]}})
+        self.assertEqual(out["hooks"], {"code_tab": {"available": True, "teams": ["software-engineering"], "roles": {
+            "software-engineering": ["coder", "qa-tester", "code-reviewer", "security-reviewer", "release-engineer"]}}})
         self.assertEqual(set(out["signature"]), {"state", "text", "fingerprint"})
         sales = next(t for t in out["teams"] if t["id"] == "sales")
         self.assertEqual((sales["counts"], sales["edited"], sales["in_use"]), ({"large": 5, "small": 3}, 0, 0))

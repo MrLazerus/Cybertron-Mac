@@ -488,19 +488,24 @@ class TemplateService:
         places = self._places()
         return {"problem": library.problem, "signature": library.signature, "version": library.version, "groups": library.groups,
                 "teams": found, "programs": {"free": places["free"], "max": MAX_PROGRAMS},
-                "hooks": {"code_tab": {"available": False, "teams": [t["id"] for t in library.teams.values() if t["code_tab"]]}}}
+                "hooks": {"code_tab": self._code_tab([t["id"] for t in library.teams.values() if t["code_tab"]])}}
+
+    def _code_tab(self, team_ids: list[str]) -> dict:
+        """What the Code tab sets up for a new team: Heavy coding for these roles (code_teams.py)."""
+        code = getattr(self.ctx, "code", None)
+        return {"available": code is not None, "teams": team_ids, "roles": code.coding_roles() if code is not None else {}}
 
     # -- teams that were made ---------------------------------------------------------------------------
     def _team_json(self, row: dict) -> dict:
         total = len(serialize.loads(row["plan"], {}).get("roles") or [])
         programs = self._programs_of(row["id"])
-        progress = self._progress.get(row["id"], {})
+        progress, code = self._progress.get(row["id"], {}), getattr(self.ctx, "code", None)
         unit = self.db.one("SELECT id FROM team_units WHERE id=?", (row["unit_id"],)) if row["unit_id"] else None
         return {"id": row["id"], "template": row["template"], "variant": row["variant"], "version": row["version"], "name": row["name"],
                 "unit_id": unit["id"] if unit else None, "program_ids": [p["program_id"] for p in programs], "state": row["state"],
                 "done": total if row["state"] == "ready" else progress.get("done", 0), "total": total,
                 "current": progress.get("current", ""), "detail": row["detail"] or "", "created_at": row["created_at"],
-                "ended_at": row["ended_at"]}
+                "ended_at": row["ended_at"], "coding": code.coding_programs(programs) if code is not None and row["state"] == "ready" else []}
 
     def _team_row(self, team_id: int) -> dict:
         return self.db.one("SELECT * FROM team_template_teams WHERE id=?", (team_id,))
@@ -513,6 +518,14 @@ class TemplateService:
     def find_teams(self, template_id: str) -> list[dict]:
         """The teams of one kind that are ready, for other parts of Cybertron."""
         return [team for team in self.teams() if team["template"] == template_id and team["state"] == "ready"]
+
+    def members(self, team_id: int) -> list[dict]:
+        """The programs of a team that still are the ones it was made with, each with its ``role``."""
+        return self._programs_of(team_id)
+
+    def tell(self, team_id: int) -> None:
+        """Another part of Cybertron has changed something that the page of this team shows."""
+        self._tell(team_id)
 
     def _tell(self, team_id: int, done: int | None = None, current: str | None = None) -> dict:
         if done is not None or current is not None:

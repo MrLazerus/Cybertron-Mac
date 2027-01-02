@@ -44,6 +44,7 @@ const CODE_TOOLS = {
   code_run_command: ['terminal', 'COMMAND'],
   code_todo: ['list', 'STEPS'],
   code_explore: ['eye', 'HELPER'],
+  code_model_call: ['brain', 'GO ON'],
 };
 
 export function toolIcon(name) {
@@ -189,7 +190,11 @@ export function toolSummary(name, args, lengths = null) {
       text = [str(a.pattern), a.path ? `in ${str(a.path)}` : '', a.include ? `(${str(a.include)})` : ''].filter(Boolean).join(' ');
       break;
     case 'code_explore':
+    case 'code_todo':
       text = str(a.task);
+      break;
+    case 'code_model_call':
+      text = str(a.model);
       break;
     default: {
       // Unknown tools and every MCP tool: the arguments as key=value.

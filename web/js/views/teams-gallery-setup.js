@@ -9,7 +9,7 @@ import { toast, toastError } from '../modal.js';
 import { emit, getProgram, scope, state } from '../store.js';
 import { plural } from '../teams-model.js';
 import {
-  INTERNET_INFO, countText, createView, leadOf, linksToConfirm, optionalInfo, optionalRoles, placeOf, placeOptions, placesText,
+  INTERNET_INFO, codingRoles, codingText, countText, createView, leadOf, linksToConfirm, nameList, optionalInfo, optionalRoles, placeOf, placeOptions, placesText,
   progressView, resourcesBody, roleBadges, rolesOf,
 } from '../templates-model.js';
 import { fitBadge, pageHead, tickRow, variantPicker } from './teams-gallery-parts.js';
@@ -120,6 +120,9 @@ export function setupPage(gallery, team) {
     return true;
   });
   internetRow.set(internet);
+  const codingAbout = h('p');
+  const coding = h('div', { class: 'callout', hidden: true }, icon('terminal'), h('div', null, codingAbout,
+    h('p', { class: 'hint', text: 'With it you can give them coding tasks in their Code tab. Nothing runs there until you start it. You can turn it off for each program in its Settings tab.' })));
 
   // --- the end of the form ---
   const places = h('p', { class: 'hint' });
@@ -139,7 +142,7 @@ export function setupPage(gallery, team) {
     part('Models', noProvider, mode.node, standardHint, standard.node, roleList),
     part('Access', internetRow.node, h('div', { class: 'callout' }, icon('shield'), h('div', null,
       h('p', { text: 'Steps that can send something out of Cybertron wait for you: the program shows a card with what it wants to do, and goes on only when you approve it.' }),
-      h('p', { class: 'hint', text: 'Creating a team never switches messages between programs on. The last page says whether they are on, and lets you change it.' })))),
+      h('p', { class: 'hint', text: 'Creating a team never switches messages between programs on. The last page says whether they are on, and lets you change it.' }))), coding),
     part('Ready?', places, verdict, problem));
 
   const roles = () => rolesOf(team, variant, optional);
@@ -218,6 +221,9 @@ export function setupPage(gallery, team) {
     patchList(roleList, roleRows, roles(), (r) => r.id, roleRow);
     setText(standardHint, perRole ? 'Roles without a model of their own use this one.' : 'Every program of the team uses this model.');
     noProvider.hidden = state.providers.length > 0;
+    const coders = codingRoles(gallery.data.hooks?.code_tab, team, roles());
+    coding.hidden = !coders.length;
+    setText(codingAbout, `Heavy coding is turned on for ${nameList(coders.map((r) => r.title))}.`);
     renderEnd();
   }
 
@@ -402,6 +408,7 @@ export function madePage(gallery, first) {
     const leadName = getProgram(lead)?.name || 'the lead';
     const waiting = linksToConfirm(team, teams);
     const on = state.teams.enabled;
+    const coding = codingText(team, (id) => getProgram(id)?.name || `Program ${id}`);
     return [
       team.detail ? h('div', { class: 'callout callout-warn' }, icon('warn'), h('div', null, h('p', { text: team.detail }))) : null,
       h('ul', { class: 'tpl-made', 'aria-label': 'Programs of this team' }, team.program_ids.map((id) => {
@@ -416,6 +423,7 @@ export function madePage(gallery, first) {
       waiting ? h('div', { class: 'callout callout-warn' }, icon('link'), h('div', null,
         h('p', { text: `${plural(waiting, 'link')} in this team ${waiting === 1 ? 'waits' : 'wait'} for your confirmation, because the programs can get at different things.` }),
         button('Look at them', { cls: 'small', onClick: leave(() => gallery.actions.navigate({ view: 'teams', page: 'needs', chainId: null })) }))) : null,
+      coding ? h('div', { class: 'callout' }, icon('terminal'), h('div', null, h('p', { text: coding }))) : null,
       h('p', { class: 'hint', text: `Give your first request to ${leadName}. The lead plans the work and brings you the result.` }),
     ];
   }
@@ -440,7 +448,7 @@ export function madePage(gallery, first) {
     setText(head.heading, team.name);
     // Rebuilt only when something in it has changed, so that the focus stays where it is.
     const names = team.program_ids.map((id) => getProgram(id)?.name);
-    const key = JSON.stringify([team.state, team.detail, names, state.teams.enabled, leadOf(team, teams && teams.units, getProgram), linksToConfirm(team, teams)]);
+    const key = JSON.stringify([team.state, team.detail, team.coding, names, state.teams.enabled, leadOf(team, teams && teams.units, getProgram), linksToConfirm(team, teams)]);
     if (key === drawn) return;
     drawn = key;
     const hadFocus = result.contains(document.activeElement) || actions.contains(document.activeElement);

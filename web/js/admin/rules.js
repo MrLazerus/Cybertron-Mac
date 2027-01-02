@@ -195,7 +195,8 @@ export function mountRules(container) {
   const add = button('Add a rule', { icon: 'plus', cls: 'primary', onClick: () => editor(null, read) });
   replace(container, page('Rules', 'Write in plain words what programs may not do. Cybertron turns it into a fixed check that no program can talk its way around.',
     h('section', { class: 'card stack' }, h('div', { class: 'section-head' }, h('div', null, h('h2', { text: 'Your rules' }),
-      h('p', { class: 'hint', text: 'A rule marked "Guidance only" is told to programs, but nothing stops a program that ignores it.' })), add), slot),
+      h('p', { class: 'hint', text: 'A rule marked "Guidance only" is told to programs, but nothing stops a program that ignores it.' }),
+      h('p', { class: 'hint', text: 'Your rules count in the chat and for the coding agent in the Code tab.' })), add), slot),
     h('section', { class: 'card stack' }, h('h2', { text: 'Always on' }), h('p', { class: 'hint', text: 'These protect you whatever you write above. They cannot be changed or deleted.' }), builtIn),
     h('section', { class: 'card stack' }, h('h2', { text: 'Extra check by an AI' }), aiSlot),
     h('section', { class: 'card stack' }, h('div', null, h('h2', { text: 'Try an action' }), h('p', { class: 'hint', text: 'What all your rules together would do.' })), tester())));

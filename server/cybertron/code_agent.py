@@ -2,7 +2,8 @@
 
 The agent is this process. It calls the model through the user's providers with the same client as the chat (llm.py),
 so a provider's key never gets near the program, and it has files read, changed and commands run by the program's tool
-daemon (``ctx.programd.code``), as the program's own user. What needs a card is decided in code_rules.py.
+daemon (``ctx.programd.code``), as the program's own user. What needs a card is decided in code_rules.py. The admin
+rules are asked as well (code_admin.py), before every call of a model and of a tool: they can add a card or a refusal.
 
 One session of a program works at a time: two would change the same files. The chat is separate and can work at
 the same time. The kill switch, STOP, pausing the program and an upgrade count here as well: runtime.py calls
@@ -25,7 +26,9 @@ import aiohttp
 
 from cybertron_common.redact import Redactor
 
-from . import code_rules, code_store, code_tools, compact, secret_guard, serialize, team_tools
+from . import code_admin, code_rules, code_store, code_teams, code_tools, compact, secret_guard, serialize, team_tools
+from .admin import ASK, BLOCK
+from .admin import Verdict as AdminVerdict
 from .api_util import ApiError, refuse_while_frozen
 from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig, explain_error
 from .programd_client import ProgramdError
@@ -79,15 +82,24 @@ HIDDEN_IN_COMMAND = ("Not run: the command contains \"[secret ... hidden]\", whi
 # A long line in the results of a search (code.py of programd). What comes after it is the next result, not the other half.
 _LONG_LINE = re.compile(r"(?m)^.*" + re.escape(" [... line cut]") + r"$\n?")
 INTERRUPTED = "The server restarted while this was running."
+MODEL_CALL = "model_call"       # on a card: a rule about costs, tokens or hours wants to know whether the run goes on
+HELPER_ASKS = ("A rule of the user wants to be asked about this, and nobody is asked on behalf of a helper. Go on without it, and say so in "
+               "your answer, so that the agent can do it itself.")
+NOT_ALLOWED_ON = "Stopped, because you did not allow this run to go on. "
 
 
 class _Failed(Exception):
     """The run cannot go on; the text is for the user."""
 
 
+class _Halted(Exception):
+    """An admin rule ends the run; the text is for the user."""
+
+
 class _Run:
     def __init__(self, program_id: int, session_id: int):
         self.program_id, self.session_id = program_id, session_id
+        self.info = code_admin.new_run(program_id, session_id)      # how the admin rules know it
         self.task: asyncio.Task | None = None
         self.live: _Stream | None = None
         self.approval: tuple[int, asyncio.Future] | None = None
@@ -178,6 +190,7 @@ class CodeService:
         self.db = ctx.db
         self.runs: dict[int, _Run] = {}             # program id -> the session that works
         self.leaving: set[int] = set()              # programs that are being deleted: nothing may start there
+        self._teams: asyncio.Task | None = None     # sets up teams that were made before there was code_teams.py
         self._http: aiohttp.ClientSession | None = None
         self._quirks: dict[tuple, set[str]] = {}
         self._modes: dict[tuple, str] = {}
@@ -194,8 +207,12 @@ class CodeService:
             self.db.x("UPDATE code_sessions SET status='idle', detail='' WHERE id=?", (row["id"],))
         for row in self.db.q("SELECT DISTINCT session_id AS id FROM code_messages WHERE unread=1"):
             code_store.take_unread(self.db, row["id"])
+        self._teams = asyncio.get_running_loop().create_task(code_teams.catch_up(self.ctx))
 
     async def close(self) -> None:
+        if self._teams is not None:
+            self._teams.cancel()
+            await asyncio.gather(self._teams, return_exceptions=True)
         await self._end(list(self.runs.values()))
         if self._http is not None:
             await self._http.close()
@@ -302,6 +319,13 @@ class CodeService:
     def _heavy(self, program: dict) -> None:
         if not code_store.heavy(self.db, program["id"]):
             raise ApiError(409, HEAVY_OFF, code="heavy_off")
+
+    # For team_templates.py, which code_teams.py builds on and so cannot ask it directly.
+    def coding_roles(self) -> dict[str, list[str]]:
+        return {template: list(roles) for template, roles in code_teams.CODING_ROLES.items()}
+
+    def coding_programs(self, programs: list[dict]) -> list[dict]:
+        return code_teams.coding_programs(self.db, programs)
 
     async def set_heavy(self, program: dict, on: bool) -> None:
         """The switch in the program's settings. Off also ends what is under way."""
@@ -488,6 +512,8 @@ class CodeService:
             await self._loop(run)
         except asyncio.CancelledError:
             self._say(sid, "system", "notice", "Stopped.")
+        except _Halted as exc:
+            self._say(sid, "system", "notice", str(exc))
         except (_Failed, ApiError) as exc:
             status, error = "error", str(exc)
         except Exception as exc:
@@ -498,6 +524,7 @@ class CodeService:
             run.accepting = False
             if self.runs.get(run.program_id) is run:
                 del self.runs[run.program_id]
+            self.ctx.admin.code_run_ended(run.info)
             try:
                 self._close_tools(sid, CANCELLED)
                 code_store.take_unread(self.db, sid)        # not read any more, but part of the conversation
@@ -540,6 +567,10 @@ class CodeService:
             if code_rules.judge("read_file", rules=code_store.get_rules(self.db, program["id"]), ask_mode=False, path=path,
                                 folder=real if isinstance(real, str) else posixpath.normpath(folder)).effect != "allow":
                 self._say(run.session_id, "system", "notice", "AGENTS.md was not read: one of your rules covers it.")
+                break
+            rule = await code_admin.check_tool(self.ctx, run.info, program, "read_file", {"path": "AGENTS.md"}, place, path)
+            if rule.action:
+                self._say(run.session_id, "system", "notice", "AGENTS.md was not read before the work began. " + rule.text)
                 break
             text = (await self.read_file(program["slug"], path, INSTRUCTIONS_MAX) or {}).get("text")
             if text and text.strip():
@@ -619,8 +650,9 @@ class CodeService:
             for i, msg in enumerate(clean):
                 drop = mode == "none" or (mode == "run" and (i < last_user or not msg.get("tool_calls")))
                 messages.append({k: v for k, v in msg.items() if not (k.startswith("_") or (drop and k == "reasoning_content"))})
+            estimate = compact.estimate_tokens(messages) + compact.estimate_tokens(tools)
             try:
-                result = await client.chat(messages, tools=tools, model=model, on_delta=on_delta)
+                result = await self._counted(run, client, model, estimate, client.chat(messages, tools=tools, model=model, on_delta=on_delta))
             except LLMError as exc:
                 following = reasoning_fallback(exc, mode, tried)
                 if following is None:
@@ -629,15 +661,25 @@ class CodeService:
                 tried.add(mode)
                 continue
             self._modes[key] = mode
-            self._count(run, result, key, messages, tools)
+            self._count(run, result, key, estimate)
             return result
 
-    def _count(self, run: _Run, result: LLMResult, key: tuple, messages: list[dict], tools: list[dict]) -> None:
+    async def _counted(self, run: _Run, client: LLMClient, model: str, estimate: int, call: Any) -> LLMResult:
+        """One request, counted for the admin rules about costs and tokens, also when it fails or is broken off."""
+        facts = {"run_id": run.info["run_id"], "program_id": run.program_id, "provider_id": client.cfg.id, "model": model, "estimate": estimate}
+        try:
+            result = await call
+        except BaseException as exc:
+            self.ctx.admin.note("model_call", status="error" if isinstance(exc, Exception) else "cancelled", usage={}, **facts)
+            raise
+        self.ctx.admin.note("model_call", status="ok", usage=result.usage or {}, content=result.content or "", **facts)
+        return result
+
+    def _count(self, run: _Run, result: LLMResult, key: tuple, estimate: int) -> None:
         usage = result.usage or {}
         numbers = [n if isinstance(n := usage.get(k), int) and n > 0 else 0 for k in ("prompt_tokens", "completion_tokens")]
         self.db.x("UPDATE code_sessions SET prompt_tokens=COALESCE(prompt_tokens,0)+?, completion_tokens=COALESCE(completion_tokens,0)+? "
                   "WHERE id=?", (*numbers, run.session_id))
-        estimate = compact.estimate_tokens(messages) + compact.estimate_tokens(tools)
         if numbers[0] and estimate >= 2000:
             self._ratios[key] = compact.clamp_ratio(numbers[0] / estimate)
 
@@ -648,7 +690,7 @@ class CodeService:
         old = self._ratios.get(key, 1.0)
         self._ratios[key] = compact.clamp_ratio(max(old * 1.25, 1.1 * room / max(estimate, 1)))
 
-    async def _shrink(self, client: LLMClient, model: str, key: tuple, size: int, system: str, history: list[dict], tools: list[dict],
+    async def _shrink(self, run: _Run, client: LLMClient, model: str, key: tuple, size: int, system: str, history: list[dict], tools: list[dict],
                       force: bool = False) -> tuple[list[dict], str]:
         """The history so that it fits the model's context, as in the chat (compact.py)."""
         cfg = client.cfg
@@ -660,18 +702,41 @@ class CodeService:
 
         async def summarize(request: list[dict]) -> str:
             cap = 8000 if cfg.protocol == "anthropic" else 2000
-            return (await client.chat(request, model=model, max_tokens=min(cfg.max_output_tokens or cap, cap))).content
+            return (await self._counted(run, client, model, compact.estimate_tokens(request), client.chat(
+                request, model=model, max_tokens=min(cfg.max_output_tokens or cap, cap)))).content
         return await compact.compact(history, size, summarize, overhead, force=force, reserve_tokens=reserve, ratio=ratio)
+
+    async def _model_allowed(self, run: _Run, row: dict, client: LLMClient, model: str, system: str, history: list[dict], tools: list[dict]) -> None:
+        """A rule can want a question before the run costs more or goes on at this hour, or end it (as Runtime._model_allowed)."""
+        def size() -> int:
+            return sum(compact.estimate_tokens(part) for part in (system, history, tools))
+        admin, program = self.ctx.admin, self._program(run.program_id)
+        verdict = await admin.before_model(program, run.info, client.cfg, model, size)
+        if verdict.action == ASK:
+            tool = {"name": MODEL_CALL, "args": {"model": model}, "result": ""}
+            answer, mid = await self._ask_by_rule(run, program, row, tool, tool["args"], verdict)
+            approved = answer == "approved"
+            tool.update(status="ok" if approved else "denied", result="Allowed to go on." if approved else "Not allowed to go on.")
+            self._show_tool(mid, tool)
+            if not approved:
+                raise _Halted((NOT_ALLOWED_ON if answer == "denied" else "Stopped, because nobody answered. ") + verdict.text)
+            admin.model_approved(run.info, verdict)
+            await self._gate(run)
+            verdict = await admin.before_model(self._program(run.program_id), run.info, client.cfg, model, size)     # a rule may be new
+        if verdict.action == BLOCK:
+            raise _Halted(verdict.text)
 
     async def _model_step(self, run: _Run, row: dict) -> LLMResult:
         client, model, key, size = self._client(row)
         system = code_tools.system_prompt(self._program(run.program_id), row, run.home, run.instructions, run.can_cut)
+        system += self.ctx.admin.rules.prompt(run.program_id)
         tools = code_tools.PLAN_TOOLS if row["mode"] == "plan" else code_tools.TOOLS
+        await self._model_allowed(run, row, client, model, system, code_store.history(self.db, run.session_id), tools)
         for attempt in (0, 1):
             history = code_store.history(self.db, run.session_id)
             stream = _Stream(self, run)
             try:
-                shorter, what = await self._shrink(client, model, key, size, system, history, tools, force=attempt > 0 or run.full)
+                shorter, what = await self._shrink(run, client, model, key, size, system, history, tools, force=attempt > 0 or run.full)
                 if what != "none":
                     red = self._red(run.program_id)         # a secret may have been stored while the summary was made
                     shorter = [secret_guard.clean_message(msg, red) for msg in shorter]
@@ -748,19 +813,41 @@ class CodeService:
         wrong = code_tools.check_args(name, args)
         if wrong:
             return refuse(wrong)
+        mid = None
+        if name in ("todo", "explore"):
+            # Nothing that a rule about files or commands is about, but some rules are about every step.
+            rule = await self._by_rules(run, name, args)
+            if rule.action == ASK:
+                whole = args
+                if name == "todo":
+                    whole = {"task": "\n".join("[%s] %s" % (t["status"], t["text"]) for t in code_tools.clean_todos(args["items"]))}
+                    tool["args"] = self._shown_args(whole)
+                answer, mid = await self._ask_by_rule(run, self._program(run.program_id), row, tool, whole, rule)
+                if answer == "approved":
+                    await self._gate(run)
+                    rule = await self._by_rules(run, name, args, again=True)
+                if answer != "approved" or rule.action == BLOCK:
+                    text = rule.text if answer == "approved" else DENIED if answer == "denied" else NOBODY
+                    tool.update(status="denied", result=text)
+                    self._show_tool(mid, tool)
+                    return text
+                if name == "todo":
+                    tool.update(status="ok")
+                    self._show_tool(mid, tool)
+            elif rule.action:
+                return refuse(rule.text, "denied")
         if name == "todo":
             todos = code_tools.clean_todos(said["items"])
             self._set(run.session_id, todos=dumps(todos))
             return "The list has %d steps, %d of them done." % (len(todos), sum(t["status"] == "done" for t in todos))
         if name == "explore":
-            return await self._explore(run, row, args["task"], tool)
+            return await self._explore(run, row, args["task"], tool, mid)
         program = self._program(run.program_id)
         verdict, path, problem = await self._judge(run, program, row, name, args)
         if problem:
             return refuse(problem)
         if verdict.effect == "deny":
             return refuse(PLAN_ONLY if row["mode"] == "plan" and name in code_rules.EDIT_TOOLS else RULED_OUT, "denied")
-        mid = None
         if name in code_rules.EDIT_TOOLS:
             texts = [args.get(key) for key in ("content", "old", "new")]
             if verdict.whole and sum(len(code_store.visible(text)) for text in texts if text) > CARD_TEXT:
@@ -770,6 +857,12 @@ class CodeService:
                 tool["unseen"] = hidden
             if verdict.effect == "allow" and code_store.unseen(path, args.get("path")):
                 verdict = code_rules.Verdict("ask", code_rules.UNSEEN_REASON)
+        # ``verdict`` stays what code_rules.py said: what the sandbox lets through rests on it, and an admin rule opens nothing.
+        rule = await self._by_rules(run, name, args, path)
+        if rule.action == BLOCK:
+            return refuse(rule.text, "denied")
+        if rule.action == ASK:
+            tool["rule"] = {"text": rule.text}
 
         def failed(text: str, status: str = "error") -> str:
             if mid is None:
@@ -783,7 +876,7 @@ class CodeService:
                 "session": run.session_id, "what": code_tools.summary(name, said), "network": verdict.outside})
         card, seen_by = verdict, ""
         for _ in range(MAX_CARDS):
-            if verdict.effect == "ask":
+            if verdict.effect == "ask" or rule.action == ASK:
                 # It may be the second card of the same call: then the answer to the first one does not count any more.
                 tool.pop("approval_id", None)
                 tool.pop("approved", None)
@@ -805,6 +898,10 @@ class CodeService:
                 tool.update(status="running", approved=True)
                 self._show_tool(mid, tool)      # before the gate: the card has been answered, also while the program is paused
                 await self._gate(run)
+                # A rule may have been added, or a link may lead somewhere else, while the card was waiting.
+                now = await self._by_rules(run, name, args, path, again=True)
+                if now.action == BLOCK:
+                    return failed(now.text, "denied")
                 if verdict.outside:
                     code_store.set_setting(self.db, program, later=[], watch="")         # these have been shown
                     more, _, _, seen_by, problem = await self._look_later(run, program, shown)
@@ -849,6 +946,24 @@ class CodeService:
             tool["exit_code"] = code
         self._show_tool(mid, tool)
         return _well_formed(result["text"])
+
+    async def _by_rules(self, run: _Run, name: str, args: dict, path: str = "", again: bool = False) -> AdminVerdict:
+        """What the admin rules say about a call. They refuse it when they cannot be checked."""
+        # The folder by the name that programd gets, too: it can be a link, and the rules look where it leads now.
+        folder = self._row(run)["folder"] or "."
+        return await code_admin.check_tool(self.ctx, run.info, self._program(run.program_id), name, args, folder, path, again)
+
+    async def _ask_by_rule(self, run: _Run, program: dict, row: dict, tool: dict, args: dict, rule: AdminVerdict) -> tuple[str, int]:
+        """A card that only an admin rule wants, for what is no file and no command. ``args``: whole, so that the card says how much
+        of them it leaves out. (answer, number of the message)"""
+        tool.update(rule={"text": rule.text}, status="awaiting_approval")
+        mid = self._say(run.session_id, "tool", "tool", tool=tool)
+        answer = await self._approve(run, program, row, tool["name"], args, "", code_rules.Verdict("ask"), mid, tool)
+        if answer == "approved":
+            tool.update(status="running", approved=True)
+            self._show_tool(mid, tool)
+            self._set(run.session_id, status="working", detail="thinking")
+        return answer, mid
 
     def _note_changes(self, run: _Run, changes: list[dict]) -> None:
         red = self._red(run.program_id)
@@ -1002,16 +1117,20 @@ class CodeService:
                 self._note_later(run, program, late["meta"])
             raise
 
-    async def _explore(self, run: _Run, row: dict, task: str, tool: dict) -> str:
-        """A helper with its own conversation that only reads and searches. Nothing of it is kept but the card."""
+    async def _explore(self, run: _Run, row: dict, task: str, tool: dict, mid: int | None) -> str:
+        """A helper with its own conversation that only reads and searches. Nothing of it is kept but the card. ``mid``: of
+        that card, when there is one already, because a rule wanted to ask."""
         client = self._client(row)[0]
         full = False
         program = self._program(run.program_id)
         red = self._red(run.program_id)
         history: list[dict] = [{"role": "user", "content": red.text(task)}]
         tool["steps"] = []
-        mid = self._say(run.session_id, "tool", "tool", tool=tool)
-        self._set(run.session_id, status="working", detail="a helper is looking around")
+        if mid is None:
+            mid = self._say(run.session_id, "tool", "tool", tool=tool)
+        else:
+            self._show_tool(mid, tool)
+        system = code_tools.HELPER_PROMPT + self.ctx.admin.rules.prompt(run.program_id)
         allowed = {t["function"]["name"] for t in code_tools.HELPER_TOOLS}
         answer, ok = "", False
         try:
@@ -1024,11 +1143,13 @@ class CodeService:
                 red = self._red(run.program_id)     # so is this: a secret may have been stored since
                 history = [secret_guard.clean_message(msg, red) for msg in history]
                 client, model, key, size = self._client(row)
-                history, _ = await self._shrink(client, model, key, size, code_tools.HELPER_PROMPT, history, code_tools.HELPER_TOOLS, full)
-                result = await self._ask(run, client, model, key, code_tools.HELPER_PROMPT, history, code_tools.HELPER_TOOLS)
+                await self._model_allowed(run, row, client, model, system, history, code_tools.HELPER_TOOLS)
+                self._set(run.session_id, status="working", detail="a helper is looking around")
+                history, _ = await self._shrink(run, client, model, key, size, system, history, code_tools.HELPER_TOOLS, full)
+                result = await self._ask(run, client, model, key, system, history, code_tools.HELPER_TOOLS)
                 full = (result.finish_reason or "").lower() == FINISH_CONTEXT
                 if full:
-                    self._too_full(client, key, size, code_tools.HELPER_PROMPT, history, code_tools.HELPER_TOOLS)
+                    self._too_full(client, key, size, system, history, code_tools.HELPER_TOOLS)
                 calls = self._calls(result)
                 if not calls or last:
                     answer, ok = (result.content or "").strip(), bool((result.content or "").strip())
@@ -1042,11 +1163,18 @@ class CodeService:
                         verdict, path, text = await self._judge(run, program, row, name, args)
                         # Nobody is asked on behalf of a helper: what needs a card, the agent has to do itself.
                         text = text or ("" if verdict.effect == "allow" else RULED_OUT)
+                        if not text:
+                            rule = await self._by_rules(run, name, args, path)
+                            text = HELPER_ASKS if rule.action == ASK else rule.text
                     if not text:
                         tool["steps"] = (tool["steps"] + ["%s %s" % (name, code_tools.summary(name, red.value(args)))])[-HELPER_STEPS * 2:]
                         self._show_tool(mid, tool)
                         text = (await self._carry_out(run, program, row, name, args, path, verdict))["text"]
                     history.append({"role": "tool", "tool_call_id": call["id"], "content": red.text(_well_formed(text)) or "(no output)"})
+        except _Halted as exc:
+            tool.update(status="denied", result=str(exc))
+            self._show_tool(mid, tool)
+            raise
         except LLMError as exc:
             answer = "The helper could not finish: %s" % explain_error(exc, client.cfg, row["model"] or "")
         answer = self._red(run.program_id).text(_well_formed(answer)) or "The helper came back without an answer."
@@ -1064,10 +1192,12 @@ class CodeService:
         shown = self._shown_args(args)
         if path:
             shown["path"] = "~/" + code_store.visible(path)     # where it really is, not what the model called it
+        always = verdict.always and not tool.get("rule")        # an admin rule asks each time
         shown["_code"] = {"session_id": run.session_id, "message_id": mid, "title": row["title"] or "", "model": row["model"] or "",
                           "provider": provider.get("name") or "", "reason": verdict.reason, "outside": verdict.outside,
                           "always": always, "resource": args.get("command") or path, "wide": verdict.wide, "private": verdict.private,
                           "unseen": tool.get("unseen", ""), "later": tool.get("later", []), "addresses": tool.get("addresses", []), "lost": tool.get("lost", False),
+                          "rule": tool.get("rule"),
                           "cut": any(isinstance(v, str) and len(code_store.visible(v)) > CARD_TEXT + 1000 for v in args.values())}
         shown = self._red(program["id"]).value(shown)       # a path, a name
         aid = self.db.x("INSERT INTO approvals(program_id, message_id, tool, args, status, created_at) VALUES(?,NULL,?,?,'pending',?)",

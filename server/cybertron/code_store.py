@@ -82,6 +82,11 @@ def heavy(db: Any, program_id: int) -> bool:
     return bool(row and row["heavy"])
 
 
+def decided(db: Any, program_id: int) -> bool:
+    """Was the switch ever set for this program, by the user or by code_teams.py? Every other setting needs it to be on first."""
+    return db.one("SELECT 1 AS n FROM code_settings WHERE program_id=?", (program_id,)) is not None
+
+
 def later(db: Any, program_id: int) -> list[str]:
     """Files that run later and have changed since the user last let a command use the network."""
     row = db.one("SELECT later FROM code_settings WHERE program_id=?", (program_id,))

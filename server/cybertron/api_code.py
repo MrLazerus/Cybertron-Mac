@@ -7,7 +7,7 @@ import posixpath
 
 from aiohttp import web
 
-from . import code_rules, code_store
+from . import code_rules, code_store, code_teams, outside
 from .api_util import ApiError, as_bool, as_int, as_str, get_ctx, json_response, path_int, query_int, query_text, read_json, require_program
 from .code_agent import MAX_TEXT, MIN_CONTEXT
 
@@ -45,7 +45,8 @@ async def get_overview(request: web.Request) -> web.Response:
     return json_response({
         "sessions": [code_store.session(r) for r in rows], "models": ctx.code.models(program), "default": ctx.code.default_choice(program),
         "min_context_tokens": MIN_CONTEXT, "default_folder": DEFAULT_FOLDER, "rules": code_store.get_rules(ctx.db, program["id"]),
-        "heavy_coding": code_store.heavy(ctx.db, program["id"])})
+        "heavy_coding": code_store.heavy(ctx.db, program["id"]),
+        "coding_role": code_teams.is_coding_role(outside.template_row(ctx.db, program["id"]))})
 
 
 async def put_settings(request: web.Request) -> web.Response:

@@ -35,6 +35,7 @@ export function heavyCodingCard(programId, subs, nameOf) {
   const state = h('span', { class: 'hint', text: 'Loading…' });
   const again = button('Try again', { icon: 'restart', cls: 'small', onClick: () => load() });
   const tip = infoTip('Heavy coding', ABOUT);
+  const role = h('p', { class: 'hint', hidden: true, text: 'This program has a coding role in a Software Engineering team, so Cybertron turns this on when the team is set up. What you choose here afterwards stays.' });
   let on = false;
 
   function show(value) {
@@ -48,7 +49,9 @@ export function heavyCodingCard(programId, subs, nameOf) {
   async function load() {
     again.hidden = true;
     try {
-      show((await api.get(base)).heavy_coding);
+      const data = await api.get(base);
+      role.hidden = !data.coding_role;
+      show(data.heavy_coding);
     } catch (err) {
       state.textContent = errorText(err);
       again.hidden = false;
@@ -85,5 +88,5 @@ export function heavyCodingCard(programId, subs, nameOf) {
       h('label', { class: 'toggle-row' }, h('span', { class: 'switch' }, input, h('span', { class: 'switch-track' })),
         h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: 'Heavy coding' }), state)),
       tip.btn),
-    tip.text, h('div', null, again));
+    tip.text, role, h('div', null, again));
 }

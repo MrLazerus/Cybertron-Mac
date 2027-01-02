@@ -204,11 +204,14 @@ class Admin:
         self.recorder.audited(actor, action, detail, at)
 
     def note(self, kind: str, **facts: Any) -> None:
-        """See recorder.Recorder.note for the kinds and their facts."""
-        try:
-            self.recorder.note(kind, **facts)
-        except Exception:
-            log.exception("the flight recorder could not note %s", kind)
+        """See recorder.Recorder.note for the kinds and their facts. A run of the Code tab has a text as its number
+        (code_admin.py). The recorder keeps no timeline of it, only what a rule has blocked."""
+        known = {**facts, "run_id": None, "code_run": facts["run_id"]} if isinstance(facts.get("run_id"), str) else facts
+        if known is facts or kind != "model_call":
+            try:
+                self.recorder.note(kind, **known)
+            except Exception:
+                log.exception("the flight recorder could not note %s", kind)
         if kind == "model_call":
             self._tell(self.rules, "model_called", facts)       # a cost rule counts, also while nothing is recorded
         if kind == "run_started" and facts.get("task"):
@@ -238,6 +241,10 @@ class Admin:
         for feature in self.features:
             self._tell(feature, "run_ended", run)
 
+    def code_run_ended(self, run: dict) -> None:
+        """A run of the Code tab is over. Only the rules count anything for it."""
+        self._tell(self.rules, "run_ended", run)
+
     # -- questions -------------------------------------------------------------------------------
     async def before_model(self, program: dict, run: dict, provider: Any, model: str, tokens: Callable[[], int]) -> Verdict:
         """``tokens()``: the estimated size of the request. Costly, so only asked for when a rule needs it."""
@@ -248,7 +255,8 @@ class Admin:
             return Verdict(BLOCK, CHECK_FAILED)
 
     async def before_tool(self, program: dict, run: dict, name: str, args: dict, mcp: Any = None) -> Verdict:
-        """``run``: {"run_id", "program_id", "source", "task"}; ``mcp``: the mcp.ToolRef of an MCP tool."""
+        """``run``: {"run_id", "program_id", "source", "task"}; ``mcp``: the mcp.ToolRef of an MCP tool. From the Code tab
+        also ``request``, what the user wrote last, and ``again``: it was checked before, and the user has said yes."""
         try:
             return strictest([await self.rules.before_tool(program, run, name, args, mcp),
                               await self.triggers.before_tool(program, run, name, args, mcp),

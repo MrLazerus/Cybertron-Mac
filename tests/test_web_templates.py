@@ -119,6 +119,16 @@ const steps = [{ title: 'Lead', state: 'done' }, { title: 'Writer', state: 'runn
 same('trial', [null, { state: 'running', steps: [] }, { state: 'running', steps }, { state: 'done', steps }, { state: 'stopped' }, { state: 'failed', detail: 'No answer.' }].map(t.trialLine), [
   '', 'The test drive is starting.', 'Step 2 of 2: Writer is working.', 'The test drive is finished.', 'The test drive was stopped.', 'The test drive failed. No answer.']);
 
+// --- the Code tab --------------------------------------------------------------------------
+const hook = { available: true, teams: ['sales'], roles: { sales: ['writer', 'checker'] } };
+same('coding_roles', [ids(t.codingRoles(hook, sales, t.rolesOf(sales, 'small'))), ids(t.codingRoles(hook, sales, t.rolesOf(sales, 'large'))), t.codingRoles(hook, legal, legal.roles),
+  t.codingRoles({ ...hook, available: false }, sales, sales.roles), t.codingRoles(undefined, sales, sales.roles), t.codingRoles({ available: false, teams: [] }, sales, sales.roles)],
+[['writer'], ['writer', 'checker'], [], [], [], []]);
+same('name_list', [[], ['A'], ['A', 'B'], ['A', 'B', 'C']].map(t.nameList), ['', 'A', 'A and B', 'A, B and C']);
+const called = (id) => `P${id}`;
+same('coding_text', [t.codingText({}, called), t.codingText({ coding: [] }, called), t.codingText({ coding: [{ program_id: 1, on: true }, { program_id: 2, on: false }] }, called)], ['', '',
+  'Heavy coding is on for P1. You can give them coding tasks in their Code tab. Heavy coding is off for P2. You can change this for each program in its Settings tab.']);
+
 // --- the store ---------------------------------------------------------------------------
 {
   const seen = [];

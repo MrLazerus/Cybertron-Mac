@@ -314,7 +314,8 @@ export function rulesDialog({ programId, rules: saved, askMode }) {
           h('li', { text: askMode ? 'This program asks before every command and every change to a file. You can change that in its Settings tab, under approval mode.'
             : 'Commands and changes inside the sandbox run without asking. You can change that in the program’s Settings tab, under approval mode.' }),
           h('li', { text: 'Anything that leaves Cybertron always asks: pushing, publishing, downloading and installing packages, and every other use of the network. A rule can forbid it, but not allow it.' }),
-          h('li', { text: 'These always ask as well, whatever the rules say: reading saved keys and logins, changing files outside the project folder with a command, and changing files that other tools run later, such as start files of the shell and git hooks.' })),
+          h('li', { text: 'These always ask as well, whatever the rules say: reading saved keys and logins, changing files outside the project folder with a command, and changing files that other tools run later, such as start files of the shell and git hooks.' }),
+          h('li', { text: 'The rules in Settings, under Rules, count here too, when they are for this program. They can forbid something or ask you, whatever the rules below say.' })),
         h('h3', { text: 'Your own rules' }),
         h('p', { class: 'hint', text: 'The last rule that fits decides, so put general rules first and exceptions below. * stands for anything: “npm run *”, “src/*”, “*.env”.' }),
         h('details', { class: 'code-rules-more' }, h('summary', { text: 'What the rules cover, and what they do not' }), h('ul', { class: 'code-facts' },

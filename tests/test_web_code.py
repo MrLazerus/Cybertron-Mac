@@ -103,6 +103,7 @@ same('active', ['idle', 'error', 'working', 'paused', 'waiting_approval'].map((s
 same('counts', [m.shortCount(0), m.shortCount(1234), m.shortCount(45678), m.shortCount(2500000)], ['0', '1.2k', '46k', '2.5M']);
 check('rule_problem', m.rulesProblem([{ pattern: 'a' }, { pattern: ' ' }]).startsWith('Rule 2') && m.rulesProblem([]) === '');
 same('tools', ['code_run_command', 'code_edit_file'].map((n) => [t.toolLabel(n), t.toolIcon(n)]), [['COMMAND', 'terminal'], ['EDIT', 'edit']]);
+same('only_for_rules', [t.toolLabel('code_model_call'), t.toolIcon('code_model_call'), t.toolSummary('code_model_call', { model: 'big' }), t.toolSummary('code_todo', { task: 'a  b' })], ['GO ON', 'brain', 'big', 'a b']);
 same('tool_summary', [t.toolSummary('code_run_command', { command: 'make  test' }), t.toolSummary('code_search', { pattern: 'x', path: 'src' })], ['make test', 'x in src']);
 same('chat_tools_are_as_before', [t.toolLabel('shell_exec'), t.toolIcon('shell_exec'), t.toolLabel('constructor')], ['SHELL EXEC', 'terminal', 'CONSTRUCTOR']);
 console.log(JSON.stringify(results));
@@ -522,6 +523,17 @@ find(dialog(), 'BUTTON', 'Save rules').fire('click');
 await wait();
 check('rule_saved', JSON.stringify(posted('PUT /api/programs/1/code/rules').at(-1)) === '{"rules":[{"action":"shell","pattern":"npm run *","effect":"ask"}],"was":[]}' && !dialog());
 
+{
+  // A card that an admin rule wants: what it is about, the rule in its own words, and no "Always allow".
+  const { renderCodeMessage } = await mod('code-view.js');
+  const ctx = { program: { id: 1, name: 'Tester' }, session: { folder: 'code', model: 'big' }, openFile() {}, approval: () => null };
+  const draw = (name, args) => renderCodeMessage({ id: 90, role: 'tool', kind: 'tool', tool: { name, args, status: 'awaiting_approval', approval_id: 9, always: false, rule: { text: 'Your rule: <b>ask me</b>' } } }, ctx);
+  const line = (el) => el.all().filter((n) => n.className === 'approval-rule').map((n) => n.textContent).join('|');
+  const go = draw('model_call', { model: 'big' });
+  check('rule_card_words', go.textContent.includes('Tester wants to go on with this coding session') && line(go) === 'Your rule: <b>ask me</b>', go.textContent);
+  check('rule_card_no_always', find(go, 'BUTTON', 'Approve') && !find(go, 'BUTTON', 'Always allow'));
+  check('rule_card_steps', draw('todo', { task: '[doing] one' }).textContent.includes('wants to write down these steps') && draw('explore', { task: 'look' }).textContent.includes('send a helper'));
+}
 store.applyEvent('code.settings', { program_id: 1, heavy_coding: false });
 check('off_while_open', box.textContent.includes('Heavy coding is off') && box.all().find((n) => n.tagName === 'FORM').hidden);
 store.applyEvent('code.settings', { program_id: 1, heavy_coding: true });
@@ -534,6 +546,12 @@ store.applyEvent('code.settings', { program_id: 1, heavy_coding: true });
   const card2 = heavyCodingCard(1, subs, () => 'Tester');
   await wait();
   const input2 = card2.all().find((n) => n.type === 'checkbox');
+  const why = card2.all().find((n) => n.textContent.startsWith('This program has a coding role'));
+  check('no_role_no_word', why.hidden);
+  overview.coding_role = true;
+  const card3 = heavyCodingCard(1, subs, () => 'Tester');
+  await wait();
+  check('role_is_told', !card3.all().find((n) => n.textContent.startsWith('This program has a coding role')).hidden);
   check('switch_is_off', !input2.checked && !input2.disabled && card2.textContent.includes('Off: the coding agent does not run'));
   const info = label(card2, 'What is Heavy coding?');
   const about = card2.all().find((n) => n.id === info.attrs['aria-controls']);

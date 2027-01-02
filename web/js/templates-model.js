@@ -202,6 +202,23 @@ export function progressView(team) {
   return { percent: Math.round((done / total) * 100), text: now, count: `${done} of ${plural(total, 'program')}` };
 }
 
+/** The roles of a team that get Heavy coding when it is made. hook: hooks.code_tab of GET /api/templates. */
+export function codingRoles(hook, team, roles) {
+  const ids = hook?.available && Object.hasOwn(hook.roles || {}, team.id) ? hook.roles[team.id] : [];
+  return roles.filter((r) => ids.includes(r.id));
+}
+
+/** “A”, “A and B”, “A, B and C”. */
+export const nameList = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
+
+/** What the page of a new team says about the Code tab; '' for a team without coding roles. nameOf: program id → name. */
+export function codingText(team, nameOf) {
+  const names = (on) => nameList((team.coding || []).filter((c) => c.on === on).map((c) => nameOf(c.program_id)));
+  const [on, off] = [names(true), names(false)];
+  return [on && `Heavy coding is on for ${on}. You can give them coding tasks in their Code tab.`, off && `Heavy coding is off for ${off}.`,
+    (on || off) && 'You can change this for each program in its Settings tab.'].filter(Boolean).join(' ');
+}
+
 /** The lead of a team that was made: the manager of its unit, else the program that says so, else the first. */
 export function leadOf(team, units, getProgram) {
   const unit = (units || []).find((u) => u.id === team.unit_id);

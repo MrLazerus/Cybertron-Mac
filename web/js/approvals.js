@@ -97,18 +97,27 @@ const ALWAYS_TITLE = {
 // It is about all files, not only the one on the card: that has to be on the button itself.
 const ALWAYS_LABEL = { code_edit_file: 'Always allow all file changes', code_write_file: 'Always allow all file changes' };
 
+// The last three only need a card when one of the admin rules wants to be asked.
+const CODE_WANTS = {
+  code_edit_file: 'change this file',
+  code_write_file: 'change this file',
+  code_model_call: 'go on with this coding session, with this model',
+  code_todo: 'write down these steps',
+  code_explore: 'send a helper to look around',
+};
+
 /** A card of the coding agent in words: which program and model ask, for what, and why the user is asked. whole: with all the text of a file. said: with what the agent says about it. */
 export function approvalAbout(approval, program, { whole = false, said = true } = {}) {
   const code = approval.code || {};
   const args = approval.args || {};
   const command = approval.tool === 'code_run_command';
-  const what = command ? 'run this command' : approval.tool === 'code_edit_file' || approval.tool === 'code_write_file' ? 'change this file' : 'read this';
+  const what = command ? 'run this command' : CODE_WANTS[approval.tool] || 'read this';
   const asker = askerText(code);
   return h('div', { class: 'approval-about' },
     h('p', { class: 'approval-text' }, icon(code.outside ? 'globe' : 'shield'),
       h('span', { text: `${program?.name || 'The program'} wants to ${what}${code.outside ? ', outside the sandbox' : ''}. Allow it?` })),
     asker ? h('p', { class: 'hint', text: `Asked by the Code tab: ${asker}` }) : null,
-    h('pre', { class: 'tool-pre', tabIndex: 0, text: command ? args.command || '' : args.path || toolSummary(approval.tool, args) }),
+    h('pre', { class: 'tool-pre', tabIndex: 0, text: command ? args.command || '' : args.path || args.task || toolSummary(approval.tool, args) }),
     whole && !command ? fileText(approval.tool, args) : null,
     code.cut ? warning('Only a part of this is shown', 'It is too long for a card, so the middle is left out. Deny it if you want to see all of it first, and ask the agent for smaller steps.') : null,
     code.unseen ? warning('Characters that cannot be seen, or that change the order of the text', `${code.unseen}. They are written out here as ⟨U+…⟩. Somebody may want to hide something.`) : null,

@@ -101,7 +101,7 @@ class Phones(Feature):
         nonce = self._nonces.setdefault(number, secrets.token_urlsafe(16))
         rule = approval.get("rule")
         return {"id": number, "program_id": approval.get("program_id"), "program": self._name(approval.get("program_id")), "tool": approval.get("tool"),
-                "args": serialize.loads(text, {}), "cut": bool(approval.get("gpu")) or args != whole or bool(MARKER.search(json.dumps(whole, ensure_ascii=False, default=str))) or len(json.dumps(args, ensure_ascii=False, default=str)) > ARGS_CHARS,
+                "args": serialize.loads(text, {}), "cut": bool(approval.get("gpu") or approval.get("code")) or args != whole or bool(MARKER.search(json.dumps(whole, ensure_ascii=False, default=str))) or len(json.dumps(args, ensure_ascii=False, default=str)) > ARGS_CHARS,
                 "why": self.admin.redactor.text(rule.get("text") or "") if isinstance(rule, dict) else "", "created_at": approval.get("created_at"), "nonce": nonce}
 
     def _open_approvals(self) -> list[dict]:
@@ -185,7 +185,10 @@ class Phones(Feature):
             raise ApiError(409, "This answer does not belong to what is asked now. Load the alerts again.", code="stale")
         if decision == "approve" and self._approval(serialize.approval(*serialize.attach_origins(self.db, [row])))["cut"]:
             raise ApiError(403, "This is too long for a phone, or a part of it is hidden. Look at all of it in the browser.", code="too_long")
-        await runtime_call(self.ctx.runtime.resolve_approval(number, decision), "approval")
+        if self.ctx.code.owns(row):             # of the coding agent: its warnings only fit in the browser, so this is a no ("cut")
+            self.ctx.code.resolve(row, decision, False)
+        else:
+            await runtime_call(self.ctx.runtime.resolve_approval(number, decision), "approval")
         self._nonces.pop(number, None)
         self._log(device, decision, "%s on the phone %s: %s" % ("Approved" if decision == "approve" else "Denied", device["name"], row["tool"]),
                   approval=number, program_id=row["program_id"], tool=row["tool"])

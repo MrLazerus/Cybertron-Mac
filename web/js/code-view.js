@@ -62,7 +62,7 @@ function toolMessage(message, ctx) {
     if (args.reason) add(body, h('p', { class: 'hint', text: `The agent says: ${args.reason}` }));
     if (tool.outside && tool.approved) add(body, h('p', { class: 'hint', text: `You approved this one. ${RAN[status] || RAN.ok}` }));
   }
-  if (tool.name === 'explore') add(body, h('p', { text: args.task || '' }));
+  if (tool.name === 'explore' || tool.name === 'todo') add(body, h('p', { class: 'code-task', text: args.task || '' }));
   if (tool.diff) add(body, diffView(tool.diff, { label: args.path || 'Changes' }));
   else if ((waiting && tool.name === 'write_file') || (tool.name === 'edit_file' && (waiting || status !== 'ok'))) add(body, fileText(`code_${tool.name}`, args));
   if (tool.unseen && !waiting) add(body, h('p', { class: 'hint', text: `This had characters that cannot be seen or that change the order of the text: ${tool.unseen}.` }));
@@ -97,6 +97,7 @@ function toolMessage(message, ctx) {
   if (waiting && tool.approval_id != null) {
     add(el, h('div', { class: 'approval-card' },
       approvalAbout(ctx.approval(tool.approval_id) || { tool: `code_${tool.name}`, args, code: { ...tool, model: ctx.session.model } }, ctx.program, { said: false }),
+      tool.rule?.text ? h('p', { class: 'approval-rule', text: tool.rule.text }) : null,
       approvalActions(tool.approval_id, `code_${tool.name}`, null, { always: Boolean(tool.always) })));
   }
   return el;

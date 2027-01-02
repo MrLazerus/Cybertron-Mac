@@ -207,6 +207,7 @@ def approval(row: dict) -> dict:
     args = loads(row.get("args"), {})
     # A card of the coding agent says which session and model ask, and why (code_agent.py).
     code = args.pop("_code", None) if str(row.get("tool") or "").startswith("code_") else None
+    rule = row.get("rule") or (code.pop("rule", None) if isinstance(code, dict) else None)
     return {
         "id": row["id"],
         "program_id": row.get("program_id"),
@@ -221,7 +222,7 @@ def approval(row: dict) -> dict:
         "created_at": row.get("created_at"),
         **({"code": code} if code is not None else {}),
         # {"text"}: only there when a rule, and not the program's approval mode, wants the question.
-        **({"rule": row["rule"]} if row.get("rule") else {}),
+        **({"rule": rule} if rule else {}),
     }
 
 

@@ -105,6 +105,7 @@ input.ce-find-input { flex: 1; min-width: 80px; max-width: 280px; padding: 4px 8
 .code-steps { max-height: 200px; overflow: auto; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .code-files-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s3); }
 .code-files-line .linkish { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.code-task { white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-about { display: grid; gap: var(--s2); min-width: 0; grid-template-columns: minmax(0, 1fr); }
 .approval-about .tool-pre { max-height: 220px; }
 .code-todos { flex: none; border-top: 1px solid var(--line-soft); background: rgba(2, 8, 12, 0.6); }

@@ -524,6 +524,10 @@ changed in it in the middle, and a conversation with a coding agent on the right
 **Turning it on.** The coding agent is off until you turn on **Heavy coding** in the program's **SETTINGS** tab. The i button next to the switch says
 what it means, and a dialog asks you to confirm. While it is off, you can still browse, read and edit the files in the CODE tab.
 
+When you add the ready-made **Software Engineering** team, Cybertron turns Heavy coding on for the roles that write, test, review or build code: Coder,
+QA Tester, Code Reviewer, Security Reviewer and Release Engineer. The page that makes the team says so. Teams you added before get it at the next start.
+Nothing runs until you start a session, and what you choose with the switch afterwards stays.
+
 **Editing files yourself.** Click a file to open it in the editor: line numbers, find (Ctrl/Cmd+F), undo, colours for common languages, save with
 Ctrl/Cmd+S. If the agent changed the file meanwhile, you are told and choose whose text stays. You are warned before you leave with unsaved
 changes. Tab indents; to leave the editor with the keyboard, press Escape and then Tab. Files over 512 KB, files that are not UTF-8 text and files with mixed
@@ -543,6 +547,8 @@ reads and searches the code, changes files, runs builds and tests, and shows eac
   characters that cannot be seen are written out.
 - **Rules**: under **Rules** you can allow, forbid or ask for single commands and files. A rule can forbid what leaves Cybertron, but not allow it.
   With a rule that forbids or asks, a command line that Cybertron cannot read for certain asks you. A command that names a file with such a rule asks you too.
+- **Rules for all programs**: what you wrote under Settings, **Rules** counts for the coding agent too: files, commands, websites, hours, costs and tokens. Such a rule
+  can stop a step or ask you, each time and without "Always allow". It never makes anything looser. You answer these cards in the browser; on a paired phone you can only deny them.
 - **Instructions**: a file `AGENTS.md` in the project folder is read at the start of each run, for example to say how the tests are run.
 
 Commands that you were not asked about run without any network, not even to the program itself. So tests that open a port need your approval. They can

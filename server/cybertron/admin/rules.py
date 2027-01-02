@@ -28,7 +28,8 @@ log = logging.getLogger("cybertron.admin.rules")
 MAX_RULES = 100
 SHELL = ("shell_exec", "shell_background")
 HANDS = ("desktop_click", "desktop_type", "desktop_key", "desktop_launch")      # can do anything a person at the screen can
-FILE_TOOLS = {"file_read": "read", "file_list": "read", "image_view": "read", "file_write": "change", "file_edit": "change",
+# file_search: everything below a folder. Only the coding agent has such a tool (code_admin.py).
+FILE_TOOLS = {"file_read": "read", "file_list": "read", "image_view": "read", "file_search": "read", "file_write": "change", "file_edit": "change",
               "gpu_dataset_upload": "read", "gpu_artifact_fetch": "change"}
 GROUP_PREFIX = {"browser": ("browser_",), "desktop": ("desktop_",), "shell": ("shell_exec", "shell_background"), "mcp": ("mcp__",),
                 "team": tuple(sorted(team_tools.SENDING_TOOLS)), "memory": ("memory_write",)}
@@ -222,7 +223,7 @@ CREATE TABLE IF NOT EXISTS admin_spend(day TEXT, program_id INTEGER, cost REAL, 
         if verdict.action == BLOCK:
             self.admin.note("rule", run_id=run.get("run_id"), program_id=run.get("program_id"), rule_id=(verdict.rule or {}).get("id"),
                             what="blocked", status="denied", text=verdict.text)
-        elif not verdict.action and self.ai_on() and (name in AI_TOOLS or name.startswith("mcp__")):
+        elif not verdict.action and not run.get("again") and self.ai_on() and (name in AI_TOOLS or name.startswith("mcp__")):
             return await self._second_look(program, run, name, args)
         return verdict
 
@@ -282,7 +283,8 @@ CREATE TABLE IF NOT EXISTS admin_spend(day TEXT, program_id INTEGER, cost REAL, 
     async def _second_look(self, program: dict, run: dict, name: str, args: dict) -> Verdict:
         """Can only add a question. When it does not work, the fixed rules stand alone, as they do without it."""
         row, model = ask.provider_of(self.ctx, program)
-        said = self.db.one("SELECT content FROM messages WHERE run_id=? AND role='user' ORDER BY id DESC LIMIT 1", (run.get("run_id"),))
+        said = ({"content": run["request"]} if run.get("request") else
+                self.db.one("SELECT content FROM messages WHERE run_id=? AND role='user' ORDER BY id DESC LIMIT 1", (run.get("run_id"),)))
         if row is None or not said:
             return GO
         redact = self.admin.redactor.text
@@ -472,7 +474,7 @@ class _Call:
         """A change to a file that makes later commands do something else: the next harmless one would run it. ``deep``: hidden
         files and folders everywhere, not only at the top of the home folder."""
         if self.name in FILE_TOOLS:
-            effects = [self._file()]
+            effects = self._named()
         else:
             effects = self.judged().effects if self.name in SHELL else []
         effects = [e for e in effects if e.access != "read"][:151]
@@ -487,11 +489,14 @@ class _Call:
                 part.startswith(".") or part == "bin" for spot in (where["location"], where["real"]) if _within(spot, home) for part in spot[len(home):].split("/"))
         return (None, HIDDEN) if any(found(e) for e in effects) else None
 
-    def _file(self) -> shell_judge.Effect:
-        path = str(self.args.get("path") or ".")
+    def _named(self) -> list[shell_judge.Effect]:
+        """What a file tool does. ``real_path``: where the coding agent's file was found to be, besides what it was called."""
+        paths = [str(self.args.get("path") or ".")]
         if self.name in hostgpu.TOOLS:          # these count from the home folder, wherever the shell is
-            path = "~/" + path
-        return shell_judge.Effect(FILE_TOOLS[self.name], path)
+            paths = ["~/" + paths[0]]
+        if self.args.get("real_path"):
+            paths.append(str(self.args["real_path"]))
+        return [shell_judge.Effect(FILE_TOOLS[self.name], path, self.name == "file_search") for path in dict.fromkeys(paths)]
 
     def _home(self) -> str:
         return "/home/program-" + str(self.program.get("slug") or "")
@@ -559,7 +564,7 @@ class _Call:
     async def _files(self, check: dict) -> tuple[bool, str] | None:
         effects, unknown, firm = [], "", ""
         if self.name in FILE_TOOLS:
-            effects = [self._file()]
+            effects = self._named()
         elif self.name in SHELL:
             judged = self.judged()
             effects, unknown = judged.effects, judged.unknown
