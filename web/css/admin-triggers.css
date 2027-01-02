@@ -1,1 +1,8 @@
-/* Settings > Triggers */
+/* Settings > Triggers (SPEC section 13.6). The lists are styled in admin-devices.css. */
+.trig-item { display: grid; gap: var(--s3); padding: var(--s3) var(--s4); border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--inset); min-width: 0; }
+.trig-item > p { margin: 0; overflow-wrap: anywhere; }
+.trig-row { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: flex-end; }
+.trig-row > * { flex: 1 1 140px; min-width: 0; }
+.trig-row > [hidden] { display: none; }
+.trig-runs { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); }
+.trig-runs > li { display: grid; gap: var(--s1); padding-bottom: var(--s2); border-bottom: 1px solid var(--line-soft); overflow-wrap: anywhere; }
