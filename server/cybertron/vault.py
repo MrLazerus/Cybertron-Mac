@@ -40,7 +40,9 @@ from .secretbox import BadSecret, CryptoUnavailable, is_token, key_id
 
 log = logging.getLogger("cybertron.vault")
 
-RING = "secrets_keyring"            # settings: {"v", "store", "kek_id", "dek", "dek_id"}
+# settings: {"v", "store", "kek_id", "dek", "dek_id"}, and "local": {"kek_id", "dek"} from when the key of the keystore
+# has come until root has deleted its own: so long either of them opens the data key.
+RING = "secrets_keyring"
 CLEANED = "secrets_cleaned"         # settings: "1" once what was there before encryption is out of the file
 BEHIND = "secrets_env_behind"       # settings: "1" when env files were written while the secrets were locked
 LOST = "secrets_lost"               # settings: what a reset has removed and the user has to enter again
@@ -170,10 +172,16 @@ class Copy:
     def checkpoint(self) -> None:
         """For ``Scrubber``; ``finish`` does more."""
 
-    def finish(self) -> None:
-        if os.path.getsize(self.path) <= VACUUM_MAX_BYTES:
+    def finish(self) -> bool:
+        """Without leftovers, and in one file. False when it is too large to be written anew."""
+        self.x("DELETE FROM settings WHERE key=?", (CLEANED,))
+        small = os.path.getsize(self.path) <= VACUUM_MAX_BYTES
+        if small:
             self.conn.execute("VACUUM")
         self.conn.execute("PRAGMA journal_mode=DELETE")
+        if small:
+            self.set_setting(CLEANED, "1")
+        return small
 
     def close(self) -> None:
         self.conn.close()
@@ -225,6 +233,8 @@ class Vault:
         self.db = db
         self.state, self.reason, self.store = "plain", NO_KEY, None
         self.keys: KeyFolder | None = None
+        self.loose_copies: set[str] = set()             # copies with encrypted secrets that could not be compacted
+        self._rewrapped = False
         self._key: bytes | None = None                  # the data key
         self._cache: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._lock = threading.Lock()
@@ -241,19 +251,39 @@ class Vault:
         return ring if good else {}
 
     @staticmethod
-    def _make_ring(store: str, store_key: bytes, data_key: bytes) -> str:
-        return _dumps({"v": 1, "store": store, "kek_id": key_id(store_key), "dek_id": key_id(data_key),
-                       "dek": secretbox.seal(store_key, data_key.hex(), RING_PURPOSE)})
+    def _make_ring(store: str, store_key: bytes, data_key: bytes, local: dict | None = None) -> str:
+        ring = {"v": 1, "store": store, "kek_id": key_id(store_key), "dek_id": key_id(data_key),
+                "dek": secretbox.seal(store_key, data_key.hex(), RING_PURPOSE)}
+        return _dumps({**ring, "local": local} if local else ring)
 
     @staticmethod
-    def _open_ring(ring: dict, keys: Iterable[bytes]) -> bytes | None:
+    def _local_wrap(ring: dict) -> dict | None:
+        """The data key encrypted with root's own key, while that one exists."""
+        wrap = {"kek_id": ring["kek_id"], "dek": ring["dek"]} if ring["store"] == "local" else ring.get("local")
+        return wrap if isinstance(wrap, dict) and isinstance(wrap.get("kek_id"), str) and is_token(wrap.get("dek")) else None
+
+    @classmethod
+    def _open_ring(cls, ring: dict, keys: Iterable[bytes]) -> bytes | None:
         for store_key in keys:
-            if key_id(store_key) == ring["kek_id"]:
-                with contextlib.suppress(BadSecret, ValueError):
-                    data_key = bytes.fromhex(secretbox.unseal(store_key, ring["dek"], RING_PURPOSE))
-                    if len(data_key) == secretbox.KEY_BYTES and key_id(data_key) == ring["dek_id"]:
-                        return data_key
+            for wrap in (ring, cls._local_wrap(ring)):
+                if wrap is not None and key_id(store_key) == wrap["kek_id"]:
+                    with contextlib.suppress(BadSecret, ValueError):
+                        data_key = bytes.fromhex(secretbox.unseal(store_key, wrap["dek"], RING_PURPOSE))
+                        if len(data_key) == secretbox.KEY_BYTES and key_id(data_key) == ring["dek_id"]:
+                            return data_key
         return None
+
+    def waits_for_root(self) -> str | None:
+        """The id of the key of the keystore, when root can delete its own now."""
+        ring = self._ring()
+        if self.state != "ready" or self.store != "host" or not ring or self.keys is None:
+            return None
+        return ring["kek_id"] if "local" in ring or "local" in self.keys.get() else None
+
+    def root_is_done(self) -> None:
+        ring = self._ring()
+        if ring and ring["store"] == "host" and "local" in ring:
+            self.db.set_setting(RING, _dumps({name: value for name, value in ring.items() if name != "local"}))
 
     def _set(self, state: str, reason: str = "", store: str | None = None, key: bytes | None = None) -> None:
         with self._lock:
@@ -265,7 +295,7 @@ class Vault:
         """Look for the key, and encrypt what is not encrypted yet. Safe to call at any time and as often as one
         likes; True when something changed for those who read. Never raises: a grid whose secrets are locked has to
         start, so that it can say so."""
-        before = (self.state, self.reason, self.store)
+        before, self._rewrapped = (self.state, self.reason, self.store), False
         try:
             self._unlock(may_change_store)
         except CryptoUnavailable:
@@ -275,7 +305,7 @@ class Vault:
             log.error("encrypting the stored secrets failed: %s", type(exc).__name__)
             if self._key is None:
                 self._set("locked" if self._has_tokens() else "plain", NOT_DONE)
-        return (self.state, self.reason, self.store) != before
+        return self._rewrapped or (self.state, self.reason, self.store) != before
 
     def _unlock(self, may_change_store: bool) -> None:
         secretbox.check()
@@ -301,10 +331,14 @@ class Vault:
         data_key = self._key if self._key is not None and key_id(self._key) == ring["dek_id"] else self._open_ring(ring, keys.values())
         if data_key is None:
             return self._set("locked", AWAY[ring["store"]], ring["store"])
-        store = ring["store"]
-        if store != "host" and "host" in keys and may_change_store:
-            self.db.set_setting(RING, self._make_ring("host", keys["host"], data_key))
-            store = "host"
+        store, host, local = ring["store"], keys.get("host"), self._local_wrap(ring)
+        if host is None or key_id(host) != ring["kek_id"]:
+            if host is not None and may_change_store and (store != "host" or local):
+                # Also when another one was there before: until root has deleted its key, none of them is final.
+                self.db.set_setting(RING, self._make_ring("host", host, data_key, local))
+                store, self._rewrapped = "host", True
+            elif store == "host" and local:
+                store = "local"                         # which is what has opened it
         if self._plain_left(self.db.raw):               # written by an older version, or by hand
             with self.db.tx():
                 if self._seal_plain(self.db.raw, self.db.x, data_key):
@@ -510,20 +544,30 @@ class Vault:
                 old = _object(next((row["value"] for row in q("SELECT value FROM settings WHERE key=?", (RING,))), None))
                 if old is not None and old.get("dek_id") != key_id(key):
                     return not self._plain_left(q)      # of other keys: nothing here can open or improve it
-                if old == _object(ring) and not self._plain_left(q):
+                if old == _object(ring) and not self._plain_left(q) and copy.get_setting(CLEANED) == "1":
+                    self.loose_copies.discard(str(path))
                     return True
                 with copy.tx():
                     copy.set_setting(RING, ring)
                     self._seal_plain(q, conn.execute, key)
-                copy.finish()
+                self.compact_copy(copy)
             return True
         except (sqlite3.Error, OSError, CryptoUnavailable) as exc:
             log.warning("the secrets in an older copy of the database could not be encrypted: %s", type(exc).__name__)
             return False
+
+    def compact_copy(self, copy: Copy) -> None:
+        """Its secrets are encrypted already, so it does no harm to what follows when this has to be tried again."""
+        self.loose_copies.add(str(copy.path))
+        try:
+            if copy.finish():
+                self.loose_copies.discard(str(copy.path))
+        except (sqlite3.Error, OSError) as exc:
+            log.warning("compacting an older copy of the database failed: %s", type(exc).__name__)
 
     # -- for others --------------------------------------------------------------------------------------
     def public(self) -> dict:
         """``GET /api/secrets``."""
         problems = self.problems()
         return {"state": self.state, "store": self.store, "message": self.reason, "unreadable": problems, "lost": self.lost(),
-                "compacted": self.state == "ready" and self.cleaned()}
+                "compacted": self.state == "ready" and self.cleaned() and not self.loose_copies}

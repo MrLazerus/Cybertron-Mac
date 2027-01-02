@@ -28,7 +28,7 @@ const WHERE = {
   local: 'Their key is kept by the system of this machine, outside the database and readable by its administrator only.',
 };
 
-const LEFTOVERS = 'Unused parts of the database file can still hold older values. Cybertron clears them by itself when no program is working; it needs free disk space for that, and a database of more than 1 GB stays as it is.';
+const LEFTOVERS = 'Unused parts of the database file, or of the copy that an upgrade keeps, can still hold older values. Cybertron clears them by itself when no program is working; it needs free disk space for that, and a database of more than 1 GB stays as it is.';
 
 export function secretsSummary(secrets) {
   if (secrets.state === 'ready') {

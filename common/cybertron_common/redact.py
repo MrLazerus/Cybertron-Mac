@@ -85,6 +85,11 @@ def _url_password(value: str) -> tuple[bool, list[str]]:
     return True, [password, unquote(password)] if password else []
 
 
+def is_plain_name(name: str) -> bool:
+    """A variable that is called like a user, a host or something else that is no secret."""
+    return bool(_PLAIN_NAME.search(name.upper())) and not _SECRET_NAME.search(name.upper())
+
+
 def secret_values(variables: Mapping[str, Any], found: dict[str, str] | None = None) -> dict[str, str]:
     """``{value: name}`` of the variables that hold a secret. A variable of a resource can also be a user name, a
     host or a region: what its name and its form say decides, and in doubt it is a secret."""

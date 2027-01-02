@@ -28,7 +28,7 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 import aiohttp
 
 from cybertron_common import localnet
-from cybertron_common.redact import MIN_VALUE, closed, escapes, forms
+from cybertron_common.redact import MIN_VALUE, closed, escapes, forms, is_plain_name
 
 from . import __version__, api_resources, portguard, serialize, vault
 
@@ -45,6 +45,7 @@ _NOT_YOURS = frozenset(("host", "content-length", "transfer-encoding", "connecti
                         "accept-encoding", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
                         "x-http-method-override", "x-method-override", "x-original-url", "x-rewrite-url"))
 _SHOWN_HEADERS = re.compile(r"content-type|location|link|retry-after|etag|last-modified|x-request-id|(?:x-)?ratelimit-[a-z-]+|x-total-count")
+_SCHEME = re.compile(r"\s*(?:bearer|basic|token|apikey|digest)\s+\S", re.I)
 # Of other character sets the same bytes could be read as something else, and turned back by the program.
 _CHARSETS = frozenset(("utf-8", "utf8", "us-ascii", "ascii", "iso-8859-1", "latin-1", "latin1", "windows-1252", "cp1252"))
 _BLOCKED = [ipaddress.ip_network(net) for net in localnet.BLOCKED_V4 + localnet.BLOCKED_V6]
@@ -292,6 +293,8 @@ def _with_secret(request: Plan, env: dict) -> tuple[str, dict[str, str], list[st
         blob = base64.b64encode(("%s:%s" % (user, value)).encode("utf-8")).decode("ascii")
         headers["Authorization"] = "Basic " + blob
         hide.append(blob)
+        if not is_plain_name(auth.get("username_variable", "USER")):
+            hide.append(user)                   # some services take the key as the user name
     else:
         parts = urlsplit(url)
         extra = urlencode({auth["name"]: value})
@@ -302,6 +305,7 @@ def _with_secret(request: Plan, env: dict) -> tuple[str, dict[str, str], list[st
 
 def _hidden_forms(hide: list[str]) -> list[str]:
     """The secret that was sent goes also when it is too short for a ``Redactor``: this answer can have it in it."""
+    hide = [*hide, *(value.strip() for value in hide), *(value.split(None, 1)[1].strip() for value in hide if _SCHEME.match(value))]
     found = {form for value in hide if len(value) >= 3 for form in (forms(value) if len(value) >= MIN_VALUE else escapes(value))}
     return sorted(found, key=len, reverse=True)
 

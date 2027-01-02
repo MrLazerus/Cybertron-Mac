@@ -458,6 +458,74 @@ class KeeperTests(VaultCase):
         self.tick()
         self.assertEqual(found, [("ready", self.values)])
 
+    def test_a_restart_before_root_has_deleted_its_key(self):
+        """The launcher can then come with another key, or with none: root's own one still opens everything."""
+        self.put_key("local")
+        self.tick()
+        self.put_key("host")
+        self.grid.fail = "secrets-adopt"
+        self.assertFalse(self.tick())
+        self.assertEqual(json.loads(self.grid.db.get_setting(vault.RING))["store"], "host")
+        (self.run_dir / "host.key").unlink()
+        box = self.open().vault
+        self.assertEqual((box.state, box.store, self.read(box.db)), ("ready", "local", self.values))
+        other = self.put_key("host")
+        self.grid.db = self.open(unlock=False)
+        self.keeper, self.grid.fail = secrets_keeper.Keeper(self.grid), ""
+        self.tick()
+        self.assertEqual(self.grid.ran("secrets-adopt")[-1], ("secrets-adopt", secretbox.key_id(other)))
+        (self.run_dir / "local.key").unlink()
+        self.assertTrue(self.tick())
+        self.assertNotIn("local", json.loads(self.grid.db.get_setting(vault.RING)))
+        box = self.open().vault
+        self.assertEqual((box.state, box.store, self.read(box.db)), ("ready", "host", self.values))
+
+    def test_a_cut_between_root_and_the_database(self):
+        self.put_key("local")
+        self.tick()
+        self.put_key("host")
+        with mock.patch.object(self.grid.db.vault, "root_is_done", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        (self.run_dir / "local.key").unlink()
+        self.assertTrue(self.tick())                            # asks root once more, which changes nothing
+        self.assertNotIn("local", json.loads(self.grid.db.get_setting(vault.RING)))
+        asked = len(self.grid.ran("secrets-adopt"))
+        self.assertTrue(self.tick())
+        self.assertEqual(len(self.grid.ran("secrets-adopt")), asked)
+
+    def test_another_key_opens_nothing_once_root_has_deleted_its_own(self):
+        self.put_key("local")
+        self.tick()
+        host = self.put_key("host")
+        self.tick()
+        (self.run_dir / "local.key").unlink()
+        ring = self.grid.db.get_setting(vault.RING)
+        self.put_key("host")
+        box = self.open().vault
+        self.assertEqual((box.state, box.db.get_setting(vault.RING)), ("locked", ring))
+        self.put_key("host", host)
+        box.unlock()
+        self.assertEqual(box.state, "ready")
+
+    def test_a_copy_that_could_not_be_compacted_is_tried_again(self):
+        copy = self.root / "data" / "update" / "previous.db"
+        copy.parent.mkdir(parents=True)
+        self.fill_plain(copy)
+        self.put_key("local")
+        self.put_key("host")
+        with mock.patch.object(vault.Copy, "finish", side_effect=sqlite3.OperationalError("disk is full")):
+            self.tick()
+        self.assertEqual(len(self.grid.ran("secrets-adopt")), 1)        # the secrets in it are encrypted
+        self.assertIs(self.grid.db.vault.public()["compacted"], False)
+        with mock.patch.object(vault, "VACUUM_MAX_BYTES", 10):
+            self.keeper._clean_at = 0
+            self.tick()
+            self.assertIs(self.grid.db.vault.public()["compacted"], False)
+        self.keeper._clean_at = 0
+        self.tick()
+        self.assertIs(self.grid.db.vault.public()["compacted"], True)
+        self.assert_nothing_plain()
+
     def test_root_keeps_its_key_while_the_change_cannot_be_written_out(self):
         self.put_key("local")
         self.tick()

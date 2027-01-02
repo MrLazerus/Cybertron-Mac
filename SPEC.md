@@ -1988,8 +1988,8 @@ with pip and the standard library has none. It is checked against the vectors of
 The server is the user `cybertron` in the VM and reaches no keystore of the host. The launcher hands the key over through stdin
 after each start (`gridctl secrets-key`), root puts it into `/run/cybertron-secrets`, which is memory, and the server reads it there.
 A new grid begins with a key of `systemd-creds`; when the launcher's has come, the data key is encrypted with that one, and root's
-is deleted (`secrets-adopt`), after the change has reached the disk. Until then the first key that arrives counts: another one is refused, so
-that two launchers started together cannot each leave a different one.
+is deleted (`secrets-adopt`), after the change has reached the disk. Until then the data key is encrypted with both, so a restart in between,
+or a launcher that then brings another key, locks nothing. While the machine runs, the first key that arrives counts and another one is refused.
 
 | State (`GET /api/secrets`) | |
 |---|---|
@@ -2003,7 +2003,7 @@ what cannot be read. Names of what has to be entered again are then in `lost`.
 **Migration.** At the start and whenever a key arrives; in one transaction, so an interruption leaves all or nothing; again and
 again without an effect. Afterwards the database is compacted and its WAL emptied (`secure_delete` is on), when no program is working or after an
 hour. When the disk is too full for that or the file is larger than 1 GiB, it is tried again every hour, and `compacted` in `GET /api/secrets` stays
-false: unused parts of the file can then still hold older values. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
+false: unused parts of the file can then still hold older values. The same goes for a copy. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
 API keys have to be entered again. The rollback of an upgrade does not need that, because it restores the database of that version.
 
 **Copies.** A database that is copied has tokens in it. The copy that the updater makes before an upgrade (§12) is never changed while the
@@ -2028,7 +2028,8 @@ http(s) location and variables, but not in a run that another program may only a
 - Access is looked up for every call, and again after an approval.
 - In "ask" mode every call is asked about. ALWAYS ALLOW is stored as `secret_http_request@<resource id>-<mark>`; the mark covers the name, owner
   and address of the resource. It goes when one of them changes.
-- The answer comes back without the value, also when that is short (from 3 characters). `Set-Cookie` is left out. A service that repeats what it was sent
+- The answer comes back without the value, also when that is short (from 3 characters). A variable that is sent as the user name is taken out too,
+  unless it is called like one (`*_USER`, `*_LOGIN`). `Set-Cookie` is left out. A service that repeats what it was sent
   can therefore be used to test guesses for a short secret, so these secrets should be long and random. Only UTF-8, Latin-1 and Windows-1252 are decoded as declared.
 
 MCP servers over HTTP and model providers are contacted by the server as before. A command MCP server gets its `env` and can read it.

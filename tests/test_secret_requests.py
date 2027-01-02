@@ -115,6 +115,23 @@ class RequestTests(Case):
         self.answer = lambda request: web.Response(text="got " + request.headers["Authorization"])
         self.assertNotIn("q7x", (await self.ask())["result"])
 
+    async def test_a_secret_that_is_sent_as_the_user_name_does_not_come_back(self):
+        short = "q9" + secrets.token_hex(5)                     # too short to be looked for in other texts
+        await self.put(self.shop(env={"SHOP_PASSWORD": short, "SHOP_USER": "annabel", "SHOP_KEY": self.key}))
+        self.answer = lambda request: web.Response(status=401, text="unknown user '%s'" % base64.b64decode(
+            request.headers["Authorization"][6:]).decode().partition(":")[0])
+        for other in ({"variable": "SHOP_KEY"}, {"variable": "SHOP_USER"}):
+            result = (await self.ask({"type": "basic", "username_variable": "SHOP_PASSWORD", **other}))["result"]
+            self.assertIn("unknown user '[secret hidden]'", result)
+        self.assertIn("annabel", (await self.ask({"type": "basic", "username_variable": "SHOP_USER", "variable": "SHOP_KEY"}))["result"])
+
+    async def test_a_value_with_something_around_it(self):
+        short = "q9" + secrets.token_hex(5)
+        for stored in (short + " ", " " + short, "Token " + short):
+            await self.put(self.shop(env={"SHOP_KEY": stored}))
+            self.answer = lambda request: web.Response(text="bad key '%s'" % short)
+            self.assertNotIn(short, (await self.ask({"type": "header", "name": "X-Key", "variable": "SHOP_KEY"}))["result"], stored[:1])
+
     async def test_it_does_not_come_back_written_in_another_way(self):
         key = "aB3/%s/x&y" % secrets.token_hex(6)
         await self.put(self.shop(env={"SHOP_KEY": key}))

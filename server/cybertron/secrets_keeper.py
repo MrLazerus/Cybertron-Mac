@@ -95,17 +95,22 @@ class Keeper:
         done = await self._env_files() if self._env_due else True
         if not box.cleaned() and time.monotonic() >= self._clean_at and self._quiet() and not box.clean():
             self._clean_at = time.monotonic() + CLEAN_AGAIN_SECONDS
+        if box.loose_copies and time.monotonic() >= self._clean_at:
+            self._clean_at = time.monotonic() + CLEAN_AGAIN_SECONDS
+            for path in box.loose_copies:
+                self._copies.pop(path, None)
         copies = self._seal_copies()
-        if copies and box.store == "host" and box.keys is not None and "local" in box.keys.get():
-            ring = box._ring() or {}
+        key_id = box.waits_for_root() if copies else None
+        if key_id is not None:
             # Root deletes its key now. That the data key is encrypted with the other one has to be on the disk before.
             if not ctx.db.checkpoint():
                 return False
             try:
-                await ctx.gridctl.run("secrets-adopt", ring["kek_id"])
+                await ctx.gridctl.run("secrets-adopt", key_id)
             except GridctlError as exc:
                 self._note("the key of this machine could not be retired yet: %s" % exc)
                 return False
+            box.root_is_done()
         return done and copies and box.store != "local"
 
     def _quiet(self) -> bool:
@@ -135,7 +140,7 @@ class Keeper:
                     return False
                 if not await work.run(frozen):
                     return False
-                copy.finish()
+                ctx.db.vault.compact_copy(copy)
             self._copies[str(path)] = self._stamp(path)
         return not frozen()
 
@@ -202,6 +207,7 @@ class Keeper:
             else:
                 self._note("the secrets in %s could not be encrypted yet" % path.name)
                 good = False
+        self.ctx.db.vault.loose_copies &= {str(path) for path in found if path.exists()}
         return good
 
     @staticmethod
