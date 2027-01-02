@@ -29,6 +29,7 @@ import json
 import os
 import pwd
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -124,6 +125,7 @@ USAGE = """usage: gridctl <command> [args]
   update-cancel             end that wait
   update-apply <tag>        start the upgrade to this release, which must be the newest one
   list
+  storage-usage             how much the home folders of the programs take up (read-only, numbers only)
   session-prep <slug>       (internal: ExecStartPre of the desktop unit)
   resolver-sync             (internal: ExecStartPost of systemd-resolved)"""
 
@@ -2076,6 +2078,8 @@ def cmd_resolver_sync() -> dict:
 # release tag and nothing else; the updater finds out by itself what belongs to it.
 
 UPDATE_DIR = "/var/lib/cybertron-update"
+DATABASE = "/var/lib/cybertron/grid.db"
+WAL_LARGE = 64 * 1024 * 1024    # as in server/cybertron/db.py
 UPDATE_TRUST = "/usr/local/lib/cybertron-update/current"
 UPDATE_UNIT = "cybertron-update.service"
 UPDATE_UNITS = (UPDATE_UNIT, "cybertron-update-boot.service", "cybertron-update-recover.service")
@@ -2204,9 +2208,21 @@ def cmd_update_cancel() -> dict:
     return {"ok": True, "state": "cancelled"}
 
 
+def refuse_while_tidying() -> None:
+    """The server has given empty space back, and the write-ahead file of its database is still as large as the
+    database. A rollback would have to read all of it. Only its size is looked at; the server uses the same number."""
+    try:
+        size = os.lstat(P(DATABASE + "-wal")).st_size
+    except OSError:
+        return
+    if size > WAL_LARGE:
+        raise GridError("Cybertron is still tidying its data file. Try again later; Settings > Storage shows how far it is.")
+
+
 def cmd_update_apply(tag: str) -> dict:
     """Waits for nothing once the unit is started, so the lock is free again before the updater needs it."""
     require_update_allowed()
+    refuse_while_tidying()
     status = read_json_file(UPDATE_DIR + "/status.json")
     if status.get("state") == "waiting":
         if status.get("tag") != tag:
@@ -2235,6 +2251,173 @@ def cmd_list() -> dict:
             }
         )
     return {"programs": programs}
+
+
+# --------------------------------------------------------------------------
+# how much the home folders take up
+# --------------------------------------------------------------------------
+
+STORAGE_LOCK = "/etc/cybertron/.storage-usage.lock"     # root only, for the reason given at open_lock
+# The server may not be able to stop this command, so the limits are here.
+STORAGE_SECONDS = 120.0
+STORAGE_ENTRIES = 2000000       # for each program
+STORAGE_DEPTH = 64              # each level keeps one directory open
+STORAGE_LINKS = 200000          # files with more than one name that are remembered, to count them once
+STORAGE_ANSWER_RE = re.compile(rb"([0-9]{1,18}) ([0-9]{1,18}) ([0-9]{1,18}) ([0-9]{1,18}) ([01])\n")
+OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class Walk:
+    """Adds up the disk space below a directory. It goes from handle to handle, follows no link, stays on one
+    filesystem and opens no file."""
+
+    def __init__(self, until: float):
+        self.until = until
+        self.entries = 0
+        self.more = False           # something was left out
+        self.links: set = set()
+        self.sizes = {"home": 0, "browser": 0, "inbox": 0, "temp": 0}
+
+    def size_of(self, info) -> int:
+        if info.st_nlink > 1 and not stat.S_ISDIR(info.st_mode):
+            key = (info.st_dev, info.st_ino)
+            if key in self.links:
+                return 0
+            if len(self.links) < STORAGE_LINKS:
+                self.links.add(key)
+            else:
+                self.more = True
+        return info.st_blocks * 512
+
+    def add(self, handle: int, kind: str, device: int, where: tuple = ()) -> None:
+        part = {(".cybertron", "chrome-profile"): "browser", (".cybertron", "inbox"): "inbox"}.get(where[:2], "")
+        if len(where) >= STORAGE_DEPTH:
+            self.more = True
+            return
+        with os.scandir(handle) as entries:
+            for entry in entries:
+                self.entries += 1
+                if self.entries > STORAGE_ENTRIES or time.monotonic() > self.until:
+                    self.more = True
+                    return
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_dev != device:
+                        continue
+                    size = self.size_of(info)
+                    self.sizes[kind] += size
+                    if part and kind == "home":
+                        self.sizes[part] += size
+                    if stat.S_ISDIR(info.st_mode):
+                        below = os.open(entry.name, OPEN_DIR, dir_fd=handle)
+                        try:
+                            self.add(below, kind, device, where + (entry.name,) if len(where) < 2 else where + ("",))
+                        finally:
+                            os.close(below)
+                except PermissionError:
+                    self.more = True
+                except OSError:         # gone in the meantime
+                    continue
+
+    def add_tree(self, handle: int, kind: str) -> None:
+        self.add(handle, kind, os.fstat(handle).st_dev)
+
+
+def open_tree(path: str):
+    try:
+        return os.open(path, OPEN_DIR)
+    except OSError:
+        return None
+
+
+def measure_program(slug: str, until: float):
+    """In a child that has the rights of the program and no others. None when it did not answer. Root opens the
+    private temporary folder, because its parent is closed to everybody, and hands over the handle."""
+    user = None if DRY else user_entry(program_user(slug))
+    if not DRY and (user is None or user.pw_uid == 0):
+        return None
+    temp = open_tree(program_tmp_dir(slug))
+    reading, writing = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(reading)
+            keep = {writing, temp}
+            for handle in range(0, 256):
+                if handle not in keep:
+                    try:
+                        os.close(handle)
+                    except OSError:
+                        pass
+            if user is not None:
+                os.setgroups([])
+                os.setresgid(user.pw_gid, user.pw_gid, user.pw_gid)
+                os.setresuid(user.pw_uid, user.pw_uid, user.pw_uid)
+            os.nice(10)
+            walk = Walk(until)
+            home = open_tree(P(home_dir(slug)))
+            if home is None:
+                os._exit(1)
+            walk.add_tree(home, "home")
+            if temp is not None:
+                walk.add_tree(temp, "temp")
+            os.write(writing, ("%d %d %d %d %d\n" % (
+                walk.sizes["home"], walk.sizes["browser"], walk.sizes["inbox"], walk.sizes["temp"], walk.more)).encode("ascii"))
+            os._exit(0)
+        except BaseException:
+            os._exit(1)
+    os.close(writing)
+    if temp is not None:
+        os.close(temp)
+    answer = b""
+    try:
+        while select.select([reading], [], [], max(until + 2 - time.monotonic(), 0))[0]:
+            block = os.read(reading, 200)
+            if not block or len(answer) > 200:
+                break
+            answer += block
+    finally:
+        os.close(reading)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        # A filesystem that the program has mounted in its home can keep even a killed process waiting.
+        for _ in range(40):
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                break
+            time.sleep(0.05)
+    match = STORAGE_ANSWER_RE.fullmatch(answer)
+    if match is None:
+        return None
+    home, browser, inbox, tmp, more = (int(number) for number in match.groups())
+    return {"home": home, "browser": browser, "inbox": inbox, "temp": tmp, "more": bool(more)}
+
+
+def cmd_storage_usage() -> dict:
+    """{"programs": {slug: {"home", "browser", "inbox", "temp", "more"}}} in bytes. ``browser`` and ``inbox`` are parts
+    of ``home``; ``more``: it is at least that much. A program that could not be measured is not in it."""
+    lock = None
+    if files_are_real():
+        os.makedirs(os.path.dirname(P(STORAGE_LOCK)), mode=0o755, exist_ok=True)
+        lock = os.open(P(STORAGE_LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(lock)
+            raise GridError("the home folders are being measured already")
+    try:
+        until, programs = time.monotonic() + STORAGE_SECONDS, {}
+        for slug, _ in all_confs() if files_are_real() else []:
+            if time.monotonic() >= until:
+                break
+            found = measure_program(slug, until)
+            if found is not None:
+                programs[slug] = found
+        return {"programs": programs}
+    finally:
+        if lock is not None:
+            os.close(lock)
 
 
 # --------------------------------------------------------------------------
@@ -2307,6 +2490,9 @@ def dispatch(command: str, args: list) -> dict:
     if command == "list":
         need(args, 0)
         return cmd_list()
+    if command == "storage-usage":
+        need(args, 0)
+        return cmd_storage_usage()
     if command == "session-prep":
         need(args, 1)
         return cmd_session_prep(check_slug(args[0]))

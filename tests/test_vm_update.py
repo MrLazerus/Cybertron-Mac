@@ -822,7 +822,7 @@ class TableTests(FolderCase):
             "/etc/cybertron/programs", "/etc/sudoers.d/cybertron-program-", "/etc/cybertron/masked-user-managers",
             "/etc/systemd/system/user@", "/etc/cron.deny", "/etc/at.deny", "/etc/dbus-1/system.d/", "/var/lib/cybertron-tmp",
             "/var/lib/systemd/linger", "/var/spool/cron/crontabs"),
-        "no settings in it": ("/etc/cybertron/.lock", "/etc/cybertron/.gridctl.lock"),
+        "no settings in it": ("/etc/cybertron/.lock", "/etc/cybertron/.gridctl.lock", "/etc/cybertron/.storage-usage.lock"),
         "the data of the grid, and the updater itself": ("/var/lib/cybertron", "/usr/local/lib/cybertron-update"),
     }
 
