@@ -100,6 +100,9 @@ class GpuTools:
         args = self._arguments(tool, arguments)
         if args.get("unit"):
             self.gpu.units.room(program, args["unit"], 0)
+        # The name stays in the record of the computer, where nothing takes a secret out of it again.
+        if (name := args.get("name") or "") != self.ctx.guard.of(program["id"]).text(name):
+            raise GpuError("The name contains a stored secret. Choose another one.", "invalid", 400)
         self.discard(program["id"])
         works = await self.gpu.workspace(program)
         self.gpu.require()                      # it can have been turned off while the service answered
@@ -245,6 +248,9 @@ class GpuTools:
         finally:
             await asyncio.to_thread(handle.close)
         known = team_tools.secrets_of(self.ctx.db, program["id"])
+        if known.unreadable:        # the program can still have a value from before, and nobody could tell
+            raise GpuError("Stored secrets that you can use are locked, so the file cannot be checked for them. The user can see in "
+                           "Settings > Stored secrets what to do.", "not_available")
         ask.extra["lines"] = await asyncio.to_thread(check_dataset, ask.spool, size, known)
         ask.content = {"size": size, "sha256": digest.hexdigest()}
 

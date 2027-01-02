@@ -124,7 +124,7 @@ class EverySwitchTests(unittest.TestCase):
             "info.js": (1, 1),                      # infoToggle(), the switches of Settings > Storage
             "views/teams-parts.js": (1, 2),         # one in each of withInfo() and switchRow()
             "views/brain.js": (1, 1), "views/resources.js": (4, 4), "views/routines.js": (1, 1),
-            "views/settings.js": (1, 1), "wizard.js": (2, 2),
+            "views/secrets.js": (1, 1), "views/settings.js": (1, 1), "wizard.js": (2, 2),
             "code-switch.js": (1, 1)})           # the Heavy coding switch of the Code tab, with infoTip()
 
     def test_the_texts(self):

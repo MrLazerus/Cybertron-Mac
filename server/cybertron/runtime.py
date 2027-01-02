@@ -2782,7 +2782,7 @@ class Runtime:
                     return
                 tool.update(args=args, to=receiver)
             if gpu is not None and name in hostgpu.ASKING_TOOLS:
-                await self._set_status(state, "working", tool_summary(name, args))
+                await self._set_status(state, "working", tool_summary(name, self._redactor(program_id).value(args)))     # before it is cut
                 try:
                     tool["gpu"] = (await self._interruptible(state, gpu.tools.prepare(program, name, args))).card
                 except ApiError as exc:

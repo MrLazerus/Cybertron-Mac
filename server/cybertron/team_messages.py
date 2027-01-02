@@ -823,6 +823,9 @@ class TeamMessages:
             if name is not None:
                 raise TeamError(f"Not sent: the message contains the value of {name}. Never send secrets to other programs; "
                                 "say which resource you mean instead.", "secret", variable=name)
+        if secrets.unreadable:      # the program can still have a value from before, and nobody could tell
+            raise TeamError("Not sent: stored secrets that you can use are locked, so the message cannot be checked for them. "
+                            "The user can see in Settings > Stored secrets what to do.", "secrets_locked")
 
     # -- send --------------------------------------------------------------------------------------
     def _send(self, after: _After, run: TeamRun, args: dict, allowed: tuple[int, str] | None = None, kind: str | None = None) -> str:
@@ -994,7 +997,13 @@ class TeamMessages:
                                 "the request without a text (done, failed or declined). The user can allow it under Teams."
                                 % request["from_slug"], "passed_on", **names, to_id=to, origin_id=answer.origin_id)
             raise TeamError("You may not write to %s at the moment." % request["from_slug"], answer.reason, **names)
-        self._check_secrets(me, text=text)
+        if text:
+            try:
+                self._check_secrets(me, text=text)
+            except TeamError as exc:
+                if exc.reason != "secrets_locked":
+                    raise
+                raise TeamError("%s You can still finish the request without a text (done, failed or declined)." % exc, exc.reason) from None
         now = serialize.now_iso()
         mine, theirs = org.programs.get(me), org.programs.get(to)
         reply_id = db.x(

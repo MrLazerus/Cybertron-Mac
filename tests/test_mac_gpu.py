@@ -179,7 +179,7 @@ class MacRig(unittest.TestCase):
 
     def env(self, **extra) -> dict:
         return {"HOME": str(self.tmp), "USER": "somebody", "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin,
-                "CYBERTRON_HOME": str(self.home), "VM": str(self.vm), "CYBERTRON_NO_OPEN": "1", "TMPDIR": str(self.tmp),
+                "CYBERTRON_HOME": str(self.home), "CYBERTRON_SECURITY": "/usr/bin/false", "VM": str(self.vm), "CYBERTRON_NO_OPEN": "1", "TMPDIR": str(self.tmp),
                 "CYBERTRON_LIMA_FALLBACKS": "", "CYBERTRON_NO_HELPER": "1", "CYBERTRON_GPU_PROTO": "=file",
                 "STUB_PYTHON": sys.executable, **extra}
 

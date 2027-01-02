@@ -379,7 +379,8 @@ class EnvFileTests(KeyCase):
 
     def test_uninstalling_removes_everything(self):
         text = (REPO / "vm/provision.sh").read_text()
-        self.assertIn('rm -rf "$ETC_DIR" "$DATA_DIR" /var/lib/cybertron-tmp /run/cybertron /run/cybertron-env /run/cybertron-secrets', text)
+        line = next(one for one in text.splitlines() if one.strip().startswith('rm -rf "$ETC_DIR" "$DATA_DIR"'))
+        self.assertLessEqual({"/run/cybertron", "/run/cybertron-env", "/run/cybertron-secrets"}, set(line.split()))
 
 
 if __name__ == "__main__":

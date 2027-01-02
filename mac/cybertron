@@ -860,12 +860,13 @@ provision() {
         err "provisioning failed (exit $rc). Last lines:"
         tail -n 30 "$log" | sed 's/^/    /' >&2
         say "  Full output: $(cli_hint) logs --install" >&2
+        ( give_key )        # the VM may have been started for this, and the grid that was there goes on
         exit 5
     fi
 }
 
 # ---------------------------------------------------------------------------
-# The key of the stored secrets (SPEC section 4.7). It is in the login keychain; the VM keeps it
+# The key of the stored secrets (SPEC section 13). It is in the login keychain; the VM keeps it
 # in memory only, so it is handed over after every start. It goes through pipes and builtins:
 # never an argument, never in a file, a log or a trace.
 # ---------------------------------------------------------------------------
@@ -3618,6 +3619,7 @@ cmd_resources() {
         step "Starting the grid"
         vm_boot
         wait_ui "$(port)" "$UI_WAIT_START" || die 7 "the VM started but the UI did not answer on $(ui_url)."
+        ( give_key )
         gpu_helper_start
         ok "Resized and running: $(vm_sizes | awk '{ printf "%s CPUs, %s GB memory, %s GB disk", $1, $2, $3 }')"
     else

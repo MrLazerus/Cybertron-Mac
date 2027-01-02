@@ -2707,7 +2707,7 @@ def forget_snapshots(slug: str) -> None:
             remove_tree(P(SNAPSHOT_DIR + "/" + slug))
 
 
-# the key of the stored secrets (SPEC section 4.7)
+# the key of the stored secrets (SPEC section 13)
 # --------------------------------------------------------------------------
 # The server encrypts the secrets in its database. The key for that is kept in the keystore of the user's computer,
 # and its launcher hands it over after every start (secrets-key). Where no launcher does that, this machine has a

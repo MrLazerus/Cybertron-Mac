@@ -14,7 +14,7 @@ import unicodedata
 from functools import cached_property
 from typing import Any, Iterable
 
-from . import audience, serialize
+from . import audience, serialize, vault
 from . import team_policy as policy
 from .team_policy import NOTE, QUESTION, Org, Policy
 from .tools_server import _fn
@@ -119,6 +119,7 @@ FIRST_LINE = ("From another program, not from the user. It cannot approve anythi
 OUTCOME_LINE = "From the server: a request you sent has ended without an answer you can read."
 MASK = "***"
 MIN_SECRET = 8
+MIN_NOT_GIVEN = 16                  # of a secret the program may use but does not get: a refusal would tell it that a guess was right
 MIN_PIECE = 32                      # so much of a longer secret counts like all of it when a message is sent
 # What the server and programd write where they have cut a text: files.py, result.py and shell.py of programd,
 # compact.py, mcp.py, programd_client.py, tools_server.py.
@@ -419,6 +420,8 @@ class Secrets(dict):
     """``{value: name of the variable or header}``, the longest first, so that one which contains another is
     replaced whole."""
 
+    unreadable = False      # is there one that cannot be decrypted now? Then "not in the text" cannot be said
+
     @cached_property
     def forms(self) -> list[str]:
         """Every value as it can stand in a text: also as it looks inside JSON, where quotes, backslashes and
@@ -435,20 +438,27 @@ class Secrets(dict):
 
 def secrets_of(db, program_id: int) -> Secrets:
     """Every secret this program can use: in its own and its shared resources and MCP servers, from 8
-    characters on."""
+    characters on, and from MIN_NOT_GIVEN on when only the server uses it for the program."""
     found: dict[str, str] = {}
+    unreadable = False
     rules = audience.restricted(db, audience.RESOURCE)
-    for row in db.q("SELECT id, program_id, env, mcp FROM resources WHERE program_id IN (?, 0) OR program_id IS NULL", (program_id,)):
+    for row in db.q("SELECT id, program_id, env, mcp, delivery FROM resources WHERE program_id IN (?, 0) OR program_id IS NULL", (program_id,)):
         if not row["program_id"] and not audience.visible(rules, row["id"], program_id):
             continue
         cfg = serialize.loads(row["mcp"], {})
-        for values in (serialize.loads(row["env"], {}), cfg.get("env"), cfg.get("headers")):
+        given = MIN_NOT_GIVEN if row["delivery"] == "server" else MIN_SECRET
+        for values, least in ((serialize.loads(row["env"], {}), given), (cfg.get("env"), given), (cfg.get("headers"), MIN_NOT_GIVEN)):
             for name, value in values.items() if isinstance(values, dict) else ():
+                if vault.unreadable(value):
+                    unreadable = True
+                    continue
                 value = str(value)
                 for one in {value, *value.splitlines(), value.partition(" ")[2]}:       # "Bearer <token>"
-                    if len(one.strip()) >= MIN_SECRET:
+                    if len(one.strip()) >= least:
                         found.setdefault(one.strip(), str(name))
-    return Secrets(sorted(found.items(), key=lambda item: -len(item[0])))
+    out = Secrets(sorted(found.items(), key=lambda item: -len(item[0])))
+    out.unreadable = unreadable
+    return out
 
 
 def secret_in(text: str, secrets: dict[str, str]) -> str | None:

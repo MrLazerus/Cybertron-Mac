@@ -184,6 +184,85 @@ class WorkTests(G.GpuCase):
         await S.wait_until(lambda: self.ctx.db.one("SELECT state FROM gpu_jobs")["state"] == "cancelled")
 
 
+class StoredSecretsTests(G.GpuCase):
+    """What a program may use must not get into a model, or into the records of the computer."""
+
+    UPLOAD = {"path": "data.jsonl", "name": "mine"}
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.turn_on()
+
+    async def has(self, value, **more):
+        await self.call("PUT", self.url + "/resources", {"resources": [dict(
+            {"name": "Service", "kind": "api", "location": "https://service.example", "notes": "", "env": {"SERVICE_KEY": value}}, **more)]})
+
+    def holds(self, text):
+        self.ctx.programd.backend.put("scout", self.home + "data.jsonl", b'{"text": "see %s"}\n' % text.encode())
+
+    async def ask(self, **arguments):
+        row = self.ctx.db.one("SELECT * FROM programs WHERE id=?", (self.program["id"],))
+        try:
+            return await self.gpu.tools.prepare(row, "gpu_dataset_upload", dict(self.UPLOAD, **arguments))
+        finally:
+            self.gpu.tools.discard(row["id"])
+
+    async def test_an_encrypted_one_is_found(self):
+        await self.has(SECRET)
+        self.assertNotIn(SECRET, json.dumps(self.ctx.db.raw("SELECT env FROM resources"), default=str))
+        self.holds(SECRET)
+        with self.assertRaisesRegex(GpuError, "contains the secret SERVICE_KEY"):
+            await self.ask()
+
+    async def test_nothing_is_taken_while_they_are_locked(self):
+        """The program can still have the value in a file. Without this it would go into the model, and nobody was told."""
+        await self.has(SECRET)
+        self.holds(SECRET)
+        await self.ctx.secrets.close()
+        self.ctx.db.vault._set("locked", "x")
+        with self.assertRaisesRegex(GpuError, "locked, so the file cannot be checked"):
+            await self.ask()
+        self.assertEqual((list(self.gpu.tools.spool.iterdir()), self.asked_host("put_dataset")), ([], []))
+
+    async def test_guesses_at_one_that_the_program_does_not_get(self):
+        short = SECRET[:12]
+        self.holds(short)
+        await self.has(short, delivery="server")
+        self.assertEqual((await self.ask()).extra["lines"], 1)          # says nothing about whether it is right
+        await self.has(short, delivery="program")
+        with self.assertRaisesRegex(GpuError, "SERVICE_KEY"):
+            await self.ask()
+        self.holds(SECRET)
+        await self.has(SECRET, delivery="server")
+        with self.assertRaisesRegex(GpuError, "SERVICE_KEY"):
+            await self.ask()
+
+    async def test_not_in_the_name_of_a_result(self):
+        await self.has(SECRET)
+        self.holds("nothing")
+        with self.assertRaisesRegex(GpuError, "The name contains a stored secret") as caught:
+            await self.ask(name=SECRET)
+        self.assertNotIn(SECRET, str(caught.exception))
+        self.assertEqual((await self.ask()).extra["lines"], 1)
+        await self.call("PUT", self.url + "/resources", {"resources": [
+            {"name": "Shop", "kind": "database", "location": "db", "notes": "", "env": {"DB_NAME": "customers"}}]})
+        self.assertEqual((await self.ask(name="customers-v1")).extra["lines"], 1)       # a word, and not a secret
+
+    async def test_the_status_line_is_cut_after_the_secret_was_taken_out(self):
+        await self.has(SECRET)
+        seen = []
+        set_status = self.ctx.runtime._set_status
+
+        async def watch(state, phase, detail=""):
+            await set_status(state, phase, detail)
+            seen.append(state.detail)
+        self.ctx.runtime._set_status = watch
+        for size in range(40, 90, 7):           # the cut falls into the secret in some of them
+            await self.run_tool("gpu_dataset_upload", {"path": "d" * size + SECRET + ".jsonl", "name": "mine"}, decision=None)
+        self.assertTrue(any("d" * 30 in one for one in seen), seen)
+        self.assertEqual([one for one in seen if SECRET[:6] in one], [])
+
+
 class DatasetTests(unittest.TestCase):
     def check(self, data: bytes, known=None):
         with tempfile.TemporaryDirectory() as tmp:

@@ -564,6 +564,41 @@ class TextTests(TeamRunCase):
         self.assertEqual([d["variable"] for d in refused], ["SHOP_KEY"])       # one entry for the same pair and reason
         self.assertNotIn("123456", json.dumps(refused))
 
+    async def test_nothing_is_sent_while_secrets_are_locked(self):
+        await self.team("Nova", "Atlas")
+        await self.put({"name": "Shop", "kind": "api", "location": "https://shop", "env": {"SHOP_KEY": LONG_KEY}}, url=real.SHARED)
+        self.quiet_server()
+        await self.ctx.secrets.close()
+        self.ctx.db.vault._set("locked", "x")
+        for text in (LONG_KEY, "harmless"):
+            out = await self.act("Nova", "team_send", to="atlas", kind="note", subject="s", text=text)
+            self.assertEqual((out["ok"], "cannot be checked" in out["text"]), (False, True), out)
+        self.assertEqual(self.rows(), [])
+        self.assertEqual([e["detail"]["reason"] for e in await self.log_of("team.refused")], ["secrets_locked"])
+
+    async def test_a_request_can_be_finished_while_secrets_are_locked(self):
+        """One value that nobody can read any more must not turn finished work into an unanswered request."""
+        await self.team("Nova", "Atlas")
+        await self.put({"name": "Shop", "kind": "api", "location": "https://shop", "env": {"SHOP_KEY": LONG_KEY}}, url=real.SHARED)
+        self.plays["Atlas"] = [inbox(), answer(), answer("", "declined"), DONE]
+        reply = self.msgs._reply
+
+        def locked(*args, **kwargs):
+            with mock.patch.object(team_tools, "vault", SimpleNamespace(unreadable=lambda value: True)):
+                return reply(*args, **kwargs)
+        with mock.patch.object(self.msgs, "_reply", locked):
+            await self.tell("Nova", send("atlas"), DONE)
+        self.assertIn("without a text (done, failed or declined)", self.tools_of("Atlas")[1][2])
+        self.assertEqual(self.states()[0], ("question", "Nova", "Atlas", "declined"))
+
+    async def test_a_short_one_that_the_program_does_not_get(self):
+        await self.team("Nova", "Atlas")
+        short = {"name": "Shop", "kind": "api", "location": "https://shop", "env": {"SHOP_KEY": "k-12345678"}}
+        self.quiet_server()
+        for delivery, ok in (("server", True), ("program", False)):         # a refusal would tell that the guess was right
+            await self.put(dict(short, delivery=delivery), url=real.SHARED)
+            self.assertEqual((await self.act("Nova", "team_send", to="atlas", kind="note", subject="s", text="k-12345678"))["ok"], ok, delivery)
+
     def test_a_piece_of_a_secret_is_not_sent(self):
         value = "".join("%04x" % (n * 7919 % 65536) for n in range(50))         # 200 characters
         secrets = {value: "KEY", "short-secret-0001": "SHORT"}

@@ -72,6 +72,7 @@ class CompatTests(unittest.TestCase):
 
             # 2. The old version: everything works, and it puts another program in the place of one.
             with grid(self.old, self.data) as port:
+                check_compat.enter_key_again(port, self.old)
                 run_program(port, stays, "old-run")
                 call(port, "PUT", "/api/programs/%d" % stays, {"role": "changed by the old version"})
                 call(port, "DELETE", "/api/programs/%d" % goes)

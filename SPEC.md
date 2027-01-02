@@ -2063,6 +2063,10 @@ in. What cannot be put back is refused, before anybody is asked: `[secret NAME h
 and a secret that the server keeps from the program. Writing it would destroy what stands there. In a shell command every marker is refused, because there the variable does it,
 and in `secret_http_request`, `browser_eval` and the tools of MCP servers, because those would pass it on.
 
+A message to another program and a dataset for the GPU (section 14) are refused when they contain a secret that the program can use.
+Values that only the server uses for it count from 16 characters on, because a refusal would confirm a guess. While such a secret is
+locked, both are refused, because nobody could tell.
+
 This is a net, not a wall: a program that has a value can change it into something that is not recognised. Not covered are files that the program writes,
 brain files, pictures, and values that were replaced or removed before the text was written.
 
@@ -2122,7 +2126,8 @@ take no `unit` and have no exception.
 - What the service would refuse is refused before the owner is asked: no room or time left today, a name that is taken, a model that
   the tool cannot work with, fewer examples than `batch_size`.
 - A dataset is copied first (`<data dir>/gpu-spool`), then checked: form and size (`hostgpu.check_dataset`, the same check that the
-  service makes), and whether it contains a secret that the program can use. The owner approves the copy. Its content is never in arguments, messages or the audit log.
+  service makes), and whether it contains a secret that the program can use. While one of those is locked (section 13), nothing can
+  be said about that, and the copy is refused. The owner approves the copy. Its content is never in arguments, messages or the audit log.
 
 - Datasets and results belong to a program by its slug and its time of creation (`created` in `workspace`), as its jobs do. A new
   program with the name of a deleted one sees nothing of the old one.

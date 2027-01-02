@@ -144,6 +144,7 @@ class RuleTests(CleanupCase):
 
     async def test_nothing_else_changes(self):
         """Every row stays, and every value apart from the three things."""
+        await self.ctx.secrets.close()      # in the background it notes in settings how far it has looked through the texts
         for program in (self.ada, self.ben):
             for day in (400, 200, 100, 50, 1):
                 self.fill.message(program, day, "words %d" % day)

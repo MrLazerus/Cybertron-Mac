@@ -31,7 +31,7 @@ INSTALL_DIR = Path(os.environ.get("CYBERTRON_ROOT", "/opt/cybertron"))
 ETC_DIR = Path(os.environ.get("CYBERTRON_ETC", "/etc/cybertron"))
 RUN_DIR = Path(os.environ.get("CYBERTRON_RUN", "/run/cybertron"))
 DATA_DIR = Path(os.environ.get("CYBERTRON_DATA", "/var/lib/cybertron"))
-# The keys that open the stored secrets, while the machine runs (memory, 0750 root:cybertron; SPEC section 4.7).
+# The keys that open the stored secrets, while the machine runs (memory, 0750 root:cybertron; SPEC section 13).
 SECRETS_RUN_DIR = Path(os.environ.get("CYBERTRON_SECRETS", "/run/cybertron-secrets"))
 
 WEB_DIR = INSTALL_DIR / "web"

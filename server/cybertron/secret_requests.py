@@ -1,4 +1,4 @@
-"""``secret_http_request``: a program uses a secret of a resource without getting it (SPEC section 4.7).
+"""``secret_http_request``: a program uses a secret of a resource without getting it (SPEC section 13).
 
 The program says which resource, which of its variables and what to ask for; this server puts the value into the
 request, sends it, and gives back the answer without the value. The value can go to one place only: the web address

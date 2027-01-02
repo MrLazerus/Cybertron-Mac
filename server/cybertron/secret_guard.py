@@ -1,4 +1,4 @@
-"""Keeps the values of stored secrets out of what the server stores, shows and logs (SPEC section 4.7).
+"""Keeps the values of stored secrets out of what the server stores, shows and logs (SPEC section 13).
 
 ``Guard`` knows every secret that can be read at the moment and hands out a ``Redactor`` (cybertron_common/redact.py):
 for one program, which names its own secrets, and for everything else, which names none. Of secrets that a program does

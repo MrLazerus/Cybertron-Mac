@@ -1,4 +1,4 @@
-"""Takes the values of known secrets out of text (SPEC section 4.7). The server does it with whatever it stores, shows
+"""Takes the values of known secrets out of text (SPEC section 13). The server does it with whatever it stores, shows
 or logs; programd with the terminal log on a program's desktop.
 
 It finds a secret as it is, and as it looks inside JSON, in a URL, in base64 and in hexadecimal digits. It is a net

@@ -227,8 +227,9 @@ class KeyTests(unittest.TestCase):
     def test_every_way_to_start_hands_it_over_after_the_ui_is_up(self):
         quiet = "wait_ui() { echo up >> \"$STUB_LOG\"; }; ui_up() { echo up >> \"$STUB_LOG\"; }; vm_boot() { :; }; open_ui() { :; }; " \
                 "copy_code() { :; }; provision() { :; }; find_repo() { REPO=/x; }; install_cli() { :; }; install_app() { :; }; " \
-                "version_args() { VERSION_ARGS=(); }; repo_version() { echo 1.0.0; }; resolve_lima_installed() { :; }; "
-        for command in ("cmd_start", "cmd_open", "cmd_upgrade"):
+                "version_args() { VERSION_ARGS=(); }; repo_version() { echo 1.0.0; }; resolve_lima_installed() { :; }; " \
+                "vm_sizes() { echo 4 8 50; }; check_sizes() { :; }; "
+        for command in ("cmd_start", "cmd_open", "cmd_upgrade", "cmd_resources --memory 9 --yes"):
             with self.subTest(command):
                 self.log.write_text("")
                 self.delivered.unlink(missing_ok=True)
@@ -237,6 +238,12 @@ class KeyTests(unittest.TestCase):
                 self.assertEqual(len(self.got()), 1)
                 lines = self.log.read_text().splitlines()
                 self.assertLess(lines.index("up"), next(n for n, line in enumerate(lines) if line.endswith("secrets-key")))
+        # A release that the grid refuses: the VM was started for it and goes on with what it had.
+        self.delivered.unlink(missing_ok=True)
+        refused = "guest() { case \"$*\" in *provision.sh*) return 1 ;; *) \"$LIMACTL\" shell \"$@\" ;; esac; }; LIMACTL=limactl; "
+        done = self.run_script(quiet.replace("provision() { :; }; ", "") + refused + "cmd_upgrade")
+        self.assertEqual(done.returncode, 5, done.stderr)
+        self.assertEqual(len(self.got()), 1)
         body = function_body(cli_text(), "cmd_install")
         self.assertLess(body.index('wait_ui "$new_port"'), body.index("give_key"))
 
