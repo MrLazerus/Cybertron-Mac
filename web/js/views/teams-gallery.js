@@ -6,12 +6,29 @@ import { nextId } from '../forms.js';
 import { openModal } from '../modal.js';
 
 const GROUPS = [
-  { label: 'Research', teams: [['Market research', 'Collects sources, compares them and writes a summary.'], ['Literature watch', 'Follows a topic and reports what is new.']] },
-  { label: 'Engineering', teams: [['Feature team', 'Plans, builds and reviews a change.'], ['Bug triage', 'Sorts reports and finds the cause.']] },
-  { label: 'Marketing and sales', teams: [['Campaign team', 'Writes, checks and plans posts and mails.'], ['Lead research', 'Finds and prepares possible customers.']] },
-  { label: 'Finance', teams: [['Bookkeeping', 'Sorts receipts and prepares reports.']] },
-  { label: 'Support', teams: [['Help desk', 'Answers questions and passes hard ones on.']] },
-  { label: 'Personal', teams: [['Home office', 'Plans trips, mails and appointments.']] },
+  { label: 'Product & Engineering', teams: [
+    ['Software Engineering', 'Plans, builds, reviews and tests changes to software.'],
+    ['Data & Analytics', 'Prepares data, answers questions with it and builds reports.'],
+    ['Research & Insights', 'Collects sources, compares them and writes down what follows.'],
+  ] },
+  { label: 'Growth & Customers', teams: [
+    ['Marketing', 'Plans campaigns and prepares what goes out.'],
+    ['Content Studio', 'Writes, edits and illustrates texts, posts and pages.'],
+    ['Sales', 'Finds possible customers and prepares offers and follow-ups.'],
+    ['Customer Support', 'Drafts answers to customers and passes hard cases on.'],
+  ] },
+  { label: 'Business Operations', teams: [
+    ['Finance & Accounting', 'Sorts invoices, checks numbers and prepares reports.'],
+    ['Legal & Compliance', 'Reads contracts and rules and points out what needs a closer look.'],
+    ['People & HR', 'Prepares job posts, onboarding and answers about policies.'],
+    ['Operations & Projects', 'Keeps plans, tasks and dates together.'],
+    ['Procurement & Vendors', 'Compares offers and keeps track of suppliers and contracts.'],
+    ['Executive Office', 'Prepares briefings, agendas and decisions.'],
+  ] },
+  { label: 'IT & Infrastructure', teams: [
+    ['Platform & DevOps', 'Looks after servers, deployments and monitoring.'],
+    ['Microsoft Infrastructure', 'Looks after Windows, Microsoft 365, Entra ID and Azure.'],
+  ] },
 ];
 
 /** actions: {starter(), unit()} for the two buttons. */

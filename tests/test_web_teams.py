@@ -169,5 +169,29 @@ class TeamsModelTests(unittest.TestCase):
         self.assertEqual(set(self.out["limits"]), set(teams.LIMITS))
 
 
+class GalleryTests(unittest.TestCase):
+    def test_the_planned_groups_and_teams(self):
+        source = (WEB / "js" / "views" / "teams-gallery.js").read_text(encoding="utf-8")
+        block = re.search(r"const GROUPS = \[\n(.*?)\n\];", source, re.S)[1]
+        groups = {}
+        for label, team in re.findall(r"label: '([^']+)'|^    \['([^']+)', '", block, re.M):
+            if label:
+                groups[label] = []
+            else:
+                groups[list(groups)[-1]].append(team)
+        self.assertEqual(groups, {
+            "Product & Engineering": ["Software Engineering", "Data & Analytics", "Research & Insights"],
+            "Growth & Customers": ["Marketing", "Content Studio", "Sales", "Customer Support"],
+            "Business Operations": ["Finance & Accounting", "Legal & Compliance", "People & HR", "Operations & Projects",
+                                    "Procurement & Vendors", "Executive Office"],
+            "IT & Infrastructure": ["Platform & DevOps", "Microsoft Infrastructure"],
+        })
+
+    def test_one_look_for_the_info_button(self):
+        """teams.css is loaded last: a rule for .info-btn alone would change the buttons of Settings > Storage too."""
+        css = (WEB / "css" / "teams.css").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"(?m)^(?:button)?\.info-btn\b.*", css), [])
+
+
 if __name__ == "__main__":
     unittest.main()

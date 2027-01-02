@@ -220,7 +220,7 @@ export function mountTeamLinks(container, ctx) {
     // The row with the focus is gone, because its link was cut.
     if (inside && !list.contains(document.activeElement)) (list.querySelector('button') || addRuleBtn).focus();
     listNote.hidden = shown.length > 0;
-    setText(listNote, pairs.length ? 'No link fits the filter.' : 'Nobody can write to anybody yet. Put programs in a unit, or add a rule.');
+    setText(listNote, pairs.length ? 'No link fits the filter.' : ctx.data.problem ? 'Every link is closed until what cannot be read is settled under "Needs you".' : 'Nobody can write to anybody yet. Put programs in a unit, or add a rule.');
   }
 
   async function loadLinks() {

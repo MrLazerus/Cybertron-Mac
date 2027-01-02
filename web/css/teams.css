@@ -19,8 +19,8 @@
 .info-line { display: flex; align-items: flex-start; gap: var(--s2); }
 .info-line > .toggle-row { min-width: 0; overflow-wrap: anywhere; }
 .toggle-row > input[type="checkbox"] { flex: none; margin: 1px 0 0; }
-button.info-btn { flex: none; padding: 4px; margin: -3px 0; border-color: transparent; border-radius: 50%; background: transparent; color: var(--muted); }
-button.info-btn:hover:not(:disabled), button.info-btn[aria-expanded="true"] { color: var(--cyan); background: rgba(0, 229, 255, 0.08); box-shadow: none; }
+/* The button itself is the one of info.js (app.css). Here it stands in rows of text, which it must not make higher. */
+.info-line > .info-btn, .host-row > .info-btn { margin: -12px 0; }
 .info-text { padding: var(--s2) var(--s3); border-left: 2px solid var(--cyan); background: rgba(0, 229, 255, 0.05); font-size: 12px; line-height: 1.55; }
 .team-effects { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); overflow-wrap: anywhere; }
 .team-effects:empty { display: none; }
@@ -87,7 +87,8 @@ button.info-btn:hover:not(:disabled), button.info-btn[aria-expanded="true"] { co
 .org-routes { display: grid; gap: var(--s2); margin: var(--s1) 0 var(--s2); }
 .org-routes dt { font-weight: 600; }
 .org-routes dd { margin: 0; color: var(--muted); font-size: 12px; }
-.gallery-tabs { padding: 0; }
+.gallery-tabs { padding: 0; flex-wrap: wrap; overflow: visible; }
+.gallery-tabs .tab { padding-left: var(--s2); padding-right: var(--s2); letter-spacing: 0.06em; }
 .gallery-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: var(--s3); min-height: 110px; align-content: start; }
 .gallery-card { opacity: 0.85; align-content: start; }
 @media (max-width: 560px) {
