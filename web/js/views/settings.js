@@ -484,6 +484,8 @@ function speechTab(container) {
 const AUDIT_ACTIONS = [
   ['', 'Everything'], ['team', 'Teams and messages'], ['tool', 'Tool calls'], ['approval', 'Approvals'], ['program', 'Programs'], ['routine', 'Routines'],
   ['grid', 'Kill switch'], ['brain', 'Brain'], ['resources', 'Resources'], ['provider', 'Providers'], ['settings', 'Settings'], ['storage', 'Storage'], ['gpu', 'Use GPU'], ['update', 'Updates'], ['auth', 'Login'],
+  ['recorder', 'Flight recorder'], ['syslog', 'Log forwarding'], ['snapshots', 'Snapshots'], ['rules', 'Rules'], ['scorecards', 'Model scorecards'],
+  ['triggers', 'Triggers'], ['machines', 'Machines'], ['devices', 'Paired devices'], ['suggestions', 'Role suggestions'],
 ];
 const AUDIT_PAGE = 200;
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -252,6 +253,24 @@ class LogicTests(unittest.TestCase):
 
 
 @unittest.skipUnless(_node(), "needs Node 22 or newer")
+class TogetherWithTeamsTests(unittest.TestCase):
+    def test_the_audit_filter_lists_every_group_the_admin_features_write(self):
+        settings = (WEB / "js" / "views" / "settings.js").read_text(encoding="utf-8")
+        listed = set(re.findall(r"\['([a-z]+)', '", settings.split("const AUDIT_ACTIONS = [", 1)[1].split("\n];", 1)[0]))
+        written = set()
+        for path in (WEB.parent / "server" / "cybertron" / "admin").glob("*.py"):
+            written |= set(re.findall(r"\.log\([^\n]*?\"([a-z]+)\.[a-z_]+", path.read_text(encoding="utf-8")))
+        self.assertLessEqual({"recorder", "syslog", "snapshots", "rules", "scorecards", "triggers", "machines", "devices", "suggestions"}, written)
+        self.assertEqual(written - listed, set())
+
+    def test_always_allow_needs_both_a_call_without_a_rule_and_an_origin_that_permits_it(self):
+        approvals = (WEB / "js" / "approvals.js").read_text(encoding="utf-8")
+        self.assertIn("!rule && alwaysOffered(origin) ? button('Always allow'", approvals)
+        self.assertIn("approvalActions(approval.id, approval.tool, approval.origin, approval.rule)", approvals)
+        chat = (WEB / "js" / "views" / "chat.js").read_text(encoding="utf-8")
+        self.assertIn("approvalActions(tool.approval_id, tool.name, message.origin, tool.rule)", chat)
+
+
 class PageTests(RuntimeCase):
     async def walk(self):
         proc = await asyncio.create_subprocess_exec(
