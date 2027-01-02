@@ -201,6 +201,7 @@ export function mountTriggers(container) {
       hint: `${describe(t)}, ${starter(t)} starts to work.`,
       info: ['While this is on, Cybertron looks for what you chose, and starts a run with your task when it happens. What was there before does not count.',
         'It changes nothing else. In such a run, every step that could reach something outside waits for your approval, also when the program normally does not ask.',
+        'What arrives stays in the conversation of the program. Later runs that you start can read it and have the normal rights, so use a program of its own for mail and web forms from strangers.',
         'To undo it, switch it off. What is still waiting is dropped. A run that has begun goes on until it ends or you stop it.'],
       value: t.enabled,
       confirm: () => ({ title: `Turn on "${t.name}"?`, message: `${describe(t)}, ${starter(t)} gets this task, at most ${t.per_hour} times an hour and ${t.per_day} times a day:`, detail: t.task }),

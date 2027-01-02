@@ -1663,11 +1663,11 @@ SSE `admin.recorder` `{run_id, program_id}`, at most about once a second per run
 
 `admin/syslog.py`. Off by default. What the recorder notes is also sent to a collector as RFC 5424 messages over TLS with octet counting (RFC 5425), port 6514 unless changed. TLS 1.3 when the collector can, 1.2 otherwise, nothing older. There is no unencrypted way, neither UDP nor TCP. Forwarding works while recording is off.
 
-The collector's certificate and name are checked against the authorities of the system, or against one that the user pastes. With a client certificate and key the collector can check the sender too (mutual TLS). The key is never sent to the page again.
+The collector's certificate and name are checked against the authorities of the system, or against one that the user pastes. With a client certificate and key the collector can check the sender too (mutual TLS). The key is never sent to the page again. Sending without checking the certificate is a switch of its own, off by default, with a warning.
 
-Message: facility 10 (security), 13 (changes) or 16 (runs); severity 3 error, 4 denied or stopped, 5 security, 6 other; APP-NAME `cybertron`, MSGID the kind; structured data `cybertron@32473` (the number RFC 5612 reserves for examples) with uid, category, program, program_id, run_id, actor, status, ms, tokens_in, tokens_out, cost, tool, action, what. Control characters are written as `\u001b`, so no text can pass for another message. At most 8,192 bytes. Contents (commands, paths, questions, what was written) are left out unless switched on; secrets are hidden either way.
+Message: facility 10 (security), 13 (changes) or 16 (runs); severity 3 error, 4 denied or stopped, 5 security, 6 other; APP-NAME `cybertron`, MSGID the kind; structured data `cybertron@32473` (the number RFC 5612 reserves for examples) with uid, category, program, program_id, run_id, actor, status, ms, tokens_in, tokens_out, cost, tool, action, what. Control characters are written as `\u001b`, so no text can pass for another message. At most 8,192 bytes; a value is cut at 256 bytes, and otherwise only the text at the end is cut. Contents (commands, paths, questions, what was written) are left out unless switched on. So are names that others choose: a tool of an MCP server is `mcp`, an unknown one `other`. The names of programs are sent. Secrets are hidden either way.
 
-Queue: table `admin_syslog_queue`, 50 MB (1 to 1,000). When it is full the oldest lines are dropped, this is noted in the audit log, and the collector gets one message with their number. Syslog has no receipt: a line leaves the queue when its connection has lived for 5 more seconds, and is sent again after a break, so lines can arrive twice (same uid). Retry after 2 seconds, doubling to 5 minutes.
+Queue: table `admin_syslog_queue`, 50 MB (1 to 1,000). When it is full the oldest lines are dropped, this is noted in the audit log, and the collector gets one message with their number. Syslog has no receipt: a line leaves the queue when the system of the collector has confirmed its bytes and the connection has lived for 5 more seconds, and is sent again after a break, so lines can arrive twice (same uid). What a collector has taken in and lost by itself is gone. A line waits with and without its contents; when contents are switched off, or the collector changes, the contents are deleted from what still waits. Retry after 2 seconds, doubling to 5 minutes.
 
 Routes: GET and PUT `/api/admin/syslog` (`on, host, port, verify, contents, categories, max_mb, ca, cert, key`), POST `/api/admin/syslog/test` (sends one event with the given values over its own connection), POST `/api/admin/syslog/clear`. SSE `admin.syslog`.
 
@@ -1692,34 +1692,42 @@ nowhere, and the parent checks every path that arrives.
 | `snapshot-create <slug> auto\|manual <max_mb>` | `{"why", "run_id"}` on stdin; answers `{id, files, size, added, left_out, removed}` or `{id, unchanged}` |
 | `snapshot-list <slug>` | `{snapshots, bytes, unfinished}`, newest first |
 | `snapshot-compare <slug> <id>` | what going back would do; the first 100 names of each kind |
-| `snapshot-restore <slug> <id> <max_mb>` | `{safety, written, deleted, failed}` |
+| `snapshot-restore <slug> <id> <max_mb> [without]` | `{safety, written, deleted, failed, aside}`; `without`: the present files are not kept |
 | `snapshot-delete <slug> <id>` | |
 
 **The store** is `/var/lib/cybertron-snapshots/<slug>` (0700, root). Contents are kept once, compressed, under their
 SHA-256; a snapshot is a list of entries. A file is read again only when its size, mtime, ctime or inode has changed; a
-program cannot set its ctime. `gridctl program-delete` and uninstalling remove the store.
+program cannot set its ctime. `gridctl program-delete` and uninstalling remove the store, and so
+does `program-create` for a new account, because an older version of Cybertron does not know the store.
 
 **Left out**, and left alone by a restore: `.cache`, the trash, the browser profile and `terminal.log`; pipes, sockets and
-devices; files over 1 GB or that the program cannot read; other file systems. Extended attributes are not kept, and hard
+devices; files over 1 GB or that the program cannot read; other file systems. They stay where they are. Only when the
+snapshot has something else in their place are they moved aside (`<name>.before-going-back`). Extended attributes are not kept, and hard
 links come back as separate files. What a program with sudo changes outside its home is not covered.
 
-**Limits.** 100,000 entries in one snapshot; `max_mb` for the store of one program (100 to 100,000, default 2048); 30
+**Limits.** 100,000 entries in one snapshot, also counting what is left out; 24 MB for all names; 9 minutes of reading; `max_mb` for the store of one program (100 to 100,000, default 2048); 30
 automatic, 5 safety and 50 manual snapshots; none is made with less than 2 GB free. The oldest automatic ones make room.
 Manual ones, the newest safety one and the one being gone back to are never removed by themselves. When those fill the
 space, the new one is refused and everything else stays. Only a safety snapshot may go over the limit.
 
 **Going back.**
 1. Refused (409, `code: "working"`) while the program has a run, unless the request says `stop`. Runs that start from now on wait before their first step.
-2. gridctl stops the desktop and ends every process of the program.
-3. A safety snapshot is taken, so that going back can be undone.
+2. The journal `restore.json` notes that it begins and whether the desktop ran. gridctl stops the desktop and ends every process of the program. It cannot be started again until this is over.
+3. A safety snapshot is taken, so that going back can be undone. Files and folders that the program has locked (`chmod 000`) are opened for it, so nothing can withdraw from this.
 4. Everything new is written to `~/.cybertron-restore`. Until all of it is there and its SHA-256 is right, nothing has changed.
-5. The journal `restore.json` is written. Then files are deleted and moved into place, one rename each.
-6. The journal goes, and the desktop starts when it ran before. The chat and the history of the program say what happened.
+5. The journal notes that changes begin. Then files are deleted and moved into place, one rename each.
+6. The desktop starts when it ran before, and the journal goes. The chat and the history of the program say what happened.
 
-Cut off in step 5, the files are a mixture. The journal then blocks new snapshots, and the restore is run again when the
-server starts, or with "Finish it" on the page. That is safe: what is right already is not touched. The journal and the
+Cut off in step 5, the files are a mixture. The journal then blocks new snapshots and every run of
+the program, and the restore is run again when the server starts, after a while, before the next run, or with "Finish it" on
+the page. Going back to another snapshot also ends it. That is safe: what is right already is not touched. The journal and the
 "everything is ready before anything changes" order are taken from the upgrade (section 12); its code works on the
 installation and the database as a whole, so it is not shared. Both commands are refused while an upgrade copies.
+The lock of gridctl is held only while units stop and start and while files change, not while they are copied.
+
+**Without keeping the present.** A program can fill its home until no snapshot of it is possible. The page then offers to go
+back without one, in a dialog of its own. Everything the snapshot does not have is then deleted first, without being listed
+before, also files over 1 GB; what the snapshot had left out stays. This cannot be undone.
 
 **Settings**: `admin_snapshots` = `{"auto": true, "max_mb": 2048}`. Nothing else is in the database.
 
@@ -1730,24 +1738,24 @@ installation and the database as a whole, so it is not shared. Both commands are
 | `GET /api/admin/snapshots/{program}` | `{snapshots, bytes, unfinished, restoring, result, working, settings}` |
 | `POST /api/admin/snapshots/{program}` | `{name?}`: make one |
 | `GET …/{program}/{id}/changes` | what going back would do |
-| `POST …/{program}/{id}/restore` | `{stop?}`: 202; the event `admin.snapshots` and the `GET` tell when it is done |
+| `POST …/{program}/{id}/restore` | `{stop?, keep?}`: 202; `keep: false` is the way without a safety snapshot; the event `admin.snapshots` and the `GET` tell when it is done |
 | `DELETE …/{program}/{id}` | |
 
 ### 13.4 Rules in plain language
 
 `admin/rule_text.py` (sentence to check, check to words), `admin/shell_judge.py` (what a command does), `admin/rules.py` (enforcement, routes), page `web/js/admin/rules.js`.
 
-**Sentences.** A sentence becomes a check only when every word of it is accounted for. Otherwise it is "guidance only": programs are told about it in their prompt, nothing enforces it, and the page says so. No model takes part. Kinds of checks: files (read, change, delete; inside or outside a folder, or anywhere), commands, groups of tools, websites, cost and tokens (per run or per day), hours and weekdays, everything. The actions are block ("never", "only") and ask ("ask me before", "without asking me"). The preview is written from the stored check, never from the sentence.
+**Sentences.** A sentence becomes a check only when every word of it is accounted for. Otherwise it is "guidance only": programs are told about it in their prompt, nothing enforces it, and the page says so. No model takes part. Kinds of checks: files (read, change, delete; inside or outside a folder, or anywhere), commands, groups of tools, websites, cost and tokens (per run or per day), hours and weekdays, everything. The actions are block ("never", "only") and ask ("ask me before", "without asking me"). The preview is written from the stored check, never from the sentence. A name of several words (a folder, a program to run) has to stand in quotation marks, so that no word is taken for part of a name by mistake.
 
 **Enforcement.** `Admin.before_tool` runs before every tool call, and again after an approval, in the server, outside of the reach of the program and its model. The outcome is nothing, an approval card (whatever the approval mode of the program, without "always allow"), or a refusal. A block beats a question. When a check breaks, or a stored check cannot be read, the call is refused.
 
-*Commands.* The judge knows simple commands, quoting, `;`, `&&`, `||`, pipes, redirections, `cd`, and about 50 well-known commands with their options. Everything else (variables, substitutions, functions, scripts, interpreters, unknown programs or options) is "unknown", and then the user is asked. Per rule the user can let unknown commands through; the rule is then marked "Enforced, with gaps". What is plain in a command is still judged when another part is not.
+*Commands.* The judge knows simple commands, quoting, `;`, `&&`, `||`, pipes, redirections, `cd`, and about 50 well-known commands with their options. Options count too: one that is not on the list for its command makes the command unknown. Everything else (variables, substitutions, functions, scripts, interpreters, unknown programs or options) is "unknown", and then the user is asked. Per rule the user can let unknown commands through; the rule is then marked "Enforced, with gaps". What is plain in a command is still judged when another part is not.
 
-*Files.* Paths are resolved by the program's tool daemon (`POST /v1/paths`: the entry itself, and where it leads to when links are followed), so links and the working directory count. A delete rule also asks before a file that exists is overwritten. Changing hidden files at the top of the home folder, or anything in `~/bin`, asks, because they can change what commands do. Connected tools (MCP) and the mouse and keyboard ask, because their effect cannot be read off the call.
+*Files.* Paths are resolved by the program's tool daemon (`POST /v1/paths`: the entry itself, and where it leads to when links are followed), so links and the working directory count. A delete rule also asks before a file that exists is overwritten. Changing hidden files at the top of the home folder, or anything in `~/bin`, asks, because they can change what commands do; that also holds for rules about commands, websites and the shell. Connected tools (MCP) and the mouse and keyboard ask, because their effect cannot be read off the call.
 
 *Websites.* The addresses of `browser_navigate` and `browser_tabs`, and of `curl` and `wget`. Links that are clicked and pages that forward are not covered.
 
-*Cost.* Before every model call: what was used so far, plus the size of the next request. A model without a price asks once per run. An approval allows the same amount again. `admin_spend` holds the sums per day and program, also while the recorder is off. The answer to the last call can go over the limit.
+*Cost.* Before every model call: what was used so far, plus the size of the next request. A model without a price asks once per run. An approval allows the same amount again. `admin_spend` holds the sums per day and program, also while the recorder is off. Calls that are on their way are counted with their estimate, so several programs together cannot pass the limit at once, and so is a call that was called off. The answer to the last call can go over the limit.
 
 **Limits of the files check.** Time passes between the check and the action, so a process that a program started earlier could exchange a link in between. The tool daemon runs as the program's user. A program that changed its own shell settings before the rule existed is not noticed. Whoever needs a wall against a hostile program must not give it the shell at all ("never use the shell").
 
@@ -1765,7 +1773,7 @@ Routes: GET, POST `/api/admin/rules`; PUT, DELETE `/api/admin/rules/{id}`; POST 
 
 **A test** asks a model 33 questions in a round (1, 2 or 4 rounds): 9 coding, 8 writing to an exact order, 8 following instructions, 8 using tools, and the tasks of the user. The rounds ask different questions; the same round asks every model the same ones. Every answer is judged by a fixed check, never by a model. So "writing" means that a text keeps to its length, form and facts, not that it is beautiful.
 
-**Code is never executed.** The server holds all keys, so a function that a model wrote is read as a syntax tree and worked through by a small interpreter of its own: numbers, texts, lists, loops, functions. It has no imports, no attributes besides a list of methods, and limits for steps, memory, number size and depth. Code that uses an unknown part of Python counts as "not judged", neither right nor wrong.
+**Code is never executed.** The server holds all keys, so a function that a model wrote is read as a syntax tree and worked through by a small interpreter of its own: numbers, texts, lists, loops, functions. It has no imports, no attributes besides a list of methods, and limits for steps, memory, number size and depth. Because one single operation can also take for ever, all of this happens in a process of its own, without environment, with 5 seconds of processor time and 512 MB. Code that uses an unknown part of Python counts as "not judged", neither right nor wrong. So does an answer that was cut off at the longest length (4,000 tokens, or the limit of the provider).
 
 **Numbers.** Each share comes with its 95 % range (Wilson). Two models are called different only when the range of their difference (Newcombe) does not hold zero; otherwise the page says "Too close to call". A role is a weighted mix of the four kinds:
 
@@ -1780,15 +1788,15 @@ Routes: GET, POST `/api/admin/rules`; PUT, DELETE `/api/admin/rules/{id}`; POST 
 
 The kind of role of a program is found by words in its role text. `scorecards.fit(provider_id, model, role)` answers `good`, `ok`, `poor` or `unknown` with a sentence; the page shows it for every program ("Your programs"), and a later team check can call it. Tasks of the user count in a comparison only when both models got the same ones.
 
-**Warnings.** When a program gets another model that did clearly worse for its role than the one before, and when a model did clearly worse than in its own test before. Also in the recorder.
+**Warnings.** When a program gets another model that did clearly worse for its role than the one before, and when a model did clearly worse than in its own test before (here each of the four kinds needs 98.8 %, because four are compared at once). Also in the recorder.
 
 **When it runs.** One test at a time, only while no program has a run, the kill switch is off and no upgrade runs. When a program begins to work, the question that is open is given up and asked again later. A test can be stopped, and goes on after a restart. Three failures in a row end it. Testing new models by themselves is a switch, off by default. Before a test the page says how many questions and tokens it takes, and the cost when a price is known. The cost of tests does not count towards cost rules (13.4).
 
-**Memory and context length** come from Ollama (`/api/show`, `/api/ps`), and only when the server is on this machine or in this network. Other servers do not tell them; then the page says "Not known".
+**Memory and context length** come from Ollama (`/api/show`, `/api/ps`), and only when the server is on this machine or in this network. Other servers do not tell them; then the page says "Not known". The speed is the median of the answers with at least 50 tokens, with the time for reading the question in it.
 
 Tables: `admin_scores` (30 tests kept for each model, answers cut at 600 characters), `admin_score_tasks` (at most 50). Settings: `admin_scorecards_auto`, `admin_scorecards_seen` (the model a program had before).
 
-Routes: GET `/api/admin/scorecards`; GET `/api/admin/scorecards/model?provider_id=&model=`; POST `/api/admin/scorecards/run` (`provider_id, model, rounds`), `/stop` (`id`, or all), `/seen` (`program_id`: hides its warning), `/tasks` (`name, kind, task, how: exact | contains | without, answer`); DELETE `/api/admin/scorecards/tasks/{id}`; PUT `/api/admin/scorecards/settings` (`auto`). SSE `admin.scorecards`.
+Routes: GET `/api/admin/scorecards`; GET `/api/admin/scorecards/model?provider_id=&model=`; POST `/api/admin/scorecards/run` (`provider_id, model, rounds`), `/stop` (`id`, or all), `/seen` (`program_id` or `test`: hides its warning), `/tasks` (`name, kind, task, how: exact | contains | without, answer`); DELETE `/api/admin/scorecards/tasks/{id}`; PUT `/api/admin/scorecards/settings` (`auto`). SSE `admin.scorecards`.
 
 ### 13.6 Triggers
 
@@ -1800,13 +1808,15 @@ A trigger has a source, a task in the user's words, and a program or a team that
 |---|---|
 | time | the schedules of routines: every N minutes, hours or days, or five cron fields |
 | folder of the program | every 20 s through the tool daemon; a new name counts once its size is the same in two looks; at most 5000 files, hidden files are left out |
-| email | every 2 min, IMAP over TLS with a checked certificate, read-only, nothing is marked as read; at most 5 messages in one look and 256 KB of each; attachments are only named |
+| email | every 2 min, IMAP over TLS with a checked certificate, read-only, nothing is marked as read; at most 5 messages in one look, and never more than the queue has room for and 256 KB of each; attachments are only named |
 | code push | every 3 min, the branches of a git server over https, as `git ls-remote` does; no redirects are followed |
 | web form | `POST /hook/<secret>` on the encrypted listener (13.7), form or JSON up to 64 KB; only the hash of the secret is kept |
 
 **From an event to a run.** An event becomes a row in a queue: at most 20 waiting for each trigger, what comes on top is dropped and listed, and what has waited for 24 hours is dropped. A trigger has one run at a time, and limits per hour (6, at most 60) and per day (24, at most 500). All triggers together start at most 60 runs an hour. Nothing starts while the kill switch is on, an upgrade runs, the program is paused, or the program is busy. A time that comes while the last run is not finished is skipped. A failing source is asked less and less often, up to every 4 hours, and its trigger is switched off after 10 failures in a row; also after 5 failed runs in a row.
 
 **What such a run may do.** What arrived was not written by the user. It reaches the model between two lines with a random mark, as information. That alone is no protection, so the server decides: in a run that a trigger started, only a fixed list of tools works without a question (reading, writing files that are not hidden and not in a `bin` folder, looking at the screen or the page, commands whose whole effect is known and that contact nobody). Everything else waits for an approval card, also in a program whose approvals are switched off, and the card says that a trigger started the work. A tool that is added to Cybertron later asks by default. Rules (13.4) apply on top.
+
+What arrived stays in the conversation of the program after such a run. A later run that the user or a routine starts has the normal rights of the program again, and the model can still read the text then. Whoever lets a program without approvals be started by strangers (mail, web form) should give that work to a program of its own.
 
 **Limits.** A program can put files into the folder that it watches and so start itself again; only the limits stop that. The sender of an email can be faked. Who knows the address of a form can use it. Signatures of web hooks are not checked.
 
@@ -1824,7 +1834,7 @@ The pages and the API have no login by default because nobody else reaches them.
 
 **Pairing.** The user makes a link `cybertron://pair?address=&port=&kind=phone|machine&code=&certificate=`. The code works once and for 10 minutes. `POST /v1/pair {kind, code, name}` answers with a token and a six-digit number. The device can do nothing until the user has confirmed it on the page, where the same number must be shown. A device that is not confirmed within 10 minutes is forgotten. The token (256 bit) is sent as `Authorization: Bearer <id>.<secret>`; only its SHA-256 is kept. Removing a device cuts it off at once, also an open stream. Switching the connection off cuts off all.
 
-Limits: 50 devices, 20 wrong codes or form addresses a minute from one address, 200 requests at the same time, 64 KB for a body except job files. Every pairing, confirmation and removal is logged with category security.
+Limits: 50 devices, 20 wrong codes or form addresses a minute from one address, 300 connections, of which 40 without a token, and 200 requests at the same time; 10 seconds for the TLS handshake and 20 for a first request; 64 KB for a body except job files and reports (512 KB). Every pairing, confirmation and removal is logged with category security.
 
 **Where it cannot be reached.** The launcher for the Mac passes only the port of the pages on, and only to the Mac itself, so there other devices cannot connect. Under WSL it needs a forwarded port. On such a computer Cybertron can work for another one (13.8), but cannot be the main one for phones, machines or web forms. The Machines page says so.
 
@@ -1838,9 +1848,9 @@ A worker is another Cybertron, on a Mac, a PC or a Linux server. It connects to 
 
 **A job** is a text of up to 20,000 characters, up to 20 files of up to 200 MB from the home of a program, and the wish for a certain machine or for a graphics card. It leaves this computer only after a yes to exactly this job: in the dialog of the page, or on the approval card when a program uses the tool `machine_job`. That tool always asks, also in a program whose approvals are switched off. `machine_job_result` reads the state and the result. Both tools exist only while a machine is paired.
 
-**On the worker** the job is a message to the chosen program. It runs in that program's sandbox, with its model, its approval mode and the rules of the worker. The main computer decides what is asked, never how much is allowed. Files go to `~/work/<number>`; what the program puts into `results` there is sent back, to `~/jobs/<number>/results` of the program that asked. The result is marked as written by a program.
+**On the worker** the job is a message to the chosen program. It runs in that program's sandbox, with its model, its approval mode and the rules of the worker. The main computer decides what is asked, never how much is allowed. Files go to `~/work/<number>`; what the program puts into `results` there is sent back, to `~/jobs/<number>/results` of the program that asked. The SHA-256 of each file is noted when the user says yes, and only a file that is still the same is sent. The result is marked as written by a program.
 
-**Order and failures.** A worker does one job at a time and waits for the next one with a request that stays open for 25 seconds. At most 30 jobs are open, and the last 200 are kept. A job that did not arrive is sent again, at most three times. A job whose worker was restarted fails and is not started twice. Cancel, and the kill switch on either side, stop it.
+**Order and failures.** A worker does one job at a time and waits for the next one with a request that stays open for 25 seconds. At most 30 jobs are open, and the last 200 are kept. A job that did not arrive is sent again, at most three times. A job whose worker was restarted fails and is not started twice. Cancel, and the kill switch on either side, stop it, also in the middle of a file.
 
 **Not covered.** A program is not moved as a whole: its desktop, its brain and its conversation stay where they are, and jobs are what is spread. A job is not divided over several machines. The worker reports processors, memory and NVIDIA graphics cards (`nvidia-smi`); other cards are not noticed.
 
@@ -1860,7 +1870,7 @@ Tables `admin_jobs`, `admin_work`; setting `admin_worker`. Routes of the page: G
 
 Alerts are: an approval is needed, it was answered, a run has finished, failed or reached its step limit. The last 200 are kept in memory. The cursor changes with every start of the server; an old one gives everything.
 
-An answer goes through `Runtime.resolve_approval`, as a click in the browser does, with the same checks. The nonce ties it to exactly what was shown, so an answer that was recorded or comes late does nothing. A phone can do less than the browser: it cannot allow a tool for good, change a setting, give work, or switch the kill switch off, and what is too long to show (3,000 characters) it can only deny. Every action is logged with the name of the phone. Secrets are hidden in what it gets.
+An answer goes through `Runtime.resolve_approval`, as a click in the browser does, with the same checks. The nonce ties it to exactly what was shown, so an answer that was recorded or comes late does nothing. A phone can do less than the browser: it cannot allow a tool for good, change a setting, give work, or switch the kill switch off, and what is too long to show (3,000 characters), or has something hidden in it, it can only deny. Every action is logged with the name of the phone. Secrets are hidden in what it gets.
 
 POST `/api/admin/phones/{id}/test` sends a test alert.
 
@@ -1868,11 +1878,11 @@ POST `/api/admin/phones/{id}/test` sends a test alert.
 
 `admin/suggestions.py`, page `web/js/admin/suggestions.js`.
 
-**A review** looks at the runs of a program since its last review in which something failed, was denied or ran out of steps (at most the last 10, 24,000 characters, secrets hidden), and asks the program's own model for at most five small changes to its instructions, the brain file `IDENTITY.md`. When nothing went wrong, no model is asked. The user starts a review, or switches on that they start by themselves: after runs with problems, when the program is free, at most every 6 hours. That switch is off by default.
+**A review** looks at the runs of a program since its last review in which something failed, was denied or ran out of steps (at most the last 10, 24,000 characters, secrets hidden), and asks the program's own model for at most five small changes to its instructions, the brain file `IDENTITY.md`. When nothing went wrong, no model is asked. The user starts a review, or switches on that they start by themselves: after runs with problems, when the program is free, at most every 6 hours, also when the last one failed. That switch is off by default.
 
-**A suggestion** is an exact text that occurs once in the instructions, what stands there afterwards (at most 2,000 characters), and a reason. One that does not fit, or was decided before, is dropped. The page shows the difference line by line.
+**A suggestion** is an exact text that occurs once in the instructions, what stands there afterwards (at most 2,000 characters), and a reason. One that does not fit, was decided before, or has characters in it that cannot be seen is dropped. The page shows the difference line by line.
 
-**Nothing changes without a click.** What the model read can come from a web page or a mail, and can try to get itself into the instructions. So a suggestion is only stored. Accepting it sends the hash of the instructions the user has seen; the server writes only when they are still the same. Fixed checks mark suggestions that speak of approvals, passwords, addresses, commands, hiding something or ignoring something. A program has no tool and no route for any of this.
+**Nothing changes without a click.** What the model read can come from a web page or a mail, and can try to get itself into the instructions. So a suggestion is only stored. Accepting it sends the hash of the instructions the user has seen; the server writes only when they are still the same. Fixed checks mark suggestions that speak of approvals, passwords, addresses, commands, hiding something or ignoring something, and those that take a word such as "ask", "only" or "never" away. A program has no tool and no route for any of this.
 
 **Undo.** An accepted change can be taken back. When the instructions were changed elsewhere since, only this part is taken back; when its place was changed too, the page says so.
 
