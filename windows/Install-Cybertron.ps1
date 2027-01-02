@@ -72,7 +72,8 @@
     removes the launcher, settings and shortcuts.
 .PARAMETER RemoveDistro
     With -Uninstall: also delete the WSL distribution, with everything in it.
-    Only done for a distribution this installer created.
+    Only done for a distribution this installer created. The one "Use GPU" made
+    for itself (Cybertron-GPU, with its models and results) goes too.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\windows\Install-Cybertron.ps1
@@ -861,7 +862,7 @@ function Complete-WslLockdown([string]$Distro, $Settings) {
         Write-Warning 'Windows drives and Windows interop stay available inside the distribution (-KeepWindowsDrives): every program can read and WRITE your Windows files and start Windows apps as you.'
         return
     }
-    $configured = Invoke-WslCaptured $Distro @('grep', '-qiE', '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*false', '/etc/wsl.conf')
+    $configured = Invoke-WslCaptured $Distro @('grep', '-qiE', '^[[:space:]]*appendWindowsPath[[:space:]]*=[[:space:]]*false', '/etc/wsl.conf')
     if ($configured.Code -ne 0) {
         Write-Warning (@(
             "This version of vm/provision.sh did not switch off the Windows drives / interop in /etc/wsl.conf of $Distro.",
@@ -1133,6 +1134,67 @@ function Install-WindowsSide($Settings) {
 }
 
 # ---------------------------------------------------------------------------
+# Use GPU: the files of its Windows side. Nothing else of it is installed here:
+# that happens when somebody turns it on in Settings.
+# ---------------------------------------------------------------------------
+
+$GpuScript = 'Cybertron-Gpu.ps1'
+$GpuShare = Join-Path $AppDir 'gpu-share'
+# Exactly these folders, one level each, and only files of these kinds.
+$GpuCode = @(
+    @{ from = 'common\cybertron_common'; to = 'hostgpu\cybertron_common'; only = @('__init__.py', 'hostgpu.py') },
+    @{ from = 'hostgpu\cybertron_hostgpu'; to = 'hostgpu\cybertron_hostgpu'; only = @('*.py', '*.in') },
+    @{ from = 'hostgpu\cybertron_hostgpu\backends'; to = 'hostgpu\cybertron_hostgpu\backends'; only = @('*.py') }
+)
+
+# The script of this folder, not the installed one, so that it is also there
+# when the installed files are gone. Returns its exit code.
+function Invoke-GpuScript([string[]]$Words) {
+    if (-not (Test-Path -LiteralPath (Join-Path $AppDir 'gpu'))) { return 0 }      # its helper never ran
+    $script = Join-Path $PSScriptRoot $GpuScript
+    if (-not (Test-Path -LiteralPath $script)) { return 0 }
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    return (Invoke-Streamed $powershell (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script) + $Words))
+}
+
+function Get-GpuShareFiles {
+    $files = @()
+    foreach ($part in $GpuCode) {
+        $folder = Join-Path $RepoRoot $part.from
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $folder -Force | Where-Object { -not $_.PSIsContainer })) {
+            $wanted = @($part.only | Where-Object { $file.Name -like $_ }).Count -gt 0
+            if ($wanted) { $files += @{ from = $file.FullName; to = (Join-Path $part.to $file.Name) } }
+        }
+    }
+    foreach ($name in @('gpu-install.json', 'gpu-models.json')) { $files += @{ from = (Join-Path $PSScriptRoot $name); to = (Join-Path 'hostgpu' $name) } }
+    $files += @{ from = (Join-Path $PSScriptRoot 'gpu-distro.sh'); to = 'gpu-distro.sh' }
+    return $files
+}
+
+function Remove-GpuFiles {
+    Remove-Item -LiteralPath (Join-Path $AppDir $GpuScript) -Force -ErrorAction SilentlyContinue
+    # Only our own copies are in this folder: no data, no disk of a distribution.
+    Remove-Item -LiteralPath $GpuShare -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+function Install-GpuFiles {
+    $missing = @(@($GpuScript, 'gpu-distro.sh', 'gpu-install.json', 'gpu-models.json') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_)) })
+    if ($missing.Count -gt 0 -or -not (Test-Path -LiteralPath (Join-Path $RepoRoot 'hostgpu\cybertron_hostgpu'))) {
+        Write-Note 'This folder has no GPU part: the switch "Use GPU" in Settings stays unavailable'
+        return
+    }
+    Remove-GpuFiles
+    foreach ($file in @(Get-GpuShareFiles)) {
+        $target = Join-Path $GpuShare $file.to
+        [void](New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force)
+        Copy-Item -LiteralPath $file.from -Destination $target -Force
+    }
+    Write-UnixFile (Join-Path $GpuShare 'VERSION') ([string](Get-RepoVersion $RepoRoot))
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $GpuScript) -Destination (Join-Path $AppDir $GpuScript) -Force
+}
+
+# ---------------------------------------------------------------------------
 # Uninstall
 # ---------------------------------------------------------------------------
 
@@ -1240,8 +1302,16 @@ function Invoke-Uninstall($Saved) {
     }
     $settings = Resolve-InstallSettings $BoundParameters $Saved
     Write-Host 'CYBERTRON uninstaller' -ForegroundColor Cyan
+    # Off first, while the grid can still be told.
+    if ((Invoke-GpuScript @('-Mode', 'end')) -ne 0) { Write-Warning 'Use GPU could not be ended (see above).' }
     Stop-GridKeepAlive
     if ($settings.mode -eq 'wsl') { Uninstall-FromWsl $settings } else { Uninstall-FromSsh $settings }
+    # Only now: the lines above may refuse. -RemoveDistro is the one answer for both
+    # distributions Cybertron made, and the script removes its own one only.
+    $words = @('-Mode', 'uninstall')
+    if ($RemoveDistro) { $words += '-RemoveData' }
+    if ((Invoke-GpuScript $words) -ne 0) { Write-Warning 'Use GPU could not be removed completely (see above). Restart Windows and run this again.' }
+    Remove-GpuFiles
     Remove-WindowsSide
     Write-Host ''
     Write-Host 'CYBERTRON was removed.' -ForegroundColor Cyan
@@ -1301,12 +1371,18 @@ function Invoke-Main {
     }
 
     if ($settings.mode -eq 'wsl') {
+        # Use GPU is off while files change. When it was on, the next start turns it on again.
+        if ((Invoke-GpuScript @('-Mode', 'end', '-KeepJobs')) -ne 0) { Write-Warning 'Use GPU could not be ended before the upgrade. Restart Windows if it does not work afterwards.' }
         $result = Install-ViaWsl $settings
     }
     else {
         $result = Install-ViaSsh $settings
     }
     Install-WindowsSide $result
+    if ($result.mode -eq 'wsl') {
+        # Optional: a problem here never turns a finished installation into a failed one.
+        try { Install-GpuFiles } catch { Write-Warning ('The GPU part was not installed: ' + $_.Exception.Message) }
+    }
 
     $url = 'http://' + $result.address + ':' + $result.port + '/'
     Write-Host ''

@@ -427,6 +427,33 @@ function Update-LocalLlmHost($Config) {
     return (Get-LocalLlmAdvice $state $network $address)
 }
 
+# ---------------------------------------------------------------------------
+# Use GPU (Cybertron-Gpu.ps1)
+# ---------------------------------------------------------------------------
+
+# The arguments for powershell.exe, '' when this installation has no GPU part or
+# the grid is in a virtual machine of its own (its GPU is not this PC's).
+function Get-GpuArguments($Config, [string]$Words) {
+    $script = Join-Path $AppDir 'Cybertron-Gpu.ps1'
+    if ($Config.mode -ne 'wsl' -or -not (Test-Path -LiteralPath $script)) { return '' }
+    return ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '" ' + $Words)
+}
+
+# The helper behind the switch in Settings. Started each time: a second one sees
+# the first and ends at once, so exactly one runs.
+function Start-GpuHelper($Config) {
+    $arguments = Get-GpuArguments $Config '-Mode helper'
+    if ($arguments -eq '') { return }
+    Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $arguments -WindowStyle Hidden
+}
+
+# Before the distribution is stopped: Use GPU off, its helper and jobs ended.
+function Stop-GpuPart($Config) {
+    $arguments = Get-GpuArguments $Config '-Mode end'
+    if ($arguments -eq '') { return }
+    Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -Wait
+}
+
 # Dot-sourcing (". .\Start-Cybertron.ps1") only loads the functions (tests).
 if ($MyInvocation.InvocationName -eq '.') { return }
 
@@ -437,6 +464,7 @@ try {
     $config = Read-GridConfig
 
     if ($Stop) {
+        try { Stop-GpuPart $config } catch { Write-Host ('Use GPU could not be ended: ' + $_.Exception.Message) }
         Stop-KeepAlive
         if ($config.mode -eq 'wsl') {
             [void](Invoke-Captured 'wsl.exe' @('--terminate', $config.distro))
@@ -462,6 +490,8 @@ try {
     }
 
     $url = $ready.base + '/'
+    # Never a reason not to start either: without it only the switch in Settings does not work.
+    try { Start-GpuHelper $config } catch { Write-Host ('The helper of Use GPU did not start: ' + $_.Exception.Message) }
     $authMode = Get-AuthMode $ready.auth
     $setupRequired = [bool](Get-Setting $ready.auth 'setup_required' $false)
     # Never a reason not to start: a problem here only affects the local model.

@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "released": false,
+  "about": "What 'Use GPU' installs on Windows, in a WSL distribution of its own, and nothing else. See 'The two lists of Use GPU' in windows/README.md. released stays false until every version, size and SHA-256 was taken from the files themselves and the whole way was run on Windows with an NVIDIA card.",
+  "min_driver": "",
+  "min_wsl": "",
+  "install": [],
+  "converter": []
+}

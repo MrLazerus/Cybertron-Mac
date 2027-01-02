@@ -34,8 +34,8 @@ function Check-Throws([string]$Name, [scriptblock]$Block, [string]$Like) {
     }
 }
 
-# --- both scripts parse ------------------------------------------------------
-foreach ($name in @('Install-Cybertron.ps1', 'Start-Cybertron.ps1', 'Setup-LocalLLM.ps1')) {
+# --- the scripts parse -------------------------------------------------------
+foreach ($name in @('Install-Cybertron.ps1', 'Start-Cybertron.ps1', 'Cybertron-Gpu.ps1', 'Setup-LocalLLM.ps1')) {
     $tokens = $null
     $errors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $windowsDir $name), [ref]$tokens, [ref]$errors)

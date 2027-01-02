@@ -1,0 +1,6 @@
+{
+  "format": 1,
+  "released": false,
+  "about": "The base models that can be added in Settings > Use GPU on Windows. See 'The two lists of Use GPU' in windows/README.md. Only models whose exact revision, file sizes and SHA-256 were taken from the files themselves.",
+  "models": []
+}

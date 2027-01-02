@@ -765,17 +765,20 @@ What the rules will not do, whatever you set up:
 ### Use GPU
 
 Programs can train and measure models on the GPU of the computer that Cybertron runs on. This is off until you turn it on under
-**Settings**, which first shows what would be installed, and it says there when your computer cannot do it. Then you choose which
+**Settings > Use GPU**, which first shows what would be installed, and it says there when your computer cannot do it. Then you choose which
 programs may ask. What to know:
 
 - **You are asked every time.** Every job, every dataset and every result that is copied needs your yes, also for a program
   that works without approvals otherwise. "Always allow" does not exist here, and routines cannot ask.
-- **Hours for a unit.** Under **Settings**, in the GPU part, you can give a unit of your teams GPU hours for 7 days. Its manager can then
+- **Hours for a unit.** Under **Teams > Organisation > Edit > GPU hours**, or under **Settings > Use GPU**, you can give a
+  unit of your teams GPU hours for 7 days. Its manager can then
   ask for jobs for the unit, also when the work reached it as a task from another program that you had started. A unit has no hours
   until you give it some, and you are still asked about every job.
 - **Not together with sudo.** A program with `allow sudo` could use the connection without asking. So Use GPU goes off before such a
   program starts, and cannot be turned on while one runs.
-- **Off and Stop all work at any time,** and the kill switch ends GPU jobs as well. If the GPU part of your computer does not answer
+- **Off and "Stop all jobs now" work at any time,** and the kill switch ends GPU jobs as well. Running and waiting jobs end, also when
+  you only turn Use GPU off; the last save of a running job is kept as a result. To stop for a while and go on later, use
+  **Pause GPU jobs**. When you turn it off at the computer itself, it does not come back on by itself. If the GPU part of your computer does not answer
   at that moment, it is told again at the next contact, and no new job starts before that.
 - **Programs never see the GPU itself.** Only an approved job uses it, outside the programs' machine. Programs also cannot open any
   other device, so tools that need one (FUSE mounts, VPN tunnels, KVM) do not work in a program. The installer's last lines say
@@ -785,6 +788,16 @@ programs may ask. What to know:
   go on. If the upgrade would install something new for it, it stays off, and Settings asks you first.
 - **What is in a dataset can end up in the model.** Cybertron refuses a dataset that contains a secret of the program word for
   word. It does not recognize other private things. A model that you add to Ollama can be used by everybody who uses that Ollama.
+
+**Windows (Preview).** This version cannot turn Use GPU on under Windows yet: the lists of what it
+would install are empty, and the code has not been run on a Windows PC with an NVIDIA card. It is
+made for NVIDIA cards with 16 GB of memory or more. AMD Radeon RX 7000 / 9000 (Preview) and Intel
+Arc (Experimental) are seen, but cannot train. Details:
+[`windows/README.md`](windows/README.md#use-gpu-preview). An upgrade in Settings does not replace the
+Windows part of Cybertron, which Use GPU needs: after one, run the Windows installer of the new
+version once. Settings says so when the two do not fit.
+
+**Linux and Docker.** Not available on this device yet.
 
 ### On a Mac
 

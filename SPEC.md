@@ -1606,7 +1606,8 @@ else can write to it or enter it, and that the socket is its own. Both sides pro
 signed and numbered.
 
 **Sudo.** A program with sudo is root where the connection ends, so the two never run at the same time. `gpu-link on` sets the marker
-first and then looks for programs that run and have sudo, had it since their last stop, or have a process of root.
+first and then looks for programs that run and have sudo, had it since their last stop, or have a process of root. A `sudo` that
+only asks for a password is not counted: everybody can start one, and what it runs after a yes is a process of its own.
 `program-sudo … on` and every start of a desktop of a program with sudo look for the marker and are refused. The server ends the
 connection before it asks for either, and when it finds sudo that it did not know of.
 
@@ -1627,14 +1628,19 @@ take no `unit` and have no exception.
   can come again after a chat was reset.
 - Open approvals expire when Use GPU is turned off or halted, with the kill switch, when a program gets sudo, when the program's
   switch goes off, and when the service was started anew.
-- A dataset is copied first (`<data dir>/gpu-spool`), then checked: form, size, and whether it contains a secret that the program can
-  use. The owner approves the copy. Its content is never in arguments, messages or the audit log.
+- What the service would refuse is refused before the owner is asked: no room or time left today, a name that is taken, a model that
+  the tool cannot work with, fewer examples than `batch_size`.
+- A dataset is copied first (`<data dir>/gpu-spool`), then checked: form and size (`hostgpu.check_dataset`, the same check that the
+  service makes), and whether it contains a secret that the program can use. The owner approves the copy. Its content is never in arguments, messages or the audit log.
 
+- Datasets and results belong to a program by its slug and its time of creation (`created` in `workspace`), as its jobs do. A new
+  program with the name of a deleted one sees nothing of the old one.
 - A job is written down before it is sent. When the answer gets lost, the job is found at the next contact by its approval and
   belongs to the program that asked; when the service does not have it after two minutes, it is forgotten and costs nothing. What
   still waits to be sent when Use GPU, Stop all or the kill switch ends everything is not sent.
 
-**GPU hours of a unit.** The owner sets how many hours a unit has in 7 days (0 to 168, none by default) under Settings > GPU. They
+**GPU hours of a unit.** The owner sets how many hours a unit has in 7 days (0 to 168, none by default) in the unit's settings under Teams
+or under Settings > Use GPU. They
 limit what is asked and permit nothing: the owner still approves every job. A job with `unit` is refused, without a question to the
 owner, when the program is not the unit's manager at that moment, when the unit or one above it is paused, when the unit has no
 hours, or when what was used in the last 7 days, plus what is planned for jobs that wait or run, plus the estimate of this job is
@@ -1650,10 +1656,12 @@ only from the addresses from which upgrades can be switched on (§12).
 ```
 GET  /api/gpu             → {"state":"unavailable|off|setting_up|on|running|paused|halted","reason","help","platform":"mac|windows|linux",
                              "locked","can_switch","preview","device","largest_billions","offer","offer_digest","free_gb","memory_in_use_gb",
-                             "progress":{"phase","done","total","failure","message","detail"}|null,"checked","jobs":[Job],"usage","limits",
-                             "guide","sudo_programs":[name],"was_on","connected","host_update"}
+                             "progress":{"phase","done","total","failure","message","detail","request"}|null,"checked","jobs":[Job],"usage","limits",
+                             "guide","sudo_programs":[name],"was_on","comes_back","last_test":{"ok","at","message"}|null,"tools":[name],
+                             "connected","host_update"}
 POST /api/gpu/on *        {"offer_digest"}: 409 gpu_offer_changed when the list is another one now
-POST /api/gpu/off         unfinished jobs are kept, paused        POST /api/gpu/stop    ends them
+POST /api/gpu/off         ends the jobs too; what they saved last is kept
+POST /api/gpu/stop        the same, and tells the service again later when it has not heard it
 POST /api/gpu/pause | /resume                                     POST /api/gpu/test
 POST /api/gpu/clear-halt *                                        POST /api/gpu/remove-install *
 POST /api/gpu/converter * {"offer_digest"}                        POST /api/gpu/models * {"name","add":bool}
@@ -1666,7 +1674,15 @@ PUT  /api/gpu/units/{id}  {"hours":0..168|null}: 0 and null = none. Giving hours
                           can be switched on; taking them away works from everywhere. Answers as GET; 404 for an unknown unit
 ```
 
-`connected`: there is a key, whatever `state` says. The page then always offers Turn off.
+`connected`: there is a key, whatever `state` says. The page then always offers Turn off. `request` in `progress`: the verb it belongs to,
+`""` when it is not known (asked for at the computer itself, or before this start of the server). `tools`: those that can be used
+now. `comes_back`: the server will turn it on again by itself. Unfinished progress of a helper that is silent is left out.
+
+Each nonce works once, also after an `off`. After a request the server waits up to ten seconds for the next one. The log has an entry
+when something was asked for and another when it is done or did not work.
+
+While the data file is copied (`maintenance()`), the background loop goes on asking the service, which is its sign of life, and writes
+nothing. What has changed is taken over when the copy is done. Off and Stop work then, and end the copy when they have to write.
 
 `/api/state` has `"gpu":{"available","state"}`. `off`, `stop` and `pause` read no body and work during an upgrade too. Error codes:
 `gpu_unavailable`, `gpu_off`, `gpu_not_linked`, `gpu_halted`, `gpu_busy`, `gpu_sudo_block`, `gpu_bridge_on`, `gpu_offer_changed`, `gpu_limit`, `gpu_budget`,
@@ -1678,7 +1694,10 @@ job can start. Without an answer for some time the server ends the connection. `
 `off`, `model-remove`, `remove-install` and `host-update` can be left as a request (a Mac that is locked and off fetches none).
 An Off that comes while Use GPU is being turned on, by the owner or by itself after a restart, wins.
 
-**After a restart or an upgrade.** `gpu_was_on` is the owner's wish and ends only with their own Off or Stop. Once per start of the
+**After a restart or an upgrade.** `gpu_was_on` is the owner's wish. It is written down when Use GPU is really
+on, not when it was asked for, and ends with their own Off or Stop, here or at the computer itself. `beside.json` says why it is off:
+`ended` is `owner` (turned off, halted or stopped at the computer), `failed` (the service went away by itself) or empty. After `failed`
+the server leaves `on` again, at most three times an hour; then it stays off, and the page says so. Once per start of the
 server, after the computer was heard, it leaves `on` by itself when nothing is in the way and all that the list names is installed
 already; something new to install is a new question. The audit log says so. If the installed version brought newer files for the
 computer (`/opt/cybertron/hostgpu/host-bundle.tar` and `.sig`), it asks with `host-update` first. That also happens when Use GPU stayed on,
@@ -1702,6 +1721,55 @@ An interruption before that folder is complete changes nothing; after it, the ne
   left behind are ended when it starts.
 - **Windows:** the release has a signed bundle too, but the Windows helper does not offer `host-update` yet. There the files come with
   `Install-Cybertron.ps1`.
+
+### Use GPU on Windows (Preview)
+
+**Parts.** `windows/Cybertron-Gpu.ps1` is the helper (one per account, a named mutex), started by
+`Start-Cybertron.ps1` once the grid answers, also at sign-in. It is the Windows counterpart of the
+Mac's helper: the same words of `gridctl`, the same forms, nonce, offer digest, lock, halt and rule
+about sudo. `windows/gpu-distro.sh` is the inside of the distribution. The service is the same Python
+service with the backend `windows-cuda-wsl`.
+
+**Distribution.** `Cybertron-GPU`, imported from a listed root file system into
+`%LOCALAPPDATA%\Cybertron\gpu\distro`. Automount, interop and systemd are off in its `wsl.conf`. Code
+and packages belong to root; the service runs as `cybertron-gpu` and owns its data only. The helper
+touches a distribution only when both its name and its folder in the registry are these.
+
+**Link.** Both distributions share one kernel and one network, so a TCP port or an abstract socket
+would be open to every account in either of them, and `/mnt/wsl` is a folder both can write to. So
+there is none of these: a relay in each distribution (`cybertron_hostgpu/relay.py`) speaks frames over
+its standard input and output, and the helper joins the two `wsl.exe` processes. In the programs'
+distribution the relay listens in the folder `gpu-link prepare root` makes, and `gpu-link on` gives the
+socket to the server. The relay does not know the key. The key passes through the helper's memory and
+standard input; it is on no command line and in no file.
+
+**Sandbox.** bubblewrap with new user, mount, pid, network, ipc and uts namespaces, an empty file view
+with single read-only mounts, and no capabilities, plus a seccomp filter of our own that the job sets
+before it loads any package. The filter also closes vsock, and new programs. bubblewrap was chosen over
+`unshare` because it needs no root and builds the file view before the job starts. The self-test runs
+before every job, and every forbidden thing in it has to fail. The card's device (`/dev/dxg`) has to
+stay open to the job: a flaw in that driver is outside what the sandbox can stop.
+
+**Runner.** LoRA on stored full-precision models, QLoRA on 4- and 8-bit ones; evaluate, fuse, quantize
+and GGUF take the same closed job description as on the Mac. Saves hold weights and the position in the
+data. The optimizer starts anew after a pause, as on the Mac. A guard watches the card's memory and ends
+a job it can no longer watch.
+
+**Lock.** `LockGpu` = 1 (DWORD) in `HKLM\SOFTWARE\Policies\Cybertron`; for one account the file
+`gpu\LOCK` (`-Mode lock`).
+
+**Upgrade and removal.** The installer ends Use GPU first and leaves a mark; the next helper turns it on
+again after the test. The Windows files come with the installer, so the offer never has `host-update`.
+"Remove" in Settings takes the tools; models, results and the record stay. `-Uninstall -RemoveDistro`
+removes the distribution.
+
+**Lists.** `windows/gpu-install.json` and `windows/gpu-models.json` are empty with `released: false`. A
+released list without `min_driver` and `min_wsl` still counts as "not yet".
+
+**Not proven.** Nothing of this was run on Windows, in WSL, or on a GPU. The Python and shell parts have
+tests with stand-ins; the PowerShell has `windows/tests/Test-CybertronGpu.ps1`, not yet run.
+
+### Devices and older versions
 
 **Programs never get a GPU device.** Jobs run outside the programs' machine; no GPU is ever passed into the grid, on any platform. This
 holds for a container too, should there be one, and a later Windows or Linux backend has to run its jobs in an environment of its own.

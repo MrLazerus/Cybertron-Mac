@@ -7,7 +7,7 @@ from .base import Backend, Places
 from .none import NoBackend
 
 # A module is imported only when its backend is asked for, so that a broken one cannot stop "off" or the log.
-_MODULES = {"mac-mlx": ("mac_mlx", "MacMlxBackend"), "windows-cuda-wsl": ("cuda_wsl", "CudaWslBackend")}
+_MODULES = {"mac-mlx": ("mac_mlx", "MacMlxBackend"), "windows-cuda-wsl": ("windows_cuda_wsl", "WindowsCudaBackend")}
 
 
 def load(name: str, places: Places) -> Backend:
