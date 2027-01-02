@@ -2146,9 +2146,9 @@ gpu_llama_converter() {
     [ "${#suffix}" -eq 40 ] || return 1
     case "$suffix" in *[!0-9a-f]*) return 1 ;; esac
     top="$work/$top"
-    [ -d "$top" ] && [ ! -L "$top" ] || return 1
+    [ -d "$top" ] && [ -n "$(find "$top" -maxdepth 0 -type d -print)" ] || return 1
     [ -f "$top/convert_hf_to_gguf.py" ] && [ -d "$top/conversion" ] && [ -d "$top/gguf-py" ] &&
-        [ -d "$top/models" ] && [ ! -L "$top/models" ] && [ -d "$top/models/templates" ] && [ -f "$top/LICENSE" ] || return 1
+        [ -d "$top/models" ] && [ -n "$(find "$top/models" -maxdepth 0 -type d -print)" ] && [ -d "$top/models/templates" ] && [ -f "$top/LICENSE" ] || return 1
     mkdir "$work/converter" "$work/converter/models" &&
         mv "$top/convert_hf_to_gguf.py" "$top/conversion" "$top/gguf-py" "$top/LICENSE" "$work/converter/" &&
         mv "$top/models/templates" "$work/converter/models/templates" || return 1
