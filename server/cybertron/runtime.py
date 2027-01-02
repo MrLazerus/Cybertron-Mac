@@ -35,11 +35,12 @@ from typing import Any
 
 import aiohttp
 
+from cybertron_common import hostgpu
 from cybertron_common import images as imagelib
 from cybertron_common.toolspecs import PROGRAM_TOOLS, SCREEN_TOOLS, TOOL_CLASS
 
-from . import attachments, compact, llm, prompt, storage_data, team_messages, team_tools
-from .api_util import maintenance
+from . import attachments, compact, gpu_tools, llm, prompt, storage_data, team_messages, team_tools
+from .api_util import ApiError, maintenance
 from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig
 from .scheduler import Scheduler, to_iso, utc_now
 from .tools_server import SERVER_TOOL_NAMES, SERVER_TOOLS, ServerTools
@@ -83,6 +84,7 @@ PENDING_SCHEMA = (
 
 MCP_PREFIX = "mcp__"                    # function names of MCP tools (mcp.py): mcp__<server>__<tool>
 MCP_STOP_WAIT_S = 15
+GPU_STOP_WAIT_S = 10
 
 # Tools that never need approval even though they are "screen" class (SPEC 4.7).
 APPROVAL_EXEMPT = {"browser_snapshot", "browser_wait", "desktop_screenshot", "browser_scroll"}
@@ -114,6 +116,7 @@ NOBODY_RESULT = ("Nobody answered within %d hours. Go on without the answer, or 
                  "what is missing.")
 ALWAYS_REFUSED = ("\"Always allow\" is not possible here: this run has to do with a message from another program. Approve "
                   "this one call, or allow the tool in the program's settings.")
+GPU_ALWAYS_REFUSED = "\"Always allow\" is not possible for the GPU of this computer. You are asked every time."
 NO_VISION_NOTE = ("\n\n[A screenshot was captured and shown to the user, but this model cannot see images. "
                   "Use browser_snapshot, the window list or shell commands to inspect the screen.]")
 OLD_IMAGE_NOTE = "\n\n[The screenshot from this call is no longer attached; take a new one if you need it.]"
@@ -288,6 +291,8 @@ def tool_summary(name: str, args: dict) -> str:
 
 def needs_approval(program: dict, name: str, args: dict) -> bool:
     """SPEC 4.7 "Approvals"."""
+    if name in hostgpu.ASKING_TOOLS:
+        return True             # the user's own computer: every single time, whatever the mode or the list says
     if (program.get("approval_mode") or "auto") != "ask":
         return False
     if name.startswith(MCP_PREFIX):
@@ -707,6 +712,11 @@ class Runtime:
             self.ctx.events.publish(event, data)
         except Exception:
             log.exception("publishing %s failed", event)
+
+    @property
+    def _gpu(self) -> Any:
+        """Use GPU (gpu.py); None in a test that has no need for it."""
+        return getattr(self.ctx, "gpu", None)
 
     def _audit(self, actor: str, action: str, detail: Any = "") -> None:
         try:
@@ -1340,6 +1350,8 @@ class Runtime:
             approval = self._approval(row, "expired")
             self._publish("approval.resolved", {"approval": approval})
             raise RuntimeError("This approval is no longer needed; the run has ended.")
+        if always and decision == "approve" and row["tool"] in hostgpu.TOOLS:
+            raise AlwaysRefused(GPU_ALWAYS_REFUSED)
         if (always and decision == "approve" and row["tool"] not in team_tools.ALWAYS_TOOLS and self._teams is not None
                 and self._teams.protected(state.team)):
             raise AlwaysRefused(ALWAYS_REFUSED)
@@ -1360,6 +1372,19 @@ class Runtime:
         if always and decision == "approve":
             await self._publish_program(row["program_id"])
         return approval
+
+    def expire_gpu_approvals(self, program_id: int | None = None) -> None:
+        """Something has changed on which a yes to a GPU tool depends (gpu.py): what waits for one is over."""
+        for state in list(self._states.values()):
+            if program_id is not None and state.program_id != program_id:
+                continue
+            for approval_id, future in list(state.approvals.items()):
+                row = self.ctx.db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
+                if row is None or row["tool"] not in hostgpu.TOOLS or future.done():
+                    continue
+                self.ctx.db.x("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
+                future.set_result("expired")
+                self._publish("approval.resolved", {"approval": self._approval(row, "expired")})
 
     def _approval(self, row: dict, status: str | None = None) -> dict:
         """The API object, with the other programs that are behind the call (kept in the tool card)."""
@@ -1408,6 +1433,8 @@ class Runtime:
         else:
             store()
         if on:
+            gpu = self._gpu
+            gpu_end = asyncio.ensure_future(gpu.kill()) if gpu is not None else None    # does not wait for the runs
             # Every run is halted in this same event-loop tick, before anything is awaited; only
             # then are the slow parts (programd round trips, runs unwinding) waited for, together.
             states = list(self._states.values())
@@ -1425,6 +1452,11 @@ class Runtime:
             if manager is not None:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(manager.stop_all(), MCP_STOP_WAIT_S * 2)
+            if gpu_end is not None:
+                try:
+                    await asyncio.wait_for(gpu_end, GPU_STOP_WAIT_S)
+                except Exception:       # it is written down, and said again at the next contact
+                    log.exception("ending the GPU jobs for the kill switch failed")
         self._publish("grid.updated", {"kill": on})
 
     async def program_deleted(self, program_id: int) -> None:
@@ -1701,6 +1733,8 @@ class Runtime:
                         more: dict = {} if mcp_tools is None else {"mcp_tools": mcp_tools}
                         if state.toolset is not None and state.toolset.names & team_tools.TEAM_TOOL_NAMES:
                             more["team"] = teams.prompt_info(team, state.toolset.names)
+                        if state.toolset is not None and "gpu_capabilities" in state.toolset.names:
+                            more["gpu"] = True
                         secrets = self._secrets_to_hide(program_id)
                         if secrets:
                             more["hide"] = functools.partial(team_tools.mask, secrets=secrets)
@@ -1887,6 +1921,9 @@ class Runtime:
             by_resource = await self._mcp_tools(state, program, run_id)
         if teams is not None and teams.offers(state.team):
             self._set_tools(state, [*state.toolset.tools, *teams.tools(state.team)])
+        gpu = self._gpu if not read_only else None
+        if gpu is not None and (offered := gpu.tools.offered(program)):
+            self._set_tools(state, [*state.toolset.tools, *offered])
         if read_only:
             self._set_tools(state, [t for t in state.toolset.tools if t["function"]["name"] in team_tools.READ_ONLY_TOOLS])
         return by_resource
@@ -2430,6 +2467,14 @@ class Runtime:
 
     async def _do_tool(self, state: _ProgramState, program: dict, provider: ProviderConfig, run_id: int,
                        call: dict, source: str) -> None:
+        try:
+            await self._do_one_tool(state, program, provider, run_id, call, source)
+        finally:
+            if call["name"] in hostgpu.TOOLS and self._gpu is not None:
+                self._gpu.tools.discard(state.program_id)       # the copy of a dataset, however this ended
+
+    async def _do_one_tool(self, state: _ProgramState, program: dict, provider: ProviderConfig, run_id: int,
+                           call: dict, source: str) -> None:
         program_id = state.program_id
         name, args = call["name"], call["args"]
         if state.stop_requested or self.kill:
@@ -2443,7 +2488,7 @@ class Runtime:
             self._quick_result(program_id, run_id, call, source, "error",
                                "Unknown tool '%s'. Available tools: %s." % (name, ", ".join(sorted(offered.names))))
             return
-        refused = self._refused_here(state, name, args)
+        refused = self._refused_here(state, name, args) or self._gpu_refused(state, name, source)
         if refused:
             self._quick_result(program_id, run_id, call, source, "error", refused)
             return
@@ -2474,6 +2519,8 @@ class Runtime:
         if origin is not None:
             tool["origin"] = origin             # which programs are behind it: for the approval and the chat
         allowed: tuple[int, str] | None = None  # who gets the message that the user is asked about
+        approval_id: int | None = None
+        gpu = self._gpu if name in hostgpu.TOOLS else None
         if needs_approval(program, name, args):
             if name in team_tools.ASKING_TOOLS:
                 refused, args, receiver, allowed = teams.rehearse(team, name, args)
@@ -2481,6 +2528,13 @@ class Runtime:
                     self._quick_result(program_id, run_id, call, source, "error", refused, tool=tool)
                     return
                 tool.update(args=args, to=receiver)
+            if gpu is not None:
+                await self._set_status(state, "working", tool_summary(name, args))
+                try:
+                    tool["gpu"] = (await self._interruptible(state, gpu.tools.prepare(program, name, args))).card
+                except ApiError as exc:
+                    self._quick_result(program_id, run_id, call, source, "error", exc.message, tool=tool)
+                    return
             tool["status"] = "awaiting_approval"
             mid = self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)["id"]
             approval_id = self.ctx.db.x(
@@ -2505,6 +2559,8 @@ class Runtime:
                     state.approvals.pop(approval_id, None)
             if decision != "approved":
                 text = DENIED_RESULT if decision == "denied" else "The approval request expired without an answer."
+                if gpu is not None:
+                    gpu.tools.denied(program, decision)
                 self._quick_result(program_id, run_id, call, source, "denied", text, mid=mid, tool=tool)
                 await self._set_status(state, "working", "thinking")
                 return
@@ -2518,8 +2574,8 @@ class Runtime:
             self._update_message(mid, tool=tool)
         await self._set_status(state, "working", tool_summary(name, args))
         behind = _behind(origin)
-        if name in team_tools.TEAM_TOOL_NAMES:
-            pass                                # team_messages.py writes the entries, without any text
+        if name in team_tools.TEAM_TOOL_NAMES or gpu is not None:
+            pass                                # team_messages.py and gpu_tools.py write the entries, without any text
         elif mcp_ref is not None:
             # Server and tool only: arguments can carry whatever the model was given.
             self._audit("program:%s" % slug, "tool.mcp", {"server": mcp_ref.resource_name, "tool": mcp_ref.tool,
@@ -2531,6 +2587,9 @@ class Runtime:
             if name in team_tools.TEAM_TOOL_NAMES:
                 # A quarter of the context, at two characters a token: dense text must fit too.
                 result = await self._interruptible(state, teams.execute(team, name, args, provider.context_tokens // 4 * 2, allowed))
+            elif gpu is not None:
+                program = self._program(program_id) or program      # the switch may have changed while the user was asked
+                result = await self._interruptible(state, gpu.tools.execute(program, name, args, approval_id))
             elif name in SERVER_TOOL_NAMES:
                 secrets = self._secrets_to_hide(program_id)
                 result = await self._interruptible(state, self.server_tools.execute(
@@ -2589,6 +2648,18 @@ class Runtime:
         storage = getattr(self.ctx, "storage", None)
         if storage is not None:
             storage.limit.step_done(program_id, run_id, mid)
+
+    def _gpu_refused(self, state: _ProgramState, name: str, source: str) -> str:
+        """A question about the user's computer has to come from something the user has started: with many programs and
+        routines, questions at any time would be answered without reading."""
+        gpu = self._gpu if name in hostgpu.TOOLS else None
+        if gpu is None:
+            return ""
+        teams = self._teams
+        if name in hostgpu.ASKING_TOOLS and (source != "user" or state.run_routines or (
+                teams is not None and teams.protected(state.team))):
+            return gpu_tools.NOT_BY_ITSELF
+        return gpu.tools.refused(self._program(state.program_id) or {}, name)
 
     def _refused_here(self, state: _ProgramState, name: str, args: dict) -> str:
         """Why this run may not do what the program may do otherwise: because of what it has read from other

@@ -31,6 +31,11 @@ log = logging.getLogger("cybertron.prompt")
 BRAIN_BUDGET_CHARS = 48000
 DEFAULT_GEOMETRY = "1440x900"
 
+GPU_SECTION = """\
+## Training on the GPU
+
+The `gpu_*` tools train and convert AI models on the GPU of the user's computer. Call `gpu_capabilities` first: it says what works, the limits, and settings that fit. The user has to approve every upload, job and copy of a result, also when you otherwise work without approvals, so prepare them well and ask for few. Jobs run outside your machine, without internet access, and know models, datasets and results only by their ids. They take minutes to hours: look with `gpu_job_status` after a while, not in a loop, and do other work or end your turn in between."""
+
 OPERATING_RULES = """\
 ## How you work
 
@@ -373,7 +378,7 @@ def team_section(team: dict) -> str:
 
 def compose(program: dict, env: EnvFacts, selection: BrainSelection, resources: list[dict],
             control: str = "program", approval_mode: str | None = None, mcp_tools: dict | None = None,
-            team: dict | None = None) -> str:
+            team: dict | None = None, gpu: bool = False) -> str:
     rules = OPERATING_RULES if team is None else OPERATING_RULES.replace(_WHO_DIRECTS, _WHO_DIRECTS_TEAM)
     if team is not None and team.get("read_only"):
         resources = [r for r in resources if r.get("kind") != "mcp"]        # not even contacted in such a run
@@ -384,6 +389,8 @@ def compose(program: dict, env: EnvFacts, selection: BrainSelection, resources: 
                         "clicks, typing) before they run, so a call may wait for a while or come back as "
                         "\"Denied by the user.\" Group work into fewer, well-described steps and never retry "
                         "a denied action.")
+    if gpu:
+        sections.append(GPU_SECTION)
     for extra in (control_section(control), team_section(team) if team is not None else "",
                   resources_section(resources, mcp_tools), brain_section(selection)):
         if extra:
@@ -431,14 +438,14 @@ def load_resources(ctx: Any, program_id: int) -> list[dict]:
 
 async def build_system_prompt(ctx: Any, program: dict, control: str = "program", env: EnvFacts | None = None,
                               mcp_tools: dict | None = None, team: dict | None = None,
-                              hide: Callable[[str], str] | None = None) -> str:
+                              hide: Callable[[str], str] | None = None, gpu: bool = False) -> str:
     """The full system prompt for one run of ``program`` (a ``programs`` row). ``mcp_tools`` maps the id
     of an MCP resource to the function names it contributes to this run. ``team``: for a run with the
     tools for messages to other programs (``TeamMessages.prompt_info``). ``hide``: what a text of the user
-    goes through before only the beginning of it is taken."""
+    goes through before only the beginning of it is taken. ``gpu``: this run has the ``gpu_*`` tools."""
     env = env or gather_env(program)
     brain, resources = await load_brain(ctx, program["id"]), load_resources(ctx, program["id"])
     if hide is not None:
         brain = [(entry, hide(content)) for entry, content in brain]
         resources = [{**res, "notes": hide(str(res.get("notes") or ""))} for res in resources]
-    return compose(program, env, select_brain(brain), resources, control=control, mcp_tools=mcp_tools, team=team)
+    return compose(program, env, select_brain(brain), resources, control=control, mcp_tools=mcp_tools, team=team, gpu=gpu)

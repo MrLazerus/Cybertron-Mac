@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS programs(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, na
      provider_id INTEGER, model TEXT, approval_mode TEXT, allowed_tools TEXT, allow_sudo INTEGER,
      allow_internet INTEGER, max_steps INTEGER, display INTEGER UNIQUE, paused INTEGER, created_at TEXT,
      last_activity_at TEXT, brain_review TEXT DEFAULT 'off', position INTEGER, avatar_version TEXT,
-     local_network TEXT);
+     local_network TEXT, host_gpu_tools INTEGER);
 CREATE TABLE IF NOT EXISTS program_avatars(program_id INTEGER PRIMARY KEY, mime TEXT, data BLOB, version TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, program_id INTEGER, run_id INTEGER, role TEXT, kind TEXT,
          content TEXT, reasoning TEXT, tool TEXT, source TEXT, image BLOB, created_at TEXT);
@@ -94,6 +94,8 @@ CREATE TABLE IF NOT EXISTS team_escalations(id INTEGER PRIMARY KEY AUTOINCREMENT
      program_created TEXT, team_run_id INTEGER, chain_id INTEGER, level TEXT, hop INTEGER, requests TEXT, subject TEXT,
      body TEXT, origins TEXT, state TEXT, reason TEXT, answer TEXT, allow_work INTEGER DEFAULT 0, answer_run INTEGER,
      told_by INTEGER, sent_no INTEGER, created_at TEXT, answered_at TEXT, ended_at TEXT);
+CREATE TABLE IF NOT EXISTS gpu_jobs(job TEXT PRIMARY KEY, program_slug TEXT, program_created TEXT, program_name TEXT, tool TEXT,
+     name TEXT, model TEXT, state TEXT, approval TEXT, digest TEXT, detail TEXT, created_at TEXT, updated_at TEXT);
 
 CREATE INDEX IF NOT EXISTS idx_messages_program ON messages(program_id, id);
 CREATE INDEX IF NOT EXISTS idx_message_images_msg ON message_images(message_id, id);
@@ -200,6 +202,10 @@ class Database:
             # gridctl's <slug>.conf. Every program of an older database starts with none: the home
             # network is closed to programs from this version on.
             self._conn.execute("ALTER TABLE programs ADD COLUMN local_network TEXT")
+        if "host_gpu_tools" not in columns:
+            # "GPU tools" of a program (gpu.py); NULL = off. gpu_jobs refers to programs by slug and creation
+            # time, not by id: an older version on this database may delete a program and use its id again.
+            self._conn.execute("ALTER TABLE programs ADD COLUMN host_gpu_tools INTEGER")
         columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(resources)").fetchall()}
         # MCP servers (kind 'mcp'): ``mcp`` = configuration incl. secret headers/env (JSON),
         # ``mcp_state`` = cached tool list, server info and last error (JSON). NULL for every

@@ -681,7 +681,7 @@ except OSError: pass' "$link" >/dev/null 2>&1 || true
     if [ -L /etc/binfmt.d/WSLInterop.conf ] && [ "$(readlink /etc/binfmt.d/WSLInterop.conf)" = /dev/null ]; then
         rm -f /etc/binfmt.d/WSLInterop.conf
     fi
-    rm -rf "$ETC_DIR" "$DATA_DIR" /var/lib/cybertron-tmp /run/cybertron "$INSTALL_DIR"
+    rm -rf "$ETC_DIR" "$DATA_DIR" /var/lib/cybertron-tmp /run/cybertron /run/cybertron-hostgpu "$INSTALL_DIR"
     # what an upgrade leaves: the version before, and the trust root
     rm -rf "$INSTALL_DIR.prev" "$INSTALL_DIR.prev.tmp" "$INSTALL_DIR.failed" "$INSTALL_DIR.reserve" "$TRUST_DIR"
     # and what a run of this script that was stopped leaves
@@ -1470,6 +1470,7 @@ cat > /etc/tmpfiles.d/cybertron.conf <<'TMPFILES'
 # Cybertron runtime directory; per-program subdirectories are created by
 # `gridctl session-prep` when a desktop starts.
 d /run/cybertron 0755 root root -
+d /run/cybertron-hostgpu 0750 root cybertron -
 # Private /tmp of every program (<dir>/<slug>, bind-mounted over /tmp in its
 # units). "D": emptied at boot like /tmp; gridctl recreates the subdirectories.
 D /var/lib/cybertron-tmp 0700 root root -

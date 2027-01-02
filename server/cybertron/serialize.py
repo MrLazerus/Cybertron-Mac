@@ -89,6 +89,7 @@ def program_static(row: dict) -> dict:
         "allow_sudo": bool(row.get("allow_sudo")),
         "allow_internet": bool(row.get("allow_internet")),
         "local_network": local_network(row),
+        "host_gpu_tools": bool(row.get("host_gpu_tools")),
         "max_steps": int(row.get("max_steps") or 80),
         "display": row.get("display"),
         "position": row.get("position"),
@@ -171,11 +172,11 @@ def attach_images(db: Any, rows: list[dict]) -> list[dict]:
 
 
 def attach_origins(db: Any, rows: list[dict]) -> list[dict]:
-    """Set ``row["origin"]`` and ``row["to"]`` on approvals: they are kept with the message that shows the call."""
+    """Set ``row["origin"]``, ``row["to"]`` and ``row["gpu"]`` on approvals: they are kept with the message that shows the call."""
     for row in rows:
         found = db.one("SELECT tool FROM messages WHERE id=?", (row.get("message_id"),))
         tool = loads(found["tool"], {}) if found else {}
-        row["origin"], row["to"] = tool.get("origin"), tool.get("to")
+        row["origin"], row["to"], row["gpu"] = tool.get("origin"), tool.get("to"), tool.get("gpu")
     return rows
 
 
@@ -190,6 +191,7 @@ def approval(row: dict) -> dict:
         "status": row.get("status") or "pending",
         "origin": row.get("origin"),
         "to": row.get("to"),
+        "gpu": row.get("gpu"),
         "created_at": row.get("created_at"),
     }
 

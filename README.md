@@ -759,6 +759,21 @@ What the rules will not do, whatever you set up:
   units, rules and messages of that moment: what came after it is lost, like all other data
   ([Updating](#updating)).
 
+### Use GPU
+
+Programs can train and measure models on the GPU of the computer that Cybertron runs on. This is off until you turn it on under
+**Settings**, which first shows what would be installed, and it says there when your computer cannot do it. Then you choose which
+programs may ask. What to know:
+
+- **You are asked every time.** Every job, every dataset and every result that is copied needs your yes, also for a program
+  that works without approvals otherwise. "Always allow" does not exist here, and routines cannot ask.
+- **Not together with sudo.** A program with `allow sudo` could use the connection without asking. So Use GPU goes off before such a
+  program starts, and cannot be turned on while one runs.
+- **Off and Stop all work at any time,** and the kill switch ends GPU jobs as well. If the GPU part of your computer does not answer
+  at that moment, it is told again at the next contact, and no new job starts before that.
+- **What is in a dataset can end up in the model.** Cybertron refuses a dataset that contains a secret of the program word for
+  word. It does not recognize other private things. A model that you add to Ollama can be used by everybody who uses that Ollama.
+
 ### On a Mac
 
 What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-model)):

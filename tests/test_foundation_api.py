@@ -457,7 +457,7 @@ class ChatTests(ApiCase):
         aid = db.x("INSERT INTO approvals(program_id, message_id, tool, args, status, created_at) VALUES(?,?,?,?,?,?)",
                    (program["id"], 7, "shell_exec", '{"command":"rm -rf x"}', "pending", "t"))
         want = {"id": aid, "program_id": program["id"], "message_id": 7, "tool": "shell_exec", "args": {"command": "rm -rf x"},
-                "status": "pending", "origin": None, "to": None, "created_at": "t"}
+                "status": "pending", "origin": None, "to": None, "gpu": None, "created_at": "t"}
         self.assertEqual(await self.call("GET", "/api/approvals"), {"approvals": [want]})
         self.assertEqual((await self.call("GET", "/api/state"))["pending_approvals"], [want])
         await self.call("POST", f"/api/approvals/{aid}", {"decision": "maybe"}, expect=400)
@@ -732,7 +732,8 @@ class StateTests(ApiCase):
         await self.h.make_program()
         state = await self.call("GET", "/api/state")
         self.assertEqual(set(state), {"version", "kill", "programs", "providers", "pending_approvals", "browser", "hostname",
-                                      "auth", "bind", "allow_from", "speech", "teams"})
+                                      "auth", "bind", "allow_from", "speech", "teams", "gpu"})
+        self.assertEqual(state["gpu"], {"available": True, "state": "unavailable"})
         self.assertEqual(state["teams"], {"enabled": False, "needs_you": 0})
         self.assertIn(state["browser"], ("chrome", "chromium"))
         self.assertEqual((state["kill"], len(state["programs"]), len(state["providers"])), (False, 1, 1))
@@ -740,7 +741,7 @@ class StateTests(ApiCase):
             "id", "slug", "name", "role", "color", "provider_id", "model", "approval_mode", "allowed_tools",
             "allow_sudo", "allow_internet", "max_steps", "status", "status_detail", "desktop", "display", "control",
             "alerts", "paused", "last_message", "last_activity_at", "created_at", "position", "avatar_version",
-            "local_network", "paused_by", "own_paused", "team_hold", "team_run"})
+            "local_network", "paused_by", "own_paused", "team_hold", "team_run", "host_gpu_tools"})
         audit = await self.call("GET", "/api/audit?limit=3")
         self.assertEqual(len(audit["entries"]), 3)
         self.assertEqual(set(audit["entries"][0]), {"id", "at", "actor", "action", "detail"})

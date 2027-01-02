@@ -38,6 +38,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -103,7 +104,7 @@ ROOT = os.environ.get("GRIDCTL_ROOT", "").rstrip("/") if DRY else ""
 MUTATING = frozenset(
     "program-create program-delete desktop-start desktop-stop desktop-restart program-env "
     "program-sudo program-internet program-localnet firewall-sync firewall-check "
-    "update-wait update-cancel update-apply update-web feature-lock".split()
+    "update-wait update-cancel update-apply update-web feature-lock gpu-link".split()
 )
 
 USAGE = """usage: gridctl <command> [args]
@@ -130,6 +131,13 @@ USAGE = """usage: gridctl <command> [args]
   feature-lock web-updates|gpu|sudo on|off
                             lock a feature, so that nobody can switch it on from the web; only for
                             somebody who administers this machine
+  gpu-link status           is Use GPU connected, and which running programs have sudo (read-only)
+  gpu-link off              end the connection
+  gpu-link prepare <login user> | on      (internal: this computer makes the connection; the key on stdin)
+  gpu-request put           (internal: one request of the web page for this computer, on stdin)
+  gpu-request wait <1-50>   (internal: this computer takes the request out)
+  gpu-host-state offer|beside|progress    (internal: what this computer says about its GPU, on stdin)
+  gpu-host-bundle           (internal: the signed files of an upgrade for this computer, as a tar file)
   list
   storage-usage             how much the home folders of the programs take up (read-only, numbers only)
   session-prep <slug>       (internal: ExecStartPre of the desktop unit)
@@ -1287,7 +1295,9 @@ def stop_units(slug: str, check: bool = True) -> None:
     kill_unit_processes(unit_desktop(slug))
     # Both units are down (so nothing gets auto-restarted by the kill): now
     # sweep whatever the program started outside their cgroups.
-    if not kill_user_processes(slug) and check:
+    if kill_user_processes(slug):
+        remove_file(sudo_mark(slug))
+    elif check:
         raise GridError("processes of %s are still running after the desktop was stopped" % program_user(slug))
 
 
@@ -1644,6 +1654,7 @@ def try_lock():
 def session_gate(slug: str) -> None:
     """Fail closed (runs as root right before every desktop start, including
     boot and automatic restarts): no desktop without its isolation."""
+    refuse_sudo_beside_gpu(slug)
     if DRY:
         return
     wsl_lockdown()
@@ -1856,6 +1867,8 @@ def cmd_program_delete(slug: str) -> dict:
 
 def cmd_desktop(action: str, slug: str) -> dict:
     require_conf(slug)
+    if action != "stop":
+        refuse_sudo_beside_gpu(slug)
     if action == "start":
         firewall_ensure(slug)
         ensure_program_tmp(slug)
@@ -1942,10 +1955,14 @@ def cmd_program_sudo(slug: str, state: str) -> dict:
     require_conf(slug)
     path = sudoers_path(slug)
     if state == "off":
+        if os.path.lexists(path):
+            mark_sudo(slug)         # what it has started as root goes on until its desktop is restarted
         remove_file(path)
         return {"ok": True, "slug": slug, "sudo": "off"}
     if feature_locked("sudo"):
         raise GridError("sudo is locked on this computer")
+    if gpu_marked():
+        raise GridError(SUDO_BESIDE_GPU % slug)
     if not DRY and not user_entry(program_user(slug)):
         raise GridError("user %s does not exist" % program_user(slug))
     content = "# Cybertron: passwordless sudo for this program (toggled from the UI)\n%s ALL=(ALL:ALL) NOPASSWD: ALL\n" % program_user(slug)
@@ -1962,6 +1979,7 @@ def cmd_program_sudo(slug: str, state: str) -> dict:
                 os.unlink(tmp)
             except OSError:
                 pass
+    mark_sudo(slug)
     write_file(path, content, 0o440)
     return {"ok": True, "slug": slug, "sudo": "on"}
 
@@ -2263,6 +2281,8 @@ def cmd_feature_lock(name: str = "", state: str = "") -> dict:
             if holders:
                 raise GridError("these programs have sudo now: %s; take it away from them first" % ", ".join(holders))
             write_file(P(FEATURE_LOCKS[name]), "locked with gridctl feature-lock\n", 0o644)
+            if name == "gpu":
+                cmd_gpu_link_off()
     result = {"ok": True, "locks": {key: feature_locked(key) for key in FEATURE_LOCKS}}
     if name in ("web-updates", "gpu") and state == "on" and not feature_locked("sudo"):
         result["note"] = ("whoever can use the web page can still give a program sudo, and a program with sudo can "
@@ -2281,6 +2301,8 @@ def needs_lock(command: str, args: list) -> bool:
     lock for minutes. It is one rename, so there is nothing to put in order."""
     if command == "feature-lock":
         return bool(args)
+    if command == "gpu-link":       # only "on" has to see the same sudo files as program-sudo
+        return args == ["on"]
     return command in MUTATING and (command, args) != ("update-web", ["off"])
 
 
@@ -2352,6 +2374,7 @@ def cmd_list() -> dict:
                 "display": conf["DISPLAY_NUM"],
                 "desktop": unit_state(unit_desktop(slug)),
                 "programd": unit_state(unit_programd(slug)),
+                "sudo": os.path.exists(sudoers_path(slug)),
             }
         )
     return {"programs": programs}
@@ -2525,6 +2548,350 @@ def cmd_storage_usage() -> dict:
 
 
 # --------------------------------------------------------------------------
+# Use GPU (SPEC section 14)
+# --------------------------------------------------------------------------
+
+# In memory on purpose: after a restart of the machine there is no connection, no key and no old request.
+GPU_DIR = "/run/cybertron-hostgpu"
+GPU_LINK_DIR = GPU_DIR + "/link"
+GPU_SOCKET = GPU_LINK_DIR + "/link.sock"
+GPU_KEY = GPU_DIR + "/key"
+GPU_MARKER = GPU_DIR + "/linked"
+GPU_REQUEST = GPU_DIR + "/request"
+GPU_REQUEST_SECONDS = 120
+GPU_BUNDLE = "/opt/cybertron/hostgpu/host-bundle.tar"       # also in server/cybertron/gpu.py
+GPU_BUNDLE_BYTES = 63 * 1024 * 1024                         # the Mac takes 64 MiB, with the frame around it
+GPU_DOCUMENTS = {"offer": 16 * 1024, "beside": 4096, "progress": 4096}
+GPU_KEY_RE = re.compile(r"[0-9a-f]{64}")
+LOGIN_RE = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
+# The same closed list as REQUESTS in cybertron_common/hostgpu.py, repeated because this helper imports nothing that
+# is not part of Python (tests/test_gpu_requests.py compares the two).
+GPU_REQUESTS = {
+    "on": r"[0-9a-f]{32} [0-9a-f]{64}",
+    "off": "",
+    "test": r"[0-9a-f]{32}",
+    "model-add": r"[0-9a-f]{32} [a-z0-9][a-z0-9-]{0,39}",
+    "model-remove": r"[0-9a-f]{32} [a-z0-9][a-z0-9-]{0,39}",
+    "converter-add": r"[0-9a-f]{32} [0-9a-f]{64}",
+    "remove-install": r"[0-9a-f]{32}",
+    "clear-halt": r"[0-9a-f]{32}",
+    "host-update": r"[0-9a-f]{32} [0-9a-f]{64}",
+}
+GPU_LOCKED = "Use GPU is locked on this computer"
+SUDO_BESIDE_GPU = "Use GPU is on, and a program with sudo ('%s') cannot run beside it; turn Use GPU off first"
+
+
+def gpu_folder() -> str:
+    path = P(GPU_DIR)
+    if files_are_real() and not os.path.isdir(path):
+        os.makedirs(path, mode=0o750, exist_ok=True)
+        if not DRY:
+            os.chown(path, 0, gid_for_group(SERVICE_GROUP))
+        os.chmod(path, 0o750)
+    return path
+
+
+def gpu_marked() -> bool:
+    return os.path.lexists(P(GPU_MARKER))
+
+
+def sudo_mark(slug: str) -> str:
+    return P("%s/sudo-%s" % (GPU_DIR, slug))
+
+
+def mark_sudo(slug: str) -> None:
+    """Sudo was on since the program was last stopped: it may have left something that runs as root."""
+    gpu_folder()
+    write_file(sudo_mark(slug), "", 0o600)
+
+
+def refuse_sudo_beside_gpu(slug: str) -> None:
+    """Before every start of a desktop. gpu-link on writes its marker first and then looks for programs that run or
+    start, and a start looks here after the unit has begun, so one of the two always sees the other."""
+    if gpu_marked() and os.path.lexists(sudoers_path(slug)):
+        raise GridError(SUDO_BESIDE_GPU % slug)
+
+
+def unit_facts(units: list) -> dict:
+    """unit -> (its state, its control group), with one call for all of them."""
+    if DRY or not units:
+        return {}
+    _, out, _ = run(["systemctl", "show", "-p", "Id", "-p", "ActiveState", "-p", "ControlGroup"] + units,
+                    check=False, timeout=30)
+    facts = {}
+    for block in out.split("\n\n"):
+        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if fields.get("Id"):
+            facts[fields["Id"]] = (fields.get("ActiveState", ""), fields.get("ControlGroup", ""))
+    return facts
+
+
+def root_in_group(group: str) -> bool:
+    """A process of root in this control group or below it."""
+    if not group.startswith("/") or group == "/":
+        return False
+    for folder, _, _ in os.walk("/sys/fs/cgroup" + group):
+        try:
+            with open(os.path.join(folder, "cgroup.procs"), "r") as handle:
+                pids = handle.read().split()
+        except OSError:
+            continue
+        if any(process_uid(int(pid)) == 0 for pid in pids):
+            return True
+    return False
+
+
+def user_runs(slug: str) -> bool:
+    entry = None if DRY else user_entry(program_user(slug))
+    return bool(entry) and run(["pgrep", "-U", str(entry.pw_uid)], check=False, timeout=20)[0] == 0
+
+
+def sudo_programs() -> list:
+    """The programs that run and are, or may be, root in this machine."""
+    marked, prefix = set(programs_with_sudo()), "sudo-"
+    try:
+        marked.update(name[len(prefix):] for name in os.listdir(P(GPU_DIR)) if name.startswith(prefix))
+    except OSError:
+        pass
+    slugs = sorted(marked | {slug for slug, _ in all_confs()})
+    facts = unit_facts([unit for slug in slugs for unit in (unit_desktop(slug), unit_programd(slug))])
+    found = []
+    for slug in slugs:
+        own = [facts.get(unit, ("", "")) for unit in (unit_desktop(slug), unit_programd(slug))]
+        if slug in marked:
+            if any(state not in ("", "inactive", "failed") for state, _ in own) or user_runs(slug):
+                found.append(slug)
+        # A start runs session-prep as root for a moment, so a unit that is only starting does not count here.
+        elif any(state != "activating" and root_in_group(group) for state, group in own):
+            found.append(slug)
+    return found
+
+
+def read_document(limit: int, what: str) -> bytes:
+    raw = sys.stdin.buffer.read(limit + 1)
+    if len(raw) > limit:
+        raise UsageError("%s is too long (max %d bytes)" % (what, limit))
+    return raw
+
+
+def parse_gpu_request(raw: bytes) -> str:
+    """One line in one of the forms. Nothing in it names a path, an address, a package or a command."""
+    line = raw.decode("ascii", "replace")
+    line = line[:-1] if line.endswith("\n") else line
+    verb, _, rest = line.partition(" ")
+    form = GPU_REQUESTS.get(verb)
+    if form is None or not re.fullmatch("[0-9a-f]{16}" + (" " + form if form else ""), rest):
+        raise UsageError("this is not a request")
+    return line
+
+
+def gpu_request_lock():
+    """Held for moments only: the long lock of gridctl would make "off" wait behind an upgrade."""
+    handle = open(os.path.join(gpu_folder(), "request.lock"), "a")
+    os.fchmod(handle.fileno(), 0o600)
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
+def waiting_gpu_request() -> str:
+    """The line that waits, or "". What nobody took within two minutes is deleted: the owner has given up on it.
+    "off" does not get old."""
+    path = P(GPU_REQUEST)
+    try:
+        with open(path, "rb") as handle:
+            age = time.time() - os.fstat(handle.fileno()).st_mtime
+            line = parse_gpu_request(handle.read(512))
+    except FileNotFoundError:
+        return ""
+    except (OSError, UsageError):
+        remove_file(path)
+        return ""
+    if not line.startswith("off ") and not -5 <= age <= GPU_REQUEST_SECONDS:
+        remove_file(path)
+        return ""
+    return line
+
+
+def put_gpu_request(line: str) -> None:
+    if not files_are_real():
+        note("write %s" % P(GPU_REQUEST))
+        return
+    with gpu_request_lock():
+        waiting = waiting_gpu_request()
+        if waiting and not line.startswith("off "):
+            raise GridError("another request is waiting")
+        if not waiting.startswith("off "):
+            write_file(P(GPU_REQUEST), line + "\n", 0o600)
+
+
+def cmd_gpu_request_put() -> dict:
+    line = parse_gpu_request(read_document(256, "the request"))
+    if feature_locked("gpu") and line.split(" ")[0] not in ("off", "model-remove", "remove-install", "host-update"):
+        raise GridError(GPU_LOCKED)
+    put_gpu_request(line)
+    return {"ok": True}
+
+
+def cmd_gpu_request_wait(seconds: int) -> dict:
+    require_administrator("taking a request")
+    deadline = time.time() + seconds
+    while files_are_real():
+        with gpu_request_lock():
+            line = waiting_gpu_request()
+            if line:
+                remove_file(P(GPU_REQUEST))
+                return {"request": line}
+        if time.time() >= deadline:
+            break
+        time.sleep(0.25)
+    return {"request": ""}
+
+
+def write_for_server(path: str, data: str) -> None:
+    gpu_folder()
+    write_file(path, data, 0o640, 0, gid_for_group(SERVICE_GROUP))
+
+
+def cmd_gpu_host_state(name: str) -> dict:
+    """The server checks the content; here only that it is one JSON object of a sensible size. The bytes stay as they
+    are, because the digest of the offer is taken from them."""
+    require_administrator("describing the GPU")
+    raw = read_document(GPU_DOCUMENTS[name], "the document")
+    try:
+        text = raw.decode("utf-8")
+        good = isinstance(json.loads(text), dict)
+    except (ValueError, RecursionError):
+        good = False
+    if not good:
+        raise UsageError("the document is not a JSON object")
+    write_for_server(P("%s/%s.json" % (GPU_DIR, name)), text)
+    return {"ok": True}
+
+
+def cmd_gpu_link_off() -> dict:
+    """Takes no lock, so that it never waits. The marker goes first: gpu-link on looks at it again in the end."""
+    for path in (GPU_MARKER, GPU_KEY, GPU_SOCKET):
+        remove_file(P(path))
+    return {"ok": True, "on": False}
+
+
+def cmd_gpu_link_prepare(login: str) -> dict:
+    """A folder in which the ssh server, as the user this computer logs in with, can make the socket. Programs cannot
+    reach it: the folder above lets in the control server and, by name, that user."""
+    require_administrator("connecting the GPU")
+    if login == SERVICE_USER or login.startswith("program-"):
+        raise UsageError("this user cannot make the connection")
+    cmd_gpu_link_off()
+    folder, link = gpu_folder(), P(GPU_LINK_DIR)
+    note("mkdir %s (2710 %s:%s)" % (link, login, SERVICE_GROUP))
+    if files_are_real():
+        remove_tree(link)
+        os.mkdir(link, 0o700)
+        if not DRY:
+            entry = user_entry(login)
+            if not entry:
+                raise UsageError("there is no such user")
+            os.chown(link, entry.pw_uid, gid_for_group(SERVICE_GROUP))
+            if entry.pw_uid:
+                os.setxattr(folder, ACL_XATTR, pass_acl(entry.pw_uid))
+        os.chmod(link, 0o2710)
+    return {"ok": True, "socket": GPU_SOCKET}
+
+
+def pass_acl(uid: int) -> bytes:
+    """POSIX ACL (xattr format v2): 0750, and this one user may go through but not look around."""
+    entries = ((0x01, 7, 0xFFFFFFFF), (0x02, 1, uid), (0x04, 5, 0xFFFFFFFF), (0x10, 5, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF))
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+
+
+def cmd_gpu_link_on() -> dict:
+    require_administrator("connecting the GPU")
+    key = read_document(65, "the key").decode("ascii", "replace").strip()
+    if not GPU_KEY_RE.fullmatch(key):
+        raise UsageError("the key has to be 64 hex digits")
+    if feature_locked("gpu"):
+        raise GridError(GPU_LOCKED)
+    gpu_folder()
+    write_file(P(GPU_MARKER), "", 0o600)
+    try:
+        holders = sudo_programs()
+        if holders:
+            raise GridError("sudo: " + ", ".join(holders))
+        give_socket_to_server()
+        write_for_server(P(GPU_KEY), key + "\n")
+        if files_are_real() and not gpu_marked():
+            raise GridError("the connection was ended in the meantime")
+    except BaseException:
+        cmd_gpu_link_off()
+        raise
+    return {"ok": True, "on": True}
+
+
+def give_socket_to_server() -> None:
+    """The ssh server makes the socket for its own user only (0600). A change of owner is enough, and unlike a change
+    of mode it can be made without following a link that somebody puts there instead."""
+    path = P(GPU_SOCKET)
+    note("chown %s %s" % (SERVICE_USER, path))
+    if not files_are_real():
+        return
+    try:
+        is_socket = stat.S_ISSOCK(os.lstat(path).st_mode)
+    except OSError:
+        is_socket = False
+    if not is_socket:
+        raise GridError("there is no connection from this computer yet")
+    if not DRY:
+        entry = user_entry(SERVICE_USER)
+        if not entry:
+            raise GridError("user %s does not exist" % SERVICE_USER)
+        os.chown(path, entry.pw_uid, gid_for_group(SERVICE_GROUP), follow_symlinks=False)
+
+
+def cmd_gpu_link_status() -> dict:
+    return {"on": gpu_marked() and os.path.lexists(P(GPU_KEY)), "sudo_programs": sudo_programs()}
+
+
+def cmd_gpu_host_bundle() -> dict:
+    """The files of an upgrade for this computer, as they came with the release: a tar file with two members, the files
+    and their signature. Standard output is that file and no JSON, unless there is an error. This computer checks the
+    signature itself; nothing here vouches for it."""
+    require_administrator("reading the files for this computer")
+    paths = [P(GPU_BUNDLE), P(GPU_BUNDLE + ".sig")]
+    if not all(os.path.isfile(path) and not os.path.islink(path) for path in paths):
+        raise GridError("this version has no files for this computer")
+    if sum(os.path.getsize(path) for path in paths) > GPU_BUNDLE_BYTES:
+        raise GridError("the files for this computer are too big")
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.USTAR_FORMAT) as out:
+        for path in paths:
+            info = tarfile.TarInfo(os.path.basename(path))
+            with open(path, "rb") as handle:
+                info.size, info.mode = os.fstat(handle.fileno()).st_size, 0o644
+                out.addfile(info, handle)
+    sys.stdout.buffer.flush()
+    return {}
+
+
+def dispatch_gpu(command: str, args: list) -> dict:
+    if command == "gpu-host-bundle" and not args:
+        return cmd_gpu_host_bundle()
+    if command == "gpu-host-state" and len(args) == 1 and args[0] in GPU_DOCUMENTS:
+        return cmd_gpu_host_state(args[0])
+    if command == "gpu-request" and args == ["put"]:
+        return cmd_gpu_request_put()
+    if command == "gpu-request" and len(args) == 2 and args[0] == "wait" and re.fullmatch("[1-9]|[1-4][0-9]|50", args[1]):
+        return cmd_gpu_request_wait(int(args[1]))
+    if command == "gpu-link" and args == ["on"]:
+        return cmd_gpu_link_on()
+    if command == "gpu-link" and args == ["off"]:
+        return cmd_gpu_link_off()
+    if command == "gpu-link" and args == ["status"]:
+        return cmd_gpu_link_status()
+    if command == "gpu-link" and len(args) == 2 and args[0] == "prepare" and LOGIN_RE.fullmatch(args[1]):
+        return cmd_gpu_link_prepare(args[1])
+    raise UsageError("wrong arguments\n" + USAGE)
+
+
+# --------------------------------------------------------------------------
 # entry point
 # --------------------------------------------------------------------------
 
@@ -2599,6 +2966,8 @@ def dispatch(command: str, args: list) -> dict:
             return cmd_feature_lock()
         need(args, 2)
         return cmd_feature_lock(check_feature(args[0]), check_onoff(args[1]))
+    if command in ("gpu-link", "gpu-request", "gpu-host-state", "gpu-host-bundle"):
+        return dispatch_gpu(command, args)
     if command == "list":
         need(args, 0)
         return cmd_list()
@@ -2643,6 +3012,8 @@ def main(argv: list) -> int:
         finally:
             if lock is not None:
                 lock.close()
+        if command == "gpu-host-bundle":        # has written a file, not an answer
+            return 0
         if DRY:
             result["dry_run"] = True
             result["commands"] = list(COMMANDS_LOG)

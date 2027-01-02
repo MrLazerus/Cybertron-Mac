@@ -1345,7 +1345,8 @@ class FreezeTests(Case):
     async def test_every_route(self):
         """Also one that is added later: what may pass is listed here, and nothing else does."""
         self.world.at("installing")
-        allowed = {"/api/login", "/api/logout", "/api/setup", "/api/ticket", "/api/kill", "/api/update/web"}
+        allowed = {"/api/login", "/api/logout", "/api/setup", "/api/ticket", "/api/kill", "/api/update/web",
+                   "/api/gpu/off", "/api/gpu/stop", "/api/gpu/pause"}
         seen = set()
         for route in self.app.router.routes():
             path = route.resource.canonical if route.resource else ""

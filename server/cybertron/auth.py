@@ -77,9 +77,10 @@ NO_CSRF_HEADER = frozenset({"/api/setup", "/api/login"})
 # While an upgrade copies the database or works on it, every other request that changes something is refused
 # (api_update.py). Login and logout do not get that far, a ticket is only in memory, and the kill switch must
 # always work: api_core.post_kill refuses to switch it off. Upgrades from this page can be switched off at any time
-# too, and api_update.post_web refuses to switch them on. First setup is refused in post_setup. The last one ends
-# what storage.py does, which refuses changes in the same way.
-WHILE_FROZEN = frozenset({"/api/ticket", "/api/kill", "/api/update/web", "/api/storage/stop"})
+# too, and api_update.post_web refuses to switch them on. First setup is refused in post_setup. /api/storage/stop ends
+# what storage.py does, which refuses changes in the same way. Ending what runs on the GPU must not wait either.
+WHILE_FROZEN = frozenset({"/api/ticket", "/api/kill", "/api/update/web", "/api/storage/stop",
+                          "/api/gpu/off", "/api/gpu/stop", "/api/gpu/pause"})
 
 
 # -- password hashing ------------------------------------------------------------------------

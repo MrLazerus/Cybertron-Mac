@@ -46,7 +46,8 @@ class FullRunTests(StorageCase):
         copying = self.holding_helper()
         await self.call("POST", "/api/storage/compact", expect=202)
         await copying()
-        allowed = {"/api/login", "/api/logout", "/api/setup", "/api/ticket", "/api/kill", "/api/storage/stop"}
+        allowed = {"/api/login", "/api/logout", "/api/setup", "/api/ticket", "/api/kill", "/api/storage/stop",
+                   "/api/update/web", "/api/gpu/off", "/api/gpu/stop", "/api/gpu/pause"}           # these look for themselves, below
         for route in self.app.router.routes():
             path = route.resource.canonical if route.resource else ""
             if route.method in ("GET", "HEAD", "OPTIONS") or not path.startswith("/api/") or path in allowed:
@@ -54,6 +55,12 @@ class FullRunTests(StorageCase):
             answer = await self.client.request(route.method, re.sub(r"\{[^}]*\}", "1", path), json={}, headers=H)
             self.assertEqual((answer.status, (await answer.json())["error"]), (409, COPYING), "%s %s" % (route.method, path))
         await self.call("POST", "/api/kill", {"on": False}, expect=409)
+        with mock.patch("cybertron.api_update.require_switch_host"):
+            answer = await self.call("POST", "/api/update/web", {"on": True, "confirm": True}, expect=409)
+        self.assertEqual(answer["error"], COPYING)
+        for name in ("off", "stop"):                            # less is always possible
+            await self.call("POST", "/api/gpu/" + name, {})
+        self.assertEqual((await self.call("POST", "/api/gpu/pause", {}, expect=409))["error"], "Use GPU is off.")
         self.assertEqual(self.storage.job.stop, "")             # none of it has ended the run
         for path in ("/api/state", "/api/programs", "/api/storage", "/api/audit"):
             await self.call("GET", path)                        # reading goes on
@@ -215,9 +222,11 @@ class RealRuntimeTests(StorageCase):
             for _ in range(15):
                 self.ctx.team_messages.tick()
                 await self.ctx.updates.tick()
+                await self.ctx.gpu.tick()
                 await self.ctx.runtime.scheduler.tick()
                 self.ctx.programs._correct_access("ada", {"sudo": "on", "internet": "on", "firewall": "ok"})
-                for path in ("/api/state", "/api/programs", "/api/programs/1/messages", "/api/storage", "/api/update", "/api/host"):
+                for path in ("/api/state", "/api/programs", "/api/programs/1/messages", "/api/storage", "/api/update", "/api/host", "/api/gpu",
+                             "/api/gpu/units", "/api/gpu/log"):
                     await self.call("GET", path)
                 self.storage.look_idle()
                 await asyncio.sleep(0.02)

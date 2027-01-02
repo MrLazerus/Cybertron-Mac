@@ -20,8 +20,8 @@ import re
 import time
 import unicodedata
 
+from cybertron_common import hostgpu, localnet
 from cybertron_common import images as imagelib
-from cybertron_common import localnet
 
 from . import audience, serialize, teams
 from .api_util import ApiError, as_bool, as_int, as_str, maintenance, refuse_while_frozen, runtime_call
@@ -58,8 +58,9 @@ _SLUG_MAX = 24
 
 EDITABLE = (
     "name", "role", "color", "provider_id", "model", "approval_mode", "allowed_tools",
-    "allow_sudo", "allow_internet", "max_steps",
+    "allow_sudo", "allow_internet", "max_steps", "host_gpu_tools",
 )
+GPU_IS_ON = "Use GPU is on, and a program with sudo cannot run beside it. Turn Use GPU off in Settings first."
 
 
 class ProgramDict(dict):
@@ -438,6 +439,8 @@ class ProgramService:
         for item in value:
             if not isinstance(item, str) or not _TOOL_NAME_RE.match(item):
                 raise ApiError(400, "allowed_tools must be a list of tool names")
+            if item in hostgpu.TOOLS:
+                raise ApiError(400, "GPU tools cannot be allowed for good: the user is asked every time")
             if item not in out:
                 out.append(item)
         return out
@@ -629,6 +632,8 @@ class ProgramService:
             changes["allow_sudo"] = 1 if as_bool(data, "allow_sudo") else 0
         if "allow_internet" in data:
             changes["allow_internet"] = 1 if as_bool(data, "allow_internet") else 0
+        if "host_gpu_tools" in data:
+            changes["host_gpu_tools"] = 1 if as_bool(data, "host_gpu_tools") else 0
         network = None
         if "local_network" in data:
             try:
@@ -641,6 +646,8 @@ class ProgramService:
         if paused is False:
             self._refuse_resume(program_id)
         changes = {k: v for k, v in changes.items() if row.get(k) != v or (slug, k) in self._unsure}
+        if changes.get("host_gpu_tools") == 0 and not row.get("host_gpu_tools"):
+            del changes["host_gpu_tools"]       # NULL is off, too
         unsure = set(self._unsure)
         try:
             with self._access_changes(slug):
@@ -651,6 +658,8 @@ class ProgramService:
             self.publish(program_id)        # also when a step failed: the ones before it are stored
             if unsure != self._unsure:
                 teams.refresh(self.ctx)     # its messages wait now, or no longer
+            if "allow_sudo" in changes:
+                self._gpu_looks_again()
         program = self.get(program_id)
         if program is None:                 # deleted while this was waiting
             raise ApiError(404, "No such program")
@@ -667,6 +676,9 @@ class ProgramService:
                 await ctx.gridctl.run(cmd, slug, *args, **options)
             except GridctlError as exc:
                 self.require_same(row)          # gridctl does not know a program that was deleted
+                if key == "allow_sudo" and "Use GPU is on" in str(exc):
+                    self._unsure.discard((slug, key))
+                    raise ApiError(409, GPU_IS_ON, code="gpu_bridge_on")
                 if key == "allow_sudo" and "sudo is locked on this computer" in str(exc):
                     self._unsure.discard((slug, key))       # refused before anything was done
                     raise ApiError(403, "Sudo is locked on this computer.")
@@ -681,6 +693,8 @@ class ProgramService:
         for key, what in (("allow_sudo", "sudo"), ("allow_internet", "internet")):
             if key in changes:
                 state = "on" if changes[key] else "off"
+                if (key, state) == ("allow_sudo", "on"):
+                    await self._end_gpu(slug)
                 await run(key, what, "program-" + what, state)
                 store({key: changes[key]})
                 ctx.audit.log("user", f"program.{key}", {"slug": slug, "value": state})
@@ -693,7 +707,22 @@ class ProgramService:
         if rest:
             assert all(k in EDITABLE for k in rest)
             store(rest)
+            if "host_gpu_tools" in rest:
+                ctx.audit.log("user", "program.host_gpu_tools", {"slug": slug, "value": "on" if rest["host_gpu_tools"] else "off"})
+                if not rest["host_gpu_tools"] and (ender := getattr(ctx.runtime, "expire_gpu_approvals", None)) is not None:
+                    ender(row["id"])
             ctx.audit.log("user", "program.update", {"slug": slug, "fields": sorted(rest)})
+
+    async def _end_gpu(self, slug: str) -> None:
+        """Before a program gets sudo, or starts with it (gpu.py). Raises when it is not safe to go on."""
+        gpu = getattr(self.ctx, "gpu", None)
+        if gpu is not None:
+            await gpu.before_sudo(slug)
+
+    def _gpu_looks_again(self) -> None:
+        gpu = getattr(self.ctx, "gpu", None)
+        if gpu is not None:
+            gpu.look_again()
 
     # -- what the VM says about access -------------------------------------------------------------
     @contextlib.contextmanager
@@ -796,6 +825,9 @@ class ProgramService:
         self.ctx.audit.log("system", "program.access_corrected", {
             "slug": slug, "from": {k: row[k] for k in found}, "to": found})
         log.warning("the access of %s was not what the VM says; corrected: %s", slug, ", ".join(sorted(found)))
+        gpu = getattr(self.ctx, "gpu", None)
+        if found.get("allow_sudo") and gpu is not None:
+            gpu.later(gpu.sudo_found(slug))
         return True
 
     def reorder(self, order) -> list[ProgramDict]:
@@ -944,6 +976,9 @@ class ProgramService:
         except Exception:
             log.exception("runtime.program_deleted(%s) failed", program_id)
         await self._stop_mcp(program_id, slug)
+        gpu = getattr(ctx, "gpu", None)
+        if gpu is not None:
+            await gpu.cancel_all(slug)
         vnc = getattr(ctx, "vnc", None)
         if vnc is not None:
             await vnc.close_program(program_id)
@@ -1024,11 +1059,15 @@ class ProgramService:
         vnc = getattr(ctx, "vnc", None)
         if vnc is not None and action != "start":
             await vnc.close_program(program_id)
+        if action != "stop" and (row.get("allow_sudo") or (slug, "allow_sudo") in self._unsure):
+            await self._end_gpu(slug)
         try:
             await ctx.gridctl.run(f"desktop-{action}", slug)
         except GridctlError as exc:
             ctx.audit.log("system", "desktop.action_failed", {"slug": slug, "action": action, "error": str(exc)})
             await self.refresh(slug, force=True)
+            if "Use GPU is on" in str(exc):
+                raise ApiError(409, GPU_IS_ON, code="gpu_bridge_on")
             raise ApiError(502, f"Could not {action} the desktop: {exc}")
         self._shots.pop(program_id, None)
         ctx.audit.log("user", f"desktop.{action}", {"slug": slug})
@@ -1040,6 +1079,7 @@ class ProgramService:
                 self._set_desktop(slug, "starting")
             self._watch(slug)
         self.publish(program_id)
+        self._gpu_looks_again()
         return self.get(program_id)
 
     async def screenshot(self, program_id: int, slug: str) -> tuple[bytes, str]:

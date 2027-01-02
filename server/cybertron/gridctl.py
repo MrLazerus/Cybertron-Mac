@@ -38,18 +38,24 @@ _TAG_COMMANDS = frozenset({"update-wait", "update-apply"})
 
 # Read-only commands may run concurrently; everything else is serialized.
 _READ_COMMANDS = frozenset({"program-status", "list", "update-policy", "storage-usage", "feature-lock"})
+# These two change something, but must not wait behind a program that is being created: turning the GPU off is one
+# of them. gridctl puts them in order itself.
+_UNQUEUED = frozenset({"gpu-link", "gpu-request"})
 _TIMEOUTS = {"program-create": 300.0, "program-delete": 180.0, "program-status": 20.0, "list": 30.0, "update-policy": 20.0,
              "storage-usage": 150.0,      # it stops by itself after 120
-             "feature-lock": 20.0}
+             "feature-lock": 20.0, "gpu-link": 20.0, "gpu-request": 20.0}
 _DEFAULT_TIMEOUT = 120.0
 
 COMMANDS = frozenset({
     "program-create", "program-delete", "desktop-start", "desktop-stop", "desktop-restart", "program-status",
     "program-env", "program-sudo", "program-internet", "program-localnet", "firewall-sync", "list", "storage-usage",
     "update-policy", "update-wait", "update-cancel", "update-apply", "update-web", "feature-lock",
+    "gpu-link", "gpu-request",
 })
 # Of these the server uses only some forms: it may look at the locks, and has no way to set or remove one.
-_ONLY_FORMS = {"feature-lock": frozenset({()}), "update-web": frozenset({("on",), ("off",)})}
+# It can cut the connection to the GPU and ask the host for something, but it cannot make the connection.
+_ONLY_FORMS = {"feature-lock": frozenset({()}), "update-web": frozenset({("on",), ("off",)}),
+               "gpu-link": frozenset({("off",), ("status",)}), "gpu-request": frozenset({("put",)})}
 # gridctl refuses these itself while an upgrade runs; here they get a clearer answer (SPEC section 12).
 NOT_DURING_UPDATE = frozenset({
     "program-create", "program-delete", "program-env", "program-sudo", "program-internet", "program-localnet"})
@@ -152,6 +158,10 @@ class FakeBackend:
         self.firewall_syncs = 0
         self.web_updates = False          # as on a grid where nobody has switched it on
         self.locks = {"web-updates": False, "gpu": False, "sudo": False}
+        self.gpu_on = False
+        self.cut_gpu: Callable[[], None] = lambda: None     # the simulated computer, if there is one (gpu_fake.py)
+        self.gpu_requests: list[str] = []       # lines left for the host, for tests and the simulation
+        self.sudo_since_start: set[str] = set()     # as gridctl's marks: sudo was on since the desktop started
 
     def _program(self, slug: str, create: bool = False) -> dict:
         program = self.programs.get(slug)
@@ -164,13 +174,18 @@ class FakeBackend:
             }
         return program
 
+    def sudo_programs(self) -> list[str]:
+        return sorted(slug for slug, b in self.programs.items()
+                      if b["desktop"] == "active" and (b["sudo"] or slug in self.sudo_since_start))
+
     async def run(self, cmd: str, args: tuple[str, ...], stdin: str | None) -> dict:
         self.calls.append((cmd, *args))
         if cmd in self.fail:
             raise GridctlError(f"gridctl {cmd} failed: {self.fail[cmd]}")
         if cmd == "list":
             return {"programs": [
-                {"slug": s, "display": b["display"], "desktop": b["desktop"], "programd": b["programd"]}
+                {"slug": s, "display": b["display"], "desktop": b["desktop"], "programd": b["programd"],
+                 "sudo": b["sudo"]}
                 for s, b in sorted(self.programs.items())
             ]}
         if cmd == "storage-usage":      # made up, and the same each time
@@ -194,6 +209,15 @@ class FakeBackend:
             return {"ok": True, "web_updates": args[0]}
         if cmd == "feature-lock":
             return {"ok": True, "locks": dict(self.locks)}
+        if cmd == "gpu-link":
+            if args == ("off",):
+                self.gpu_on = False
+                self.cut_gpu()
+                return {"ok": True}
+            return {"on": self.gpu_on, "sudo_programs": self.sudo_programs()}
+        if cmd == "gpu-request":
+            self.gpu_requests.append((stdin or "").strip())
+            return {"ok": True}
         if cmd.startswith("update-"):
             raise GridctlError(f"gridctl {cmd} failed: this grid is a simulation and is not upgraded")
         if not args or not _SLUG_RE.match(args[0]):
@@ -220,8 +244,12 @@ class FakeBackend:
             return {"desktop": program["desktop"], "programd": program["programd"], "display": program["display"]}
         program = self._program(slug, create=True)
         if cmd in ("desktop-start", "desktop-restart"):
+            if self.gpu_on and program["sudo"]:
+                raise GridctlError(f"gridctl {cmd} failed: Use GPU is on, and program '{slug}' has sudo")
+            self.sudo_since_start.discard(slug)
             program.update(desktop="active", programd="active")
         elif cmd == "desktop-stop":
+            self.sudo_since_start.discard(slug)
             program.update(desktop="inactive", programd="inactive")
         elif cmd == "program-env":
             text = stdin or ""
@@ -242,6 +270,11 @@ class FakeBackend:
                 raise GridctlError(f"gridctl {cmd} failed: expected on|off")
             if cmd == "program-sudo" and args[1] == "on" and self.locks["sudo"]:
                 raise GridctlError("gridctl program-sudo failed: sudo is locked on this computer")
+            if cmd == "program-sudo":
+                if args[1] == "on" and self.gpu_on:
+                    raise GridctlError("gridctl program-sudo failed: Use GPU is on")
+                if args[1] == "on" or program["sudo"]:
+                    self.sudo_since_start.add(slug)
             program["sudo" if cmd == "program-sudo" else "internet"] = args[1] == "on"
         return {"ok": True}
 
@@ -264,7 +297,7 @@ class Gridctl:
                 raise GridctlError(f"invalid gridctl argument: {arg!r}")
         if cmd in _ONLY_FORMS and str_args not in _ONLY_FORMS[cmd]:
             raise GridctlError(f"invalid gridctl arguments for {cmd}")
-        if cmd in _READ_COMMANDS:
+        if cmd in _READ_COMMANDS or cmd in _UNQUEUED:
             return await self.backend.run(cmd, str_args, stdin)
         async with self._lock:
             if cmd in NOT_DURING_UPDATE and self.frozen():

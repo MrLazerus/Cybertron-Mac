@@ -248,6 +248,8 @@ class BrowserSideProtectionTests(NoLoginCase):
                                    ("POST", "/api/ticket", {"path": "/api/state"}),
                                    ("POST", "/api/update/web", {"on": True, "confirm": True}),
                                    ("POST", "/api/update/web", {"on": False}),
+                                   ("POST", "/api/gpu/on", {"confirm": True, "offer_digest": ""}), ("POST", "/api/gpu/off", {}),
+                                   ("POST", "/api/gpu/clear-halt", {"confirm": True}), ("POST", "/api/gpu/stop", {}),
                                    ("POST", "/api/logout", {}), ("POST", "/api/password", {})):
             for headers in ({}, {"X-Cybertron": "0"}, {"Origin": self.origin}):
                 self.assertEqual(await self.status(method, path, json=body, headers=headers), 403, (method, path))

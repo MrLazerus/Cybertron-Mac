@@ -411,6 +411,7 @@ class TestProvision(unittest.TestCase):
         self.assertIn("cybertron ALL=(root) NOPASSWD: /opt/cybertron/vm/gridctl", self.text)
         self.assertIn('visudo -cf "$sudoers_tmp"', self.text)
         self.assertIn("d /run/cybertron 0755 root root -", self.text)
+        self.assertIn("d /run/cybertron-hostgpu 0750 root cybertron -", self.text)      # programs cannot look into it
         self.assertIn("systemctl enable cybertron-firewall.service cybertron.service", self.text)
         self.assertIn('chown root:cybertron "$ETC_DIR/setup-token"; chmod 0640 "$ETC_DIR/setup-token"', self.text)
         for unit in UNITS:

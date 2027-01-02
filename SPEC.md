@@ -90,7 +90,12 @@ print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
 | `update-cancel` | ends that wait. Refused once the upgrade has started |
 | `update-apply <tag>` | writes the tag for the updater and starts `cybertron-update.service`; returns at once |
 | `storage-usage` | read-only: `{"programs":{slug:{"home","browser","inbox","temp","more":bool}}}` in bytes. `browser` and `inbox` are parts of `home`; `more` = it is at least that much; a program that could not be measured is missing |
-| `list` | `{"programs":[{"slug":..,"display":..,"desktop":..,"programd":..}]}` |
+| `gpu-link status\|off` | Use GPU (§14): `{"on":bool,"sudo_programs":[slug]}`; `off` ends the connection and waits for nothing |
+| `gpu-link prepare <login user>` / `gpu-link on` | only for the computer's launcher: the folder for the socket; then the key on stdin. `on` is refused while `gpu` is locked or a program with sudo runs |
+| `gpu-request put` / `gpu-request wait <1-50>` | one line from a closed list, on stdin, for the computer; `wait` takes it out (only the launcher) → `{"request":"..."}`, empty when there was none |
+| `gpu-host-state offer\|beside\|progress` | only for the launcher: what the computer says about its GPU, one JSON object on stdin |
+| `gpu-host-bundle` | only for the launcher: the signed files of an upgrade for the computer, as a tar file on stdout (no JSON) |
+| `list` | `{"programs":[{"slug":..,"display":..,"desktop":..,"programd":..,"sudo":bool}]}` |
 
 `update-apply` also refuses while `grid.db-wal` is larger than 64 MiB (§4.6, Storage; only its size is looked at).
 `storage-usage` walks each home folder and private temporary folder in a child that has the rights of that program and no
@@ -481,7 +486,7 @@ GET/POST /api/programs                  POST body: {"name","role","color","provi
 PUT  /api/programs/order {"order":[id,..]}  → {"programs":[Program] in the new order}; order = every program id exactly once, saved
                                           atomically as positions 1..n. 400 = not a list of ids / an id twice,
                                           409 = not the current set of programs (one was added or removed meanwhile).
-GET/PUT/DELETE /api/programs/{id}       PUT accepts any of the editable Program fields (incl. allow_sudo, allow_internet, local_network → gridctl)
+GET/PUT/DELETE /api/programs/{id}       PUT accepts any of the editable Program fields (incl. allow_sudo, allow_internet, local_network → gridctl; host_gpu_tools, §14)
 GET/PUT/DELETE /api/programs/{id}/avatar   the program's picture, shown instead of the initials (never given to the model).
                                         PUT: raw body, PNG/JPEG/WebP by content (not GIF/SVG), ≤ 200 KB, ≤ 512×512 px
                                           → {"ok":true,"program":Program}; 400 = not acceptable, 413 = too large.
@@ -657,6 +662,8 @@ POST /api/teams/escalations/{id}/answer {"text","allow_work"?:bool}   the user's
 POST /api/teams/escalations/{id}/close  close an item without an answer, or with one the program has not got yet → Escalation
                                         ("closed"); the program is told in its inbox. 409 escalation_closed = delivered or closed already
 
+GET  /api/gpu …                         Use GPU, see 14
+
 GET  /api/audit?limit=200&before=&actor=&action=   → {"entries":[{"id","at","actor":"user|program:<slug>|system","action","detail"}]}
                                         newest first; before = older than this id, action=team also finds team.send
 GET  /api/events                        SSE, see 4.4
@@ -681,6 +688,7 @@ GET  /api/events                        SSE, see 4.4
 | `brain.updated` | `{"program_id":int|null}` |
 | `resources.updated` | `{"program_id":int|null}` (null: the shared list; also sent when an MCP server's cached tool list or error changes) |
 | `storage.updated` | `{"programs":[id,..]}`: a clean-up has removed pictures or details of these programs; their messages have to be loaded again |
+| `gpu.updated` | `{}` (something that GET /api/gpu shows has changed; the page fetches it) |
 | `team.message` | `{"id","chain_id","from_id","to_id","kind","state"}`: a message is new or its state has changed. No text; the page fetches it |
 | `team.chain` | `{"id","state":"open|done|closed"}` |
 | `teams.updated` | `{"revision":int,"enabled":bool,"needs_you":int}` (something that GET /api/teams shows has changed, also through a program, provider or MCP server; not for a new name of a program, which `program.updated` tells, nor for `exposure`, which changes with `team.message`, nor for `activity`, which changes with every call of a model) |
@@ -694,8 +702,9 @@ GET  /api/events                        SSE, see 4.4
 settings(key TEXT PRIMARY KEY, value TEXT);                 -- admin_pw, kill, schema_version, speech_* (api_speech.py),
                                                             -- team_enabled, team_revision, team_limits (teams.py),
                                                             -- team_counter (team_messages.py),
-                                                            -- update_seen, update_wait_end, update_result (api_update.py)
-                                                            -- storage_auto, storage_tool_limit, storage_tool_limit_mb (storage.py)
+                                                            -- update_seen, update_wait_end, update_result (api_update.py),
+                                                            -- storage_auto, storage_tool_limit, storage_tool_limit_mb (storage.py),
+                                                            -- gpu_was_on, gpu_was_version, gpu_session, gpu_cancel_owed (gpu.py)
 sessions(token_hash TEXT PRIMARY KEY, created_at TEXT, expires_at TEXT);
 providers(id INTEGER PRIMARY KEY, name TEXT, base_url TEXT, api_key TEXT, model TEXT, headers TEXT,
           verify_tls INTEGER, vision INTEGER, context_tokens INTEGER, max_output_tokens INTEGER,
@@ -703,6 +712,7 @@ providers(id INTEGER PRIMARY KEY, name TEXT, base_url TEXT, api_key TEXT, model 
 programs(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, name TEXT, role TEXT, color TEXT, provider_id INTEGER,
      model TEXT, approval_mode TEXT, allowed_tools TEXT, allow_sudo INTEGER, allow_internet INTEGER, local_network TEXT,
      max_steps INTEGER, display INTEGER UNIQUE, paused INTEGER, created_at TEXT, last_activity_at TEXT,
+     host_gpu_tools INTEGER,                                -- may it ask for work on the computer's GPU (§14); NULL = no
      brain_review TEXT DEFAULT 'off',                       -- first-start brain review: off | pending | done
      position INTEGER,                                      -- place in the program list, ascending (ties: id)
      avatar_version TEXT);                                  -- = program_avatars.version of its picture; NULL = none
@@ -771,6 +781,8 @@ team_escalations(id INTEGER PRIMARY KEY AUTOINCREMENT, program_id INTEGER, progr
           -- program had opened and not finished (JSON list of ids);
           -- origins = [[program id, its created_at]] whose messages it had read; answer_run = the team_runs row that is to
           -- bring the answer; told_by = the outcome in team_messages that tells the program of an item without an answer
+gpu_jobs(job TEXT PRIMARY KEY, program_slug TEXT, program_created TEXT, program_name TEXT, tool TEXT, name TEXT, model TEXT,
+         state TEXT, approval TEXT, digest TEXT, detail TEXT, created_at TEXT, updated_at TEXT);    -- which job is whose (§14)
 ```
 
 JSON columns: `headers`, `extra_body`, `allowed_tools`, `tool`, `msg`, `args`, `env`.
@@ -1142,7 +1154,7 @@ Terminology in the UI: programs are "PROGRAMS", the user is "USER", the VM is "T
 - `tests/`: unit tests that run on macOS/Linux without a VM (server with fake gridctl/programd via
   env `CYBERTRON_FAKE=1`, runtime against `mock_llm`, programd shell/file tools, cron parser, markdown
   brain budget). `CYBERTRON_FAKE=1` makes `Gridctl` and `ProgramdClient` use in-process fakes so the
-  whole server runs on a dev machine.
+  whole server runs on a dev machine. `CYBERTRON_FAKE_GPU=1 make run-fake` adds a simulated computer with a GPU (§14).
 - `tests/play_upgrade.py`: not a test but a grid to click through Settings > Updates with: the real server, updater and
   update commands of `gridctl` in a temporary folder, and a release signed with a key made on the spot. It never contacts
   GitHub. What a check finds and how the upgrade ends is chosen while it runs; the top of the file says how.
@@ -1545,6 +1557,92 @@ to remove it then. The next creation fails and names it ("display 12 is already 
 `sudo /opt/cybertron/vm/gridctl program-delete scout` removes it. Networks that need a proxy are not supported.
 `gridctl update-cancel` on the command line in the same moment in which the last program finishes can come too late without
 saying so: the upgrade then starts. Cancel on the page does not have this gap.
+
+## 14. Use GPU
+
+Programs can have models trained on the GPU of the computer that Cybertron runs on. The VM has no access to the GPU. A service on
+the computer (`hostgpu/`, started by the launcher) does the work, and the control server asks it. What both sides have to agree
+on (tools, arguments, limits, digests, the signed messages) is in `common/cybertron_common/hostgpu.py` and nowhere else.
+Here: the server's half (`gpu.py`, `gpu_tools.py`, `api_gpu.py`) and `gridctl`.
+
+**Who decides.** Installing, turning on, and allowing it again after a halt are decided on the computer. The server can only leave
+one line of a closed list (`gridctl gpu-request put`), which names no path, address, package or command and carries the nonce
+that the computer published last, and for `on` the SHA-256 of the list of what would be installed that the owner was shown.
+Turning off works from both sides.
+
+**The folder** `/run/cybertron-hostgpu` (root:cybertron 0750, in memory):
+
+| file | written by | content |
+|---|---|---|
+| `offer.json`, `beside.json`, `progress.json` | `gpu-host-state` | what the computer can do and would install; nonce and sign of life; how far a request is |
+| `request` | `gpu-request put` | the one line that waits. `off` replaces any other; another one is refused while one waits, and is dropped after two minutes |
+| `link/link.sock` | the ssh server, as the login user | the other end of the service's socket. No TCP port at either end |
+| `linked`, `key` | `gpu-link on` | the marker that it is on; the key of this session |
+| `sudo-<slug>` | `program-sudo … on` | this program had sudo since it was last stopped |
+
+`gpu-link prepare` makes `link/` for the login user, who gets through the folder above it with an ACL entry. `gpu-link on` gives the
+socket to `cybertron` and leaves its mode 0600. Before it connects, the server checks that the folder is root's, that nobody
+else can write to it or enter it, and that the socket is its own. Both sides prove that they have the key, and every message is
+signed and numbered.
+
+**Sudo.** A program with sudo is root where the connection ends, so the two never run at the same time. `gpu-link on` sets the marker
+first and then looks for programs that run and have sudo, had it since their last stop, or have a process of root.
+`program-sudo … on` and every start of a desktop of a program with sudo look for the marker and are refused. The server ends the
+connection before it asks for either, and when it finds sudo that it did not know of.
+
+**Tools.** They are offered only to programs with `host_gpu_tools`, which is off by default. `gpu_capabilities`,
+`gpu_workspace_list`, `gpu_job_status` and `gpu_job_cancel` do not ask, and the last two work only for the program's own jobs.
+All others ask the owner **every time**, in every approval mode; they cannot be in `allowed_tools` and there is no "always
+allow". Only a run that the user started in the chat can ask: not a routine, and not a run that has to do with a message from
+another program.
+
+- The approval has a card (`Approval.gpu`): `{"title","facts":[[label,value]],"warnings":[str],"minutes","memory_gb","details"}`.
+- After the yes everything is checked again, and the digest is computed again from what is about to be sent. The service computes
+  it a third time from what has arrived, and takes each approval once. Its id is `a<number>-<random>`, because approval numbers
+  can come again after a chat was reset.
+- Open approvals expire when Use GPU is turned off or halted, with the kill switch, when a program gets sudo, when the program's
+  switch goes off, and when the service was started anew.
+- A dataset is copied first (`<data dir>/gpu-spool`), then checked: form, size, and whether it contains a secret that the program can
+  use. The owner approves the copy. Its content is never in arguments, messages or the audit log.
+
+**Routes.** Every POST answers what `GET /api/gpu` answers. Those marked * need `{"confirm":true}`, and together with `test` they work
+only from the addresses from which upgrades can be switched on (§12).
+
+```
+GET  /api/gpu             → {"state":"unavailable|off|setting_up|on|running|paused|halted","reason","help","platform":"mac|windows|linux",
+                             "locked","can_switch","preview","device","largest_billions","offer","offer_digest","free_gb","memory_in_use_gb",
+                             "progress":{"phase","done","total","failure","message","detail"}|null,"checked","jobs":[Job],"usage","limits",
+                             "guide","sudo_programs":[name],"was_on","host_update"}
+POST /api/gpu/on *        {"offer_digest"}: 409 gpu_offer_changed when the list is another one now
+POST /api/gpu/off         unfinished jobs are kept, paused        POST /api/gpu/stop    ends them
+POST /api/gpu/pause | /resume                                     POST /api/gpu/test
+POST /api/gpu/clear-halt *                                        POST /api/gpu/remove-install *
+POST /api/gpu/converter * {"offer_digest"}                        POST /api/gpu/models * {"name","add":bool}
+POST /api/gpu/ollama *    {"program","model","name"}: a finished model; this click is the approval
+POST /api/gpu/jobs/{program}/{job}/cancel
+GET  /api/gpu/workspace   models, and datasets and results of every program
+GET  /api/gpu/log         → {"entries":[{"at","text","who"}]}, newest first, from both sides
+```
+
+`/api/state` has `"gpu":{"available","state"}`. `off`, `stop` and `pause` read no body and work during an upgrade too. Error codes:
+`gpu_unavailable`, `gpu_off`, `gpu_not_linked`, `gpu_halted`, `gpu_busy`, `gpu_sudo_block`, `gpu_bridge_on`, `gpu_offer_changed`, `gpu_limit`,
+`gpu_job_unknown`, `not_available`, `locked`, `confirm`, `invalid`, and those of the service.
+
+**Ending things.** The kill switch ends all GPU jobs. So does deleting a program for its own. What has to be ended is written down
+before it is said (`gpu_cancel_owed`), is said again at the next contact, also after a restart of the server, and until then no
+job can start. Without an answer for some time the server ends the connection. `feature-lock gpu on` ends it too, and then only
+`off`, `model-remove`, `remove-install` and `host-update` can be left as a request.
+
+**After a restart or an upgrade.** `gpu_was_on` is the owner's wish and ends only with their own Off or Stop. Once per start of the
+server, after the computer was heard, it leaves `on` by itself when nothing is in the way and all that the list names is installed
+already; something new to install is a new question. The audit log says so. If the installed version brought newer files for the
+computer (`/opt/cybertron/hostgpu/host-bundle.tar` and `.sig`), it asks with `host-update` first. The computer fetches them with
+`gpu-host-bundle` and checks the signature against its own list of keys.
+
+**Older versions** ignore the column `host_gpu_tools` and the table `gpu_jobs` and keep both (`tests/test_gpu_compat.py`).
+
+**Limits.** GPU hours for a unit of a team do not exist yet: the argument `unit` is refused. On Linux without such a computer
+around it, and wherever no launcher has been heard, the state is `unavailable` with a reason.
 
 ## Deviations
 

@@ -14,8 +14,8 @@ from typing import Any, Callable
 from aiohttp import web
 
 from . import (
-    access, api_programs, api_brain, api_core, api_providers, api_resources, api_speech, api_storage, api_teams, api_update,
-    auth, hostcheck, hostinfo, vnc,
+    access, api_programs, api_brain, api_core, api_gpu, api_providers, api_resources, api_speech, api_storage, api_teams,
+    api_update, auth, hostcheck, hostinfo, vnc,
 )
 from .api_util import ApiError, error_response, maintenance
 from .audit import Audit
@@ -25,6 +25,7 @@ from .brain import BrainStore
 from .brain_review import BrainReviewer
 from .db import Database
 from .events import EventBus
+from .gpu import Gpu
 from .gridctl import Gridctl, fake_mode
 from .mcp import McpManager
 from .storage import Storage
@@ -103,6 +104,7 @@ class Ctx:
     mcp: McpManager                 # MCP sessions and tool cache (mcp.py)
     teams: TeamService              # units, rules and who may send what to whom (teams.py)
     team_messages: TeamMessages     # the messages between programs: storing, delivering, stopping (team_messages.py)
+    gpu: Gpu                        # training on the GPU of this computer (gpu.py)
     runtime: Any
     audit: Audit
     data_dir: Path
@@ -255,6 +257,7 @@ async def _on_startup(app: web.Application) -> None:
     ctx.programs.start()
     ctx.team_messages.start()
     ctx.storage.start()
+    await ctx.gpu.start()
     ctx.audit.log("system", "server.start", {"fake": ctx.fake})
     if ctx.env_dirty:
         # Env files that could not be written before the restart (kept in the database).
@@ -311,7 +314,7 @@ async def _on_cleanup(app: web.Application) -> None:
             await closer()
         except Exception:
             log.exception("%s.close() failed", type(closer.__self__).__name__.lower())
-    for closer in (ctx.mcp.close, ctx.programs.close, ctx.programd.close):
+    for closer in (ctx.gpu.close, ctx.mcp.close, ctx.programs.close, ctx.programd.close):
         try:
             await closer()
         except Exception:
@@ -411,6 +414,7 @@ def create_app(
     ctx.host_policy = hostcheck.HostPolicy(
         env.get(hostcheck.ENV_VAR, "") if allowed_hosts is None else allowed_hosts
     )
+    ctx.gpu = Gpu(ctx)
     ctx.runtime = (runtime_factory or _default_runtime_factory)(ctx)
 
     app = web.Application(
@@ -438,6 +442,7 @@ def create_app(
     api_storage.setup_routes(app)
     api_teams.setup_routes(app)
     api_update.setup_routes(app)
+    api_gpu.setup_routes(app)
     vnc.setup_routes(app)
 
     app.router.add_get("/", index_handler)
