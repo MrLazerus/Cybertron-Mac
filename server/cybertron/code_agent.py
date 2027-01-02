@@ -170,7 +170,8 @@ class CodeService:
     # -- lifecycle ------------------------------------------------------------------------------
     def start(self) -> None:
         """After a restart nothing runs. The runtime has expired the approvals already."""
-        for row in self.db.q("SELECT id FROM code_sessions WHERE status<>'idle' AND status<>'error'"):
+        for row in self.db.q("SELECT id, program_id FROM code_sessions WHERE status<>'idle' AND status<>'error'"):
+            self._log_cut_off(row)
             self._close_tools(row["id"], INTERRUPTED)
             self._say(row["id"], "system", "notice", "The server restarted while this session was working. Write a message to go on.")
             self.db.x("UPDATE code_sessions SET status='idle', detail='' WHERE id=?", (row["id"],))
@@ -419,6 +420,15 @@ class CodeService:
     def _show_tool(self, mid: int, tool: dict) -> None:
         self.db.x("UPDATE code_messages SET tool=? WHERE id=?", (dumps(tool), mid))
         self._publish_message(mid)
+
+    def _log_cut_off(self, row: dict) -> None:
+        """The server was killed while a command was at work: nobody has logged that one, and it may have run."""
+        program = self.db.one("SELECT slug FROM programs WHERE id=?", (row["program_id"],)) or {"slug": ""}
+        for message in self.db.q("SELECT tool FROM code_messages WHERE session_id=? AND kind='tool' ORDER BY id DESC LIMIT 50", (row["id"],)):
+            tool = serialize.loads(message["tool"], {})
+            if tool.get("status") == "running" and tool.get("name") == code_rules.COMMAND:
+                self.ctx.audit.log("program:" + program["slug"], "code." + code_rules.COMMAND, {
+                    "session": row["id"], "what": code_tools.summary(code_rules.COMMAND, tool.get("args") or {}), "network": tool.get("outside") is True, "interrupted": True})
 
     def _close_tools(self, session_id: int, text: str) -> None:
         for row in self.db.q("SELECT id, tool FROM code_messages WHERE session_id=? AND kind='tool' ORDER BY id DESC LIMIT 50", (session_id,)):
@@ -729,7 +739,11 @@ class CodeService:
             tool.update(status=status, result=text)
             self._show_tool(mid, tool)
             return text
-        card = verdict
+
+        def log(ran: bool = True) -> None:
+            self.ctx.audit.log("program:" + program["slug"], "code." + name + ("" if ran else "_not_run"), {
+                "session": run.session_id, "what": code_tools.summary(name, args), "network": verdict.outside})
+        card, seen_by = verdict, ""
         for _ in range(MAX_CARDS):
             if verdict.effect == "ask":
                 # It may be the second card of the same call: then the answer to the first one does not count any more.
@@ -738,7 +752,7 @@ class CodeService:
                 tool.update(reason=card.reason, outside=verdict.outside, wide=verdict.wide, private=verdict.private)
                 shown: list[list[str]] = []
                 if verdict.outside:
-                    later, addresses, shown, problem = await self._look_later(run, program)
+                    later, addresses, shown, _, problem = await self._look_later(run, program)
                     if problem:
                         return failed(problem)
                     lost = code_store.watch(self.db, program["id"]) == code_store.LOST
@@ -754,7 +768,7 @@ class CodeService:
                 await self._gate(run)
                 if verdict.outside:
                     code_store.set_setting(self.db, program, later=[], watch="")         # these have been shown
-                    more, _, _, problem = await self._look_later(run, program, shown)
+                    more, _, _, seen_by, problem = await self._look_later(run, program, shown)
                     if problem:
                         return failed(problem)
                     if more:
@@ -763,15 +777,23 @@ class CodeService:
             elif mid is None:
                 mid = self._say(run.session_id, "tool", "tool", tool=tool)
             self._set(run.session_id, status="working", detail=("%s %s" % (name, code_tools.summary(name, args)))[:200])
-            if name not in code_rules.READ_TOOLS:
-                self.ctx.audit.log("program:" + program["slug"], "code." + name, {
-                    "session": run.session_id, "what": code_tools.summary(name, args), "network": verdict.outside})
-            result = await self._carry_out(run, program, row, name, args, path, verdict)
             if name == code_rules.COMMAND:
+                # Logged when it is known whether it ran. Without an answer, or when it was stopped, it may have.
+                ran = True
+                try:
+                    result = await self._carry_out(run, program, row, name, args, path, verdict, seen_by)
+                    ran = result["meta"].get("changed") is not True and result["meta"].get("ran") is not False
+                finally:
+                    log(ran)
                 self._note_later(run, program, result["meta"])
+            else:
+                if name not in code_rules.READ_TOOLS:
+                    log()
+                result = await self._carry_out(run, program, row, name, args, path, verdict)
             # programd looks once more, right before a command with network, and does not run it when there is something new.
             if result["meta"].get("changed") is not True:
                 break
+            verdict = dataclasses.replace(verdict, effect="ask")        # whatever it was: now the user has to see it
             card = dataclasses.replace(verdict, reason=AGAIN + verdict.reason)
         else:
             return failed(CHANGED_MEANWHILE)
@@ -822,9 +844,9 @@ class CodeService:
             self._say(run.session_id, "system", "notice", "Changed, and run or read by other tools later: %s. You are reminded of this before the next "
                                                           "command gets network access." % names)
 
-    async def _look_later(self, run: _Run, program: dict, shown: list[list[str]] | None = None) -> tuple[list[str], list[str], list[list[str]], str]:
+    async def _look_later(self, run: _Run, program: dict, shown: list[list[str]] | None = None) -> tuple[list[str], list[str], list[list[str]], str, str]:
         """(those that changed since the user last allowed the network, the addresses in those that are settings of git, what
-        to say once the user has seen these, why the command must not run). ``shown``: the third one of these, from the card
+        to say once the user has seen these, which start of the tools has looked, why the command must not run). ``shown``: the third one of these, from the card
         that the user has just approved: pairs of a path and its version, so that a later change of the same file counts."""
         send = {"known": shown or [], "about": code_store.later(self.db, program["id"]), "all": False}
         for _ in range(2):
@@ -836,18 +858,21 @@ class CodeService:
                 break
             send["all"] = True
         if not got["ok"]:
-            return [], [], [], NOT_CHECKED + " " + got["text"]
+            return [], [], [], "", NOT_CHECKED + " " + got["text"]
         meta = got["meta"]
         pairs = [[p, v] for p, v in zip(meta.get("later") or [], meta.get("later_versions") or []) if isinstance(p, str) and isinstance(v, str)]
         addresses = [code_store.visible(team_tools.mask_whole(_well_formed(a), self._secrets(program["id"])))[:600] for a in got["meta"].get("addresses") or [] if isinstance(a, str)]
         # Only a clear yes counts: an answer that is missing does not mean that everything was looked at.
         why = ""
+        instance = meta.get("watch")
+        if not isinstance(instance, str) or not re.fullmatch(r"\w{1,64}", instance):
+            instance, why = "", NOT_CHECKED
         if meta.get("later_partial") is not False:
             what = meta.get("later_problem")
             why = NOT_CHECKED + (IN_THE_WAY % code_store.visible(_well_formed(what))[:300] if isinstance(what, str) and what else "")
         listed = code_store.later(self.db, program["id"])
         # The list is kept up to a limit. What is not on it is not on the card either, so nobody has seen it.
-        return listed, addresses[:25], [pair for pair in pairs if _well_formed(pair[0]) in listed], why
+        return listed, addresses[:25], [pair for pair in pairs if _well_formed(pair[0]) in listed], instance, why
 
     @staticmethod
     def _shown_args(args: dict) -> dict:
@@ -885,7 +910,8 @@ class CodeService:
         return verdict, path, NOWHERE if verdict.nowhere else ""
 
     async def _carry_out(self, run: _Run, program: dict, row: dict, name: str, args: dict, path: str,
-                         verdict: code_rules.Verdict) -> dict:
+                         verdict: code_rules.Verdict, seen_by: str = "") -> dict:
+        """``seen_by``: the start of the program's tools that looked after the approval. Only that one runs a command with network."""
         op = {"read_file": "read", "list_files": "list", "find_files": "glob", "search": "grep", "edit_file": "edit",
               "write_file": "write", code_rules.COMMAND: "exec"}[name]
         send = {**args, "folder": row["folder"], "private": verdict.private, "approved": verdict.effect == "ask"}
@@ -899,8 +925,8 @@ class CodeService:
             send.update(timeout_s=seconds, network=verdict.outside, wide=verdict.wide)
             timeout = seconds + 150.0           # it looks through the home folder before and after
             state = code_store.watch(self.db, program["id"])
-            if state != code_store.LOST and re.fullmatch(r"\w{1,64}", state):
-                send["watch"] = state           # a later start of the tools knows nothing of what changed before it
+            if verdict.outside:
+                send["watch"] = seen_by         # a later start of the tools knows nothing of what changed before it
             code_store.set_setting(self.db, program, watch=code_store.watch_sent(state))
         call_id = "code-%d-%s" % (run.session_id, uuid.uuid4().hex)
         asked = asyncio.ensure_future(self.ctx.programd.code(program["slug"], call_id, op, send, timeout))

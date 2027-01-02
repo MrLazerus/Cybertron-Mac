@@ -84,6 +84,7 @@ TOO_MANY = ("Not run: there are too many files in the home folder to check wheth
             "Remove folders that are not needed, such as build output, and try again.")
 NOT_SEEN = ("Not run: it could not be checked completely whether an earlier command left something in the home folder that would run with network. "
             "This is in the way: %s. Tell the user, or remove it if it is not needed.")
+IN_RUN_DIR = "Not run: this command could change the files by which Cybertron notices what is left of a command."
 CHANGED = "Not run: files changed that are run or read by other tools later, and the user has not seen that yet."
 
 
@@ -130,10 +131,15 @@ class CodeShell(ShellManager):
 
 
 def _still_ending() -> bool:
-    """Is an offline.py at work, perhaps one that an earlier programd has started, from another folder?"""
+    """Is an offline.py of this program at work, perhaps one that an earlier programd has started, from another folder? Those of
+    other programs are usually not to be seen at all (ProtectProc=), and do not count where they are."""
     for name in os.listdir("/proc") if sys.platform.startswith("linux") else ():
         if name.isdigit():
             with contextlib.suppress(FileNotFoundError, ProcessLookupError, PermissionError):       # ended, or of somebody else
+                with open(f"/proc/{name}/status", "rb") as fh:
+                    uid = next((line.split()[1] for line in fh.read(16384).splitlines() if line.startswith(b"Uid:")), b"")
+                if uid != b"%d" % os.getuid():          # the first number: the real one
+                    continue
                 with open(f"/proc/{name}/cmdline", "rb") as fh:
                     if any(word.startswith(MARK.encode()) for word in fh.read(16384).split(b"\x00")[1:8]):
                         return True
@@ -158,6 +164,7 @@ class CodeTools:
         self._can_cut: bool | None = None
         self._live: dict[str, threading.Event] = {}     # calls under way; set = it has to stop
         self._early: dict[str, None] = {}               # cancelled before they arrived
+        self._ran: set[str] = set()                     # calls whose command was started, or perhaps was
 
     async def run(self, call_id: str, op: str, args: Any) -> dict:
         args = args if isinstance(args, dict) else {}
@@ -180,6 +187,10 @@ class CodeTools:
         finally:
             if self._live.get(call_id) is stop:
                 del self._live[call_id]
+            ran = call_id in self._ran
+            self._ran.discard(call_id)
+        if op == "exec" and not ran:
+            result.meta["ran"] = False          # refused or stopped before it: for the server's audit log
         wire = result.to_wire()
         room = REPLY_TEXT_CHARS
         for change in changes[:MAX_CHANGES]:
@@ -367,6 +378,10 @@ class CodeTools:
         places = self._places()
         write = {places[k] for k in ("TMPDIR", "XDG_CACHE_HOME") if k in places}
         write.add(str(self.home if args.get("wide") is True else self._folder(args)))
+        # The markers are there, and no command may remove one.
+        run_dir = Path(os.path.realpath(self.cfg.socket_path.parent))
+        if any(run_dir.is_relative_to(os.path.realpath(place)) for place in write):
+            raise ToolError(IN_RUN_DIR)
         hide = {os.path.realpath(self.cfg.env_file)}
         if args.get("private") is not True:
             for name in PRIVATE:
@@ -610,8 +625,8 @@ class CodeTools:
             return await self._exec(call_id, command, network, folder, args, changes, stop)
 
     async def _exec(self, call_id: str, command: str, network: bool, folder: Path, args: dict, changes: list, stop: threading.Event | None) -> ToolResult:
-        """``args["watch"]``: the start of programd that the server's last look was from. What has changed since then is not
-        known to a later one."""
+        """``args["watch"]``: the start of programd that the server's last look was from, needed for the network. What has
+        changed since then is not known to a later one, so a command without it, or with another one, is not run."""
         shell = self._online if network else self._offline
         if network:
             await self._nothing_left(stop)          # first: it could still change something
@@ -620,7 +635,7 @@ class CodeTools:
             report = await asyncio.to_thread(self.watch.changed)
             if report.partial:
                 raise ToolError(NOT_SEEN % report.problem if report.problem else TOO_MANY)
-            if report.changed or (args.get("watch") or self.instance) != self.instance:
+            if report.changed or args.get("watch") != self.instance:
                 return ToolResult(ok=False, text=CHANGED, meta={**self._named(report), "changed": True})
             more = await asyncio.to_thread(git_settings, report.configs, shell._env())
         else:
@@ -638,8 +653,12 @@ class CodeTools:
             shell.policy, shell.more_env = policy, more
             shell.marker = "" if network else self._new_marker()
             started = False
+            self._ran.add(call_id)
             try:
                 result = await shell.exec(call_id, command, timeout, str(folder))
+            except ToolError:
+                self._ran.discard(call_id)  # the shell could not be started
+                raise
             except asyncio.CancelledError:
                 started = True              # perhaps: then the marker stays
                 raise

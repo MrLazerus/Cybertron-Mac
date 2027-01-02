@@ -388,7 +388,7 @@ def test_changes_to_files_that_run_later_are_on_the_next_network_card(data_dir, 
         async def code(slug, call_id, op, args, timeout):
             if op == "later":
                 pending[:] = [p for p in pending if [p, "v1"] not in args["known"]] + (during if args["known"] else [])
-                return {"ok": True, "text": "", "meta": {"later": list(pending), "later_versions": ["v1"] * len(pending), "later_partial": False, "addresses": ["url.a\u202e = b"]}, "changes": []}
+                return {"ok": True, "text": "", "meta": {"later": list(pending), "later_versions": ["v1"] * len(pending), "later_partial": False, "watch": "one", "addresses": ["url.a\u202e = b"]}, "changes": []}
             got = await real(slug, call_id, op, args, timeout)
             if op == "exec" and "hook" in args["command"]:
                 pending.append("code/.git/hooks/pre-push")
@@ -452,6 +452,9 @@ def test_what_programd_finds_right_before_it_runs_means_a_new_card(data_dir, moc
         got = await g.until("idle")
         assert [t["status"] for t in tools_of(got)] == ["ok"]
         assert [a["watch"] for a in g.ran("exec")] == ["one", "one"]        # which start of the tools the look was from
+        logged = [e for e in reversed((await g.call("GET", "/api/audit"))["entries"]) if e["action"].startswith("code.run_command")]
+        assert [e["action"] for e in logged] == ["code.run_command_not_run", "code.run_command"]
+        assert logged[0]["detail"] == logged[1]["detail"] and json.loads(logged[0]["detail"])["what"] == "git push"
         # It does not go on for ever, and a no to the second card is a no.
         times[0] = 1
         await g.say(push, ("waiting_approval",))
@@ -471,6 +474,69 @@ def test_what_programd_finds_right_before_it_runs_means_a_new_card(data_dir, moc
     run(data_dir, scenario)
 
 
+def test_the_look_after_the_approval_is_the_one_that_counts(data_dir, mock_llm):
+    """The program's tools start anew while the card is open: their look is sent, not what was known before it."""
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        real, now = g.backend.code, ["one"]
+
+        async def code(slug, call_id, op, args, timeout):
+            got = await real(slug, call_id, op, args, timeout)
+            return {**got, "meta": {**got["meta"], "watch": now[0]}} if op in ("later", "exec") else got
+        g.backend.code = code
+        await g.say(tool("run_command", command="make") + "!say ok")
+        assert "watch" not in g.ran("exec")[-1]                     # without network it does not matter
+        await g.say(tool("run_command", command="git push") + "!say ok", ("waiting_approval",))
+        now[0] = "two"
+        await g.answer(await g.card())
+        assert tools_of(await g.until("idle"))[-1]["status"] == "ok"
+        assert g.ran("exec")[-1]["watch"] == "two"
+    run(data_dir, scenario)
+
+
+def test_changed_always_means_a_card(data_dir, mock_llm):
+    """Also for a command that needed none."""
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        real, times = g.backend.code, [1]
+
+        async def code(slug, call_id, op, args, timeout):
+            got = await real(slug, call_id, op, args, timeout)
+            if op == "exec" and times[0]:
+                times[0] -= 1
+                return {"ok": False, "text": "Not run", "meta": {"changed": True, "ran": False}, "changes": []}
+            return got
+        g.backend.code = code
+        await g.say(tool("run_command", command="make") + "!say ok", ("waiting_approval",))
+        assert len(g.ran("exec")) == 1
+        card = await g.card()
+        assert card["code"]["reason"].startswith("You are asked again")
+        await g.answer(card)
+        got = await g.until("idle")
+        assert [t["status"] for t in tools_of(got)] == ["ok"] and len(g.ran("exec")) == 2
+    run(data_dir, scenario)
+
+
+def test_the_audit_log_tells_what_ran(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        real = g.backend.code
+        answers = {"make refused": {"ran": False}, "make gone": {"error": "unreachable"}}        # without an answer it may have run
+
+        async def code(slug, call_id, op, args, timeout):
+            if op == "exec" and args["command"] in answers:
+                return {"ok": False, "text": "No", "meta": answers[args["command"]], "changes": []}
+            return await real(slug, call_id, op, args, timeout)
+        g.backend.code = code
+        await g.say("".join(tool("run_command", command=c) for c in ("make", "make refused", "make gone")) + "!say ok")
+        logged = [(e["action"], json.loads(e["detail"])["what"]) for e in reversed((await g.call("GET", "/api/audit"))["entries"]) if e["action"].startswith("code.run_command")]
+        assert logged == [("code.run_command", "make"), ("code.run_command_not_run", "make refused"), ("code.run_command", "make gone")]
+    run(data_dir, scenario)
+
+
 def test_only_what_was_on_the_card_counts_as_seen(data_dir, mock_llm, monkeypatch):
     """With more changes than are kept, and with a name that is not UTF-8."""
     monkeypatch.setattr(code_agent, "MAX_LATER", 2)
@@ -484,7 +550,7 @@ def test_only_what_was_on_the_card_counts_as_seen(data_dir, mock_llm, monkeypatc
             if op == "later":
                 seen.extend(p for p, _ in args["known"])
                 pending[:] = [p for p in pending if [p, "v1"] not in args["known"]]
-                return {"ok": True, "text": "", "meta": {"later": sorted(pending), "later_versions": ["v1"] * len(pending), "later_partial": False,
+                return {"ok": True, "text": "", "meta": {"later": sorted(pending), "later_versions": ["v1"] * len(pending), "later_partial": False, "watch": "one",
                                                          "addresses": ["a = \udce9"]}, "changes": []}
             got = await real(slug, call_id, op, args, timeout)
             if op == "exec":
@@ -508,7 +574,8 @@ def test_no_network_when_it_could_not_be_checked(data_dir, mock_llm):
     async def scenario(g):
         await g.set_up(mock_llm)
         await g.session()
-        real, answers = g.backend.code, [{"later": [], "later_partial": True}, {}, {"later": []}]
+        real, answers = g.backend.code, [{"later": [], "later_partial": True, "watch": "one"}, {}, {"later": [], "watch": "one"},
+                                         {"later": [], "later_partial": False}, {"later": [], "later_partial": False, "watch": "no such!"}]
 
         async def code(slug, call_id, op, args, timeout):
             return {"ok": True, "text": "", "meta": answers[0], "changes": []} if op == "later" else await real(slug, call_id, op, args, timeout)
@@ -1081,6 +1148,39 @@ def test_restart_in_the_middle(data_dir, mock_llm):
         assert (await again.say("!say on"))["messages"][-1]["content"] == "on"
         await again.close()
     asyncio.run(asyncio.wait_for(main(), 60))
+
+
+def test_a_command_is_in_the_audit_log_also_when_it_was_stopped_or_the_server_was_killed(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        real, at_work = g.backend.code, asyncio.Event()
+
+        async def code(slug, call_id, op, args, timeout):
+            if op == "exec":
+                at_work.set()
+                await asyncio.sleep(60)
+            return await real(slug, call_id, op, args, timeout)
+
+        async def logged():
+            return [json.loads(e["detail"]) for e in (await g.call("GET", "/api/audit"))["entries"] if e["action"] == "code.run_command"]
+        g.backend.code = code
+        await g.say(tool("run_command", command="git push"), ("waiting_approval",))
+        await g.answer(await g.card())
+        await asyncio.wait_for(at_work.wait(), 10)
+        assert await logged() == []
+        g.ctx.code.start()                          # what a new start finds after the server was killed at this point
+        want = {"session": g.sid, "what": "git push", "network": True}
+        assert await logged() == [{**want, "interrupted": True}]
+        g.ctx.code.start()
+        assert len(await logged()) == 1             # only once
+        code_agent_wait, code_agent.RESULT_WAIT_S = code_agent.RESULT_WAIT_S, 0.1
+        try:
+            await g.ctx.code._end(g.ctx.code.halt(g.program["id"]))
+        finally:
+            code_agent.RESULT_WAIT_S = code_agent_wait
+        assert (await logged())[0] == want          # stopped: it may have run
+    run(data_dir, scenario)
 
 
 def test_what_an_older_version_leaves_behind(tmp_path):

@@ -2,7 +2,9 @@
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -346,6 +348,8 @@ class Base(unittest.IsolatedAsyncioTestCase):
         await self.code.close()
 
     async def do(self, op, **args):
+        if op == "exec" and args.get("network") is True:
+            args.setdefault("watch", self.code.instance)        # as the server does after its look
         return await self.code.run("c1", op, {"folder": "app", **args})
 
     async def know(self):
@@ -613,7 +617,7 @@ class CommandTests(Base):
         async def refused(tools, busy=False):
             ran.unlink(missing_ok=True)
             with mock.patch.object(code, "_still_ending", return_value=busy), mock.patch.object(code, "LEFT_WAIT_S", 0.3):
-                out = await tools.run("n", "exec", {"folder": "app", "command": "touch ran", "network": True})
+                out = await tools.run("n", "exec", {"folder": "app", "command": "touch ran", "network": True, "watch": tools.instance})
             self.assertEqual(out["ok"], ran.exists(), out["text"])
             self.assertIn(out["text"] if not out["ok"] else code.LEFT_OVER, (code.LEFT_OVER,))
             return not out["ok"]
@@ -637,10 +641,50 @@ class CommandTests(Base):
         self.assertTrue(await refused(later))
 
     async def test_an_offline_py_is_found_wherever_it_is_installed(self):
-        for words, want in ((["/usr/bin/python3", "-I", "-S", "/opt/older/place/offline.py", offline.MARK + "/run/x/m", "{}"], True), (["sleep", "60"], False)):
-            with mock.patch.object(code.sys, "platform", "linux"), mock.patch.object(code.os, "listdir", return_value=["self", "4711"]), \
-                    mock.patch("builtins.open", mock.mock_open(read_data=b"\0".join(w.encode() for w in words) + b"\0")):
+        ours = ["/usr/bin/python3", "-I", "-S", "/opt/older/place/offline.py", offline.MARK + "/run/x/m", "{}"]
+        me, other = os.getuid(), os.getuid() + 1
+        # Real, effective, saved, file system. Only the first one says whose it is, and another program's does not count.
+        for words, uids, want in ((ours, (me,) * 4, True), (["sleep", "60"], (me,) * 4, False), (ours, (other,) * 4, False),
+                                  (ours, (other, me, me, me), False), (ours, (me, other, other, other), True), (ours, None, False)):
+            files = {"/proc/4711/status": b"Name:\tUid: %d\nState:\tS\nUid:\t%s\nGid:\t1\t1\t1\t1\n" % (me, "\t".join(map(str, uids or ())).encode()),
+                     "/proc/4711/cmdline": b"\0".join(w.encode() for w in words) + b"\0"}
+
+            def opened(path, mode="r"):
+                if uids is None or path not in files:
+                    raise FileNotFoundError(path)               # has ended in the meantime
+                return io.BytesIO(files[path])
+            with self.subTest(uids=uids), mock.patch.object(code.sys, "platform", "linux"), \
+                    mock.patch.object(code.os, "listdir", return_value=["self", "4710", "4711"]), mock.patch("builtins.open", opened):
                 self.assertIs(code._still_ending(), want)
+
+    async def test_a_shell_that_does_not_start_has_not_run(self):
+        self.code._online.bash = str(self.base / "missing")
+        out = await self.do("exec", command="true", network=True)
+        self.assertEqual((out["ok"], out["meta"].get("ran"), self.code._ran), (False, False, set()))
+
+    async def test_no_command_can_write_to_the_markers(self):
+        home, app = self.code.home, self.code.home / "app"
+        self.code._can_cut = True
+        (home / "link").symlink_to(app)
+        for run_dir, args, refused in ((app, {}, True), (app / "run", {}, True), (home / "link" / "run", {}, True), (home / "run", {}, False),
+                                       (home / "run", {"wide": True}, True), (home, {}, False), (self.base / "run", {"wide": True}, False)):
+            with self.subTest(run_dir=run_dir, **args):
+                self.code.cfg = dataclasses.replace(self.cfg, socket_path=run_dir / "programd.sock")
+                if refused:
+                    with self.assertRaises(code.ToolError):
+                        self.code._policy({"folder": "app", **args})
+                    out = await self.do("exec", command="touch ran", **args)
+                    self.assertEqual((out["ok"], out["text"], out["meta"]["ran"], (app / "ran").exists()), (False, code.IN_RUN_DIR, False, False))
+                else:
+                    self.assertNotIn(str(run_dir), self.code._policy({"folder": "app", **args})["write"])
+
+    def test_the_run_folder_outlives_programd(self):
+        """systemd would remove a RuntimeDirectory= at each stop, and the markers with it."""
+        units = sorted((Path(__file__).resolve().parent.parent / "vm" / "systemd").glob("*.service"))
+        self.assertIn("cybertron-programd@.service", [unit.name for unit in units])
+        for unit in units:
+            text = unit.read_text(encoding="utf-8")
+            self.assertTrue("RuntimeDirectory=" not in text or "RuntimeDirectoryPreserve=yes" in text, unit.name)
 
     async def test_one_command_at_a_time(self):
         self.code._can_cut = True
@@ -653,7 +697,7 @@ class CommandTests(Base):
             running.pop()
             return code.ToolResult()
         with mock.patch.object(code.CodeShell, "exec", shell_exec):
-            await asyncio.gather(*(self.code.run("c%d" % n, "exec", {"folder": "app", "command": "true", "network": n % 2 == 0}) for n in range(6)))
+            await asyncio.gather(*(self.code.run("c%d" % n, "exec", {"folder": "app", "command": "true", "network": n % 2 == 0, "watch": self.code.instance}) for n in range(6)))
             self.assertEqual(most, [1] * 6)
             async with self.code._one:                      # one that waits can be stopped
                 waiting = asyncio.create_task(self.do("exec", command="true", network=True))
@@ -674,10 +718,14 @@ class CommandTests(Base):
         self.assertEqual((out["ok"], out["text"], out["meta"]["changed"], out["meta"]["later"], ran.exists()), (False, code.CHANGED, True, [".profile"], False))
         await self.know()
         # What changed before this start of programd cannot be known to it.
-        out = await self.do("exec", command="touch ran", network=True, watch="another")
-        self.assertEqual((out["ok"], out["meta"]["changed"], ran.exists()), (False, True, False))
+        for other in ("another", "", None, 5, True):
+            out = await self.do("exec", command="touch ran", network=True, watch=other)
+            self.assertEqual((out["ok"], out["meta"]["changed"], out["meta"]["ran"], ran.exists()), (False, True, False, False), other)
+        out = await self.code.run("c1", "exec", {"folder": "app", "command": "touch ran", "network": True})       # says nothing about it
+        self.assertEqual((out["ok"], out["text"], out["meta"]["changed"], ran.exists()), (False, code.CHANGED, True, False))
         out = await self.do("exec", command="touch ran", network=True, watch=self.code.instance)
-        self.assertEqual((out["ok"], "changed" in out["meta"], ran.exists()), (True, False, True))
+        self.assertEqual((out["ok"], "changed" in out["meta"], "ran" in out["meta"], ran.exists()), (True, False, False, True))
+        self.assertEqual(self.code._ran, set())
 
     @unittest.skipIf(ROOT, "root can look into everything")
     async def test_what_cannot_be_looked_at_means_no_network(self):
@@ -978,7 +1026,7 @@ class CommandTests(Base):
         self.assertEqual((await self.do("exec", command="exit 3", network=True))["meta"]["exit_code"], 3)
 
     async def test_cancel(self):
-        task = asyncio.create_task(self.code.run("long", "exec", {"command": "echo x > a; sleep 60", "network": True}))
+        task = asyncio.create_task(self.code.run("long", "exec", {"command": "echo x > a; sleep 60", "network": True, "watch": self.code.instance}))
         for _ in range(200):
             await asyncio.sleep(0.02)
             if (self.home / "a").exists():
@@ -1000,7 +1048,7 @@ class CommandTests(Base):
             began.clear()
             go_on.clear()
             with self.subTest(ending), mock.patch.object(self.code, "_snapshot", slow):
-                task = asyncio.create_task(self.code.run("x", "exec", {"command": "touch ran", "network": True}))
+                task = asyncio.create_task(self.code.run("x", "exec", {"command": "touch ran", "network": True, "watch": self.code.instance}))
                 while not began.is_set():
                     await asyncio.sleep(0.01)
                 stopping = asyncio.create_task(self.code.cancel("x") if ending == "cancel" else self.code.close())
@@ -1013,7 +1061,7 @@ class CommandTests(Base):
 
     async def test_a_stop_that_overtakes_its_command(self):
         self.assertFalse(await self.code.cancel("code-1-a"))
-        out = await self.code.run("code-1-a", "exec", {"command": "touch ran", "network": True})
+        out = await self.code.run("code-1-a", "exec", {"command": "touch ran", "network": True, "watch": self.code.instance})
         self.assertEqual((out["ok"], out["text"], (self.home / "ran").exists()), (False, code.STOPPED, False))
         for n in range(500):
             await self.code.cancel("code-2-%d" % n)
@@ -1106,7 +1154,8 @@ class RouteTests(Base):
                         return await resp.json()
                 out = await post("/v1/code", {"op": "write", "call_id": "1", "args": {"path": "a", "content": "b"}})
                 self.assertEqual(out["changes"][0]["path"], "a")
-                task = asyncio.create_task(post("/v1/code", {"op": "exec", "call_id": "2", "args": {"command": "sleep 60", "network": True}}))
+                watch = (await post("/v1/code", {"op": "later", "call_id": "3", "args": {}}))["meta"]["watch"]
+                task = asyncio.create_task(post("/v1/code", {"op": "exec", "call_id": "2", "args": {"command": "sleep 60", "network": True, "watch": watch}}))
                 done = {"cancelled": False}
                 for _ in range(200):
                     await asyncio.sleep(0.05)
