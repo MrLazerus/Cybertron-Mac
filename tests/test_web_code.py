@@ -614,12 +614,12 @@ class CodeTabSourceTests(unittest.TestCase):
 
     def test_outside_actions_offer_no_always_allow(self):
         approvals = source("approvals.js")
-        self.assertIn("mayKeep && !rule && alwaysOffered(origin) && !isGpuTool(toolName) ? button(ALWAYS_LABEL[toolName] || 'Always allow'", approvals)
-        self.assertIn("approval.code ? { always: Boolean(approval.code.always) } : approval.rule", approvals)
+        self.assertIn("mayKeep && !rule && canAlways !== false && alwaysOffered(origin) && !isGpuTool(toolName) ? button(ALWAYS_LABEL[toolName] || 'Always allow'", approvals)
+        self.assertIn("approval.code ? { always: Boolean(approval.code.always) } : approval.rule, approval.can_always", approvals)
         self.assertIn("approvalActions(tool.approval_id, `code_${tool.name}`, null, { always: Boolean(tool.always) })", source("code-view.js"))
 
     def test_the_chat_still_offers_it(self):
-        self.assertIn("approvalActions(tool.approval_id, tool.name, message.origin, tool.rule)", source("views/chat.js"))
+        self.assertIn("approvalActions(tool.approval_id, tool.name, message.origin, tool.rule, tool.can_always)", source("views/chat.js"))
 
     def test_every_tool_of_the_server_has_a_name(self):
         from cybertron.code_tools import TOOLS
