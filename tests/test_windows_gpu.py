@@ -79,10 +79,16 @@ def test_nothing_from_a_distribution_becomes_a_command():
     # Only a request in one of the forms, compared with what was published, starts something.
     body = function_body(GPU, "Receive-Request")
     order = ["ConvertFrom-Request $Line", "$request.verb -ceq 'off'", "$request.nonce -cne", "$closed -eq 'locked'",
-             "Test-Count 'requests'", "$closed -eq 'halted'", "$request.argument -cne (Get-FileSha256", "Start-Work", "New-Nonce"]
+             "Test-Count 'requests'", "$closed -eq 'halted'", "-not (Test-OfferAgreed $request.argument)", "Start-Work", "New-Nonce"]
     places = [body.index(piece) for piece in order]
     assert places == sorted(places)
     assert CODE.count("Start-Work $request.id") == 1
+    # The agreed offer is the published one, or an earlier one whose install lists are still the same.
+    agreed = function_body(GPU, "Test-OfferAgreed")
+    checks = ["if ($Digest -ceq (Get-FileSha256 $file)) { return $true }", "@($script:OfferPrevious) -ccontains $Digest",
+              "(Get-OfferBase) -ceq $script:OfferBase", "return $false"]
+    places = [agreed.index(piece) for piece in checks]
+    assert places == sorted(places)
 
 
 def test_off_comes_first_and_needs_nothing():
