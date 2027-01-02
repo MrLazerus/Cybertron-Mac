@@ -1,0 +1,70 @@
+; The protected space of one GPU job on a Mac (sandbox.py fills it in and starts sandbox-exec with it).
+;
+; Everything is denied first. Then a short list is allowed. No path stands in this text: every one is handed over as a
+; parameter, as a real path with its links resolved, so that a quote in a folder's name changes nothing and a link
+; cannot lead out. The lines marked @...@ become one (param "...") for each path.
+(version 1)
+(deny default)
+(deny network*)
+(deny process-fork)
+; "deny default" leaves these open too; a job needs none of them.
+(deny nvram*)
+(deny darwin-notification-post)
+(deny mach-cross-domain-lookup)
+
+; This one program, and nothing it could start. No fork also means: nothing can leave the process group that the
+; watchdog measures and ends.
+(allow process-exec (literal (param "PYTHON")))
+; Said outright: "deny default" leaves this one open, and then a job could read the environment of other programs.
+(deny process-info*)
+(allow process-info* (target self))
+(allow signal (target self))
+(allow sysctl-read
+    (sysctl-name-prefix "hw.")
+    (sysctl-name-prefix "machdep.cpu.")
+    (sysctl-name-prefix "kern.os")
+    (sysctl-name "kern.version" "kern.hostname""kern.argmax" "kern.maxfilesperproc" "kern.secure_kernel" "kern.usrstack64"
+                 "kern.iossupportversion" "sysctl.proc_translated" "vm.loadavg" "vm.page_size" "iogpu.wired_limit_mb"))
+
+; The system's own libraries.
+(allow file-read* file-map-executable
+    (subpath "/System/Library/Frameworks")
+    (subpath "/System/Library/PrivateFrameworks")
+    (subpath "/System/Library/Extensions")
+    (subpath "/System/Library/Caches")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library")
+    (subpath "/System/Cryptexes/OS")
+    (subpath "/usr/lib"))
+(allow file-read*
+    (literal "/")
+    (literal "/System/Library/CoreServices/SystemVersion.plist")
+    (subpath "/usr/share/zoneinfo")
+    (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
+(allow file-write-data (literal "/dev/null"))
+
+; The private Python, its packages and our own few files; the model and the dataset of this job.
+(allow file-read* file-map-executable
+    @CODE@)
+; Python lists the folder it looks for a package in. Only these folders themselves, not what is in them.
+(allow file-read*
+    @NAMES@)
+(allow file-read*
+    @READ@)
+; The names of the folders above them, which Python asks for when it resolves a path. Not what is in them.
+(allow file-read-metadata
+    @ABOVE@)
+
+; The job's own folder: the only place to write. Links are not made there, so nobody outside can be led astray by one.
+(allow file-read* file-write* (subpath (param "JOB")))
+(deny file-write-create (vnode-type SYMLINK))
+(deny file-link)
+
+; What Metal needs: its compiler, and the driver of the GPU. Found by trying on macOS 26 with a small GPU program; MLX
+; itself has not run in here yet.
+(allow mach-lookup
+    (xpc-service-name "com.apple.MTLCompilerService")
+    (global-name "com.apple.MTLCompilerService"))
+(allow iokit-open-user-client
+    (iokit-user-client-class "AGXDeviceUserClient")
+    (iokit-user-client-class "AGXSharedUserClient")
+    (iokit-user-client-class "IOSurfaceRootUserClient"))
