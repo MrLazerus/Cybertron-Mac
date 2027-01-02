@@ -42,6 +42,7 @@ export function toolIcon(name) {
   if (isGpuTool(tool)) return 'chip';
   if (tool === 'ask_user') return 'question';
   if (tool === 'request_human') return 'hand';
+  if (tool === 'model_call') return 'brain';
   return 'bolt';
 }
 

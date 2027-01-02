@@ -35,8 +35,15 @@ export function originNote(origin) {
   return text ? h('p', { class: 'origin-line', text }) : null;
 }
 
-/** APPROVE / DENY / ALWAYS ALLOW buttons for one approval id. origin: of the approval or its message. always: may it be kept? */
-export function approvalActions(approvalId, toolName, origin = null, { always: mayKeep = true } = {}) {
+/**
+ * APPROVE / DENY / ALWAYS ALLOW buttons for one approval id. origin: of the approval or its message.
+ * The fourth argument is either { always } (may "Always allow" be kept? the Code tab says no for some cards)
+ * or the rule that wants the question, if one does. A GPU job is asked about every single time.
+ */
+export function approvalActions(approvalId, toolName, origin = null, extra = null) {
+  const options = extra && typeof extra === 'object' && 'always' in extra ? extra : null;
+  const rule = options ? null : extra;
+  const mayKeep = options ? options.always !== false : true;
   const row = h('div', { class: 'approval-actions' });
   const decide = async (decision, always) => {
     for (const b of row.querySelectorAll('button')) b.disabled = true;
@@ -46,7 +53,8 @@ export function approvalActions(approvalId, toolName, origin = null, { always: m
   add(row,
     button('Approve', { icon: 'check', cls: 'approve', onClick: () => decide('approve', false) }),
     button('Deny', { icon: 'close', cls: 'danger', onClick: () => decide('deny', false) }),
-    mayKeep && alwaysOffered(origin) && !isGpuTool(toolName) ? button(ALWAYS_LABEL[toolName] || 'Always allow', {
+    // When a rule wants the question, the server refuses "always": only the rule itself can be changed.
+    mayKeep && !rule && alwaysOffered(origin) && !isGpuTool(toolName) ? button(ALWAYS_LABEL[toolName] || 'Always allow', {
       icon: 'shield',
       cls: 'ghost',
       title: ALWAYS_TITLE[toolName] || `Approve and stop asking for ${toolName || 'this tool'} on this program`,
@@ -169,7 +177,9 @@ export function initApprovalsIndicator(btn, { openProgram }) {
             h('details', { class: 'approval-detail' }, h('summary', { text: 'Arguments' }),
               h('pre', { text: prettyArgs(approval.args) }))],
           originNote(approval.origin),
-          approvalActions(approval.id, approval.tool, approval.origin, { always: !approval.code || Boolean(approval.code.always) }));
+          approval.rule && approval.rule.text ? h('p', { class: 'approval-rule', text: approval.rule.text }) : null,
+          approvalActions(approval.id, approval.tool, approval.origin,
+            approval.code ? { always: Boolean(approval.code.always) } : approval.rule));
       })));
   }
 

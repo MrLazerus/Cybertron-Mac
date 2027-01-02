@@ -181,7 +181,8 @@ def attach_origins(db: Any, rows: list[dict]) -> list[dict]:
     for row in rows:
         found = db.one("SELECT tool FROM messages WHERE id=?", (row.get("message_id"),))
         tool = loads(found["tool"], {}) if found else {}
-        row["origin"], row["to"], row["gpu"] = tool.get("origin"), tool.get("to"), tool.get("gpu")
+        row["origin"], row["to"] = tool.get("origin"), tool.get("to")
+        row["gpu"], row["rule"] = tool.get("gpu"), tool.get("rule")
     return rows
 
 
@@ -202,6 +203,8 @@ def approval(row: dict) -> dict:
         "gpu": row.get("gpu"),
         "created_at": row.get("created_at"),
         **({"code": code} if code is not None else {}),
+        # {"text"}: only there when a rule, and not the program's approval mode, wants the question.
+        **({"rule": row["rule"]} if row.get("rule") else {}),
     }
 
 

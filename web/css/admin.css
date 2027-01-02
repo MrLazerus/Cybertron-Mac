@@ -1,0 +1,20 @@
+/* Shared by the admin tabs (SPEC section 13). Each feature has its own admin-<name>.css next to this one. */
+.admin-page { flex: 1; min-height: 0; overflow-y: auto; padding: var(--s5); display: grid; gap: var(--s4); align-content: start; }
+.admin-page > .card { max-width: 980px; width: 100%; min-width: 0; }
+.admin-head { display: grid; gap: var(--s1); max-width: 70ch; }
+.admin-toggle { display: grid; gap: var(--s2); }
+.admin-toggle-row { display: flex; gap: var(--s3); align-items: flex-start; }
+.admin-toggle-row > .switch { margin-top: 3px; }
+.admin-toggle-text { display: grid; gap: 2px; min-width: 0; }
+.admin-toggle-title { display: inline-flex; align-items: center; gap: var(--s2); }
+.admin-toggle-title > label { cursor: pointer; }
+.admin-empty { text-align: center; padding: var(--s5); }
+.info-btn { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--cyan); }
+.info-btn:hover:not(:disabled) { background: rgba(0, 229, 255, 0.1); }
+.info-btn[aria-expanded="true"] .info-mark { background: var(--cyan); color: var(--bg); }
+.info-mark { display: grid; place-items: center; width: 17px; height: 17px; border: 1px solid currentColor; border-radius: 50%; font: italic 700 11px Georgia, serif; text-transform: none; letter-spacing: 0; }
+.info-panel { display: grid; gap: var(--s2); padding: var(--s3) var(--s4); border: 1px solid var(--line-soft); border-left: 2px solid var(--cyan); border-radius: var(--radius); background: var(--inset); font-size: 12.5px; line-height: 1.55; max-width: 70ch; }
+.info-panel[hidden] { display: none; }
+.approval-rule { color: var(--yellow); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+@media (pointer: coarse) { .info-btn { width: 40px; height: 40px; } }
+@container view (max-width: 680px) { .admin-page { padding: var(--s4) var(--s3); } }

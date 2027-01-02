@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from . import serialize
 
@@ -21,7 +21,9 @@ class Audit:
     def __init__(self, db) -> None:
         self.db = db
         self._since_prune = 0
-        self._held: list[tuple] | None = None       # a list while storage.py copies the database
+        # admin/: (actor, action, detail, at) of every entry, for the flight recorder, when it is stored.
+        self.listener: Callable[[str, str, Any, str], None] | None = None
+        self._held: list[tuple[tuple, Any]] | None = None   # a list while storage.py copies the database
         self._lock = threading.Lock()
 
     def hold(self) -> None:
@@ -34,15 +36,15 @@ class Audit:
     def release(self) -> None:
         with self._lock:
             held, self._held = self._held or [], None
-        for entry in held:
-            self._write(entry)
+        for entry, whole in held:
+            self._write(entry, whole)
 
-    def _keep(self, entry: tuple) -> bool:
+    def _keep(self, entry: tuple, whole: Any) -> bool:
         with self._lock:
             if self._held is None:
                 return False
             if len(self._held) < MAX_HELD:
-                self._held.append(entry)
+                self._held.append((entry, whole))
                 log.info("audit (stored later): %s %s %s %s", *entry)
                 return True
         self.release()                  # too many: now they are written, and the copying gives way
@@ -50,6 +52,7 @@ class Audit:
 
     def log(self, actor: str, action: str, detail: Any = "") -> None:
         """Record one entry. ``actor`` is "user", "program:<slug>" or "system". Never raises."""
+        whole = detail              # the flight recorder hides secrets, which it must do before anything is cut
         try:
             if not isinstance(detail, str):
                 detail = json.dumps(detail, ensure_ascii=False, default=str, separators=(",", ":"))
@@ -59,10 +62,10 @@ class Audit:
         except Exception:  # auditing must never break the action being audited
             log.exception("audit entry failed (%s %s)", actor, action)
             return
-        if not self._keep(entry):
-            self._write(entry)
+        if not self._keep(entry, whole):
+            self._write(entry, whole)
 
-    def _write(self, entry: tuple) -> None:
+    def _write(self, entry: tuple, whole: Any) -> None:
         try:
             self.db.x("INSERT INTO audit(at, actor, action, detail) VALUES(?,?,?,?)", entry)
             self._since_prune += 1
@@ -73,6 +76,11 @@ class Audit:
                 )
         except Exception:
             log.exception("audit write failed (%s %s)", entry[1], entry[2])
+        if self.listener is not None:
+            try:
+                self.listener(entry[1], entry[2], whole, entry[0])
+            except Exception:
+                log.exception("the flight recorder could not take an audit entry (%s)", entry[2])
 
     def entries(self, limit: int = 200, before: int | None = None, actor: str = "", action: str = "") -> list[dict]:
         """Newest first. ``before``: only older ones than this id. ``action``: this one and everything below

@@ -114,6 +114,9 @@ LOOK_ONLY_RESULT = ("Not possible in this run: another program's question starte
 NO_SECRETS_RESULT = "Not possible in this run: this file holds your own secrets, and another program's question started the run."
 NOBODY_RESULT = ("Nobody answered within %d hours. Go on without the answer, or finish what you were asked to do and say "
                  "what is missing.")
+RULE_ALWAYS_REFUSED = ("\"Always allow\" is not possible here: one of your rules, or the way this run was started, wants you to "
+                       "be asked each time. Approve this one call, or change the rule in Settings > Rules.")
+MODEL_CALL = "model_call"               # an approval card for going on with a run, not for a tool
 ALWAYS_REFUSED = ("\"Always allow\" is not possible here: this run has to do with a message from another program. Approve "
                   "this one call, or allow the tool in the program's settings.")
 GPU_ALWAYS_REFUSED = "\"Always allow\" is not possible for the GPU of this computer. You are asked every time."
@@ -432,11 +435,12 @@ class _Pending:
     team_run: int | None = None         # the server's notice that starts a run for messages: its row in team_runs
     chat: str = ""                      # ... and what the user reads in the chat at that place
     answer: int | None = None           # ... or the user's answer to this item on their list starts the run
+    task: dict | None = None            # work an admin feature has started: {"feature", "id"} (admin/, SPEC section 13)
 
     @property
     def is_routine(self) -> bool:
         """A task of its own, which never joins a run in progress."""
-        return self.routine_id is not None or self.source == "routine" or self.team_run is not None
+        return self.routine_id is not None or self.source == "routine" or self.team_run is not None or self.task is not None
 
 
 @dataclass
@@ -467,6 +471,7 @@ class _ProgramState:
     run_routines: set = field(default_factory=set)      # routine ids the current run is working on
     toolset: _RunTools | None = None                    # this run's tools (None between runs)
     team: Any = None                                    # this run for team_messages.py (TeamRun)
+    info: dict = field(default_factory=dict)            # this run for admin/: run_id, program_id, source, task
     op: asyncio.Future | None = None
     current_call: tuple[str, str] | None = None
     current_tool: str = ""              # name of the programd tool behind current_call
@@ -703,6 +708,20 @@ class Runtime:
             except Exception:
                 log.exception("team messages: %s failed", what)
 
+    @property
+    def _admin(self) -> Any:
+        """The admin features (admin/__init__.py); None in a test that has no need for them."""
+        return getattr(self.ctx, "admin", None)
+
+    def _note(self, kind: str, **facts: Any) -> None:
+        """A fact for the flight recorder. Never raises."""
+        if self._admin is not None:
+            self._admin.note(kind, **facts)
+
+    def _task_dropped(self, item: "_Pending") -> None:
+        if item.task is not None and self._admin is not None:
+            self._admin.task_dropped(item.task)
+
     def _setting(self, key: str) -> str | None:
         row = self.ctx.db.one("SELECT value FROM settings WHERE key=?", (key,))
         return row["value"] if row else None
@@ -895,7 +914,7 @@ class Runtime:
     # -- queue (in memory + pending_inputs, always changed together) ----------------------
     def _enqueue(self, state: _ProgramState, item: _Pending) -> None:
         state.queue.append(item)
-        if item.message_id is not None:
+        if item.message_id is not None and item.task is None:       # the feature keeps its own record of a task
             self.ctx.db.x("INSERT OR REPLACE INTO pending_inputs(message_id, program_id, source, routine_id, text, llm_text) "
                           "VALUES(?,?,?,?,?,?)", (item.message_id, state.program_id, item.source, item.routine_id,
                                                   item.text, item.llm_text))
@@ -972,6 +991,7 @@ class Runtime:
     def _drop_queue(self, state: _ProgramState) -> None:
         """Nothing in the queue will be worked on, and nothing of it is kept."""
         for item in self._dequeue(state):
+            self._task_dropped(item)
             if item.team_run is not None:
                 self._tell_teams("dropped", state.program_id, item.team_run)
 
@@ -982,6 +1002,7 @@ class Runtime:
         recorded as if they had been delivered."""
         items = self._dequeue(state)
         for item in items:
+            self._task_dropped(item)
             if item.team_run is not None:
                 self._tell_teams("dropped", state.program_id, item.team_run)
                 continue
@@ -1079,8 +1100,11 @@ class Runtime:
 
     async def submit(self, program_id: int, text: str, source: str = "user", *, routine_id: int | None = None,
                      llm_text: str | None = None, images: list[dict] | None = None,
-                     delivery_error: str = "") -> dict:
-        """``images``: validated pictures attached by the user (attachments.check_image, with
+                     delivery_error: str = "", task: dict | None = None) -> dict:
+        """``task``: {"feature", "id"} when an admin feature starts this work (a trigger, for example). It is then
+        a run of its own, like a routine, and ``source`` says so in the list of runs.
+
+        ``images``: validated pictures attached by the user (attachments.check_image, with
         ``path`` = where each was saved in the program's inbox, or None); ``delivery_error`` says
         why some were not saved. A message may consist of pictures only."""
         if self.kill:
@@ -1103,9 +1127,10 @@ class Runtime:
             llm_text = ((llm_text or text) + "\n\n" + note).strip()
         # A routine prompt never joins the run in progress (see _take_for_run); the run that
         # picks it up stamps the message.
-        run_id = None if source == "routine" or routine_id is not None else state.run_id
+        run_id = None if source == "routine" or routine_id is not None or task is not None else state.run_id
         message = self._add_message(program_id, run_id, "user", "text", content=text,
-                                    source=source if source in ("user", "routine", "system") else "user",
+                                    source="routine" if task is not None else (
+                                        source if source in ("user", "routine", "system") else "user"),
                                     images=images)
         if any(not image.get("path") for image in images):
             self._add_message(program_id, run_id, "system", "notice", source="system", content=IMAGES_NOT_SAVED % (
@@ -1118,7 +1143,7 @@ class Runtime:
             state.waiter.set_result(("message", llm_text or text, message["id"]))
             return message
         self._enqueue(state, _Pending(text=text, source=source, message_id=message["id"],
-                                      routine_id=routine_id, llm_text=llm_text))
+                                      routine_id=routine_id, llm_text=llm_text, task=task))
         if state.phase == "error":
             state.phase, state.detail = "idle", ""
         if not state.paused:
@@ -1364,6 +1389,8 @@ class Runtime:
         if (always and decision == "approve" and row["tool"] not in team_tools.ALWAYS_TOOLS and self._teams is not None
                 and self._teams.protected(state.team)):
             raise AlwaysRefused(ALWAYS_REFUSED)
+        if always and decision == "approve" and self._approval(row).get("rule"):
+            raise AlwaysRefused(RULE_ALWAYS_REFUSED)
         status = "approved" if decision == "approve" else "denied"
         db.x("UPDATE approvals SET status=? WHERE id=?", (status, approval_id))
         if always and decision == "approve":
@@ -1480,6 +1507,7 @@ class Runtime:
     async def program_deleted(self, program_id: int) -> None:
         if getattr(self.ctx, "code", None) is not None:
             await self.ctx.code.stop_program(program_id)
+        slug = (self._program(program_id) or {}).get("slug") or ""
         state = self._states.get(program_id)
         if state is not None:
             state.deleted = True
@@ -1500,6 +1528,8 @@ class Runtime:
             for table in ("history", "message_images", "messages", "approvals", "runs", "pending_inputs"):
                 db.x("DELETE FROM %s WHERE program_id=?" % table, (program_id,))
         self._forget_details(program_id)
+        if self._admin is not None:
+            self._admin.program_deleted(program_id, slug)
 
     async def test_provider(self, provider_row: dict) -> dict:
         return await llm.test_provider(provider_row, session=self._http(), backoff_base=self.llm_backoff)
@@ -1679,6 +1709,7 @@ class Runtime:
             self._dequeue(state)
             return
         source = state.queue[0].source if state.queue else "user"
+        task = state.queue[0].task if state.queue else None
         teams, team = self._teams, None
         if teams is not None:
             team_run = state.queue[0].team_run if state.queue else None
@@ -1694,6 +1725,7 @@ class Runtime:
         state.stop_requested = False
         state.stop_reason = ""
         state.team = team
+        state.info = {"run_id": run_id, "program_id": program_id, "source": source, "task": task}
         state.run_done.clear()
         routine_ids: list[int] = []
         outcome, error = "done", ""
@@ -1704,6 +1736,7 @@ class Runtime:
         try:
             if team is not None:
                 teams.started(team, run_id)
+            self._note("run_started", run_id=run_id, program_id=program_id, source=source, task=task)
             await self._set_status(state, "working", "starting")
             if state.mcp_stop is not None and not state.mcp_stop.done():
                 # Of the run before this one, which was called off: otherwise it would take away those of this run.
@@ -1761,6 +1794,7 @@ class Runtime:
                         system_prompt = await prompt.build_system_prompt(self.ctx, program, control=state.control, **more)
                     if calls_left is not None:
                         self._keep_calls_for_reply(state, run_id, calls_left[0])
+                    await self._model_allowed(state, program, provider, model, run_id, source, system_prompt)
                     # After a reply that stopped at the context window the estimate has just been
                     # shown wrong, so condense no matter what it says.
                     await self._compact_if_needed(state, client, provider, model, system_prompt, run_id,
@@ -1897,6 +1931,11 @@ class Runtime:
             if streamer is not None and streamer.timer is not None:
                 streamer.timer.cancel()
                 streamer.timer = None
+            info, state.info = state.info, {}
+            if self._admin is not None and not state.deleted:
+                self._note("run_ended", run_id=run_id, program_id=program_id, outcome=outcome, error=error,
+                           reason=state.stop_reason)
+                self._admin.run_ended({**info, "outcome": outcome, "error": error})
             team, state.team = state.team, None
             if team is not None:
                 self._tell_teams("end", team, outcome)      # also lets in what waited for this run to end
@@ -2326,7 +2365,8 @@ class Runtime:
                         + sum(p["tokens"] - compact.IMAGE_TOKENS for p in pictures))
             self._count_call(program_id)
             try:
-                result = await client.chat(messages, tools=offered.tools, model=model, on_delta=on_delta)
+                result = await self._timed_call(client.chat(messages, tools=offered.tools, model=model, on_delta=on_delta),
+                                                provider, model, program_id, run_id, "step", estimate)
             except LLMError as exc:
                 exc.request_estimate = estimate  # type: ignore[attr-defined]
                 exc.request_images = [p["key"] for p in pictures]  # type: ignore[attr-defined]
@@ -2349,6 +2389,49 @@ class Runtime:
                 # assumed (a context size set too high, or an estimate that runs low).
                 self._note_overflow(provider, model, estimate)
             return result
+
+    async def _timed_call(self, call: Any, provider: ProviderConfig, model: str, program_id: int, run_id: int,
+                          purpose: str, estimate: int) -> LLMResult:
+        """One request to a model, with what the flight recorder wants to know about it."""
+        facts = {"run_id": run_id, "program_id": program_id, "provider_id": provider.id, "provider": provider.name,
+                 "model": model, "purpose": purpose, "estimate": estimate}
+        began = time.monotonic()
+        try:
+            result = await call
+        except BaseException as exc:
+            self._note("model_call", ms=int((time.monotonic() - began) * 1000), usage={}, status=(
+                "error" if isinstance(exc, Exception) else "cancelled"), error=str(exc), **facts)
+            raise
+        self._note("model_call", ms=int((time.monotonic() - began) * 1000), usage=result.usage or {}, status="ok",
+                   error="", content=result.content or "", tools=[c.get("name") for c in result.tool_calls], **facts)
+        return result
+
+    async def _model_allowed(self, state: _ProgramState, program: dict, provider: ProviderConfig, model: str, run_id: int,
+                             source: str, system_prompt: str) -> None:
+        """A rule can want a question before a run costs more (admin/rules.py). Ends the run when the answer is no."""
+        if self._admin is None:
+            return
+
+        def size() -> int:
+            return (compact.estimate_tokens(system_prompt) + self._toolset(state.program_id).tokens
+                    + compact.estimate_tokens([m for _, _, m in self._hist_rows(state.program_id)]))
+        verdict = await self._interruptible(state, self._admin.before_model(program, state.info, provider, model, size))
+        if not verdict.action:
+            return
+        why = verdict.text
+        if verdict.action == "ask":
+            tool = {"call_id": "model-%d-%d" % (run_id, time.time_ns()), "name": MODEL_CALL, "args": {"model": model},
+                    "has_image": False, "rule": {"text": verdict.text}}
+            decision, mid = await self._decision(state, run_id, MODEL_CALL, tool["args"], tool, source)
+            approved = decision == "approved"
+            tool.update(status="ok" if approved else "denied", result="Allowed to go on." if approved else DENIED_RESULT)
+            self._update_message(mid, tool=tool)
+            if approved:
+                self._admin.model_approved(state.info, verdict)
+                return
+            why = "Stopped, because you did not allow this run to go on. " + verdict.text
+        state.stop_reason = why
+        raise _Stop()
 
     def _record_assistant(self, program_id: int, run_id: int, result: LLMResult) -> list[dict]:
         """Append the assistant turn to history. Returns normalised tool calls."""
@@ -2425,7 +2508,9 @@ class Runtime:
             # Claude models that always think spend part of the limit before the summary starts.
             cap = 8000 if provider.protocol == "anthropic" else 2000
             self._count_call(state.program_id)
-            reply = await client.chat(request, model=model, max_tokens=min(provider.max_output_tokens or cap, cap))
+            reply = await self._timed_call(
+                client.chat(request, model=model, max_tokens=min(provider.max_output_tokens or cap, cap)),
+                provider, model, state.program_id, run_id, "condense", compact.estimate_tokens(request))
             return reply.content
 
         secrets = self._secrets_to_hide(state.program_id)
@@ -2484,6 +2569,8 @@ class Runtime:
         else:
             self._update_message(mid, tool=tool)
         self._tool_result(program_id, run_id, call, text)
+        self._note("tool", run_id=run_id, program_id=program_id, name=call["name"], args=call["args"], status=status,
+                   result=text, ms=0, ran=False, message_id=mid, rule=tool.get("rule"))
 
     async def _do_tool(self, state: _ProgramState, program: dict, provider: ProviderConfig, run_id: int,
                        call: dict, source: str) -> None:
@@ -2539,16 +2626,24 @@ class Runtime:
         if origin is not None:
             tool["origin"] = origin             # which programs are behind it: for the approval and the chat
         allowed: tuple[int, str] | None = None  # who gets the message that the user is asked about
-        approval_id: int | None = None
         gpu = self._gpu if name in hostgpu.TOOLS else None
-        if needs_approval(program, name, args):
+        verdict = None
+        if self._admin is not None:
+            verdict = await self._interruptible(state, self._admin.before_tool(program, state.info, name, args, mcp_ref))
+            if verdict.action == "block":
+                tool["rule"] = {"text": verdict.text}
+                self._quick_result(program_id, run_id, call, source, "denied", verdict.text, tool=tool)
+                return
+            if verdict.action == "ask":
+                tool["rule"] = {"text": verdict.text}       # shown on the card; "always allow" is then refused
+        if (verdict is not None and verdict.action == "ask") or needs_approval(program, name, args):
             if name in team_tools.ASKING_TOOLS:
                 refused, args, receiver, allowed = teams.rehearse(team, name, args)
                 if refused:
                     self._quick_result(program_id, run_id, call, source, "error", refused, tool=tool)
                     return
                 tool.update(args=args, to=receiver)
-            if gpu is not None:
+            if gpu is not None and name in hostgpu.ASKING_TOOLS:
                 await self._set_status(state, "working", tool_summary(name, args))
                 try:
                     tool["gpu"] = (await self._interruptible(state, gpu.tools.prepare(program, name, args))).card
@@ -2559,28 +2654,7 @@ class Runtime:
                 if refused := gpu.tools.refused(self._program(program_id) or {}, name):
                     self._quick_result(program_id, run_id, call, source, "error", refused, tool=tool)
                     return
-            tool["status"] = "awaiting_approval"
-            mid = self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)["id"]
-            approval_id = self.ctx.db.x(
-                "INSERT INTO approvals(program_id, message_id, tool, args, status, created_at) VALUES(?,?,?,?,'pending',?)",
-                (program_id, mid, name, _dumps(args), now_iso()))
-            tool["approval_id"] = approval_id
-            self._update_message(mid, tool=tool)
-            row = self.ctx.db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
-            future: asyncio.Future = asyncio.get_running_loop().create_future()
-            state.approvals[approval_id] = future
-            self._publish("approval.created", {"approval": self._approval(row)})
-            await self._set_status(state, "waiting_approval", tool_summary(name, args))
-            try:
-                decision = await self._interruptible(state, asyncio.wait_for(future, APPROVAL_TTL_S))
-            except asyncio.TimeoutError:
-                decision = "expired"
-                state.approvals.pop(approval_id, None)
-                self.ctx.db.x("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
-                self._publish("approval.resolved", {"approval": self._approval(row, "expired")})
-            finally:
-                if future.done() and not future.cancelled():
-                    state.approvals.pop(approval_id, None)
+            decision, mid = await self._decision(state, run_id, name, args, tool, source)
             if decision != "approved":
                 text = DENIED_RESULT if decision == "denied" else "The approval request expired without an answer."
                 if gpu is not None:
@@ -2591,6 +2665,19 @@ class Runtime:
             if name in SCREEN_TOOLS and state.control == "user":
                 self._quick_result(program_id, run_id, call, source, "error", HUMAN_HAS_CONTROL, mid=mid, tool=tool)
                 return
+            if self._admin is not None:
+                # A rule may have been added, or a link may lead somewhere else, while the card was waiting.
+                verdict = await self._interruptible(state, self._admin.before_tool(program, state.info, name, args, mcp_ref))
+                if verdict.action == "block":
+                    tool["rule"] = {"text": verdict.text}
+                    self._quick_result(program_id, run_id, call, source, "denied", verdict.text, mid=mid, tool=tool)
+                    return
+        if self._admin is not None:
+            warning = await self._interruptible(state, self._admin.before_execute(program, state.info, name, args, mcp_ref))
+            if warning and not state.info.get("warned"):
+                state.info["warned"] = True
+                self._add_message(program_id, run_id, "system", "notice", source="system", content=warning)
+        began = time.monotonic()
         tool["status"] = "running"
         if mid is None:
             mid = self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)["id"]
@@ -2613,7 +2700,7 @@ class Runtime:
                 result = await self._interruptible(state, teams.execute(team, name, args, provider.context_tokens // 4 * 2, allowed))
             elif gpu is not None:
                 program = self._program(program_id) or program      # the switch may have changed while the user was asked
-                result = await self._interruptible(state, gpu.tools.execute(program, name, args, approval_id))
+                result = await self._interruptible(state, gpu.tools.execute(program, name, args, tool.get("approval_id")))
             elif name in SERVER_TOOL_NAMES:
                 secrets = self._secrets_to_hide(program_id)
                 result = await self._interruptible(state, self.server_tools.execute(
@@ -2631,6 +2718,8 @@ class Runtime:
         except _Stop:
             tool.update(status="cancelled", result=state.stop_reason or CANCELLED_RESULT)
             self._update_message(mid, tool=tool)
+            self._note("tool", run_id=run_id, program_id=program_id, name=name, args=args, status="cancelled", result="",
+                       ms=int((time.monotonic() - began) * 1000), ran=True, message_id=mid, rule=tool.get("rule"))
             raise
         except asyncio.TimeoutError:
             stopped = False
@@ -2665,6 +2754,8 @@ class Runtime:
         if result.get("team"):
             tool["team"] = result["team"]       # senders and numbers, because a long result is cut in the chat
         self._update_message(mid, tool=tool, image=image)
+        self._note("tool", run_id=run_id, program_id=program_id, name=name, args=args, status=tool["status"], result=text,
+                   ms=int((time.monotonic() - began) * 1000), ran=True, message_id=mid, rule=tool.get("rule"))
         if image is not None:
             self._prune_tool_images(state, len(image))
         self._tool_result(program_id, run_id, call, text, image_mid=mid if image is not None else None, image_mime=mime,
@@ -2686,6 +2777,40 @@ class Runtime:
         if name in hostgpu.ASKING_TOOLS and (state.run_routines or not (own or for_unit and gpu_units.from_the_user(teams, state.team))):
             return gpu_tools.NOT_BY_ITSELF
         return gpu.tools.refused(self._program(state.program_id) or {}, name)
+
+    async def _decision(self, state: _ProgramState, run_id: int, name: str, args: dict, tool: dict,
+                        source: str) -> tuple[str, int]:
+        """Show an approval card and wait for the answer: ("approved" | "denied" | "expired", id of the card)."""
+        program_id = state.program_id
+        tool["status"] = "awaiting_approval"
+        tool.setdefault("result", "")
+        mid = self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)["id"]
+        approval_id = self.ctx.db.x(
+            "INSERT INTO approvals(program_id, message_id, tool, args, status, created_at) VALUES(?,?,?,?,'pending',?)",
+            (program_id, mid, name, _dumps(args), now_iso()))
+        tool["approval_id"] = approval_id
+        self._update_message(mid, tool=tool)
+        row = self.ctx.db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        state.approvals[approval_id] = future
+        facts = {"run_id": run_id, "program_id": program_id, "approval_id": approval_id, "name": name, "args": args,
+                 "rule": tool.get("rule")}
+        self._note("approval", status="pending", ms=0, **facts)
+        self._publish("approval.created", {"approval": self._approval(row)})
+        await self._set_status(state, "waiting_approval", tool_summary(name, args))
+        began, decision = time.monotonic(), "cancelled"
+        try:
+            decision = await self._interruptible(state, asyncio.wait_for(future, APPROVAL_TTL_S))
+        except asyncio.TimeoutError:
+            decision = "expired"
+            state.approvals.pop(approval_id, None)
+            self.ctx.db.x("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
+            self._publish("approval.resolved", {"approval": self._approval(row, "expired")})
+        finally:
+            if future.done() and not future.cancelled():
+                state.approvals.pop(approval_id, None)
+            self._note("approval", status=decision, ms=int((time.monotonic() - began) * 1000), **facts)
+        return decision, mid
 
     def _refused_here(self, state: _ProgramState, name: str, args: dict) -> str:
         """Why this run may not do what the program may do otherwise: because of what it has read from other
@@ -2799,7 +2924,9 @@ class Runtime:
         # Always wait for an answer given after the question was shown. Whatever is queued was
         # written before the question existed (or by a routine) and is not consent to anything;
         # it stays queued and reaches the model as a normal message after this tool result.
+        self._note("question", run_id=run_id, program_id=program_id, text=question, what="ask")
         _, answer, answer_mid = await self._wait_for_user(state, "ask", question)
+        self._note("answer", run_id=run_id, program_id=program_id, text=answer, what="ask")
         self._tool_result(program_id, run_id, call, answer, attached=self._attached(answer_mid))
         await self._set_status(state, "working", "thinking")
 
@@ -2815,7 +2942,9 @@ class Runtime:
             "or reply here if you would rather not." % reason), tool=self._origin(state))
         self._audit("program:%s" % ((self._program(program_id) or {}).get("slug") or program_id), "tool.request_human", {
             "reason": reason[:500], **_behind((self._origin(state) or {}).get("origin"))})
+        self._note("question", run_id=run_id, program_id=program_id, text=reason, what="human")
         how, text, answer_mid = await self._wait_for_user(state, "human", "Needs you at the desktop: " + reason)
+        self._note("answer", run_id=run_id, program_id=program_id, text=text, what=how)
         if how == "control":
             state.human_used = False
             answer = ("The human used the desktop and handed control back. Take a fresh browser_snapshot or "

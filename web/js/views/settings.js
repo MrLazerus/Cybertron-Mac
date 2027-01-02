@@ -15,6 +15,14 @@ import { mountSharedResources } from './resources.js';
 import { mountStorage } from './storage.js';
 import { mountUpdates } from './updates.js';
 import { mountGpu } from './gpu.js';
+import { mountRecorder } from '../admin/recorder.js';
+import { mountSnapshots } from '../admin/snapshots.js';
+import { mountRules } from '../admin/rules.js';
+import { mountScorecards } from '../admin/scorecards.js';
+import { mountTriggers } from '../admin/triggers.js';
+import { mountMachines } from '../admin/machines.js';
+import { mountPhones } from '../admin/phones.js';
+import { mountSuggestions } from '../admin/suggestions.js';
 import { hostRows, pressureHint } from '../host-usage.js';
 import { withInfo } from '../feature-toggle.js';
 import { SWITCH_INFO } from '../switch-texts.js';
@@ -732,6 +740,14 @@ const TABS = [
   { id: 'speech', label: 'Speech to text', mount: speechTab },
   { id: 'storage', label: 'Storage', mount: mountStorage },
   { id: 'gpu', label: 'Use GPU', mount: mountGpu },
+  { id: 'recorder', label: 'Flight recorder', mount: mountRecorder },
+  { id: 'snapshots', label: 'Snapshots', mount: mountSnapshots },
+  { id: 'rules', label: 'Rules', mount: mountRules },
+  { id: 'scorecards', label: 'Model scorecards', mount: mountScorecards },
+  { id: 'triggers', label: 'Triggers', mount: mountTriggers },
+  { id: 'machines', label: 'Machines', mount: mountMachines },
+  { id: 'phones', label: 'Phones', mount: mountPhones },
+  { id: 'suggestions', label: 'Role suggestions', mount: mountSuggestions },
   { id: 'audit', label: 'Audit log', mount: auditTab },
   { id: 'updates', label: 'Updates', mount: mountUpdates },
   { id: 'account', label: () => (state.auth === 'none' ? 'About' : 'Account'), mount: accountTab },

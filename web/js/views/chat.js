@@ -187,9 +187,11 @@ function renderMessage(message, program, prev = null) {
       add(el, h('div', { class: 'approval-card' },
         isGpuTool(tool.name) ? gpuApproval(tool.gpu, tool.args, program?.name, wasOpen('.approval-detail'))
           : h('p', { class: 'approval-text' }, icon('shield'),
-            h('span', { text: `${program?.name || 'The program'} wants to run ${tool.name}. Allow it?` })),
+            h('span', { text: tool.name === 'model_call' ? `${program?.name || 'The program'} wants to go on with this run. Allow it?`
+              : `${program?.name || 'The program'} wants to run ${tool.name}. Allow it?` })),
         originNote(message.origin),
-        approvalActions(tool.approval_id, tool.name, message.origin)));
+        tool.rule && tool.rule.text ? h('p', { class: 'approval-rule', text: tool.rule.text }) : null,
+        approvalActions(tool.approval_id, tool.name, message.origin, tool.rule)));
     }
     if (tool.has_image) {
       const src = `/api/programs/${message.program_id}/messages/${message.id}/image`;

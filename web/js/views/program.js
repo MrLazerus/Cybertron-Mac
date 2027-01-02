@@ -11,6 +11,8 @@ import { mountRoutines } from './routines.js';
 import { mountFiles } from './files.js';
 import { mountCode } from './code.js';
 import { mountProgramSettings } from './programsettings.js';
+import { mountProgramTimeline } from '../admin/recorder.js';
+import { mountProgramSnapshots } from '../admin/snapshots.js';
 
 export const TABS = [
   { id: 'chat', label: 'Chat', mount: mountChat },
@@ -19,6 +21,8 @@ export const TABS = [
   { id: 'routines', label: 'Routines', mount: mountRoutines },
   { id: 'files', label: 'Files', mount: mountFiles },
   { id: 'code', label: 'Code', mount: mountCode },
+  { id: 'timeline', label: 'Timeline', mount: mountProgramTimeline },
+  { id: 'snapshots', label: 'Snapshots', mount: mountProgramSnapshots },
   { id: 'settings', label: 'Settings', mount: mountProgramSettings },
 ];
 

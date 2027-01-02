@@ -14,11 +14,10 @@ from typing import Any, Callable
 from aiohttp import web
 
 from . import (
-    access, api_programs, api_brain, api_core, api_gpu, api_providers, api_resources, api_speech, api_storage, api_teams,
-    api_update, auth, hostcheck, hostinfo, vnc,
-    access, api_programs, api_brain, api_code, api_core, api_providers, api_resources, api_speech, api_storage, api_teams, api_update,
-    auth, hostcheck, hostinfo, vnc,
+    access, api_programs, api_brain, api_code, api_core, api_gpu, api_providers, api_resources, api_speech, api_storage,
+    api_teams, api_update, auth, hostcheck, hostinfo, vnc,
 )
+from .admin import Admin
 from .api_util import ApiError, error_response, maintenance
 from .audit import Audit
 from .programd_client import ProgramdClient
@@ -123,6 +122,7 @@ class Ctx:
     hostinfo: hostinfo.HostInfo      # GET /api/host (hostinfo.py)
     storage: Storage                 # sizes, cleaning up, giving empty space back (storage.py)
     updates: api_update.Updates      # upgrades from the web: hold, freeze, /api/update (api_update.py)
+    admin: Admin                     # flight recorder, snapshots, rules and the rest of SPEC section 13 (admin/)
 
     def __init__(self) -> None:
         self.runtime = None
@@ -263,6 +263,7 @@ async def _on_startup(app: web.Application) -> None:
     ctx.team_messages.start()
     ctx.storage.start()
     await ctx.gpu.start()
+    await ctx.admin.start()
     ctx.audit.log("system", "server.start", {"fake": ctx.fake})
     if ctx.env_dirty:
         # Env files that could not be written before the restart (kept in the database).
@@ -314,6 +315,7 @@ async def _on_cleanup(app: web.Application) -> None:
         await ctx.review.close()
     except Exception:
         log.exception("review.close() failed")
+    await ctx.admin.close()         # before the runtime: nothing may start a run while the others end
     for closer in (ctx.team_messages.close, ctx.code.close, ctx.runtime.close):     # no message may start a run while the others end
         try:
             await closer()
@@ -409,6 +411,7 @@ def create_app(
     ctx.storage = Storage(ctx)
     ctx.updates = api_update.Updates(ctx)
     ctx.gridctl.frozen = ctx.updates.frozen
+    ctx.admin = Admin(ctx)
 
     def _peer_mismatch(info: dict) -> None:
         # Somebody other than the program's own user listens on its socket: a compromise signal.
@@ -450,6 +453,7 @@ def create_app(
     api_code.setup_routes(app)
     api_update.setup_routes(app)
     api_gpu.setup_routes(app)
+    ctx.admin.setup_routes(app)
     vnc.setup_routes(app)
 
     app.router.add_get("/", index_handler)

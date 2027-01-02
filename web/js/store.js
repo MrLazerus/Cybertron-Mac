@@ -278,6 +278,8 @@ export function applyEvent(type, data) {
       emit(type, data);
       break;
     default:
+      // admin.<feature>: something changed in an admin feature (SPEC section 13); its open tab reads it again.
+      if (type.startsWith('admin.')) emit(type, data);
       break;
   }
 }
