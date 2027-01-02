@@ -21,6 +21,7 @@ Python 3.9+ compatible (target is 3.12), standard library only.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import grp
 import hashlib
@@ -90,6 +91,25 @@ MASKED_UIDS_FILE = "/etc/cybertron/masked-user-managers"
 # desktop refuses to start while Windows interop or Windows drives are live.
 WSL_OVERRIDE_FILE = "/etc/cybertron/allow-wsl-host-access"
 
+# Programs get no GPU and no other device (SPEC section 14). The device rule is in the two program units. Their own
+# small /dev is a folder per program that the units bind over /dev when it exists: it exists only when
+# `gridctl devices-check` has seen it work on this machine. Not in /run, which allows no device nodes. Emptied at boot
+# by tmpfiles.d.
+PROGRAM_DEV_BASE = "/var/lib/cybertron-dev"
+DEVICES_FILE = "/etc/cybertron/program-devices.json"
+DEV_NODES = {"null": (1, 3), "zero": (1, 5), "full": (1, 7), "random": (1, 8), "urandom": (1, 9), "tty": (5, 0),
+             "ptmx": (5, 2)}
+DEV_LINKS = {"fd": "/proc/self/fd", "stdin": "/proc/self/fd/0", "stdout": "/proc/self/fd/1",
+             "stderr": "/proc/self/fd/2", "log": "/run/systemd/journal/dev-log"}
+DEV_FOLDERS = ("pts", "shm")        # the units bind those of the machine over them
+DEV_TRIAL = ".trial"                # no program can have this name
+DEV_CONTROL = PROGRAM_DEV_BASE + "/.control/node"
+# Harmless to open, on no allow list, and usually there. One of them shows whether the kernel enforces the rule.
+DEV_CONTROL_SOURCES = ("/dev/fuse", "/dev/net/tun", "/dev/loop-control")
+GPU_DEVICE_RE = re.compile(r"dxg|dri|kfd|nvidia.*")
+# WSL: made by `provision.sh --wsl-keep-gpu`.
+WSL_GPU_FILE = "/etc/cybertron/allow-wsl-gpu"
+
 # Variables a resource env file may not define: they would break the session
 # wrapper or shadow the per-program config that systemd loads from <slug>.conf.
 RESERVED_ENV = frozenset(
@@ -104,7 +124,7 @@ ROOT = os.environ.get("GRIDCTL_ROOT", "").rstrip("/") if DRY else ""
 MUTATING = frozenset(
     "program-create program-delete desktop-start desktop-stop desktop-restart program-env "
     "program-sudo program-internet program-localnet firewall-sync firewall-check "
-    "update-wait update-cancel update-apply update-web feature-lock gpu-link".split()
+    "update-wait update-cancel update-apply update-web feature-lock gpu-link devices-check".split()
 )
 
 USAGE = """usage: gridctl <command> [args]
@@ -121,6 +141,8 @@ USAGE = """usage: gridctl <command> [args]
   firewall-check            verify the live rules, repair when missing (timer)
   access                    who may reach the UI port (read-only)
   wsl-lockdown              WSL: switch Windows interop off in the kernel
+  devices                   are GPUs and other devices closed for programs (read-only)
+  devices-check             try that out on this machine; programs use the result from their next start on
   allow-from-check <list>   validate a CYBERTRON_ALLOW_FROM value (read-only)
   update-policy             may the grid be upgraded from the web (read-only)
   update-wait <tag>         note that an upgrade to this release waits for the programs to finish
@@ -141,6 +163,7 @@ USAGE = """usage: gridctl <command> [args]
   list
   storage-usage             how much the home folders of the programs take up (read-only, numbers only)
   session-prep <slug>       (internal: ExecStartPre of the desktop unit)
+  devices-probe             (internal: what devices-check runs in a unit of its own)
   resolver-sync             (internal: ExecStartPost of systemd-resolved)"""
 
 
@@ -1094,6 +1117,7 @@ def firewall_apply() -> dict:
     # emptied at boot): this is what recreates the directories at boot.
     for program in programs:
         ensure_program_tmp(program["slug"])
+        ensure_program_dev(program["slug"])
     remove_legacy_wslg_link()
     if DRY:
         note("nft -f -")
@@ -1380,6 +1404,97 @@ def ensure_program_tmp(slug: str) -> None:
     make_root_dir(base, 0o700)
     make_root_dir(path, 0o1777)
     make_root_dir(path + "/.X11-unix", 0o1777)
+
+
+def program_dev_dir(slug: str) -> str:
+    return P("%s/%s" % (PROGRAM_DEV_BASE, slug))
+
+
+def make_node(path: str, major: int, minor: int) -> None:
+    if DRY:
+        open(path, "x").close()         # only root can make a device
+        return
+    os.mknod(path, stat.S_IFCHR | 0o600, os.makedev(major, minor))
+    os.chmod(path, 0o666)
+
+
+def fill_dev(path: str) -> None:
+    """A new folder with everything that belongs into a program's /dev."""
+    remove_tree(path)
+    make_root_dir(path, 0o755)
+    for name, (major, minor) in DEV_NODES.items():
+        make_node("%s/%s" % (path, name), major, minor)
+    for name, target in DEV_LINKS.items():
+        os.symlink(target, "%s/%s" % (path, name))
+    for name in DEV_FOLDERS:
+        make_root_dir("%s/%s" % (path, name), 0o755)
+
+
+def dev_fault(path: str) -> str:
+    """What is wrong with such a folder, or "". More files than ours are no fault: a program with sudo can make some."""
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return "not a folder"
+        for name, numbers in DEV_NODES.items():
+            found = os.lstat("%s/%s" % (path, name))
+            if not DRY and (not stat.S_ISCHR(found.st_mode) or stat.S_IMODE(found.st_mode) != 0o666
+                            or (os.major(found.st_rdev), os.minor(found.st_rdev)) != numbers):
+                return "%s is not the device it should be" % name
+        for name, target in DEV_LINKS.items():
+            if os.readlink("%s/%s" % (path, name)) != target:
+                return "%s points somewhere else" % name
+        for name in DEV_FOLDERS:
+            if not stat.S_ISDIR(os.lstat("%s/%s" % (path, name)).st_mode):
+                return "%s is not a folder" % name
+    except OSError as exc:
+        return exc.strerror or "cannot be read"
+    return ""
+
+
+def retire_dev(path: str) -> None:
+    """Out of the way, but not deleted: a running desktop has this very folder as its /dev, and would lose /dev/null.
+    The next start of the machine deletes it."""
+    if os.path.lexists(path):
+        note("retire %s" % path)
+        if files_are_real():
+            os.rename(path, "%s/.old-%s-%d" % (os.path.dirname(path), os.path.basename(path), time.time_ns()))
+
+
+def make_dev_base() -> None:
+    base = P(PROGRAM_DEV_BASE)
+    os.makedirs(os.path.dirname(base), mode=0o755, exist_ok=True)
+    make_root_dir(base, 0o711)          # the trial does not run as root and has to get to its test device
+
+
+def ensure_program_dev(slug: str, fresh: bool = False) -> None:
+    """The program's own /dev, when it is known to work here, and otherwise none. Like the private /tmp it has to be
+    there before a unit starts, but it is never a reason not to start: without it the device rule stands alone.
+    fresh: replace a good one too (between stop and start)."""
+    path = program_dev_dir(slug)
+    wanted = read_json_file(DEVICES_FILE).get("private") is True
+    try:
+        if fresh or not wanted:
+            retire_dev(path)
+        if not wanted or not dev_fault(path):
+            return
+        note("mkdir %s (private /dev of %s)" % (path, program_user(slug)))
+        if not files_are_real():
+            return
+        make_dev_base()
+        staging = P("%s/.new-%s" % (PROGRAM_DEV_BASE, slug))
+        fill_dev(staging)
+        fault = dev_fault(staging)
+        if fault:
+            raise OSError(errno.EIO, fault)
+        retire_dev(path)
+        os.rename(staging, path)
+    except OSError as exc:
+        journal("no private /dev for program '%s' (%s); the device rule alone keeps devices closed"
+                % (slug, exc.strerror or exc))
+        try:
+            retire_dev(path)
+        except OSError:
+            pass
 
 
 def clean_x_leftovers(slug: str, display: int) -> None:
@@ -1861,6 +1976,10 @@ def cmd_program_delete(slug: str) -> dict:
         note("remove %s" % program_tmp_dir(slug))
         if files_are_real():
             remove_tree(program_tmp_dir(slug))
+    if os.path.lexists(program_dev_dir(slug)):
+        note("remove %s" % program_dev_dir(slug))
+        if files_are_real():
+            remove_tree(program_dev_dir(slug))
     firewall = firewall_soft()
     return {"ok": True, "slug": slug, "removed_user": removed_user, "firewall": firewall}
 
@@ -1872,6 +1991,7 @@ def cmd_desktop(action: str, slug: str) -> dict:
     if action == "start":
         firewall_ensure(slug)
         ensure_program_tmp(slug)
+        ensure_program_dev(slug)
         start_units(slug)
     elif action == "stop":
         stop_units(slug)
@@ -1880,6 +2000,7 @@ def cmd_desktop(action: str, slug: str) -> dict:
         stop_units(slug, check=False)
         firewall_ensure(slug)
         ensure_program_tmp(slug)
+        ensure_program_dev(slug, fresh=True)
         start_units(slug)
     return {
         "ok": True,
@@ -2054,6 +2175,7 @@ def cmd_firewall_check() -> dict:
     programs = firewall_programs()
     for program in programs:
         ensure_program_tmp(program["slug"])
+        ensure_program_dev(program["slug"])
     missing = firewall_missing(programs, server_port())
     if missing:
         journal("firewall rules missing for: %s - reloading" % ", ".join(missing))
@@ -2626,6 +2748,15 @@ def unit_facts(units: list) -> dict:
     return facts
 
 
+def is_sudo_itself(pid: int) -> bool:
+    """This is the program sudo, not what it has started. It is root already while it asks for a password, and everybody can
+    start it. What it runs after a yes is a process of its own."""
+    try:
+        return os.path.samestat(os.stat("/proc/%d/exe" % pid), os.stat("/usr/bin/sudo"))
+    except OSError:
+        return False
+
+
 def root_in_group(group: str) -> bool:
     """A process of root in this control group or below it."""
     if not group.startswith("/") or group == "/":
@@ -2636,7 +2767,7 @@ def root_in_group(group: str) -> bool:
                 pids = handle.read().split()
         except OSError:
             continue
-        if any(process_uid(int(pid)) == 0 for pid in pids):
+        if any(process_uid(int(pid)) == 0 and not is_sudo_itself(int(pid)) for pid in pids):
             return True
     return False
 
@@ -2892,6 +3023,223 @@ def dispatch_gpu(command: str, args: list) -> dict:
 
 
 # --------------------------------------------------------------------------
+# no devices for programs (SPEC section 14)
+# --------------------------------------------------------------------------
+
+def open_result(path: str) -> str:
+    """"open", or the name of the error."""
+    try:
+        os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC))
+        return "open"
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, str(exc.errno))
+
+
+def gpu_devices() -> list:
+    """The GPU devices that can be opened from here."""
+    found = []
+    for name in sorted(os.listdir("/dev")):
+        if GPU_DEVICE_RE.fullmatch(name):
+            path = "/dev/" + name
+            inside = [os.path.join(folder, file) for folder, _, files in os.walk(path) for file in files]
+            found += [item for item in (inside if os.path.isdir(path) else [path]) if open_result(item) == "open"]
+    return found
+
+
+def try_terminal() -> None:
+    master, slave = os.openpty()
+    try:
+        os.write(slave, b"x")
+        if os.read(master, 1) != b"x":
+            raise OSError(errno.EIO, "nothing came through")
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def try_shared_memory() -> None:
+    with tempfile.TemporaryFile(dir="/dev/shm") as handle:
+        handle.write(b"x")
+
+
+def cmd_devices_probe() -> dict:
+    """Runs inside a unit that has the settings of a program unit, and not as root. Says what it finds, decides
+    nothing."""
+    problems = []
+    for name in DEV_NODES:
+        result = open_result("/dev/" + name)
+        if result != "open" and (name, result) != ("tty", "ENXIO"):     # there is no terminal here, which is fine
+            problems.append("%s: %s" % (name, result))
+    for name, attempt in (("terminal", try_terminal), ("shared memory", try_shared_memory)):
+        try:
+            attempt()
+        except OSError as exc:
+            problems.append("%s: %s" % (name, errno.errorcode.get(exc.errno, "failed")))
+    return {"problems": problems, "seen": sorted(os.listdir("/dev")), "gpu": gpu_devices(),
+            "control": open_result(DEV_CONTROL)}
+
+
+def device_settings(text: str) -> list:
+    """The settings of a program unit that decide about devices, for systemd-run: the trial uses what the unit says."""
+    settings = []
+    for line in text.splitlines():
+        key, _, value = line.strip().partition("=")
+        if key in ("DevicePolicy", "DeviceAllow", "InaccessiblePaths") or (key == "BindPaths" and ":/dev" in value):
+            settings += ["-p", "%s=%s" % (key, value.replace("%i", DEV_TRIAL))]
+    return settings
+
+
+def devices_trial() -> dict:
+    """What devices-probe says in such a unit; {} when it did not get that far."""
+    try:
+        with open(P("/etc/systemd/system/cybertron-programd@.service"), "r", encoding="utf-8") as handle:
+            settings = device_settings(handle.read())
+    except OSError:
+        return {}
+    if "DevicePolicy=closed" not in settings:
+        return {}
+    _, out, _ = run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "-p", "User=" + SERVICE_USER,
+                     "-p", "RuntimeMaxSec=30", *settings, INSTALL_DIR + "/vm/gridctl", "devices-probe"],
+                    check=False, input_text="", timeout=60)
+    try:
+        answer = json.loads(out.strip().splitlines()[-1])
+        return answer if isinstance(answer["problems"], list) and isinstance(answer["seen"], list) else {}
+    except (ValueError, IndexError, KeyError, TypeError):
+        return {}
+
+
+def make_control() -> bool:
+    """A test device that root can open from out here. Without that, a refusal in the unit would prove nothing."""
+    for source in DEV_CONTROL_SOURCES:
+        try:
+            found = os.stat(source)
+            if stat.S_ISCHR(found.st_mode) and open_result(source) == "open":
+                folder = os.path.dirname(P(DEV_CONTROL))
+                remove_tree(folder)
+                make_root_dir(folder, 0o755)
+                make_node(P(DEV_CONTROL), os.major(found.st_rdev), os.minor(found.st_rdev))
+                if open_result(P(DEV_CONTROL)) == "open":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def private_dev_problem(answer: dict) -> str:
+    if not answer:
+        return "the trial did not run"
+    if answer["problems"]:
+        return ", ".join(map(str, answer["problems"]))
+    if set(answer["seen"]) != {*DEV_NODES, *DEV_LINKS, *DEV_FOLDERS}:
+        return "the trial still saw another /dev"
+    return ""
+
+
+def cmd_devices_check() -> dict:
+    """Tries both layers in a unit of its own, before a program depends on them. When the private /dev does not work,
+    the trial is repeated without it, and the programs go on with the device rule alone. Called by provision.sh. Not at
+    boot: a unit that waits for another one there could wait for ever."""
+    trial, answer, control = program_dev_dir(DEV_TRIAL), {}, False
+    problem = "the folder could not be made"
+    try:
+        if files_are_real():
+            try:
+                make_dev_base()
+                control = make_control()
+                fill_dev(trial)
+                problem = dev_fault(trial)
+            except OSError as exc:
+                problem = exc.strerror or problem
+        if not problem:
+            answer = devices_trial()
+            problem = private_dev_problem(answer)
+        if problem:
+            if files_are_real():
+                remove_tree(trial)
+            answer = devices_trial()
+    finally:
+        if files_are_real():
+            remove_tree(trial)
+            remove_tree(os.path.dirname(P(DEV_CONTROL)))
+    # EPERM is what the device rule answers. File modes and mount options say EACCES.
+    rule = {"EPERM": "on", "open": "off"}.get(answer.get("control"), "unknown") if control else "unknown"
+    write_file(P(DEVICES_FILE), json.dumps({
+        "schema": 1, "checked_at": utc(time.time()), "rule": rule, "private": not problem, "reason": problem,
+        "problems": answer.get("problems", []), "gpu": answer.get("gpu", [])}, sort_keys=True) + "\n", 0o644)
+    for slug, _ in all_confs():
+        ensure_program_dev(slug)
+    return cmd_devices()
+
+
+def devices_summary(found: dict) -> str:
+    """One plain sentence for the report of provision.sh. It claims nothing that was not seen."""
+    if not found:
+        return "not checked yet"
+    rule, private = found.get("rule"), found.get("private") is True
+    if found.get("gpu"):
+        text = "NOT CLOSED: a program could open a GPU, so desktops do not start"
+    elif private:
+        text = {"on": "closed for programs (device rule and a private /dev)",
+                "off": "closed by a private /dev alone; this computer does not enforce the device rule",
+                }.get(rule, "closed by a private /dev; whether the device rule works could not be checked")
+    else:
+        text = {"on": "closed by the device rule alone; the private /dev does not work here (%s)",
+                "off": "NOT CLOSED: neither the device rule nor the private /dev works here (%s)",
+                }.get(rule, "NOT CONFIRMED: the private /dev does not work here (%s), and the device rule could not "
+                            "be checked") % (found.get("reason") or "unknown reason")
+    if found.get("problems"):
+        text += "; programs may miss something they need (%s)" % ", ".join(map(str, found["problems"]))
+    return text
+
+
+def old_dev_programs() -> list:
+    """Programs whose desktop runs with another /dev than it would get now."""
+    found = []
+    for slug, _ in all_confs():
+        _, out, _ = run(["systemctl", "show", "-p", "MainPID", "--value", unit_desktop(slug)], check=False, timeout=20)
+        pid = out.strip()
+        if not pid.isdigit() or pid == "0":
+            continue
+        try:
+            same = os.path.samefile("/proc/%s/root/dev" % pid, program_dev_dir(slug))
+        except OSError:
+            same = False
+        if not same:
+            found.append(slug)
+    return found
+
+
+def wsl_conf_value(text: str, section: str, key: str) -> str:
+    """The last value of a key in its own section, in lower case; "" when it is not there."""
+    inside, value = False, ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            inside = line[1:-1].strip().lower() == section
+        elif inside and "=" in line and line[0] not in "#;" and line.split("=", 1)[0].strip().lower() == key:
+            value = line.split("=", 1)[1].strip().lower()
+    return value
+
+
+def cmd_devices() -> dict:
+    found = read_json_file(DEVICES_FILE)
+    result = {"rule": found.get("rule", "unknown"), "private": found.get("private") is True,
+              "checked_at": found.get("checked_at"), "summary": devices_summary(found), "restart": []}
+    if result["private"]:
+        result["restart"] = old_dev_programs()
+    if is_wsl():
+        try:
+            with open(P("/etc/wsl.conf"), "r", errors="replace") as handle:
+                text = handle.read(1 << 20)
+        except OSError:
+            text = ""
+        result["wsl"] = {"kept": os.path.exists(P(WSL_GPU_FILE)),
+                         "libraries_off": wsl_conf_value(text, "automount", "ldconfig") == "false",
+                         "gpu_off": wsl_conf_value(text, "gpu", "enabled") == "false"}
+    return result
+
+
+# --------------------------------------------------------------------------
 # entry point
 # --------------------------------------------------------------------------
 
@@ -2940,6 +3288,15 @@ def dispatch(command: str, args: list) -> dict:
     if command == "wsl-lockdown":
         need(args, 0)
         return cmd_wsl_lockdown()
+    if command == "devices":
+        need(args, 0)
+        return cmd_devices()
+    if command == "devices-check":
+        need(args, 0)
+        return cmd_devices_check()
+    if command == "devices-probe":
+        need(args, 0)
+        return cmd_devices_probe()
     if command == "allow-from-check":
         need(args, 1)
         return cmd_allow_from_check(args[0])
@@ -3003,7 +3360,7 @@ def main(argv: list) -> int:
     try:
         if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
             raise UsageError(USAGE)
-        if not DRY and os.geteuid() != 0:
+        if not DRY and os.geteuid() != 0 and argv[1:] != ["devices-probe"]:
             raise GridError("gridctl must run as root (sudo -n /opt/cybertron/vm/gridctl ...)")
         command = argv[1]
         lock = acquire_lock() if needs_lock(command, argv[2:]) else None

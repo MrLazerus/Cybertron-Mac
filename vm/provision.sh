@@ -56,6 +56,11 @@
 #                       write your Windows files and run Windows programs as you.
 #                       Without it /etc/wsl.conf gets [interop] enabled=false,
 #                       appendWindowsPath=false and [automount] enabled=false.
+#   --wsl-keep-gpu      WSL only: keep the Windows GPU and its libraries for this
+#                       distribution, for something you installed in it yourself.
+#                       Programs get no GPU either way. Without it /etc/wsl.conf gets
+#                       [gpu] enabled=false and [automount] ldconfig=false. Kept on
+#                       re-runs (/etc/cybertron/allow-wsl-gpu; delete the file to undo)
 #   --web-updates on|off
 #                       may a newer release be installed from the web, by whoever can
 #                       use the UI? Off until it is switched on, here or with the switch
@@ -125,6 +130,7 @@ OPT_NO_START=0
 OPT_ALLOW_UNSUPPORTED=0
 OPT_ALLOW_NO_SANDBOX=0
 OPT_WSL_KEEP=0
+OPT_WSL_KEEP_GPU=0
 OPT_UNINSTALL=0
 OPT_REMOVE_OLD=0
 OPT_AUTH=""
@@ -174,6 +180,7 @@ while [ $# -gt 0 ]; do
         --allow-unsupported) OPT_ALLOW_UNSUPPORTED=1; shift ;;
         --allow-no-sandbox) OPT_ALLOW_NO_SANDBOX=1; shift ;;
         --wsl-keep-windows-drives) OPT_WSL_KEEP=1; shift ;;
+        --wsl-keep-gpu) OPT_WSL_KEEP_GPU=1; shift ;;
         --uninstall) OPT_UNINSTALL=1; shift ;;
         --remove-old-programs) OPT_REMOVE_OLD=1; shift ;;
         --allow-downgrade) OPT_ALLOW_DOWNGRADE=1; shift ;;
@@ -681,7 +688,7 @@ except OSError: pass' "$link" >/dev/null 2>&1 || true
     if [ -L /etc/binfmt.d/WSLInterop.conf ] && [ "$(readlink /etc/binfmt.d/WSLInterop.conf)" = /dev/null ]; then
         rm -f /etc/binfmt.d/WSLInterop.conf
     fi
-    rm -rf "$ETC_DIR" "$DATA_DIR" /var/lib/cybertron-tmp /run/cybertron /run/cybertron-hostgpu "$INSTALL_DIR"
+    rm -rf "$ETC_DIR" "$DATA_DIR" /var/lib/cybertron-tmp /var/lib/cybertron-dev /run/cybertron /run/cybertron-hostgpu "$INSTALL_DIR"
     # what an upgrade leaves: the version before, and the trust root
     rm -rf "$INSTALL_DIR.prev" "$INSTALL_DIR.prev.tmp" "$INSTALL_DIR.failed" "$INSTALL_DIR.reserve" "$TRUST_DIR"
     # and what a run of this script that was stopped leaves
@@ -795,6 +802,7 @@ wsl_host_exposure() {
     printf '%s' "$found"
 }
 
+WSL_GPU_CHANGED=0
 if [ "$IS_WSL" -eq 1 ]; then
     # /etc/wsl.conf (read by WSL when the distribution starts):
     #  - systemd must run
@@ -820,6 +828,17 @@ if [ "$IS_WSL" -eq 1 ]; then
             rm -f /etc/binfmt.d/WSLInterop.conf
         fi
     fi
+    # The Windows GPU: nothing of Cybertron in this distribution needs it, and programs must not have it.
+    # ldconfig=false keeps its libraries out of the search path of every program.
+    wsl_gpu_before="$(cat /etc/wsl.conf)"
+    if [ "$OPT_WSL_KEEP_GPU" -eq 0 ] && [ ! -e "$ETC_DIR/allow-wsl-gpu" ]; then
+        wsl_conf_set /etc/wsl.conf automount ldconfig false
+        wsl_conf_set /etc/wsl.conf gpu enabled false
+    else
+        wsl_conf_set /etc/wsl.conf automount ldconfig true
+        wsl_conf_set /etc/wsl.conf gpu enabled true
+    fi
+    if [ "$wsl_gpu_before" != "$(cat /etc/wsl.conf)" ]; then WSL_GPU_CHANGED=1; fi
     if [ "$wsl_conf_before" != "$(cat /etc/wsl.conf)" ]; then
         log "updated /etc/wsl.conf (applies when the distribution restarts)"
     fi
@@ -1401,6 +1420,11 @@ if [ "$IS_WSL" -eq 1 ] && [ "$OPT_WSL_KEEP" -eq 1 ]; then
 else
     rm -f "$ETC_DIR/allow-wsl-host-access"
 fi
+# Sticky, like allow-no-sandbox: the Windows installer does not know this option.
+if [ "$IS_WSL" -eq 1 ] && [ "$OPT_WSL_KEEP_GPU" -eq 1 ]; then
+    : > "$ETC_DIR/allow-wsl-gpu"
+    chmod 0644 "$ETC_DIR/allow-wsl-gpu"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. code -> /opt/cybertron
@@ -1474,6 +1498,8 @@ d /run/cybertron-hostgpu 0750 root cybertron -
 # Private /tmp of every program (<dir>/<slug>, bind-mounted over /tmp in its
 # units). "D": emptied at boot like /tmp; gridctl recreates the subdirectories.
 D /var/lib/cybertron-tmp 0700 root root -
+# The same for the small /dev of every program (see `gridctl devices-check`).
+D /var/lib/cybertron-dev 0711 root root -
 TMPFILES
 systemd-tmpfiles --create /etc/tmpfiles.d/cybertron.conf
 
@@ -1518,6 +1544,10 @@ for unit in cybertron.service cybertron-firewall.service cybertron-firewall-chec
     install -m 0644 -o root -g root "$INSTALL_DIR/vm/systemd/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
+
+# Programs get no GPU and no other device. Whether that works here is tried in a unit of its own, before
+# a program starts with it; what does not work is left out, and the report at the end says so.
+"$INSTALL_DIR/vm/gridctl" devices-check >/dev/null || warn "could not check whether devices are closed for programs"
 
 # The VM must never suspend under the programs (desktop images auto-suspend when idle).
 if [ "$IS_WSL" -eq 0 ]; then
@@ -1657,6 +1687,15 @@ fi
 if "$INSTALL_DIR/vm/gridctl" update-policy 2>/dev/null | grep -q '"allowed": true'; then
     echo "  Web upgrades: on - whoever can use the UI may install a newer signed release"
     echo "                Turn them off in Settings > Updates, or: sudo $INSTALL_DIR/vm/gridctl update-web off"
+fi
+DEVICES_JSON="$("$INSTALL_DIR/vm/gridctl" devices 2>/dev/null || true)"
+DEVICES_SUMMARY="$(printf '%s' "$DEVICES_JSON" | sed -n 's/.*"summary": *"\([^"]*\)".*/\1/p')"
+echo "  GPU and devices:  ${DEVICES_SUMMARY:-unknown (run: sudo $INSTALL_DIR/vm/gridctl devices)}"
+if [ "$WSL_GPU_CHANGED" -eq 1 ]; then
+    echo
+    echo "  RESTART NEEDED for the GPU setting in /etc/wsl.conf. From Windows (PowerShell):"
+    echo "      wsl --terminate ${WSL_DISTRO_NAME:-<distro>}      (or: wsl --shutdown)"
+    echo "  then start Cybertron again. Until then the line above is what keeps programs from the GPU."
 fi
 if [ -n "$WSL_EXPOSURE" ]; then
     echo

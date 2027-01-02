@@ -191,9 +191,12 @@ class TestSystemdUnits(unittest.TestCase):
         self.assertEqual(values(unit, svc, "PAMName"), [])
         self.assertEqual(values(unit, svc, "KillMode"), ["control-group"])
         # one private /tmp per program (X lock + socket out of reach of other programs)
-        self.assertEqual(values(unit, svc, "BindPaths"), ["/var/lib/cybertron-tmp/%i:/tmp"])
+        # and its own small /dev where that works ("-": without it the unit still starts), see test_no_gpu_passthrough.py
+        self.assertEqual(values(unit, svc, "BindPaths"), [
+            "/var/lib/cybertron-tmp/%i:/tmp", "-/var/lib/cybertron-dev/%i:/dev", "-/dev/pts:/dev/pts", "-/dev/shm:/dev/shm"])
         hidden = " ".join(values(unit, svc, "InaccessiblePaths")).split()
-        for path in ("-/var/lib/cybertron", "-/etc/cybertron/setup-token", "-/mnt/wslg", "-/run/WSL"):
+        for path in ("-/var/lib/cybertron", "-/etc/cybertron/setup-token", "-/mnt/wslg", "-/run/WSL",
+                     "-/usr/lib/wsl", "-/dev/dxg", "-/dev/dri", "-/dev/kfd", "-/dev/nvidiactl"):
             self.assertIn(path, hidden)
         # fail closed without Requires= (which would stop desktops on a firewall restart)
         self.assertIn("cybertron-firewall.service", " ".join(values(unit, "Unit", "After")))
@@ -464,6 +467,7 @@ class TestProvision(unittest.TestCase):
         self.assertIn('subject.isInGroup("cybertron-programs")', text)
         self.assertIn("return polkit.Result.NO;", text)
         self.assertIn("D /var/lib/cybertron-tmp 0700 root root -", text)
+        self.assertIn("D /var/lib/cybertron-dev 0711 root root -", text)
         self.assertIn("ExecStartPost=+-/opt/cybertron/vm/gridctl resolver-sync", text)
         self.assertIn("/etc/systemd/system/systemd-resolved.service.d/cybertron.conf", text)
 
@@ -476,7 +480,9 @@ class TestProvision(unittest.TestCase):
         for call in ("wsl_conf_set /etc/wsl.conf boot systemd true",
                      "wsl_conf_set /etc/wsl.conf interop enabled false",
                      "wsl_conf_set /etc/wsl.conf interop appendWindowsPath false",
-                     "wsl_conf_set /etc/wsl.conf automount enabled false"):
+                     "wsl_conf_set /etc/wsl.conf automount enabled false",
+                     "wsl_conf_set /etc/wsl.conf automount ldconfig false",
+                     "wsl_conf_set /etc/wsl.conf gpu enabled false"):
             self.assertIn(call, text)
         # written in the same pass that enables systemd (one distro restart applies everything)
         self.assertLess(text.index("wsl_conf_set /etc/wsl.conf automount enabled false"),
@@ -560,7 +566,7 @@ class TestProvision(unittest.TestCase):
         proc = subprocess.run([BASH, script, "--help"], stdout=subprocess.PIPE, universal_newlines=True)
         self.assertEqual(proc.returncode, 0)
         self.assertIn("--skip-packages", proc.stdout)
-        for option in ("--allow-no-sandbox", "--wsl-keep-windows-drives", "--uninstall", "--restart-programs"):
+        for option in ("--allow-no-sandbox", "--wsl-keep-windows-drives", "--wsl-keep-gpu", "--uninstall", "--restart-programs"):
             self.assertIn(option, proc.stdout)
         self.assertNotIn("set -Eeuo", proc.stdout)
 

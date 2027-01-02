@@ -95,6 +95,9 @@ print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
 | `gpu-request put` / `gpu-request wait <1-50>` | one line from a closed list, on stdin, for the computer; `wait` takes it out (only the launcher) → `{"request":"..."}`, empty when there was none |
 | `gpu-host-state offer\|beside\|progress` | only for the launcher: what the computer says about its GPU, one JSON object on stdin |
 | `gpu-host-bundle` | only for the launcher: the signed files of an upgrade for the computer, as a tar file on stdout (no JSON) |
+| `devices` | read-only: `{"rule":"on\|off\|unknown","private":bool,"checked_at","summary":str,"restart":[slug]}`, are GPUs and other devices closed for programs (§14). `restart`: desktops that still run with an older `/dev`. Under WSL also `"wsl":{"kept","libraries_off","gpu_off"}`, which is what `/etc/wsl.conf` says, not what is in effect |
+| `devices-check` | tries both layers in a unit of its own and writes `/etc/cybertron/program-devices.json`; run by `provision.sh` |
+| `devices-probe` | internal, the only command that runs without root: what `devices-check` starts in that unit |
 | `list` | `{"programs":[{"slug":..,"display":..,"desktop":..,"programd":..,"sudo":bool}]}` |
 
 `update-apply` also refuses while `grid.db-wal` is larger than 64 MiB (§4.6, Storage; only its size is looked at).
@@ -1669,6 +1672,25 @@ server, after the computer was heard, it leaves `on` by itself when nothing is i
 already; something new to install is a new question. The audit log says so. If the installed version brought newer files for the
 computer (`/opt/cybertron/hostgpu/host-bundle.tar` and `.sig`), it asks with `host-update` first. The computer fetches them with
 `gpu-host-bundle` and checks the signature against its own list of keys.
+
+**Programs never get a GPU device.** Jobs run outside the programs' machine; no GPU is ever passed into the grid, on any platform. This
+holds for a container too, should there be one, and a later Windows or Linux backend has to run its jobs in an environment of its own.
+Both program units have two layers:
+
+1. `DevicePolicy=closed` with `DeviceAllow=` for `null`, `zero`, `full`, `random`, `urandom`, `tty`, `ptmx` and `char-pts`. No FUSE, loop, tunnel or
+   KVM device. Not `PrivateDevices=`, which implies `NoNewPrivileges=` in a unit with `User=` and would break sudo.
+2. A small `/dev` with only those, `pts`, `shm` and the usual links: `/var/lib/cybertron-dev/<slug>`, made by `gridctl`, bound with
+   `BindPaths=-…:/dev`. Without the folder the unit starts with the ordinary `/dev`, and layer 1 stands alone.
+
+`gridctl devices-check` starts a unit with the same settings (`systemd-run`, read from the installed unit file) as user `cybertron`, opens each
+device, a terminal and shared memory, and tries a harmless device that is not on the list and that root could open outside. Only
+`EPERM` counts as the device rule at work. If the private `/dev` does not work there, it is not used, and the trial is repeated
+without it. A folder that a running desktop may use is renamed, never emptied; the next start of the machine deletes it.
+`device-gate.sh` runs first in both units and ends them with 77 when a GPU can be opened from inside. A missing layer alone does
+not stop a desktop.
+
+Under WSL `provision.sh` writes `[automount] ldconfig=false` and `[gpu] enabled=false`. `--wsl-keep-gpu` writes `true` instead and is remembered in
+`/etc/cybertron/allow-wsl-gpu`; programs get no GPU either way. Model calls are made by the control server, so none of this touches them.
 
 **Older versions** ignore the column `host_gpu_tools` and the tables `gpu_jobs`, `gpu_unit_budgets` and `gpu_unit_hours`, and keep them
 (`tests/test_gpu_compat.py`). Hours of units that an older version deleted are removed at the next start.

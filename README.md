@@ -676,7 +676,10 @@ What it does **not** protect against - read this before giving a program real cr
   mounts your Windows drives readable *and writable* (`/mnt/c`). `provision.sh` therefore writes
   `[interop] enabled=false`, `appendWindowsPath=false` and `[automount] enabled=false` to
   `/etc/wsl.conf`, and hides WSLg (`/mnt/wslg`, the X/Wayland server that draws on your Windows
-  desktop) from the programs. **This applies after the distribution restarts** (`wsl --terminate
+  desktop) from the programs. It also switches off the Windows GPU for this distribution
+  (`[gpu] enabled=false`, `[automount] ldconfig=false`). If you installed something in it yourself that
+  needs the GPU, run `provision.sh --skip-packages --wsl-keep-gpu`; programs still get none.
+  **This applies after the distribution restarts** (`wsl --terminate
   <distro>` or `wsl --shutdown`; the Windows installer does it for you); until then program desktops
   refuse to start. `--wsl-keep-windows-drives` (Windows installer: `-KeepWindowsDrives`) keeps the Windows access - for every program. A program
   with `allow sudo` can undo all of it. For a machine that only runs Cybertron in WSL, also set
@@ -774,6 +777,10 @@ programs may ask. What to know:
   program starts, and cannot be turned on while one runs.
 - **Off and Stop all work at any time,** and the kill switch ends GPU jobs as well. If the GPU part of your computer does not answer
   at that moment, it is told again at the next contact, and no new job starts before that.
+- **Programs never see the GPU itself.** Only an approved job uses it, outside the programs' machine. Programs also cannot open any
+  other device, so tools that need one (FUSE mounts, VPN tunnels, KVM) do not work in a program. The installer's last lines say
+  under "GPU and devices" whether this could be confirmed on your computer. Desktops that were running during the upgrade that
+  brought this keep their old `/dev` until you restart them. A program with `allow sudo` can undo it.
 - **What is in a dataset can end up in the model.** Cybertron refuses a dataset that contains a secret of the program word for
   word. It does not recognize other private things. A model that you add to Ollama can be used by everybody who uses that Ollama.
 
@@ -945,6 +952,8 @@ systemd is running (`wsl -d Cybertron -u root systemctl is-system-running`; use 
 
 **The desktop pane stays on "starting" or shows a stopped desktop.**
 `journalctl -u cybertron-desktop@<slug> -n 80`. Typical causes:
+- *"programs could reach the computer's devices"*: a GPU could be opened from inside the program, so it was stopped. Run
+  `sudo bash /opt/cybertron/vm/provision.sh --skip-packages`, then `sudo /opt/cybertron/vm/gridctl devices`.
 - *Xtigervnc refuses an option* (different TigerVNC build): the one invocation is in
   `/opt/cybertron/vm/session/desktop-session.sh`; the TCP-listener flags can be replaced without
   editing it by writing them to `/etc/cybertron/xvnc-tcp-flags` (for example `-localhost`).

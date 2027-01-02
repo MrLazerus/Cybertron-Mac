@@ -949,8 +949,9 @@ class TestWatchdogCommands(GridctlCase):
 
     def test_wslg_display_is_never_linked_for_programs(self):
         source = GRIDCTL.read_text()
-        self.assertEqual(source.count("os.symlink("), 1)
-        self.assertIn('os.symlink("/dev/null", link)', source)  # the user@<uid> mask, nothing else
+        self.assertEqual(source.count("os.symlink("), 2)
+        self.assertIn('os.symlink("/dev/null", link)', source)  # the user@<uid> mask
+        self.assertIn('os.symlink(target, "%s/%s" % (path, name))', source)  # fd, stdin, ... of a private /dev: DEV_LINKS
         self.assertNotIn("umount", source)  # the shared /tmp/.X11-unix is left alone now
 
 

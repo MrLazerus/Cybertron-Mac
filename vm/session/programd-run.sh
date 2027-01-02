@@ -14,6 +14,10 @@ case "${DISPLAY_NUM:-}" in
     ""|*[!0-9]*) echo "programd-run: DISPLAY_NUM missing for ${slug}" >&2; exit 78 ;;
 esac
 
+# No desktop and no tools while a GPU can be opened from in here (any other exit code is no answer).
+/opt/cybertron/vm/session/device-gate.sh
+if [ "$?" -eq 77 ]; then exit 77; fi
+
 run_dir="/run/cybertron/${slug}"
 session_env="${run_dir}/session.env"
 

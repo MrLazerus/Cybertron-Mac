@@ -896,6 +896,7 @@ class TableTests(FolderCase):
             "/etc/cybertron/programs", "/etc/sudoers.d/cybertron-program-", "/etc/cybertron/masked-user-managers",
             "/etc/systemd/system/user@", "/etc/cron.deny", "/etc/at.deny", "/etc/dbus-1/system.d/", "/var/lib/cybertron-tmp",
             "/var/lib/systemd/linger", "/var/spool/cron/crontabs"),
+        "what was seen on this machine: every installation tries it again": ("/etc/cybertron/program-devices.json",),
         "no settings in it": ("/etc/cybertron/.lock", "/etc/cybertron/.gridctl.lock", "/etc/cybertron/.storage-usage.lock"),
         "switched off or locked during an upgrade, that has to stay so after a rollback": (
             "/etc/cybertron/web-updates", "/etc/cybertron/lock-"),

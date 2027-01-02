@@ -35,8 +35,29 @@ OOMScoreAdjust=200
 # implies it) must stay off because allow_sudo can be toggled at any time.
 ProtectProc=invisible
 InaccessiblePaths=-/var/lib/cybertron -/etc/cybertron/setup-token -/mnt/wslg -/run/WSL
+# The Windows GPU libraries and the usual GPU devices, see the desktop unit.
+InaccessiblePaths=-/usr/lib/wsl -/dev/dxg -/dev/dri -/dev/kfd -/dev/nvidiactl -/dev/nvidia0 -/dev/nvidia-uvm
 # The program's private /tmp, the same directory the desktop unit mounts.
 BindPaths=/var/lib/cybertron-tmp/%i:/tmp
+# Programs get no GPU and no other device of the machine (SPEC section 14). Not PrivateDevices=: it implies
+# NoNewPrivileges= here. Two layers instead, the same in both program units:
+# 1. The kernel refuses every device that is not listed, whatever is in /dev. "closed" allows most of these by
+#    itself; they are written out so that nobody has to look that up.
+DevicePolicy=closed
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero rw
+DeviceAllow=/dev/full rw
+DeviceAllow=/dev/random rw
+DeviceAllow=/dev/urandom rw
+DeviceAllow=/dev/tty rw
+DeviceAllow=/dev/ptmx rw
+DeviceAllow=char-pts rw
+# 2. A /dev of their own with only these in it. gridctl makes the folder, and only after `gridctl devices-check`
+#    has seen it work on this machine. "-": without the folder the unit starts with the ordinary /dev, and then
+#    layer 1 alone keeps the devices closed. Terminals and shared memory are those of the machine.
+BindPaths=-/var/lib/cybertron-dev/%i:/dev
+BindPaths=-/dev/pts:/dev/pts
+BindPaths=-/dev/shm:/dev/shm
 
 [Install]
 WantedBy=multi-user.target

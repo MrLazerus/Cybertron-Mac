@@ -34,6 +34,10 @@ case "$slug" in
     ""|*[!a-z0-9-]*|[!a-z]*) echo "desktop-session: invalid slug" >&2; exit 64 ;;
 esac
 
+# No desktop and no tools while a GPU can be opened from in here (any other exit code is no answer).
+/opt/cybertron/vm/session/device-gate.sh
+if [ "$?" -eq 77 ]; then exit 77; fi
+
 conf="/etc/cybertron/programs/${slug}.conf"
 if [ -z "${DISPLAY_NUM:-}" ] && [ -r "$conf" ]; then
     # root-owned 0644 file with KEY=value lines only

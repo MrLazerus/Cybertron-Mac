@@ -334,6 +334,7 @@ PROVISION_OPTIONS = {
     "--allow-unsupported": "never",
     "--allow-no-sandbox": "not passed: the file it makes stays",
     "--wsl-keep-windows-drives": "passed when /etc/cybertron/allow-wsl-host-access exists",
+    "--wsl-keep-gpu": "not passed: the file it makes stays",
     "--uninstall": "never",
     "--remove-old-programs": "never",
     "--allow-downgrade": "never",
@@ -569,7 +570,7 @@ def ask_new_updater(machine: Machine, updater: Path, *folder: Path) -> None:
 # old provision.sh would refuse to run.
 SYSTEM_FILES = (
     LAYOUT, ETC + "/cybertron.env", ETC + "/setup-token", ETC + "/browser", ETC + "/allow-no-sandbox",
-    ETC + "/allow-wsl-host-access", "/etc/wsl.conf", "/etc/binfmt.d/WSLInterop.conf",
+    ETC + "/allow-wsl-host-access", ETC + "/allow-wsl-gpu", "/etc/wsl.conf", "/etc/binfmt.d/WSLInterop.conf",
     "/etc/opt/chrome/policies/managed/cybertron.json", "/etc/chromium/policies/managed/cybertron.json",
 )
 # In these folders every file with "cybertron" in its name belongs to us, also one that only a new version has.
