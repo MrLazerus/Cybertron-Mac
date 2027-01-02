@@ -41,6 +41,18 @@ _SECRET_KEY = re.compile(r"(?i)password|passwd|passphrase|secret|api[_-]?key|acc
                          r"^(?:auth(?:orization)?|cookie|token|[\w-]*[_-]token)$")
 
 
+def _forms(secret: str) -> list[str]:
+    """A secret as it stands in a text, and encoded. In base64 the letters depend on what stands around it, so only the part
+    in the middle, which is always the same, can be looked for."""
+    raw = secret.encode("utf-8", "replace")
+    forms = [secret, quote(secret, safe=""), json.dumps(secret)[1:-1], raw.hex(), raw.hex().upper(), base64.b64encode(raw).decode()]
+    for shift in range(3):
+        middle = base64.b64encode(b"\0" * shift + raw).decode()[-(-shift * 8 // 6):(shift + len(raw)) * 8 // 6]
+        if len(middle) >= 7:
+            forms += [middle, middle.replace("+", "-").replace("/", "_")]
+    return list(dict.fromkeys(forms))
+
+
 class Redactor:
     def __init__(self, db: Any, more: Callable[[], list[str]] = list):
         self.db = db
@@ -54,7 +66,7 @@ class Redactor:
             text = str(value or "")
             for one in {text, *text.splitlines(), text.partition(" ")[2]}:      # "Bearer <token>"
                 if len(one.strip()) >= MIN_SECRET:
-                    for form in (one.strip(), quote(one.strip(), safe=""), base64.b64encode(one.strip().encode("utf-8", "replace")).decode()):
+                    for form in _forms(one.strip()):
                         found.setdefault(form, name)
         for row in self.db.q("SELECT api_key, headers FROM providers"):
             add(row["api_key"], "key")

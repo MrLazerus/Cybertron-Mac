@@ -178,7 +178,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
                 raise SourceError(self._target(trigger)[1])
             return await sources.look_folder(self.ctx, slug, config, state)
         if trigger["kind"] == "email":
-            return await sources.look_mail(config, secret, state, self.mail_context)
+            return await sources.look_mail(config, secret, state, self.mail_context, MAX_WAITING - self._count(trigger["id"], "waiting"))
         return await sources.look_push(self.ctx.runtime._http(), config, secret, state)
 
     # -- from an event to a run ---------------------------------------------------------------------
@@ -305,7 +305,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
         self.ctx.events.publish("admin.triggers", {})
 
     # -- what such a run may do ------------------------------------------------------------------------
-    def before_tool(self, program: dict, run: dict, name: str, args: dict, mcp: Any = None) -> Verdict:
+    async def before_tool(self, program: dict, run: dict, name: str, args: dict, mcp: Any = None) -> Verdict:
         if (run.get("task") or {}).get("feature") != self.name:
             return GO
         why = ""
@@ -322,6 +322,9 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
                 why = "it changes a hidden file, which can act later"
         elif name in ("file_write", "file_edit") and _hidden(str(args.get("path") or "")):
             why = "it changes a hidden file, which can act later"
+        if not why:                 # the same for where links, and the folder that the shell is in, really lead
+            found = await self.admin.rules.touches_hidden(program, name, args)
+            why = found.rstrip(".") if found else ""
         return Verdict(ASK, "This work was started by a trigger, not by you. You are asked because %s." % why, {"id": "triggers"}) if why else GO
 
     # -- a web form ------------------------------------------------------------------------------------

@@ -8,6 +8,8 @@ said yes to exactly this job: in the dialog of the page, or on the approval card
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
 import posixpath
@@ -30,6 +32,7 @@ log = logging.getLogger("cybertron.admin.machines")
 MAX_TEXT, MAX_RESULT, MAX_TITLE = 20_000, 20_000, 120
 MAX_FILES, MAX_FILE = 20, 200 * 1024 * 1024
 MAX_OPEN_JOBS, KEEP_JOBS = 30, 200
+MAX_REPORT = 512 * 1024         # JSON can need 12 bytes for one character
 POLL_SECONDS = 25.0
 LOST_AFTER_S = 45.0             # a worker that was sent a job and does not know of it never got it
 MAX_SENDS = 3
@@ -65,7 +68,7 @@ class Machines(Feature):
     SCHEMA = """
 CREATE TABLE IF NOT EXISTS admin_jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, text TEXT, files TEXT, needs_gpu INTEGER,
     machine_id INTEGER, program_id INTEGER, asked_by TEXT, status TEXT, done_by INTEGER, done_by_name TEXT, sends INTEGER, result TEXT,
-    error TEXT, out_files TEXT, created_at TEXT, sent_at TEXT, ended_at TEXT);
+    error TEXT, out_files TEXT, digests TEXT, created_at TEXT, sent_at TEXT, ended_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_admin_jobs_status ON admin_jobs(status, id);
 CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remote_id INTEGER, title TEXT, program_id INTEGER, run_id INTEGER,
     status TEXT, result TEXT, error TEXT, reported INTEGER, created_at TEXT, ended_at TEXT)"""
@@ -75,6 +78,7 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
         self._news = asyncio.Event()                # wakes the workers that wait for a job
         self._ended: dict[int, asyncio.Event] = {}
         self._ready: dict[int, bool] = {}           # device -> it can take a job now
+        self._moving: dict[asyncio.Task, tuple[int, int]] = {}      # a file on its way -> (device, job)
         self.worker = Worker(self)
         add = admin.devices.add_route
         add("POST", "/v1/work/next", self._next)
@@ -104,8 +108,15 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
         self.db.x("UPDATE admin_jobs SET program_id=NULL WHERE program_id=?", (program_id,))
         self.worker.program_deleted(program_id)
 
+    def _break_off(self, device_id: int | None = None, job_id: int | None = None) -> None:
+        """Files that are on their way, too: for a device that is gone, for a job that is over, or all."""
+        for task, (device, job) in list(self._moving.items()):
+            if task is not asyncio.current_task() and (device_id is None or device == device_id) and (job_id is None or job == job_id):
+                task.cancel()
+
     def device_gone(self, device_id: int | None) -> None:
         self._wake()
+        self._break_off(device_id)
         if device_id is not None:
             self._ready.pop(device_id, None)
             for job in self.db.q("SELECT * FROM admin_jobs WHERE status IN ('sent','running') AND done_by=?", (device_id,)):
@@ -127,8 +138,24 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
     def machines(self) -> list[dict]:
         return [d for d in self.admin.devices.list("machine") if d["status"] == "active"]
 
-    def add(self, *, title: str, text: str, files: list[str], needs_gpu: bool, machine_id: int | None, program_id: int | None, asked_by: str) -> dict:
+    async def _digests(self, program_id: int | None, files: list[str]) -> list[str]:
+        """What the files hold at the moment of the user's yes. Nothing else is sent later. "" for one that cannot be read: the job then says so."""
+        row = self.db.one("SELECT slug FROM programs WHERE id=?", (program_id,)) if files else None
+        found = []
+        for path in files if row else []:
+            sums = hashlib.sha256()
+            try:
+                async with self.ctx.programd.open_file(row["slug"], path) as source:
+                    async for chunk in _limited(source.chunks()):
+                        sums.update(chunk)
+                found.append(sums.hexdigest())
+            except ProgramdError:
+                found.append("")
+        return found
+
+    async def add(self, *, title: str, text: str, files: list[str], needs_gpu: bool, machine_id: int | None, program_id: int | None, asked_by: str) -> dict:
         """The user has said yes. Raises ApiError."""
+        digests = await self._digests(program_id, files)
         machines = self.machines()
         if not machines:
             raise ApiError(409, "No other machine is paired. Add one first.")
@@ -143,8 +170,9 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
             raise ApiError(409, "There are %d jobs already that are not finished." % MAX_OPEN_JOBS)
         if files and program_id is None:
             raise ApiError(400, "Say which program the files belong to.")
-        job_id = self.db.x("INSERT INTO admin_jobs(title, text, files, needs_gpu, machine_id, program_id, asked_by, status, sends, created_at) "
-                           "VALUES(?,?,?,?,?,?,?,'queued',0,?)", (title, text, json.dumps(files), int(needs_gpu), machine_id, program_id, asked_by, serialize.now_iso()))
+        job_id = self.db.x("INSERT INTO admin_jobs(title, text, files, needs_gpu, machine_id, program_id, asked_by, status, sends, digests, created_at) "
+                           "VALUES(?,?,?,?,?,?,?,'queued',0,?,?)", (title, text, json.dumps(files), int(needs_gpu), machine_id, program_id, asked_by, json.dumps(digests),
+                                                                    serialize.now_iso()))
         self.db.x("DELETE FROM admin_jobs WHERE status NOT IN ('queued','sent','running') AND id <= (SELECT id FROM admin_jobs ORDER BY id DESC LIMIT 1 OFFSET ?)",
                   (KEEP_JOBS,))
         self._note(job_id, program_id, "queued", "Job %d for another machine: %s" % (job_id, title))
@@ -173,8 +201,9 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
     def _end(self, job: dict, status: str, result: str = "", error: str = "") -> None:
         if job["status"] not in OPEN:
             return
+        self._break_off(job_id=job["id"])
         self.db.x("UPDATE admin_jobs SET status=?, result=?, error=?, ended_at=? WHERE id=?",
-                  (status, self.admin.redactor.text(result)[:MAX_RESULT], error[:500], serialize.now_iso(), job["id"]))
+                  (status, self.admin.redactor.text(result)[:MAX_RESULT], self.admin.redactor.text(error)[:500], serialize.now_iso(), job["id"]))
         words = {"done": "is done", "failed": "has failed", "cancelled": "was cancelled"}[status]
         self._note(job["id"], job["program_id"], status, "Job %d %s: %s" % (job["id"], words, job["title"]), status="" if status == "done" else status)
         event = self._ended.pop(job["id"], None)
@@ -222,7 +251,7 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
             device = next((d for d in self.machines() if d["name"].lower() == wanted.lower()), None) if wanted else None
             if wanted and device is None:
                 return _result(False, "There is no machine with this name. There are: %s." % ", ".join(d["name"] for d in self.machines()))
-            job = self.add(**self._clean(args, "instructions"), machine_id=device["id"] if device else None, program_id=program["id"], asked_by=program["name"])
+            job = await self.add(**self._clean(args, "instructions"), machine_id=device["id"] if device else None, program_id=program["id"], asked_by=program["name"])
             return _result(True, "Job %d is waiting for a free machine. Ask for it later with machine_job_result." % job["id"])
         except ApiError as exc:
             return _result(False, exc.message)
@@ -254,7 +283,7 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
         if job["status"] in OPEN:
             return _result(True, "Job %d is not finished (%s)." % (number, {"queued": "waiting for a free machine"}.get(job["status"], "being worked on")))
         if job["status"] != "done":
-            return _result(False, "Job %d %s. %s" % (number, "was cancelled" if job["status"] == "cancelled" else "failed", job["error"] or ""))
+            return _result(False, "%sJob %d %s. %s" % (RESULT_LINE, number, "was cancelled" if job["status"] == "cancelled" else "failed", job["error"] or ""))
         files = serialize.loads(job["out_files"], [])
         return _result(True, RESULT_LINE + (job["result"] or "(no text)") + ("\n\nFiles in jobs/%d/results: %s" % (number, ", ".join(files)) if files else ""))
 
@@ -328,19 +357,46 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
             raise ApiError(410, "The program of this job is gone.", code="gone")
         return row["slug"]
 
+    @contextlib.contextmanager
+    def _on_its_way(self, device: dict, job: dict) -> Any:
+        """Ends with the device and with the job, also in the middle of a file."""
+        task = asyncio.current_task()
+        if sum(1 for owner, _ in self._moving.values() if owner == device["id"]) >= 2:
+            raise ApiError(429, "One file after the other, please.")
+        self._moving[task] = (device["id"], job["id"])
+        try:
+            yield
+        finally:
+            self._moving.pop(task, None)
+
     async def _send_file(self, request: web.Request) -> web.StreamResponse:
-        job = self._mine(request, self.admin.devices.authenticate(request, "machine"))
+        device = self.admin.devices.authenticate(request, "machine")
+        job = self._mine(request, device)
+        with self._on_its_way(device, job):
+            return await self._send(request, job)
+
+    async def _send(self, request: web.Request, job: dict) -> web.StreamResponse:
         files, n = serialize.loads(job["files"], []), path_int(request, "n")
         if n >= len(files):
             raise ApiError(404, "There is no such file.")
+        digests, sums = serialize.loads(job["digests"], []), hashlib.sha256()
+        wanted = digests[n] if n < len(digests) else ""
         answer = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
+        held = b""                                  # the end is only sent when everything before it was right
         try:
             async with self.ctx.programd.open_file(self._slug(job), files[n]) as source:
                 await answer.prepare(request)
                 async for chunk in _limited(source.chunks()):
-                    await answer.write(chunk)
+                    sums.update(chunk)
+                    if held:
+                        await answer.write(held)
+                    held = chunk
+            if sums.hexdigest() != wanted:
+                raise ProgramdError(409, "it was changed after the job was approved")
+            await answer.write(held)
         except ProgramdError as exc:
             if answer.prepared:
+                self._end(job, "failed", error="The file %s could not be sent: %s" % (posixpath.basename(files[n]), exc))
                 if request.transport is not None:
                     request.transport.abort()           # so that the other side sees that the end is missing
                 return answer
@@ -349,8 +405,11 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
         return answer
 
     async def _take_file(self, request: web.Request) -> web.Response:
-        job = self._mine(request, self.admin.devices.authenticate(request, "machine"))
+        device = self.admin.devices.authenticate(request, "machine")
+        job = self._mine(request, device)
         name = request.match_info["name"]
+        if any(number == job["id"] for _, number in self._moving.values()):     # they count, and only one at a time can be counted
+            raise ApiError(429, "One file after the other, please.")
         have = serialize.loads(job["out_files"], [])
         if not FILE_NAME.fullmatch(name):
             raise ApiError(400, "This name is not allowed.")
@@ -359,7 +418,8 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
         if job["program_id"] is None:
             raise ApiError(409, "This job has no program that the files could go to.", code="no_program")
         try:
-            await self.ctx.programd.write_file(self._slug(job), "~/jobs/%d/results/%s" % (job["id"], name), _limited(request.content.iter_chunked(65536)))
+            with self._on_its_way(device, job):
+                await self.ctx.programd.write_file(self._slug(job), "~/jobs/%d/results/%s" % (job["id"], name), _limited(request.content.iter_chunked(65536)))
         except ProgramdError as exc:
             raise ApiError(502, "The file could not be written: %s" % exc) from exc
         if name not in have:
@@ -368,7 +428,7 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
 
     async def _report(self, request: web.Request) -> web.Response:
         job = self._mine(request, self.admin.devices.authenticate(request, "machine"))
-        body = await read_json(request)
+        body = await read_json(request.clone(client_max_size=MAX_REPORT))
         status = as_str(body, "status", max_len=20, required=True)
         if status not in ("done", "failed"):
             raise ApiError(400, "status must be done or failed")
@@ -401,7 +461,7 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
                 raise ApiError(400, "machine_id and program_id must be numbers")
         if program is not None and self.db.one("SELECT id FROM programs WHERE id=?", (program,)) is None:
             raise ApiError(404, "There is no such program.")
-        job = self.add(**self._clean(body, "text"), machine_id=machine, program_id=program, asked_by="you")
+        job = await self.add(**self._clean(body, "text"), machine_id=machine, program_id=program, asked_by="you")
         self.admin.log("user", "machines.job", {"job": job["id"], "title": job["title"], "machine": machine, "program_id": program})
         return json_response({"job": self.public(job, True)}, status=201)
 

@@ -40,6 +40,10 @@ WAIT_SECONDS = 600              # a device that nobody confirms is forgotten
 MAX_DEVICES = 50
 MAX_BODY = 64 * 1024
 MAX_REQUESTS = 200              # at the same time, for all devices together
+MAX_STRANGERS = 40              # of them: without a token (pairing and web forms), so that the others keep their places
+STRANGER_SECONDS = 20.0         # for the whole request of one of these
+MAX_CONNECTIONS = 300           # the files of this process also serve the pages
+SILENT_SECONDS = 15.0           # a connection that has not asked for anything by then is closed
 TRIES, TRIES_SECONDS = 20, 60.0 # wrong codes from one address
 ONLINE_SECONDS = 90.0
 ADDRESS_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|[0-9A-Fa-f:]{2,45}")
@@ -52,6 +56,21 @@ def link_port() -> int:
 
 def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+class _Site(web.TCPSite):
+    """With a short time for the TLS greeting: asyncio waits a minute for somebody who says nothing."""
+    __slots__ = ("_where",)
+
+    def __init__(self, runner: web.AppRunner, host: str | None, port: int, context: ssl.SSLContext):
+        super().__init__(runner, host, port, ssl_context=context)
+        self._where = (host, port, context)
+
+    async def start(self) -> None:
+        await web.BaseSite.start(self)
+        host, port, context = self._where
+        self._server = await asyncio.get_running_loop().create_server(
+            self._runner.server, host, port, ssl=context, backlog=64, ssl_handshake_timeout=10)
 
 
 def new_code() -> str:
@@ -75,7 +94,10 @@ CREATE TABLE IF NOT EXISTS admin_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, k
         self._wrong: dict[str, list[float]] = {}
         self._seen: dict[int, float] = {}
         self._waiting_since: dict[int, float] = {}
-        self._open = 0
+        self._open = self._strangers = 0
+        self._spoke: set = set()                            # connections that have asked for something
+        self._came: dict = {}
+        self._watch: asyncio.Task | None = None
         self._fingerprint: str | None = None
         self.host: str | None = None                        # every address of this computer
         self.port = link_port()
@@ -123,8 +145,9 @@ CREATE TABLE IF NOT EXISTS admin_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, k
                     app.router.add_route(method, path, handler)
                 runner = web.AppRunner(app, access_log=None, handle_signals=False, shutdown_timeout=2.0)
                 await runner.setup()
-                await web.TCPSite(runner, self.host, self.port, ssl_context=context).start()
+                await _Site(runner, self.host, self.port, context).start()
                 self._runner, self._problem, self.port = runner, "", runner.addresses[0][1]
+                self._watch = self.admin.spawn(self._close_silent(runner), "link-connections")
             except (OSError, ssl.SSLError, asyncio.TimeoutError) as exc:
                 log.warning("the listener for other devices could not start: %s", exc)
                 self._problem = ("Another program on this computer uses port %d." % self.port if isinstance(exc, OSError) and exc.errno in (48, 98)
@@ -135,9 +158,31 @@ CREATE TABLE IF NOT EXISTS admin_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, k
     async def _silence(self) -> None:
         async with self._switch:
             runner, self._runner = self._runner, None
+            watch, self._watch = self._watch, None
+            if watch is not None:
+                watch.cancel()
             if runner is not None:
                 self._hang_up(None)
                 await runner.cleanup()
+
+    async def _close_silent(self, runner: web.AppRunner) -> None:
+        while True:
+            await asyncio.sleep(3)
+            self.sweep(runner)
+
+    def sweep(self, runner: web.AppRunner) -> None:
+        now = time.monotonic()
+        there = runner.server.connections if runner.server else []
+        self._spoke &= set(there)
+        self._came = {c: since for c, since in self._came.items() if c in there}
+        silent = [c for c in there if c not in self._spoke]
+        for connection in silent:
+            self._came.setdefault(connection, now)
+        silent.sort(key=lambda c: self._came[c])
+        too_many = len(there) - MAX_CONNECTIONS
+        for at, connection in enumerate(silent):
+            if (at < too_many or now - self._came[connection] > SILENT_SECONDS) and connection.transport is not None:
+                connection.transport.abort()
 
     def _hang_up(self, device_id: int | None) -> None:
         """Streams that are open end at once: for one device, or for all."""
@@ -186,13 +231,20 @@ CREATE TABLE IF NOT EXISTS admin_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, k
             return error_response(503, "Cybertron is being upgraded. Try again in a few minutes.")
         if self._blocked(request.remote or ""):
             return error_response(429, "Too many wrong tries. Wait a minute.")
+        stranger = request.path == "/v1/pair" or request.path.startswith("/hook/")
+        if stranger and self._strangers >= MAX_STRANGERS:
+            return error_response(503, "Too many requests at the same time.")
+        self._spoke.add(request.protocol)
         self._open += 1
+        self._strangers += stranger
         try:
-            answer = await handler(request)
+            answer = await (asyncio.wait_for(handler(request), STRANGER_SECONDS) if stranger else handler(request))
         except ApiError as exc:
             answer = error_response(exc.status, exc.message, exc.headers, exc.code)
         except web.HTTPException as exc:
             answer = error_response(exc.status, "Not found." if exc.status == 404 else "This request is not allowed.")
+        except asyncio.TimeoutError:
+            answer = error_response(408, "This took too long.")
         except ConnectionResetError:                # the device has hung up
             answer = error_response(400, "The connection ended.")
         except Exception:
@@ -200,6 +252,7 @@ CREATE TABLE IF NOT EXISTS admin_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, k
             answer = error_response(500, "Something went wrong.")
         finally:
             self._open -= 1
+            self._strangers -= stranger
         if not answer.prepared:
             answer.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Server": "cybertron"})
         return answer

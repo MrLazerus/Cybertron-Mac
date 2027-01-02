@@ -7,6 +7,7 @@ the user then. So a gap in what it understands costs a question, and not a delet
 
 from __future__ import annotations
 
+import posixpath
 import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -22,6 +23,8 @@ class Effect:
     path: str                   # as the program daemon resolves it: absolute, "~/...", or relative to the working directory
     tree: bool = False          # everything below it too
     inside: bool = False        # entries of this folder, not the folder itself: the command had a * there
+    folder: bool = False        # mkdir: does nothing to what exists
+    onto: bool = False          # a tree is laid over what is there, and a link in it can lead elsewhere
 
 
 @dataclass
@@ -37,14 +40,23 @@ class _Unknown(Exception):
     pass
 
 
-# name: (how its paths are used, options that take a value, arguments in front of the paths, always a whole tree)
-_READERS: dict[str, tuple[str, int, bool]] = {
-    "ls": ("IwT", 0, False), "cat": ("", 0, False), "head": ("nc", 0, False), "tail": ("nc", 0, False), "wc": ("", 0, False),
-    "grep": ("ABCm", 1, False), "egrep": ("ABCm", 1, False), "fgrep": ("ABCm", 1, False), "stat": ("cf", 0, False),
-    "du": ("d", 0, True), "df": ("", 0, False), "realpath": ("", 0, False), "readlink": ("", 0, False), "cut": ("dfcb", 0, False),
-    "diff": ("", 0, True), "cmp": ("", 0, False), "md5sum": ("", 0, False), "sha1sum": ("", 0, False), "sha256sum": ("", 0, False),
-    "nl": ("", 0, False), "tac": ("", 0, False), "rev": ("", 0, False), "jq": ("", 1, False), "file": ("", 0, False),
+_GREP = ("abcEFGhHiIlLnoqrRsTUvVwxyzZP0123456789", "ABCm", 1, False)
+_SUM = ("btz", "", 0, False)
+# name: (options without a value, options with one, arguments in front of the paths, always a whole tree). Every other
+# option is unknown: some read the names of more files from a file.
+_READERS: dict[str, tuple[str, str, int, bool]] = {
+    "ls": ("1aAbBcCdDfFgGhHiklLmnNopqQrRsStuUvxXZ", "IwT", 0, False), "cat": ("AbeEnstTuv", "", 0, False), "head": ("qvz0123456789", "nc", 0, False),
+    "tail": ("fFqvzr0123456789", "ncs", 0, False), "wc": ("cmlLw", "", 0, False), "grep": _GREP, "egrep": _GREP, "fgrep": _GREP,
+    "stat": ("Lft", "c", 0, False), "du": ("0abchHkmsSx", "dtB", 0, True), "df": ("ahHiklmPT", "Btx", 0, False), "realpath": ("eLmPqsz", "", 0, False),
+    "readlink": ("efmnqsvz", "", 0, False), "cut": ("nsz", "dfcb", 0, False), "diff": ("abBcdeEilnNpqrstTuwy", "UCWIx", 0, True), "cmp": ("bls", "ni", 0, False),
+    "md5sum": _SUM, "sha1sum": _SUM, "sha256sum": _SUM, "nl": ("p", "bdfhilnsvw", 0, False), "tac": ("br", "s", 0, False), "rev": ("", "", 0, False),
+    "jq": ("acCeMnrsSj", "", 1, False), "file": ("bhikLNprsz", "", 0, False),
 }
+_LONG = frozenset({"--recursive", "--dereference-recursive", "--fixed-strings", "--reverse", "--extended-regexp", "--all", "--human-readable", "--ignore-case",
+                   "--line-number", "--count", "--color", "--brief", "--invert-match", "--word-regexp", "--files-with-matches", "--summarize", "--bytes", "--version"})
+_SAFE_DATE = re.compile(r"\+.*|-[uR]|-I[a-z]*|--utc|--iso-8601(=[a-z]+)?|--date=.*", re.S)
+_SIMPLE_URL = re.compile(r"(?i)https?://[a-z0-9.-]+(:[0-9]+)?([/?#][^\s{}\[\]]*)?")
+_DEVICES = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin")
 _QUIET = frozenset({"echo", "printf", "date", "whoami", "id", "uname", "sleep", "true", "false", ":", "basename", "dirname", "pwd", "seq",
                     "uptime", "free", "ps", "nproc", "arch", "groups", "tr", "which"})
 _SAFE_SORT = re.compile(r"-[bdfghiMnrRsuVz]+")
@@ -82,6 +94,8 @@ def _tokens(text: str) -> list:
         started = glob = tilde = quoted = False
     while i < n:
         ch = text[i]
+        if ch in "\\'\"" and tilde and "/" not in buf:
+            raise _Unknown("a quotation mark changes what its ~ means")
         if ch == "\\":
             if i + 1 >= n:
                 raise _Unknown("it ends with a backslash")
@@ -169,6 +183,7 @@ class _Judge:
     def __init__(self, cwd: str):
         self.out = Judgement()
         self.fallback: list[str] = []
+        self.moved = False                  # something before put a link or a folder in a new place
         self.bases = [cwd]                  # where the command may be: "" is the working directory of the program's shell
 
     def unknown(self, why: str) -> None:
@@ -185,9 +200,11 @@ class _Judge:
         name = "./" + word if word.startswith("~") else str(word)
         return [base.rstrip("/") + "/" + name if base else name for base in self.bases]
 
-    def effect(self, access: str, word: str, tree: bool = False) -> None:
-        if word == "-" or word in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin"):
+    def effect(self, access: str, word: str, tree: bool = False, **more: bool) -> None:
+        if word == "-" or word in _DEVICES:
             return
+        if self.moved:                      # where its paths lead is looked up before the command runs
+            self.unknown("an earlier part of it can change where a later path leads")
         if getattr(word, "glob", False):
             folder, _, last = word.rpartition("/")
             if access != DELETE or any(ch in folder for ch in "*?[") or last.startswith((".", "[")):
@@ -195,10 +212,23 @@ class _Judge:
             part = _Word(folder or ("/" if word.startswith("/") else "."))
             part.tilde = word.tilde
             for path in self.place(part):
+                self.special(path)
                 self.out.effects.append(Effect(access, path, True, True))
             return
         for path in self.place(word):
-            self.out.effects.append(Effect(access, path, tree))
+            self.special(path)
+            self.out.effects.append(Effect(access, path, tree, **more))
+
+    def special(self, path: str) -> None:
+        """/dev/tcp/<host>/<port> is a connection for bash, and /proc has links that mean something else to everybody who looks."""
+        whole = "/" + posixpath.normpath(path).lstrip("/") if path.startswith("/") else ""
+        if whole.startswith(("/dev/tcp", "/dev/udp")):
+            self.out.network = True
+            host = whole.split("/")[3:4]
+            self.out.hosts += [h.rstrip(".").lower() for h in host]
+            self.unknown("it opens a connection")
+        elif whole in ("/dev", "/proc", "/sys") or whole.startswith(("/dev/", "/proc/", "/sys/")) and whole not in _DEVICES:
+            self.unknown("it uses a special file of the system")
 
     # -- commands --------------------------------------------------------------------------------
     def simple(self, words: list, piped: bool, next_op: str) -> None:
@@ -220,14 +250,16 @@ class _Judge:
         handler = getattr(self, "_do_" + name.replace("-", "_"), None)
         if handler is not None:
             handler(args)
+            if name in ("ln", "mv") or name == "cp" and any(a.startswith("-") and (set(a) & set("aRrd") or a.startswith("--")) for a in args):
+                self.moved = True
         elif name in _READERS:
             self._read(name, args)
         elif name not in _QUIET:
             raise _Unknown("Cybertron cannot look inside \"%s\"" % name[:40])
         elif name == "printf" and any(a.startswith("-v") for a in args):
             raise _Unknown("it sets variables")
-        elif name == "date" and any(a.startswith(("-s", "--s", "-f", "--f")) for a in args):
-            raise _Unknown("it can set the clock")
+        elif name == "date" and not all(_SAFE_DATE.fullmatch(a) or (at and args[at - 1] == "-d") or a == "-d" for at, a in enumerate(args)):
+            raise _Unknown("an option in it is not checked")
 
     def cd(self, args: list, piped: bool, next_op: str) -> None:
         words = [a for a in args if a != "--"]
@@ -271,11 +303,12 @@ class _Judge:
         return options, rest
 
     def _read(self, name: str, args: list) -> None:
-        valued, skip, tree = _READERS[name]
+        plain, valued, skip, tree = _READERS[name]
         rest: list = []
         todo = list(args)
         ended = False
         recursive = tree
+        follows = name == "diff"            # also links that it meets inside a folder
         while todo:
             word = todo.pop(0)
             if ended or not word.startswith("-") or word == "-":
@@ -284,21 +317,27 @@ class _Judge:
                 ended = True
             elif word.startswith("--"):
                 # Long options can be shortened, so a list of the bad ones would never be complete.
-                if "=" in word or "/" in word or name in ("file", "jq", "du", "wc") or word.startswith(("--f", "--t", "--e", "--r")) and word not in (
-                        "--recursive", "--dereference-recursive", "--fixed-strings", "--reverse", "--extended-regexp"):
+                if word not in _LONG or name in ("file", "jq"):
                     raise _Unknown("an option in it is not checked (%s)" % word[:40])
                 recursive = recursive or word in ("--recursive", "--dereference-recursive")
+                follows = follows or word == "--dereference-recursive"
             else:
-                if "/" in word or name in ("grep", "egrep", "fgrep", "jq", "file") and set(word[1:]) & set("fCeL"):
-                    raise _Unknown("an option in it is not checked (%s)" % word[:40])
-                recursive = recursive or bool(set(word[1:]) & set("rR"))
-                if word[-1] in valued and todo:
-                    todo.pop(0)
+                for at, letter in enumerate(word[1:], 1):
+                    if letter in valued:
+                        if at == len(word) - 1 and todo:
+                            todo.pop(0)
+                        break
+                    if letter not in plain:
+                        raise _Unknown("an option in it is not checked (%s)" % word[:40])
+                    recursive = recursive or letter in "rR"
+                    follows = follows or letter == "R" and "grep" in name or letter == "L" and name == "ls"
         paths = rest[skip:]
         if not paths and (recursive or name == "ls"):
             paths = [_Word(".")]
         for word in paths:
             self.effect(READ, word, recursive)
+        if recursive and follows and name != "diff":
+            raise _Unknown("it follows links inside the folder")
 
     def _do_rm(self, args: list) -> None:
         options, rest = self.split(args, "rRfidvI", ("--recursive", "--force", "--verbose", "--dir", "--one-file-system", "--preserve-root"))
@@ -324,6 +363,8 @@ class _Judge:
             return
         for word in rest[:-1]:
             self.effect(source, word, tree)
+            if source == DELETE:            # in its new place it could be read without anybody noticing
+                self.effect(READ, word, tree)
             if word.glob:
                 raise _Unknown("a file pattern in it can mean more than one thing")
         target = rest[-1]
@@ -334,7 +375,7 @@ class _Judge:
         for word in rest[:-1]:
             inner = _Word(target.rstrip("/") + "/" + (word.rstrip("/").rpartition("/")[2] or "x"))
             inner.tilde = target.tilde
-            self.effect(CHANGE, inner, tree)
+            self.effect(CHANGE, inner, tree, onto=tree and source == READ)
 
     def _do_mv(self, args: list) -> None:
         self._into(self.split(args, "finvu", ("--force", "--no-clobber", "--verbose", "--update"))[1], DELETE, True)
@@ -354,7 +395,7 @@ class _Judge:
 
     def _do_mkdir(self, args: list) -> None:
         for word in self.split(args, "pv", ("--parents", "--verbose"), valued="m")[1]:
-            self.effect(CHANGE, word)
+            self.effect(CHANGE, word, folder=True)
 
     def _do_touch(self, args: list) -> None:
         for word in self.split(args, "acmh", valued="dt")[1]:
@@ -409,7 +450,7 @@ class _Judge:
         hosts = [host for word in args for host in hosts_of(word)]
         self.out.hosts += hosts
         plain = [a for a in args if not a.startswith("-")]
-        if not hosts or len(plain) != len(hosts) or any(a.startswith("-") and not re.fullmatch(r"-[sSfILv]+|--silent|--fail|--head|--show-error", a)
+        if not plain or not all(_SIMPLE_URL.fullmatch(a) and len(hosts_of(a)) == 1 for a in plain) or any(a.startswith("-") and not re.fullmatch(r"-[sSfILv]+|--silent|--fail|--head|--show-error", a)
                                                         for a in args) or name == "wget":
             raise _Unknown("what it fetches or saves is not checked")
 

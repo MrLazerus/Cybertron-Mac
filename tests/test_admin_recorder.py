@@ -76,6 +76,15 @@ class RecorderTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(value, raw)
         self.assertIn("[hidden]", raw)
 
+    async def test_an_encoded_secret_is_hidden_too(self):
+        import base64
+        key = fake_key("z9Q")
+        await self.h.make_provider(api_key=key)
+        for before, after in (("", "\n"), ("K=", ""), ("ab", "x"), ("", "")):
+            for text in (base64.b64encode((before + key + after).encode()).decode(), (before + key).encode().hex()):
+                hidden = self.h.ctx.admin.redactor.text("out: " + text)
+                self.assertLess(len(hidden), 30, (before, after, hidden))
+
     async def test_half_a_secret_is_not_kept_either(self):
         key = fake_key("b2")
         for length in range(1480, 1502, 3):

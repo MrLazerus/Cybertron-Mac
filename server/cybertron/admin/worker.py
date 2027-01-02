@@ -30,7 +30,7 @@ RETRY_S = (2, 5, 15, 30, 60)
 WAITING_S = 3.0
 REQUEST_S = 40.0
 TRANSFER_S = 3600.0
-MAX_ANSWER = 256 * 1024
+MAX_ANSWER = 512 * 1024
 MAX_FILE = 200 * 1024 * 1024
 MAX_FILES = 20
 FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._ -]{0,119}")
@@ -121,11 +121,17 @@ class Worker:
 
     @staticmethod
     async def _answer(answer: aiohttp.ClientResponse) -> dict:
-        raw = await answer.content.read(MAX_ANSWER)
-        data = serialize.loads(raw.decode("utf-8", "replace"), {})
-        data = data if isinstance(data, dict) else {}
+        raw = b""
+        async for chunk in answer.content.iter_chunked(65536):          # read() alone gives what has arrived so far
+            raw += chunk
+            if len(raw) > MAX_ANSWER:
+                raise ApiError(502, "The other Cybertron gave an answer that is too long.")
+        data = serialize.loads(raw.decode("utf-8", "replace"), None)
         if answer.status in (200, 201):
+            if not isinstance(data, dict):
+                raise ApiError(502, "The other Cybertron gave an answer that makes no sense.")
             return data
+        data = data if isinstance(data, dict) else {}
         if answer.status in (401, 410):
             raise Gone(str(data.get("code") or ""))
         raise ApiError(answer.status, str(data.get("error") or "The other Cybertron answered with an error.")[:300], code=str(data.get("code") or ""))
@@ -137,7 +143,8 @@ class Worker:
             self._urgent.clear()
             cfg = self.config()
             if not cfg.get("token") or not (cfg.get("on") or self._unreported()):
-                self._set("off")
+                if cfg.get("token") or self.state != "removed":         # the page says so until it is paired again
+                    self._set("off")
                 await self._changed.wait()
                 continue
             try:
@@ -193,6 +200,10 @@ class Worker:
                 except Gone as exc:
                     if str(exc) != "gone":
                         raise
+                except ApiError as exc:
+                    if exc.code == "waiting" or exc.status not in (400, 404, 409, 413, 422):
+                        raise
+                    log.warning("the other Cybertron does not take the result of job %s: %s", row["remote_id"], exc.message)     # nor will it later
                 self.db.x("UPDATE admin_work SET reported=1 WHERE id=?", (row["id"],))
         if not cfg.get("on") and not self._unreported():
             return
@@ -321,9 +332,11 @@ class Worker:
         job = self._job
         if job is None:
             return
-        row = self.db.one("SELECT program_id, run_id FROM admin_work WHERE status='running' ORDER BY id DESC LIMIT 1")
+        row = self.db.one("SELECT id, program_id, run_id FROM admin_work WHERE status='running' ORDER BY id DESC LIMIT 1")
         job.cancel()
         await asyncio.gather(job, return_exceptions=True)
+        if row and hasattr(self.ctx.runtime, "drop_task"):
+            self.ctx.runtime.drop_task(row["program_id"], {"feature": "machines", "id": row["id"]})      # it may still wait behind other work
         if row and row["run_id"] and self.ctx.runtime.current_run(row["program_id"]) == row["run_id"]:
             await self.ctx.runtime.stop(row["program_id"])
 
@@ -374,7 +387,7 @@ class Worker:
             raise ApiError(502, "The other Cybertron gave an answer that makes no sense.")
         self.db.set_setting("admin_worker", json.dumps({**cfg, "token": answer["token"], "number": answer["number"], "on": True}))
         self.admin.log("user", "machines.worker_paired", {"address": cfg["address"], "program_id": cfg["program_id"]})
-        self.state = "waiting"
+        self.state, self.problem = "waiting", ""
         self._poke()
         return json_response({"worker": self.public()}, status=201)
 

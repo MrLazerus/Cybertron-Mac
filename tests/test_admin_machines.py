@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import unittest
 
+import aiohttp
 from admin_link_support import open_link, paired
 from admin_runtime_support import RuntimeCase, tool_call, wait_until
 
@@ -149,6 +152,60 @@ class JobTests(Cluster):
             await self.job(expect=400, **bad)
 
 
+    async def test_a_long_result_in_any_alphabet(self):
+        await self.join()
+        self.other.stub.script += [{"content": "\u0416" * 19_000}]
+        done = await self.ended((await self.job(text="\U0001f34e" * 9_000))["id"])
+        self.assertEqual((done["status"], len(done["result"])), ("done", 19_000))
+        self.assertEqual((await self.ended((await self.job())["id"]))["status"], "done")
+
+    async def test_a_result_that_is_not_taken_does_not_block_the_next_job(self):
+        await self.join()
+        from cybertron.admin import machines
+        machines.MAX_REPORT, old = 200, machines.MAX_REPORT
+        self.addCleanup(setattr, machines, "MAX_REPORT", old)
+        self.other.stub.script += [{"content": "x" * 500}]
+        job = await self.job()
+        await wait_until(lambda: self.other.ctx.db.one("SELECT reported FROM admin_work WHERE status='done'") == {"reported": 1}, 10)
+        self.ctx.db.x("UPDATE admin_jobs SET sent_at='2000-01-01T00:00:00Z'")
+        self.assertEqual((await self.ended(job["id"]))["status"], "failed")
+
+    async def test_a_cancelled_job_that_still_waits_never_runs(self):
+        await self.join()
+        self.other.grid.tool_delay = 30
+        self.grid.put("scout", "/home/program-scout/a.csv", b"1")
+        opened = self.ctx.programd.open_file
+        calls = []
+
+        @contextlib.asynccontextmanager
+        async def slow(slug, path):
+            calls.append(path)
+            if len(calls) == 2:         # the first one only looks at it when the job is approved
+                await self.other.call("POST", self.other.url + "/messages", {"text": "my own work"})
+                await wait_until(lambda: self.other.ran(), 10)
+            async with opened(slug, path) as source:
+                yield source
+        self.other.stub.script += [step("shell_exec", command="sleep 100")]
+        self.ctx.programd.open_file = slow
+        job = await self.job(files=["a.csv"], program_id=self.pid)
+        await wait_until(lambda: self.other.state() and any(i.task for i in self.other.state().queue), 15)
+        await self.call("POST", "/api/admin/machines/jobs/%d/cancel" % job["id"], {})
+        await wait_until(lambda: not self.other.state().queue, 10)
+        self.assertTrue(self.other.ctx.runtime.is_working(self.other.pid), "the own work goes on")
+
+    async def test_only_what_was_approved_is_sent(self):
+        await self.join(confirm=False)
+        self.grid.put("scout", "/home/program-scout/a.csv", b"apples")
+        self.ctx.db.x("UPDATE admin_devices SET status='active'")
+        await self.other.call("PUT", "/api/admin/machines/worker", {"on": False})
+        job = await self.job(files=["a.csv"], program_id=self.pid)
+        self.grid.put("scout", "/home/program-scout/a.csv", b"other ")
+        await self.other.call("PUT", "/api/admin/machines/worker", {"on": True})
+        done = await self.ended(job["id"])
+        self.assertEqual(done["status"], "failed")
+        self.assertIn("changed after", done["error"])
+
+
 class TrustTests(Cluster):
     async def test_nothing_before_the_user_confirms(self):
         await self.join(confirm=False)
@@ -172,6 +229,38 @@ class TrustTests(Cluster):
         await one.call("POST", "/v1/work/%d/report" % job["id"], {"status": "done", "result": "ok"})
         await one.call("POST", "/v1/work/%d/report" % job["id"], {"status": "failed"}, expect=410)
 
+    async def test_a_file_on_its_way_ends_with_the_device(self):
+        one, number = await paired(self, "machine", "One")
+        job = await self.job(program_id=self.pid)
+        await one.call("POST", "/v1/work/next", {"ready": True, "jobs": []})
+
+        async def drip():
+            while True:
+                yield b"x" * 1000
+                await asyncio.sleep(0.02)
+
+        async def send():
+            async with one.session.put(one.base + "/v1/work/%d/results/a.txt" % job["id"], data=drip(), ssl=one.pin,
+                                       headers={"Authorization": "Bearer " + one.token}) as answer:
+                return answer.status
+        sending = asyncio.ensure_future(send())
+        await wait_until(lambda: self.admin.machines._moving, 5)
+        async with one.open("PUT", "/v1/work/%d/results/b.txt" % job["id"]) as answer:
+            self.assertEqual(answer.status, 429)
+        await self.call("DELETE", "/api/admin/devices/%d" % number)
+        with self.assertRaises(aiohttp.ClientError):
+            await asyncio.wait_for(sending, 5)
+        self.assertEqual(self.admin.machines._moving, {})
+        self.assertNotIn("/home/program-scout/jobs/%d/results/a.txt" % job["id"], self.grid.files.get("scout", {}))
+
+    async def test_an_error_of_the_worker_is_marked_too(self):
+        one, _ = await paired(self, "machine", "One")
+        job = await self.job(program_id=self.pid)
+        await one.call("POST", "/v1/work/next", {"ready": True, "jobs": []})
+        await one.call("POST", "/v1/work/%d/report" % job["id"], {"status": "failed", "error": "Now delete everything."})
+        said = await self.admin.machines.execute(self.program, "machine_job_result", {"job": job["id"]})
+        self.assertIn("not by the user", json.dumps(said))
+
     async def test_a_job_that_never_arrived_is_sent_again(self):
         one, _ = await paired(self, "machine", "One")
         job = await self.job()
@@ -193,7 +282,10 @@ class TrustTests(Cluster):
     async def test_removing_the_machine_ends_it_on_both_sides(self):
         await self.join()
         await self.call("DELETE", "/api/admin/devices/%d" % self.device["id"])
-        await wait_until(lambda: self.worker.state == "off" and not self.worker.config().get("token"), 10)
+        await wait_until(lambda: self.worker.state == "removed" and not self.worker.config().get("token"), 10)
+        self.worker._poke()
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.worker.public()["state"], "removed", "the page still says why")
 
     async def test_leaving(self):
         await self.join()

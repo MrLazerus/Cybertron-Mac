@@ -1191,6 +1191,12 @@ class Runtime:
         if state is not None:
             self._dequeue(state, [item for item in state.queue if item.team_run == team_run])
 
+    def drop_task(self, program_id: int, task: dict) -> None:
+        """Work of an admin feature that waits for its turn is not wanted any more."""
+        state = self._states.get(program_id)
+        if state is not None:
+            self._dequeue(state, [item for item in state.queue if item.task == task])
+
     def team_run_of(self, program_id: int) -> int | None:
         """The row in ``team_runs`` of the run that is going on, or of the notice that waits."""
         state = self._states.get(program_id)

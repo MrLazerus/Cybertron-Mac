@@ -231,7 +231,7 @@ class Admin:
         """``run``: {"run_id", "program_id", "source", "task"}; ``mcp``: the mcp.ToolRef of an MCP tool."""
         try:
             return strictest([await self.rules.before_tool(program, run, name, args, mcp),
-                              self.triggers.before_tool(program, run, name, args, mcp),
+                              await self.triggers.before_tool(program, run, name, args, mcp),
                               self.machines.before_tool(program, run, name, args, mcp)])
         except Exception:
             log.exception("checking a tool call failed")

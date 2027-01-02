@@ -179,6 +179,8 @@ async def handle_paths(request: web.Request) -> web.Response:
             not isinstance(p, str) or not p or len(p) > 4096 or "\x00" in p for p in paths):
         return _err(400, "paths must be a list of at most %d paths" % MAX_RESOLVE)
     cwd = request.app[RUNNER_KEY].shell.cwd
+    if not cwd.is_dir():
+        cwd = cfg.home              # the next command falls back to it in the same way (ShellRunner.resolve_cwd)
     found = await asyncio.to_thread(lambda: [_where(cfg.home, cwd, p) for p in paths])
     return web.json_response({"home": os.path.realpath(cfg.home), "cwd": str(cwd), "paths": found})
 

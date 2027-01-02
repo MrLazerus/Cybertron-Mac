@@ -180,7 +180,7 @@ def _quoted(text: str) -> str:
     return '"%s"' % text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _look_mail(config: dict, secret: str, state: dict, context: ssl.SSLContext) -> tuple[dict, list]:
+def _look_mail(config: dict, secret: str, state: dict, context: ssl.SSLContext, most: int) -> tuple[dict, list]:
     try:
         box = imaplib.IMAP4_SSL(config["host"], config["port"], ssl_context=context, timeout=TIMEOUT_S)
     except ssl.SSLCertVerificationError as exc:
@@ -203,9 +203,13 @@ def _look_mail(config: dict, secret: str, state: dict, context: ssl.SSLContext) 
         if last is None:
             return {"place": place, "uid": max(uids, default=0)}, []
         events = []
-        for uid in [n for n in uids if n > last][:MAX_MAILS]:                   # "5:*" also finds the last one when it is below 5
+        for uid in [n for n in uids if n > last][:most]:                   # "5:*" also finds the last one when it is below 5
             ok, parts = box.uid("FETCH", str(uid), "(BODY.PEEK[]<0.%d>)" % MAX_MAIL)
-            raw = next((p[1] for p in parts if isinstance(p, tuple)), None) if ok == "OK" else None
+            if ok != "OK":
+                if not events:
+                    raise SourceError("The mail server does not hand out a new mail.")
+                break                                                           # this one again with the next look
+            raw = next((p[1] for p in parts if isinstance(p, tuple)), None)     # None: it was deleted meanwhile
             last = uid
             if raw is not None:
                 what, data = read_mail(raw)
@@ -228,8 +232,8 @@ def _header(raw: bytes, name: str) -> str:
         return ""
 
 
-async def look_mail(config: dict, secret: str, state: dict, context: ssl.SSLContext | None = None) -> tuple[dict, list]:
-    return await asyncio.to_thread(_look_mail, config, secret, state, context or ssl.create_default_context())
+async def look_mail(config: dict, secret: str, state: dict, context: ssl.SSLContext | None = None, most: int = MAX_MAILS) -> tuple[dict, list]:
+    return await asyncio.to_thread(_look_mail, config, secret, state, context or ssl.create_default_context(), min(most, MAX_MAILS))
 
 
 # -- a web form ---------------------------------------------------------------------------------------

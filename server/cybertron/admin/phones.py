@@ -67,6 +67,7 @@ class Phones(Feature):
             self._nonces.pop(approval["id"], None)
             self._alert("resolved", approval.get("program_id"), "", approval_id=approval["id"], status=approval.get("status"))
         else:
+            self._nonces[approval["id"]] = secrets.token_urlsafe(16)        # never one of an older question: numbers can come again
             self._alert("approval", approval.get("program_id"), "%s asks for your approval" % self._name(approval.get("program_id")),
                         approval=self._approval(approval))
 
@@ -88,14 +89,16 @@ class Phones(Feature):
                 queue.put_nowait(alert)
 
     def _approval(self, approval: dict) -> dict:
-        """What is asked, without secrets, and short enough for a phone. ``cut``: there is more, and only the browser can approve."""
-        args = self.admin.redactor.value(approval.get("args") or {})
+        """What is asked, without secrets, and short enough for a phone. ``cut``: not everything is shown, and only the browser
+        can approve. That is so too when something was hidden: it need not have been a secret."""
+        whole = approval.get("args") or {}
+        args = self.admin.redactor.value(whole)
         text = clip(args, ARGS_CHARS)
         number = approval["id"]
         nonce = self._nonces.setdefault(number, secrets.token_urlsafe(16))
         rule = approval.get("rule")
         return {"id": number, "program_id": approval.get("program_id"), "program": self._name(approval.get("program_id")), "tool": approval.get("tool"),
-                "args": serialize.loads(text, {}), "cut": len(json.dumps(args, ensure_ascii=False, default=str)) > ARGS_CHARS,
+                "args": serialize.loads(text, {}), "cut": args != whole or len(json.dumps(args, ensure_ascii=False, default=str)) > ARGS_CHARS,
                 "why": self.admin.redactor.text(rule.get("text") or "") if isinstance(rule, dict) else "", "created_at": approval.get("created_at"), "nonce": nonce}
 
     def _open_approvals(self) -> list[dict]:
@@ -178,7 +181,7 @@ class Phones(Feature):
         if not hmac.compare_digest(nonce.encode(), self._nonces.get(number, "").encode()):
             raise ApiError(409, "This answer does not belong to what is asked now. Load the alerts again.", code="stale")
         if decision == "approve" and self._approval(serialize.approval(*serialize.attach_origins(self.db, [row])))["cut"]:
-            raise ApiError(403, "This is too long to judge on a phone. Look at all of it in the browser.", code="too_long")
+            raise ApiError(403, "This is too long for a phone, or a part of it is hidden. Look at all of it in the browser.", code="too_long")
         await runtime_call(self.ctx.runtime.resolve_approval(number, decision), "approval")
         self._nonces.pop(number, None)
         self._log(device, decision, "%s on the phone %s: %s" % ("Approved" if decision == "approve" else "Denied", device["name"], row["tool"]),

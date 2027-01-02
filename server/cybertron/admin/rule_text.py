@@ -234,7 +234,8 @@ def _folder(text: str, direct: bool = False) -> str:
         marked = re.fullmatch(r"(?:(?:folder|directory|file)\s+(.+)|(.+?)\s+(?:folder|directory|file))", text, re.I)
         name = (marked[1] or marked[2]) if marked else text
         words = re.split(r"[\s,]+", name)
-        if any(not w or w.lower() in _NOT_A_NAME for w in words) or (len(words) > 1 and not marked):
+        # Several words only in quotation marks: in "the folder Projects on weekends" the end is not part of the name.
+        if any(not w or w.lower() in _NOT_A_NAME for w in words) or len(words) > 1:
             raise NotExact(hint)
         sure = marked or name.startswith(("/", "~/")) or "/" in name or re.search(r"\.[A-Za-z0-9]{1,5}$", name)
         known = name.lower() in _KNOWN_FOLDERS
@@ -372,6 +373,7 @@ def clock(minutes: int) -> str:
 _WHAT = {"read": "reading", "change": "changing or creating", "delete": "deleting or moving away"}
 _UNSURE = ("Cybertron asks you about commands it cannot look into (scripts, variables, programs it does not know), about connected tools (MCP) "
            "and about the mouse and keyboard, because they could do it too.")
+_SETTINGS = "Changing hidden settings files of the program needs your OK, because they can change what commands do."
 _LET_THROUGH = ("Commands that Cybertron cannot look into, connected tools (MCP), and the mouse and keyboard are let through. This rule has gaps.")
 
 
@@ -387,11 +389,13 @@ def preview(check: dict, unsure: str = ASK) -> list[str]:
         lines = ["%s %s %s." % (does, what, where), "Applies to the file tools and to shell commands. Links are followed to where they lead."]
         if "delete" in check["access"] and "change" not in check["access"]:
             lines.append("Overwriting a file that exists needs your OK too. Editing a part of a file is not deleting.")
-        lines.append("Changing hidden settings files of the program needs your OK, because they can change what commands do.")
+        lines.append(_SETTINGS)
+        if "delete" in check["access"] or "change" in check["access"]:
+            lines.append("Copying a folder over one that exists needs your OK, and so does a command that names very many files.")
     elif kind == "commands":
         names = _and(["\"%s\"" % " ".join(n) for n in check["names"]])
         lines = ["%s commands that %s: %s." % (does, check["label"], names) if check.get("label") else "%s these commands: %s." % (does, names)
-                 if len(check["names"]) > 1 else "%s the command %s." % (does, names)]
+                 if len(check["names"]) > 1 else "%s the command %s." % (does, names), _SETTINGS]
     elif kind == "tools":
         lines = ["%s %s." % (does, GROUPS[check["group"]])]
         if check["group"] == "browser":
@@ -401,14 +405,14 @@ def preview(check: dict, unsure: str = ASK) -> list[str]:
         names = _and(check["sites"])
         lines = ["%s opening %s." % (does, "any website other than %s" % names if check["where"] == "outside" else names),
                  "Applies to the addresses a program opens, with every subdomain such as www. A link it clicks on a page, or a page that "
-                 "forwards, is not covered."]
+                 "forwards, is not covered.", _SETTINGS]
     elif kind in ("cost", "tokens"):
         amount = "$%.2f" % check["limit"] if kind == "cost" else "%s tokens" % format(int(check["limit"]), ",")
         span = "one run" if check["per"] == "run" else "all runs of a day together"
         lines = ["Asks you before %s can use more than %s, and again after each further %s." % (span, amount, amount) if ask else
                  "Stops programs before %s can use more than %s." % (span, amount),
-                 "Counts what AI models cost, checked before every model call. The answer to the last call can go a little over it. Things "
-                 "bought on websites are not counted."]
+                 "Counts what AI models cost, checked before every model call, with the calls that other programs are making. The last answer, and the "
+                 "condensing of a long conversation, can go a little over it. Things bought on websites are not counted."]
         if kind == "cost":
             lines.append("For a model without a price Cybertron asks you, because it cannot count. Prices are entered under Flight recorder.")
         return lines

