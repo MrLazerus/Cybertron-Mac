@@ -18,18 +18,22 @@ from .. import serialize, team_tools
 
 HIDDEN = "[hidden]"
 MIN_SECRET = 6
+MAX_TEXT = 200_000              # characters of one text that are looked at; far more than is ever kept
+EDGE = 5000
 
+# Every repetition that can fail late has an upper limit: a program chooses these texts, and must not be able to stall
+# the server with a long one.
 # Forms of keys. Each keeps the word in front of the value, so that one still sees what was hidden.
 _PATTERNS = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S),
     re.compile(r"\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{16,}"),
     re.compile(r"\b(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|hf_|npm_|AIza|AKIA|ASIA)[A-Za-z0-9_-]{12,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,2000}\.[A-Za-z0-9_-]{8,8000}\.[A-Za-z0-9_-]*"),
 )
 _BEARER = re.compile(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{8,}")
-_URL_LOGIN = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]*:[^\s/@]+@")
+_URL_LOGIN = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,30}://)[^\s/@:]*:[^\s/@]+@")
 _NAMED = re.compile(r"""(?ix)
-    ((?:[\w-]*(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?key|private[_-]?key|token|credential)[\w-]*)
+    ((?:(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?key|private[_-]?key|token|credential)[\w-]{0,60})
      ["']?\s*(?:=|:|\s=>\s)\s*)          # NAME=  "name": ...
     (?:"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s"',;&|)}\]]{3,})""")
 _OPTION = re.compile(r"(?i)(--?(?:password|passwd|secret|token|api-key|apikey)(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|\S+)")
@@ -70,6 +74,8 @@ class Redactor:
     def text(self, text: str, known: team_tools.Secrets | None = None) -> str:
         if not text:
             return text
+        if len(text) > MAX_TEXT:        # without the edge: a secret that the cut went through would not be recognized
+            return self.text(text[:MAX_TEXT], known)[:-EDGE] + "… (%d characters in all)" % len(text)
         text = team_tools.mask_whole(text, self.known() if known is None else known)
         for pattern in _PATTERNS:
             text = pattern.sub(HIDDEN, text)

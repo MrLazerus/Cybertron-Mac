@@ -1,1 +1,40 @@
-/* Settings > Flight recorder */
+/* Flight recorder (SPEC section 13.1). */
+.rec-host { max-width: 980px; width: 100%; min-width: 0; }
+.rec-controls { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+.rec-controls > select { width: auto; max-width: 100%; }
+.rec-controls > input[type="search"] { flex: 1 1 180px; width: auto; min-width: 0; }
+.rec-check { display: inline-flex; align-items: center; gap: var(--s2); cursor: pointer; font-size: 12.5px; }
+.rec-runs, .rec-events { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; min-width: 0; }
+.rec-runs > li { min-width: 0; }
+button.rec-run { display: grid; gap: 2px; width: 100%; text-align: left; padding: var(--s2) var(--s3); background: transparent; border: 1px solid transparent; border-left: 2px solid var(--line-soft); border-radius: 0; color: var(--text); text-transform: none; letter-spacing: 0; font-family: inherit; }
+button.rec-run:hover:not(:disabled) { background: rgba(0, 229, 255, 0.06); box-shadow: none; }
+.rec-run-head { display: flex; gap: var(--s2); align-items: baseline; flex-wrap: wrap; }
+.rec-title { overflow-wrap: anywhere; font-size: 13px; }
+.rec-facts { color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
+.rec-time { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
+button.rec-run.is-problem, .rec-event.is-problem { border-left-color: var(--red); }
+.rec-event { border-left: 2px solid var(--line-soft); min-width: 0; }
+.rec-event.is-now { background: rgba(0, 229, 255, 0.08); }
+.rec-line { display: flex; gap: var(--s3); align-items: flex-start; padding: 6px var(--s3); font: inherit; text-transform: none; letter-spacing: 0; }
+.rec-details > .rec-line { cursor: pointer; list-style: none; }
+.rec-details > .rec-line::-webkit-details-marker { display: none; }
+.rec-details > .rec-line:hover { background: rgba(0, 229, 255, 0.05); }
+.rec-icon { flex: none; color: var(--cyan); display: inline-grid; margin-top: 1px; }
+.rec-event.is-problem .rec-icon { color: var(--red); }
+.rec-what { display: grid; gap: 1px; min-width: 0; }
+.rec-rows { margin: 0; padding: var(--s2) var(--s3) var(--s3) 42px; display: grid; gap: 2px; }
+.rec-rows > dt { color: var(--muted); font-size: 11px; margin-top: var(--s1); }
+.rec-rows > dd { margin: 0; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; }
+.rec-error { color: var(--red); margin: 0; font-size: 12.5px; overflow-wrap: anywhere; }
+.rec-replay { display: grid; gap: var(--s2); padding: var(--s3); border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--inset); }
+.rec-replay[hidden] { display: none; }
+.rec-slider { flex: 1 1 140px; min-width: 0; accent-color: var(--cyan); padding: 0; }
+.rec-position { font-size: 12px; color: var(--muted); min-width: 9ch; }
+.rec-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--s4); }
+.rec-price { display: grid; grid-template-columns: minmax(0, 1fr) 110px 110px; gap: var(--s3); align-items: end; }
+.rec-price-name { display: grid; overflow-wrap: anywhere; }
+@container view (max-width: 680px) {
+  .rec-price { grid-template-columns: 1fr 1fr; }
+  .rec-price-name { grid-column: 1 / -1; }
+  .rec-rows { padding-left: var(--s3); }
+}

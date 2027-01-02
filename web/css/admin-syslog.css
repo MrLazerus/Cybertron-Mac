@@ -1,0 +1,11 @@
+/* Sending events to a log collector (SPEC section 13.2). */
+.sys-where { display: grid; grid-template-columns: minmax(0, 1fr) 130px; gap: var(--s4); }
+.sys-kinds { border: 0; margin: 0; padding: 0; display: grid; gap: var(--s2); min-width: 0; }
+.sys-kind { display: flex; gap: var(--s3); align-items: flex-start; cursor: pointer; }
+.sys-kind > input { flex: none; margin-top: 2px; }
+.sys-kind > span { display: grid; }
+.sys-pem { display: grid; gap: var(--s2); justify-items: start; }
+.sys-pem > .field { width: 100%; }
+.sys-more { padding-top: var(--s3); }
+.sys-bad { color: var(--orange); }
+@container view (max-width: 680px) { .sys-where { grid-template-columns: 1fr; } }

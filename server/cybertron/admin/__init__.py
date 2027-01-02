@@ -180,8 +180,8 @@ class Admin:
                 log.exception("%s: removing the data of program %s failed", feature.name, program_id)
 
     # -- facts -----------------------------------------------------------------------------------
-    def _audited(self, actor: str, action: str, detail: Any) -> None:
-        self.recorder.audited(actor, action, detail)
+    def _audited(self, actor: str, action: str, detail: Any, at: str) -> None:
+        self.recorder.audited(actor, action, detail, at)
 
     def note(self, kind: str, **facts: Any) -> None:
         """See recorder.Recorder.note for the kinds and their facts."""
@@ -189,6 +189,8 @@ class Admin:
             self.recorder.note(kind, **facts)
         except Exception:
             log.exception("the flight recorder could not note %s", kind)
+        if kind == "model_call":
+            self._tell(self.rules, "model_called", facts)       # a cost rule counts, also while nothing is recorded
         if kind == "run_started" and facts.get("task"):
             self._tell(self._feature(facts["task"].get("feature")), "task_started", facts["task"], facts["run_id"])
 
