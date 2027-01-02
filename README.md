@@ -557,7 +557,7 @@ and the addresses that changed git settings name. If more of them change before 
   changes before you approve. It could also read the keys of the program's resources from their file. For a key that only Cybertron should use,
   keep it from the program: see [Secrets](#secrets).
 - A program can open files without naming them. A rule about a file does not stop `make test` from reading it.
-- Keys of resources are taken out of what the agent sees: it says "[secret NAME hidden]" there. Not when they are shorter than 8 characters, or changed into a form that Cybertron does not recognise.
+- Keys of resources are taken out of what the agent sees: it says "[secret NAME hidden]" there. Not when they are shorter than 8 characters (16 for a key that only Cybertron uses), or changed into a form that Cybertron does not recognise.
 - With an extremely large home folder (about two million files) no command gets network access, because not everything can be checked.
   The same goes for a folder in it that the program itself cannot read, and for a git settings file that git cannot read. The message names it.
 - If a command could not be ended completely, no command gets network access until you stop the program's desktop and start it again.

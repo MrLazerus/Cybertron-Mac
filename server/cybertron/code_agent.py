@@ -798,6 +798,7 @@ class CodeService:
                 tool["status"] = "awaiting_approval"
                 if mid is None:
                     mid = self._say(run.session_id, "tool", "tool", tool=tool)
+                said = self._red(run.program_id).value(said)        # again: this can be a later card
                 answer = await self._approve(run, program, row, name, said, path, card, mid, tool, said is args)
                 if answer != "approved":
                     return failed(DENIED if answer == "denied" else NOBODY, "denied")
@@ -869,7 +870,9 @@ class CodeService:
         hide = lambda text: text if text is None else team_tools.mask_whole(red.whole.text(text), secrets)      # noqa: E731
         whole, text, at = team_tools.mask_whole(red.text(result["text"]), secrets), "", 0
         for line in _LONG_LINE.finditer(whole):
-            text += team_tools.mask(whole[at:line.start()], secrets) + team_tools.mask(line[0], secrets)
+            # Right after a cut of the whole answer, the line can begin in the middle of a value: then the two stay together.
+            start = at if team_tools.ends_in_cut(whole[at:line.start()]) else line.start()
+            text += team_tools.mask(whole[at:start], secrets) + team_tools.mask(whole[start:line.end()], secrets)
             at = line.end()
         return {**result, "text": text + team_tools.mask(whole[at:], secrets),
                 "changes": [{**c, "before": hide(c["before"]), "after": hide(c["after"])} for c in result["changes"]]}
@@ -1018,6 +1021,8 @@ class CodeService:
                 if last:
                     history.append({"role": "user", "content": "That was the last look. Answer now with what you have found."})
                 row = self._row(run)                # checked each time, as for the agent itself
+                red = self._red(run.program_id)     # so is this: a secret may have been stored since
+                history = [secret_guard.clean_message(msg, red) for msg in history]
                 client, model, key, size = self._client(row)
                 history, _ = await self._shrink(client, model, key, size, code_tools.HELPER_PROMPT, history, code_tools.HELPER_TOOLS, full)
                 result = await self._ask(run, client, model, key, code_tools.HELPER_PROMPT, history, code_tools.HELPER_TOOLS)
@@ -1044,7 +1049,7 @@ class CodeService:
                     history.append({"role": "tool", "tool_call_id": call["id"], "content": red.text(_well_formed(text)) or "(no output)"})
         except LLMError as exc:
             answer = "The helper could not finish: %s" % explain_error(exc, client.cfg, row["model"] or "")
-        answer = red.text(_well_formed(answer)) or "The helper came back without an answer."
+        answer = self._red(run.program_id).text(_well_formed(answer)) or "The helper came back without an answer."
         tool.update(status="ok" if ok else "error", result=clip_result(answer))
         self._show_tool(mid, tool)
         return answer
@@ -1101,7 +1106,10 @@ class CodeService:
         if always and decision == "approve":
             if not about.get("always"):
                 raise ApiError(403, "\"Always allow\" is not possible for this. Approve it this once.")
-            self._add_rule(row, str(about.get("resource") or ""))
+            resource = str(about.get("resource") or "")
+            if row["tool"] == TOOL_PREFIX + code_rules.COMMAND and (_HIDDEN.search(resource) or self._red(row["program_id"]).text(resource) != resource):
+                raise ApiError(403, "This command contains a stored secret, so it cannot be kept as a rule. Approve it this once.")
+            self._add_rule(row, resource)
         status = "approved" if decision == "approve" else "denied"
         self.db.x("UPDATE approvals SET status=? WHERE id=?", (status, row["id"]))
         self.ctx.audit.log("user", "approval." + decision, {"approval_id": row["id"], "program_id": row["program_id"], "tool": row["tool"],

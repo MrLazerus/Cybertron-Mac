@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from cybertron import code_agent, code_store
+from cybertron import code_agent, code_rules, code_store
 from cybertron.app import create_app
 from cybertron.db import Database
 from test_foundation_support import H
@@ -459,13 +459,54 @@ def test_a_long_line_in_a_search_leaves_the_next_result(data_dir, mock_llm):
     run(data_dir, scenario)
 
 
-def test_rules_that_contain_a_secret(data_dir, mock_llm):
-    canary = "-".join(("canary", "of", "the", "tests", "4717"))
+def test_half_a_secret_between_two_cuts(data_dir, mock_llm):
+    """programd cuts an answer that is too long in the middle, and that can be in the middle of a line that is long as well."""
+    canary = "-".join(("canary", "of", "the", "tests", "4718"))
+
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": [{"kind": "api", "name": "Thing", "location": "https://thing.example", "delivery": "server", "env": {"THING_TOKEN": canary}}]})
+        await g.session()
+        long = "b.js:1:" + "x" * 400 + " [... line cut]\n"
+        for before in ("", "a.js:1:needle\n", long * 3):
+            text = before + "c.js:2:" + canary[:12] + "\n\n[... 9000 characters cut ...]\n\n" + canary[12:] + "y" * 400 + " [... line cut]\nd.js:9:needle\n" + long + "e.js:3:needle"
+            got = g.ctx.code._masked(g.program["id"], {"text": text, "changes": []})["text"]
+            assert canary[12:] not in got and canary[:12] not in got, got
+            assert "\nd.js:9:needle\n" in got and got.endswith("\ne.js:3:needle")
+    run(data_dir, scenario)
+
+
+def test_always_allow_for_a_secret_that_is_stored_meanwhile(data_dir, mock_llm):
+    canary = "-".join(("canary", "of", "the", "tests", "4719"))
+
+    async def scenario(g):
+        await g.set_up(mock_llm, approval_mode="ask")
+        await g.session()
+        await g.say(tool("run_command", command="echo " + canary) + "!say ok", ("waiting_approval",))
+        card = await g.card()
+        assert card["code"]["always"] is True
+        await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": [{"kind": "api", "name": "Thing", "env": {"THING_TOKEN": canary}}]})
+        await g.answer(card, always=True, expect=403)
+        for _ in range(500):
+            if canary not in json.dumps(await g.card()):
+                break
+            await asyncio.sleep(0.02)
+        assert "[secret THING_TOKEN hidden]" in json.dumps(await g.card())
+        await g.answer(card, always=True, expect=403)
+        assert (await g.call("GET", g.url))["rules"] == []
+        await g.answer(card)
+        await g.until("idle")
+        assert g.ran("exec")[-1]["command"] == "echo " + canary
+    run(data_dir, scenario)
+
+
+@pytest.mark.parametrize("canary", ["-".join(("canary", "of", "the", "tests", "4717")), "-".join(("can*ary", "of?the", "[te]sts", "4717"))])
+def test_rules_that_contain_a_secret(data_dir, mock_llm, canary):
 
     async def scenario(g):
         await g.set_up(mock_llm)
         keep = [{"action": "shell", "pattern": "make test", "effect": "allow"}, {"action": "shell", "pattern": "echo " + canary, "effect": "deny"}]
-        code_store.set_rules(g.ctx.db, g.program, [{"action": "shell", "pattern": "curl -H X:" + canary, "effect": "allow"}, *keep])
+        code_store.set_rules(g.ctx.db, g.program, [{"action": "shell", "pattern": code_rules.exact("curl -H X:" + canary), "effect": "allow"}, *keep])
         await g.call("PUT", "/api/programs/%d/resources" % g.program["id"], {"resources": [{"kind": "api", "name": "Thing", "env": {"THING_TOKEN": canary}}]})
         for _ in range(500):
             if len(code_store.get_rules(g.ctx.db, g.program["id"])) < 3:

@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from typing import Any, Callable
 
 from cybertron_common.redact import Redactor, header_values, label, secret_values
@@ -222,13 +223,22 @@ def _whole_cell(red: Redactor, text: str) -> str:
     return red.whole.text(text)
 
 
+_ESCAPED = re.compile(r"\[([*?\[])\]")           # how code_rules.exact writes a sign that has a meaning in a pattern
+
+
 def _rules_cell(red: Redactor, text: str) -> str:
     """Rules of the Code tab: an "always allow" for a command with a secret in it goes, and the command is asked about again.
     One that forbids or asks stays as it is: with a marker in it, it would not fit any more."""
     rules = serialize.loads(text, None)
     if not isinstance(rules, list):
         return text
-    kept = [r for r in rules if not (isinstance(r, dict) and r.get("effect") == "allow" and red.text(str(r.get("pattern"))) != str(r.get("pattern")))]
+
+    def has_one(rule: Any) -> bool:
+        if not isinstance(rule, dict) or rule.get("effect") != "allow":
+            return False
+        pattern = str(rule.get("pattern"))
+        return any(red.text(one) != one for one in (pattern, _ESCAPED.sub(r"\1", pattern)))
+    kept = [r for r in rules if not has_one(r)]
     return serialize.dumps(kept) if len(kept) < len(rules) else text
 
 
@@ -265,7 +275,7 @@ def scrub_rows(db: Any, red_of: Callable[[int | None], Redactor], table: str, af
         new = {}
         for name, how in columns.items():
             text = row[name]
-            if isinstance(text, str) and text and red.found_in(text):
+            if isinstance(text, str) and text and (how is _rules_cell or red.found_in(text)):
                 fresh = how(red, text) if how else red.text(text)
                 if fresh != text:
                     new[name] = fresh

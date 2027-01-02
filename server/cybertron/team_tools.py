@@ -508,6 +508,12 @@ def mask_whole(text: str, secrets: Secrets) -> str:
     return text
 
 
+def ends_in_cut(text: str) -> bool:
+    """Is a cut the last thing in it, so that what follows can begin with the other half of a value?"""
+    end = len(text.rstrip())
+    return any(cut.end() == end and _CUT_WORDS.search(cut.group()) for cut in _CUT.finditer(text, max(0, end - 1000), end))
+
+
 def _without_ends(text: str, size: int, head: bool, tail: bool) -> str:
     """``head``, ``tail``: is this end of the text a cut? The spaces and line breaks at the very end stay."""
     if tail and (end := len(text.rstrip())):
