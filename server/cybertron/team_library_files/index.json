@@ -1406,20 +1406,20 @@
    "size": 3491
   },
   "finance-accounting/finance-lead.large.md": {
-   "sha256": "8038d5886b3b18c83e62299f4938367643fcf4a0e013ed7d53247349e2969d0e",
+   "sha256": "2ce8c28fddc7533ca0f629cc4e55ebf39f5a7430a98ad8273b5d29392da8ed5a",
    "size": 2620
   },
   "finance-accounting/finance-lead.small.md": {
-   "sha256": "f55cf92420299617eb003107276fc9edb239215d3d5060745c4b4c6b700ac7aa",
-   "size": 2939
+   "sha256": "3ed0cd2d40f56c6eaa4ce633a94c63639abee9bbb4899eb4f5f23eb4f09a2574",
+   "size": 2862
   },
   "finance-accounting/reconciliation-analyst.large.md": {
-   "sha256": "60f7717a15dae56e98fcc19607fb9fd5c2ccd09cd9ba3459096ae15503def932",
-   "size": 3866
+   "sha256": "4bdfe9a4b352dca09e6944edae3f573ff6986b1ab0dbfdde310f534db98e3114",
+   "size": 4107
   },
   "finance-accounting/reconciliation-analyst.small.md": {
-   "sha256": "bd647b8c44e95632d92562e38bb69c37b0c1f1230ca482a9e5730b58fef2012c",
-   "size": 3660
+   "sha256": "e61c6ded5f400155f992804e569da9d79082abd9f73053c2536e0966015163a0",
+   "size": 3901
   },
   "finance-accounting/report-writer.large.md": {
    "sha256": "03d52344b24a9824c41405cd75fd3626cc73d2becd99f629a51095416e714ae6",
@@ -1546,8 +1546,8 @@
    "size": 3320
   },
   "microsoft-infrastructure/team-rules.md": {
-   "sha256": "5aeea912c10f0be13135e5d9ede30852a9de86a7a9ccbff68e09e52e6ce3f040",
-   "size": 8457
+   "sha256": "9ce0f93d72fca8fafcbc77cd80176dbb0c6805fb2fe1fb936ac7ce52f5b31ef4",
+   "size": 8453
   },
   "operations-projects/checker.large.md": {
    "sha256": "0c2def7608e96b4cda705220e4655446b760aaaf08cb288a23d9d3fb18899515",
@@ -1638,8 +1638,8 @@
    "size": 5251
   },
   "platform-devops/linux-sysadmin.large.md": {
-   "sha256": "d833302a4d0b861e228d3202138c3935c68c0bc7c2d2eec53a9a460d868c5301",
-   "size": 5948
+   "sha256": "08778a519cae0259151bb409e331fb06b96140fbb7e8df3cb4e19b94b5a47968",
+   "size": 5940
   },
   "platform-devops/linux-sysadmin.small.md": {
    "sha256": "12b87ca79c4697c94506564bce7578578fb3e9fde2e0a8b9d30a073cb319e886",
@@ -1798,8 +1798,8 @@
    "size": 10320
   },
   "software-engineering/manager.small.md": {
-   "sha256": "7903962fba5a65d7904d0df7ac5f1d1dea8015bae5a0eafbc7b9e911be2d6d80",
-   "size": 3283
+   "sha256": "0cdc18ede12ee02d6c546dc7b4c51e1dcd77ed15d7bb3fbd80f908fab028c6d0",
+   "size": 3284
   },
   "software-engineering/qa-tester.large.md": {
    "sha256": "824c8ec0da47a6b4ffd1cb98134bf0831c30c3dd2f6b1417b3ab1555ca0e148b",

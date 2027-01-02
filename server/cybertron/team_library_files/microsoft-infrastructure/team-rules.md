@@ -78,4 +78,4 @@ Choose in this order:
 - BLOCK: must not run, for example Domain Admin used without need, a change that weakens tiering, an exposed secret, a certificate template change that opens a known escalation path, or no rollback for a change that can lock out admins.
 
 ## Files
-Save work in `team-docs/<request-id>/`: `plan.md` (identity architect), `discovery-<n>.md`, `change-<change-id>-v<n>.md`, `tiering-<change-id>-v<n>.md` (security and tiering reviewer), `check-<change-id>-v<n>.md` (change manager), and and `result-<change-id>.md` (identity architect, from the output Cybertron or the user returns).
+Save work in `team-docs/<request-id>/`: `plan.md` (identity architect), `discovery-<n>.md`, `change-<change-id>-v<n>.md`, `tiering-<change-id>-v<n>.md` (security and tiering reviewer), `check-<change-id>-v<n>.md` (change manager), and `result-<change-id>.md` (identity architect, from the output Cybertron or the user returns).

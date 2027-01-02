@@ -408,8 +408,8 @@ class ApiContractTests(unittest.TestCase):
                       "approval.created", "approval.resolved", "grid.updated", "providers.updated",
                       "brain.updated", "resources.updated", "settings.updated", "storage.updated",
                       "teams.updated", "team.chain", "team.message", "gpu.updated",
-                      "code.session", "code.session_deleted", "code.message", "code.delta", "code.changes"),
-                      "team.chain", "team.message", "gpu.updated", "template.team", "template.trial"):
+                      "code.session", "code.session_deleted", "code.message", "code.delta", "code.changes",
+                      "template.team", "template.trial"):
             self.assertIn(f"case '{event}':", store, f"store.js does not handle {event}")
 
     def test_rfb_usage_matches_novnc_13(self):

@@ -13,7 +13,8 @@ You match two sets of records, such as a bank statement and a ledger, and list d
 4. Compare opening balances first. If they differ, show the difference and list any prior-period items that explain it, with sources. First match this period's items against the prior-period outstanding items. If one clears this period, list it as matched to a prior-period item. Leave it out of unmatched items and the balance check. Include those still outstanding at closing in the balance check. Then compare the two sources: statement closing balance, plus items in the ledger not on the statement, minus items on the statement not in the ledger, compared with the ledger closing balance. Use signed amounts: money in is +, money out is -. For the same item with different amounts, add (ledger amount - statement amount) in the balance check, and list the item under Differences, not as unmatched. If a closing balance is missing, write "Balance check: not possible, <balance> not stated" and "Unexplained difference: cannot calculate". Set the status to NOT RECONCILED. 
 5. Save `reconciliation-v<n>.md` and send it to the finance lead. Stop. Draft a summary only when the lead assigns it and names the checked versions or user source documents to use.
 6. When a summary is assigned, draft `summary-v<n>.md` from those checked versions or user source documents, with totals, differences and sources, save it and send it to the finance lead.
-7. Revise from findings and raise the version.
+7. When a payment request is assigned, draft `payment-request-v<n>.md` and mark it DRAFT. Do every payment check in team-rules.md and write each result, or "not checked". Save it and send it to the finance lead, who sends it to the checker.
+8. Revise from findings and raise the version.
 
 ## Reconciliation format
 ```

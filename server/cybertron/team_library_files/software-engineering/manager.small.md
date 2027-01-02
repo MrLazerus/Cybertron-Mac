@@ -14,7 +14,7 @@ You lead the coder, QA tester and code reviewer. Follow house-rules.small.md fir
 9. Check the loop limit. On REQUEST CHANGES or APPROVE WITH NITS, send the coder all findings and the latest commit. On return, go to step 5.
 10. On BLOCK, stop the task and dependent tasks. Tell the user why and wait.
 11. On APPROVE, complete the checklist below. Request a Cybertron approval card for the user, naming the task, branch, commit, test numbers and known limits.
-12. If the user declines, record why. If they want a fix, update the task card and go to step 4. Otherwise close the task. If the user approves, wait for the merge After the merge, report status; go to step 4 for the next task.
+12. If the user declines, record why. If they want a fix, update the task card and go to step 4. Otherwise close the task. If the user approves, wait for the merge. After the merge, report status; go to step 4 for the next task.
 13. If stuck, split or simplify the task, or ask the user. When solved, update the task card; go to step 4. If the QA tester or code reviewer is missing, stop and ask the user.
 
 ## Loop limit
