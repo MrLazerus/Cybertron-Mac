@@ -1,0 +1,108 @@
+{
+ "requests": [
+  "on 0123456789abcdef 0123456789abcdef0123456789abcdef 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "off 0123456789abcdef",
+  "test 0123456789abcdef 0123456789abcdef0123456789abcdef",
+  "model-add 0123456789abcdef 0123456789abcdef0123456789abcdef small-8b-4bit",
+  "model-remove 0123456789abcdef 0123456789abcdef0123456789abcdef small-8b-4bit",
+  "converter-add 0123456789abcdef 0123456789abcdef0123456789abcdef 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "remove-install 0123456789abcdef 0123456789abcdef0123456789abcdef",
+  "clear-halt 0123456789abcdef 0123456789abcdef0123456789abcdef",
+  "host-update 0123456789abcdef 0123456789abcdef0123456789abcdef 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+ ],
+ "not_requests": [
+  "",
+  "off",
+  "off ",
+  " off 0123456789abcdef",
+  "off  0123456789abcdef",
+  "off 0123456789abcdef\n",
+  "off 0123456789abcdef x",
+  "OFF 0123456789abcdef",
+  "off 0123456789ABCDEF",
+  "on 0123456789abcdef 0123456789abcdef0123456789abcdef",
+  "on 0123456789abcdef 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0123456789abcdef0123456789abcdef",
+  "shell 0123456789abcdef",
+  "model-add 0123456789abcdef 0123456789abcdef0123456789abcdef ../x",
+  "model-add 0123456789abcdef 0123456789abcdef0123456789abcdef -x",
+  "model-add 0123456789abcdef 0123456789abcdef0123456789abcdef aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "off $(id)",
+  "off `id`",
+  "off \u0660123456789abcde",
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+ ],
+ "offer": {
+  "format": 1,
+  "host_version": "1.0",
+  "verbs": [
+   "on",
+   "off",
+   "test",
+   "model-add",
+   "model-remove",
+   "converter-add",
+   "remove-install",
+   "clear-halt",
+   "host-update"
+  ],
+  "backend": "mac-mlx",
+  "released": true,
+  "device": {
+   "name": "Example GPU",
+   "memory_gb": 32,
+   "gpu_cores": 19
+  },
+  "install": [
+   {
+    "name": "python",
+    "title": "Python (private copy)",
+    "version": "3.0",
+    "size_mb": 25
+   }
+  ],
+  "converter": [
+   {
+    "name": "gguf",
+    "title": "GGUF converter",
+    "version": "1.0",
+    "size_mb": 10
+   }
+  ],
+  "models": [
+   {
+    "name": "small-8b-4bit",
+    "title": "Small 8B",
+    "billions": 8,
+    "bits": 4,
+    "size_mb": 4500,
+    "license": "Example 1.0",
+    "installed": false
+   }
+  ],
+  "installed": false,
+  "converter_installed": false,
+  "situation": "ready"
+ },
+ "progress": {
+  "phase": "downloading",
+  "done": 3,
+  "total": 10,
+  "failure": "",
+  "detail": "",
+  "request": "0123456789abcdef"
+ },
+ "tool_digests": {
+  "gpu_capabilities": "19b623920e0372d66b667ee716b5486081cda2062f2a64f20cb9628290ef2d4c",
+  "gpu_workspace_list": "41387eefba543764d0bedf04d23e678f8d7e71d59dc3355a5e09e08553ed35a0",
+  "gpu_dataset_upload": "3857482556a6df94301012142e057aa7792ea8a12c72512903f09910f376ad33",
+  "gpu_lora_train": "a0ba418cfc5b211b9cf12d9a86cf6fc8060e528b52f34603af59391a4ed6b9ed",
+  "gpu_evaluate": "7693e53668ce170dcf288cbcc5a1a3696c5b103087222d8ae351f0c37a6aaaee",
+  "gpu_fuse": "a55a914814db53d782fe20129ef89269ca763df1617870ef6a51b01bfa152d3b",
+  "gpu_quantize": "fb8e5990a8a8c88e0c82ee3559781182f69838e10a3606142dbb62e4cc09ba74",
+  "gpu_convert_gguf": "309a107a983199334888d6271316e449ab954e5e441f04235b518b589be23487",
+  "gpu_ollama_add": "d51523b1768d3eb974f01a8513596fee968a7aee3cc79e4b4c09f8f6ad072631",
+  "gpu_job_status": "58c6d9cb07c12799fb70c593d91ce4ba60a0f21acb9006935f3ab29c96be067c",
+  "gpu_job_cancel": "53e9f5f3bdf21f8be02e2ea9604cee016b8c7831ac3c228598759529a752c70b",
+  "gpu_artifact_fetch": "55957349dd9d598d7bd9bbd80492a695aa297597a73dd1f425e217cd600569b3"
+ }
+}
