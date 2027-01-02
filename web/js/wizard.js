@@ -131,6 +131,7 @@ export function openWizard({ navigate, openSettings }) {
       button('Add a provider', { icon: 'plus', cls: 'small', onClick: () => openSettings('providers') })));
   const approval = segmented('Approval mode', [
     ['auto', 'Auto', 'The program acts without asking'],
+    ['outside', 'Before anything leaves', 'You confirm each call that can send something out of Cybertron'],
     ['ask', 'Ask first', 'You confirm commands, file writes, memory changes and screen actions'],
   ], 'auto');
   provider.node.addEventListener('change', () => model.setProvider(provider.value));
@@ -151,7 +152,7 @@ export function openWizard({ navigate, openSettings }) {
     field('LLM provider', provider.node),
     model.node,
     h('div', { class: 'field' }, h('span', { class: 'label', text: 'Approval mode' }), approval.node,
-      h('p', { class: 'hint', text: 'Auto is fastest. Ask first makes the program wait for you before it runs commands, writes files, changes its memory or clicks.' })),
+      h('p', { class: 'hint', text: 'Auto is fastest. Before anything leaves: the program works freely inside Cybertron, and you confirm each command, click and MCP call that can reach something outside. Ask first makes the program wait for you before it runs commands, writes files, changes its memory or clicks.' })),
     internetRow);
 
   // --- step 3: brain ---

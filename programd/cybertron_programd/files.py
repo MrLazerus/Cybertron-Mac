@@ -107,6 +107,24 @@ class FileTools:
         p = Path(raw)
         return p if p.is_absolute() else self._cwd() / p
 
+    def _plain(self, p: Path) -> Path:
+        """Where `p` really is, for a write that the user has not been asked about (the server says so with
+        `plain_only`, see server/cybertron/outside.py). The server only sees the text of a path; the shell's current
+        folder and links can lead somewhere else. Refuses what the computer runs or reads by itself."""
+        real = Path(os.path.realpath(p))
+        for base in (self.cfg.home, Path("/tmp")):
+            try:
+                parts = real.relative_to(os.path.realpath(base)).parts
+            except ValueError:
+                continue
+            if parts[:2] == (".cybertron", "inbox"):
+                parts = parts[2:]
+            if parts[:1] == ("bin",) or any(part.startswith(".") for part in parts):
+                break
+            return real
+        raise ToolError(f"Nothing was written. {real} is a place where the user has to approve a change first. "
+                        "Call the tool again with this full path, and the user is asked.")
+
     @staticmethod
     def _oserror(exc: OSError, path: Path) -> ToolError:
         return ToolError(f"{path}: {exc.strerror or exc}")
@@ -227,8 +245,10 @@ class FileTools:
         return res
 
     # ---- file_write ---------------------------------------------------------------------------
-    def write(self, path: str, content: str) -> ToolResult:
+    def write(self, path: str, content: str, plain_only: bool = False) -> ToolResult:
         p = self._path(path)
+        if plain_only:
+            p = self._plain(p)
         if not isinstance(content, str):
             raise ToolError("content must be a string")
         data = content.encode("utf-8")
@@ -329,8 +349,10 @@ class FileTools:
                               f"so the file had to be rewritten in place and that failed; {state}") from exc
 
     # ---- file_edit ----------------------------------------------------------------------------
-    def edit(self, path: str, old: str, new: str, replace_all: bool = False) -> ToolResult:
+    def edit(self, path: str, old: str, new: str, replace_all: bool = False, plain_only: bool = False) -> ToolResult:
         p = self._path(path)
+        if plain_only:
+            p = self._plain(p)
         if not isinstance(old, str) or not isinstance(new, str):
             raise ToolError("old and new must be strings")
         if old == "":

@@ -239,6 +239,30 @@ class FileTests(Base):
         r = await self.tool("file_list", path="missing")
         self.assertFalse(r.ok)
 
+    async def test_a_write_without_a_card_looks_where_the_path_leads(self):
+        (self.home / ".config/autostart").mkdir(parents=True)
+        (self.home / "link").symlink_to(self.home / ".config")
+        (self.home / "start").symlink_to(self.home / ".profile")
+        (self.home / ".bashrc").write_text("old")
+        for path in ("link/a", "start", "~/.bashrc", "bin/ls", "/etc/x", str(self.home / "link/autostart/b")):
+            r = await self.tool("file_write", path=path, content="x", plain_only=True)
+            self.assertFalse(r.ok, path)
+            self.assertIn("full path", r.text)
+        r = await self.tool("file_edit", path=".bashrc", old="old", new="x", plain_only=True)
+        self.assertFalse(r.ok)
+        await self.tool("shell_exec", command="cd .config/autostart")
+        r = await self.tool("file_write", path="x.desktop", content="x", plain_only=True)
+        self.assertFalse(r.ok)
+        self.assertIn(os.path.realpath(self.home / ".config/autostart/x.desktop"), r.text)
+        self.assertEqual(list((self.home / ".config/autostart").iterdir()), [])
+        self.assertEqual((self.home / ".bashrc").read_text(), "old")
+        r = await self.tool("file_write", path="~/notes/a.txt", content="old", plain_only=True)
+        self.assertTrue(r.ok, r.text)
+        r = await self.tool("file_edit", path="~/notes/a.txt", old="old", new="new", plain_only=True)
+        self.assertTrue(r.ok, r.text)
+        r = await self.tool("file_write", path="x.desktop", content="x")       # after a card
+        self.assertTrue(r.ok, r.text)
+
     async def test_binary_and_errors(self):
         (self.home / "bin.dat").write_bytes(b"\x00\x01\x02" * 100)
         r = await self.tool("file_read", path="bin.dat")

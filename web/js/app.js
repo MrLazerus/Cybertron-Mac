@@ -11,6 +11,8 @@ import { initSidebar } from './views/sidebar.js';
 import { mountProgram, isTab } from './views/program.js';
 import { mountGrid } from './views/grid.js';
 import { mountTeams } from './views/teams.js';
+import { openTeamGallery } from './views/teams-gallery.js';
+import { followTeams } from './views/teams-gallery-setup.js';
 import { parseTeamsRoute, teamsHash } from './teams-model.js';
 import { openSettings, refreshProviders } from './views/settings.js';
 import { openWizard } from './wizard.js';
@@ -338,12 +340,13 @@ async function boot() {
   }
   document.body.classList.remove('app-loading');
   startStream();
+  followTeams();
   await applyRoute();
 }
 
 function init() {
   pane = initComputerPane($('#computer'), app);
-  initSidebar($('#sidebar'), { newProgram });
+  initSidebar($('#sidebar'), { newProgram, addTeam: () => openTeamGallery({ navigate, openSettings }) });
   initApprovalsIndicator($('#btn-approvals'), { openProgram: (programId, tab = 'chat') => navigate({ view: 'program', programId, tab }) });
 
   gridBtn.addEventListener('click', () => {

@@ -3,12 +3,13 @@
 
 import { api, errorText, upload, withQuery } from '../api.js';
 import { add, h, button, icon, clear, replace, bytes, relTime, debounce, dropZone, readFileText, busy } from '../dom.js';
-import { scope } from '../store.js';
+import { getProgram, scope } from '../store.js';
 import { setMarkdown } from '../markdown.js';
 import { confirmDialog, promptDialog, openModal, toast, toastError } from '../modal.js';
 import { audienceChip, editAudience, LATER_HINT } from '../audience.js';
 import { infoButton } from '../feature-toggle.js';
 import { SWITCH_INFO } from '../switch-texts.js';
+import { hasInstructions, openInstructions } from './teams-instructions.js';
 
 export const BRAIN_NAME_RE = /^[A-Za-z0-9._ -]{1,80}\.md$/;
 const MAX_UPLOAD = 1024 * 1024;
@@ -155,7 +156,11 @@ export function mountBrain(container, programId, ctx = null) {
         onClick: (e) => reviewStructure(e.currentTarget),
       })),
     scopeSeg, picker);
-  const side = h('div', { class: 'brain-side' }, meter, listEl, drop);
+  // A program from a ready-made team: its instructions with the defaults they started from.
+  const fromTeam = !sharedOnly && hasInstructions(getProgram(id)) ? h('div', { class: 'brain-team' },
+    h('p', { class: 'hint', text: 'This program was made from a ready-made team.' }),
+    button('Team instructions', { icon: 'team', cls: 'small', onClick: () => openInstructions(id) })) : null;
+  const side = h('div', { class: 'brain-side' }, meter, fromTeam, listEl, drop);
 
   // --- right: editor ---
   const edName = h('h2', { class: 'editor-name' });

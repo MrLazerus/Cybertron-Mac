@@ -181,7 +181,10 @@ class ModuleTests(unittest.TestCase):
                        "views/teams-links.js", "views/teams-messages.js", "views/teams-needs.js",
                        "feature-toggle.js", "switch-texts.js", "gpu-texts.js", "views/gpu.js",
                        "views/code.js", "code-model.js", "code-view.js", "code-files.js", "code-dialogs.js",
-                       "code-editor.js", "code-syntax.js", "code-switch.js"):
+                       "code-editor.js", "code-syntax.js", "code-switch.js",
+                       "templates-model.js", "views/teams-gallery.js", "views/teams-gallery-parts.js",
+                       "views/teams-gallery-detail.js", "views/teams-gallery-setup.js", "views/teams-gallery-text.js",
+                       "views/teams-gallery-trial.js", "views/teams-instructions.js"):
             self.assertIn(wanted, names)
 
     def test_static_imports_resolve(self):
@@ -309,6 +312,9 @@ API_ROUTES = [
     r"/api/teams/units/{}/(pause|resume)", r"/api/teams/messages(\?.*)?", r"/api/teams/chains/{}(/stop)?",
     r"/api/teams/escalations/{}/(answer|close)",
     r"/api/update", r"/api/update/(check|apply|cancel|status|web)", r"/api/features",
+    r"/api/templates", r"/api/templates/(file|file/reset|teams|trial|trial/stop)",
+    r"/api/templates/{}/(files|trial|{})",  # the last one: urlOf() in teams-gallery-setup.js, checked below
+    r"/api/programs/{}/instructions", r"/api/programs/{}/instructions/{}(/reset)?",
     r"/api/storage", r"/api/storage/(measure|preview|cleanup|limit|compact|stop|settings)",
     r"/api/gpu", r"/api/gpu/(on|off|pause|resume|stop|test|clear-halt|converter|models|remove-install|ollama)",
     r"/api/gpu/(workspace|log|units)", r"/api/gpu/units/{}", r"/api/gpu/jobs/{}/{}/cancel",
@@ -367,8 +373,13 @@ class ApiContractTests(unittest.TestCase):
                        "/api/gpu/resume", "/api/gpu/stop", "/api/gpu/test", "/api/gpu/clear-halt",
                        "/api/gpu/converter", "/api/gpu/models", "/api/gpu/remove-install", "/api/gpu/ollama",
                        "/api/gpu/jobs/{}/{}/cancel", "/api/gpu/workspace", "/api/gpu/log", "/api/gpu/units",
-                       "/api/gpu/units/{}"):
+                       "/api/gpu/units/{}",
+                       "/api/templates", "/api/templates/{}/files", "/api/templates/file", "/api/templates/file/reset",
+                       "/api/templates/teams", "/api/templates/{}/trial", "/api/templates/trial", "/api/templates/trial/stop",
+                       "/api/programs/{}/instructions", "/api/programs/{}/instructions/{}", "/api/programs/{}/instructions/{}/reset"):
             self.assertIn(needed, used, f"the UI never calls {needed}")
+        setup = strip_js_comments(read(WEB / "js" / "views" / "teams-gallery-setup.js"))
+        self.assertEqual(set(re.findall(r"urlOf\(team, '(\w+)'\)", setup)), {"fit", "teams"})
 
     def test_request_bodies_use_contract_field_names(self):
         def src(name):
@@ -397,7 +408,8 @@ class ApiContractTests(unittest.TestCase):
                       "approval.created", "approval.resolved", "grid.updated", "providers.updated",
                       "brain.updated", "resources.updated", "settings.updated", "storage.updated",
                       "teams.updated", "team.chain", "team.message", "gpu.updated",
-                      "code.session", "code.session_deleted", "code.message", "code.delta", "code.changes"):
+                      "code.session", "code.session_deleted", "code.message", "code.delta", "code.changes"),
+                      "team.chain", "team.message", "gpu.updated", "template.team", "template.trial"):
             self.assertIn(f"case '{event}':", store, f"store.js does not handle {event}")
 
     def test_rfb_usage_matches_novnc_13(self):

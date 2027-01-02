@@ -250,7 +250,9 @@ def _signature_is_valid(raw: bytes, signature: bytes, signer: Signer, namespace:
 
 def verify_signature(raw: bytes, signatures: list[bytes], signers: tuple[Signer, ...],
                      namespace: str = SIGNATURE_NAMESPACE) -> Signer:
-    """The key that signed these exact bytes. One valid signature by one of the keys is enough."""
+    """The key that signed these exact bytes. One valid signature by one of the keys is enough. ``namespace``: what
+    it was signed as. The team templates and the files for the computer have their own, so that no signature can be
+    used for another thing; the texts of the errors here are about a release."""
     if not signers:
         raise ReleaseError("no_key", "No release key is installed, so releases cannot be checked.")
     unknown, invalid = [], False

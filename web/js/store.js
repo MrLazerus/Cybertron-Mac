@@ -4,6 +4,8 @@
 // Topics: 'programs' (any change to the list, its order included), 'program' (Program), 'program.deleted' (id), 'providers',
 // 'speech' (the grid's speech-to-text choice, state.speech),
 // 'teams' (state.teams, or anything GET /api/teams shows), the events 'team.chain' and 'team.message',
+// 'template.team' (a ready-made team that is being made), 'template.trial' (its test drive, or null),
+// 'teams.unit' (state.showUnit was set),
 // 'approvals', 'kill', 'conn', 'route', 'resync', 'brain' ({program_id}), 'resources' ({program_id};
 // null: the shared list), 'gpu' (something about Use GPU has changed; GET /api/gpu says what),
 // and the raw message events 'message.created' | 'message.delta' | 'message.updated', and those of the
@@ -29,6 +31,7 @@ export const state = {
   providers: [],
   speech: normalizeSpeech(null), // {engine, provider_id, model, language}: Settings > Speech to text
   teams: { enabled: false, needs_you: 0 }, // messages between programs; the Teams view loads the rest
+  showUnit: null, // a unit that Teams > Organisation brings into view once, as soon as it has it
   approvals: new Map(), // id → pending Approval
   route: { view: 'program', programId: null, tab: 'chat' },
 };
@@ -262,6 +265,12 @@ export function applyEvent(type, data) {
     case 'team.chain':
     case 'team.message':
       emit(type, data);
+      break;
+    case 'template.team':
+      if (data.team) emit('template.team', data.team);
+      break;
+    case 'template.trial':
+      emit('template.trial', data.trial || null);
       break;
     case 'message.created':
     case 'message.delta':

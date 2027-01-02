@@ -7,6 +7,7 @@ import { programList } from '../store.js';
 import { readHours, unitLine } from '../gpu-texts.js';
 import { openModal, confirmDialog, toast, toastError } from '../modal.js';
 import { LIMIT_GROUPS, LIMIT_LABELS, TEMPLATES, flatTree, linkSentences, readLimit, unitAndBelow, unitPath, unitTree } from '../teams-model.js';
+import { templateSelect } from './teams-gallery-parts.js';
 import { changeDialog, infoIcon, saveChange, switchRow } from './teams-parts.js';
 
 const option = (value, text) => h('option', { value: String(value), text });
@@ -42,17 +43,21 @@ function templatePicker(value, onChange) {
   return { node, get value() { return current; } };
 }
 
-export function addUnitDialog(ctx, parentId, onDone) {
+/** onTeam(template id, parent id): the user wants a ready-made team instead of an empty unit. */
+export function addUnitDialog(ctx, parentId, onDone, onTeam = null) {
   const name = h('input', { type: 'text', maxLength: 60, autocomplete: 'off' });
   const purpose = h('input', { type: 'text', maxLength: 400, autocomplete: 'off' });
   const parent = unitSelect(ctx, { none: 'Nothing (top level)', value: parentId });
   const manager = programSelect({ none: 'No manager' });
+  const start = h('div', { hidden: true }); // filled when the list of teams is there; without it the dialog is as ever
+  const rest = [field('Name', name), field('Purpose (optional)', purpose, { hint: 'What this unit is for. Programs with a link to it can read this.' }),
+    field('Manager', manager, { hint: 'The program that hands out tasks.' })];
+  let team = '';
   const dialog = changeDialog(ctx, {
     title: 'Add unit',
     confirmLabel: 'Add unit',
-    body: h('div', { class: 'stack' }, field('Name', name), field('Purpose (optional)', purpose, { hint: 'What this unit is for. Programs with a link to it can read this.' }),
-      h('div', { class: 'form-grid' }, field('Below', parent), field('Manager', manager, { hint: 'The program that hands out tasks.' }))),
-    changes: () => (name.value.trim() ? [{ op: 'unit.add', name: name.value.trim(), purpose: purpose.value.trim(), parent_id: idOf(parent), manager_id: idOf(manager) }] : null),
+    body: h('div', { class: 'stack' }, start, rest[0], rest[1], h('div', { class: 'form-grid' }, field('Below', parent), rest[2])),
+    changes: () => (name.value.trim() && !team ? [{ op: 'unit.add', name: name.value.trim(), purpose: purpose.value.trim(), parent_id: idOf(parent), manager_id: idOf(manager) }] : null),
     onSaved: (result) => onDone(result.created.unit_ids[0]),
   });
   for (const input of [name, purpose, parent, manager]) input.addEventListener('change', dialog.refresh);
@@ -62,6 +67,31 @@ export function addUnitDialog(ctx, parentId, onDone) {
     timer = window.setTimeout(dialog.refresh, 250);
   });
   name.focus();
+  if (onTeam) offerTeams();
+
+  async function offerTeams() {
+    let data;
+    try {
+      data = await api.get('/api/templates');
+    } catch {
+      return; // the gallery says what is wrong; an empty unit can be added all the same
+    }
+    if (data.problem || !data.teams?.length) return;
+    const select = templateSelect(data, { none: 'An empty unit' });
+    const go = button('Set up this team', { icon: 'chevron', cls: 'primary small', onClick: () => {
+      dialog.close();
+      onTeam(team, idOf(parent));
+    } });
+    const next = h('div', { class: 'team-card-actions', hidden: true }, go, h('span', { class: 'hint', text: 'Its programs, models and name come next.' }));
+    select.addEventListener('change', () => {
+      team = select.value;
+      for (const part of rest) part.hidden = Boolean(team);
+      next.hidden = !team;
+      dialog.refresh();
+    });
+    replace(start, h('div', { class: 'stack' }, field('Start from a team', select), next));
+    start.hidden = false;
+  }
 }
 
 export function renameUnitDialog(ctx, id) {

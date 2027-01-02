@@ -794,6 +794,22 @@ see and can stop all of it. Press **Teams** at the top of the window.
 5. **Needs you** collects what waits for you: questions from managers, programs whose messages are on
    hold, links that closed because a setting changed, and limits that are reached.
 
+**Ready-made teams.** "Add a team" shows 15 teams in four groups, from Software Engineering to Customer
+Support, each in a Small and a Large version. Pick one, read what each role is told, try it with a test
+drive that creates and sends nothing, and choose the models. Cybertron says in plain words when a model may
+be too small for a role; you can go on all the same. Creating the team makes one program per role and puts
+them in a unit whose lead gives out the work.
+
+- **You can change every role's instructions,** before or after, and go back to the default. An upgrade
+  never overwrites your version; it only tells you that there is a newer default.
+- **The programs ask you before something can leave Cybertron:** commands, clicks and typing while they have
+  network access, and MCP tools always. They cannot be set to act on their own. If you change one to "ask
+  before every change", you can always allow single tools there. The cards are a strong brake, not a wall:
+  what you approve can do more than its text says, a program without cards can pass on what it is told, and
+  a web address can carry information once you always allow opening pages.
+- **The team can only work together after you switch on messages** (step 2). Programs have no shared folder,
+  so they send each other their work as text.
+
 What to expect:
 
 - **Nothing is allowed until you allow it.** A question from another program starts a run that can look

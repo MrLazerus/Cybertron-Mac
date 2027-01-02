@@ -6,6 +6,23 @@ import { gpuToolLabel, isGpuTool } from './gpu-texts.js';
 
 const str = (value) => (value == null ? '' : String(value));
 
+/** All that can be always allowed for a program that asks before anything leaves (outside.py). */
+export const PAGE_TOOLS = ['browser_navigate', 'browser_back', 'browser_tabs'];
+
+/** The tool with which the lead of a team asks the user to approve something that leaves Cybertron. */
+export const APPROVAL_CARD = 'approval_card';
+const CARD_ROWS = [
+  ['action', 'Action'], ['destination', 'Goes to'], ['account', 'Account'], ['cost', 'Cost'], ['when', 'When'],
+  ['version', 'Version'], ['content', 'Content', true], ['open_findings', 'Still open', true],
+];
+
+/** What such a card says: [{key, label, text, long}], without what the program left out. */
+export function cardRows(args) {
+  const a = args && typeof args === 'object' ? args : {};
+  return CARD_ROWS.filter(([key]) => str(a[key]).trim() !== '')
+    .map(([key, label, long]) => ({ key, label, text: str(a[key]), long: Boolean(long) }));
+}
+
 /**
  * A tool of an MCP server is called mcp__<server-slug>__<tool> (SPEC §4.7). The slug never
  * contains a double underscore, so the first one after the prefix ends it.
@@ -43,6 +60,7 @@ export function toolIcon(name) {
   if (tool === 'ask_user') return 'question';
   if (tool === 'request_human') return 'hand';
   if (tool === 'model_call') return 'brain';
+  if (tool === APPROVAL_CARD) return 'shield';
   return 'bolt';
 }
 
@@ -125,6 +143,9 @@ export function toolSummary(name, args, lengths = null) {
       break;
     case 'request_human':
       text = str(a.reason);
+      break;
+    case APPROVAL_CARD:
+      text = `${str(a.action)}${a.destination ? ` → ${str(a.destination)}` : ''}`;
       break;
     case 'team_send':
     case 'team_task':

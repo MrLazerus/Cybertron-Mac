@@ -21,7 +21,7 @@ export const sameModel = (a, b) => canonicalModel(a) === canonicalModel(b);
 export const findModel = (models, name) => models.find((m) => m === name) || models.find((m) => sameModel(m, name)) || '';
 
 const HINTS = {
-  list: 'Normally leave this on the provider\'s model. Choose another one only for this program.',
+  list: 'Normally leave this on the provider\'s model. Choose another one only if you need it here.',
   loading: 'Asking the provider which models it has…',
   text: 'Leave empty to use the provider\'s model. The provider gave no model list, so a name typed here cannot be checked.',
   none: 'Leave empty to use the provider\'s model.',

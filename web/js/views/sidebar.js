@@ -13,7 +13,7 @@ const MOVE_HINT = 'Drag, or press Alt+Up or Alt+Down, to move this program in th
 const FILTER_HINT = 'Clear the search to reorder programs.';
 const DRAG_TYPE = 'application/x-cybertron-program';
 
-export function initSidebar(root, { newProgram }) {
+export function initSidebar(root, { newProgram, addTeam }) {
   const search = h('input', {
     type: 'search', class: 'side-search-input', placeholder: 'Search programs', 'aria-label': 'Search programs',
     autocomplete: 'off', spellcheck: false,
@@ -24,13 +24,15 @@ export function initSidebar(root, { newProgram }) {
   const announcer = h('div', { class: 'sr-only', role: 'status', 'aria-live': 'polite' });
   const empty = h('div', { class: 'side-empty', hidden: true });
   const count = h('span', { class: 'side-count', text: '' });
-  const addBtn = button('New program', { icon: 'plus', cls: 'primary block', onClick: newProgram });
+  // The titles are the names of the buttons on a narrow window, where only the icons show.
+  const addBtn = button('New program', { icon: 'plus', cls: 'primary block', title: 'New program', onClick: newProgram });
+  const teamBtn = button('Add a team', { icon: 'team', cls: 'block', title: 'Add a team', onClick: addTeam });
 
   add(root, 
     h('div', { class: 'side-search' }, icon('search'), search),
     h('div', { class: 'side-heading' }, h('span', { class: 'label', text: 'Programs' }), count),
     h('nav', { class: 'side-scroll', 'aria-label': 'Programs' }, list, empty),
-    h('div', { class: 'side-foot' }, addBtn),
+    h('div', { class: 'side-foot' }, addBtn, teamBtn),
     hint, announcer);
 
   let scheduled = false;

@@ -3,7 +3,7 @@
 import { api } from '../api.js';
 import { add, h, button, icon, replace, statusLabel, setStatusClass } from '../dom.js';
 import { avatar } from '../avatars.js';
-import { getProgram, programList } from '../store.js';
+import { getProgram, programList, state } from '../store.js';
 import { act } from '../modal.js';
 import { LIMIT_LABELS, flatTree, neighbour, templateOf, unitTree, usageRows } from '../teams-model.js';
 import { emptyNote, infoIcon, patchList, saveChange, section, setText, switchRow } from './teams-parts.js';
@@ -12,6 +12,20 @@ import {
   gpuHoursDialog, renameUnitDialog, switchOffDialog, switchOnDialog, templateDialog,
 } from './teams-org-dialogs.js';
 import { openTeamGallery } from './teams-gallery.js';
+import { hasInstructions, openInstructions } from './teams-instructions.js';
+
+/** The button to a program's instructions; only for programs from a ready-made team. */
+function instructionsButton(programId) {
+  const node = button('Instructions', { icon: 'file', cls: 'ghost small', onClick: () => openInstructions(programId) });
+  return {
+    node,
+    patch() {
+      const program = getProgram(programId);
+      node.hidden = !hasInstructions(program);
+      node.setAttribute('aria-label', `Instructions of ${program?.name || `Program ${programId}`}`);
+    },
+  };
+}
 
 /** A program in the chart: picture, name as a link to its chat, status; kept current by patch(). */
 function programChip(id, extra = null) {
@@ -65,8 +79,12 @@ export function mountTeamOrg(container, ctx) {
       button('Add starter units', { icon: 'bolt', cls: 'primary', onClick: (e) => addStarter(e.currentTarget) }),
       h('span', { class: 'hint', text: 'R&D, Marketing, Accounting, Coding, Sales, Support and Feature requests, all empty.' })));
   const starterBtn = button('Starter units', { icon: 'bolt', cls: 'ghost small', title: 'Add the usual units that are not there yet', onClick: () => addStarter(starterBtn) });
-  const addUnitBtn = button('Add unit', { icon: 'plus', cls: 'small', onClick: () => addUnitDialog(ctx, null, focusUnit) });
-  const galleryBtn = button('Add a team', { icon: 'team', cls: 'small', onClick: () => openTeamGallery({ starter: () => addStarter(galleryBtn), unit: () => addUnitDialog(ctx, null, focusUnit) }) });
+  const addUnit = (parentId) => addUnitDialog(ctx, parentId, focusUnit, (template, place) => openGallery({ template, parentId: place }));
+  const openGallery = (options) => openTeamGallery({
+    navigate: ctx.navigate, openSettings: ctx.openSettings, starter: () => addStarter(galleryBtn), unit: () => addUnit(null),
+  }, options);
+  const addUnitBtn = button('Add unit', { icon: 'plus', cls: 'small', onClick: () => addUnit(null) });
+  const galleryBtn = button('Add a team', { icon: 'team', cls: 'small', onClick: () => openGallery() });
   const chart = section('Org chart', { action: h('div', { class: 'team-card-actions' }, starterBtn, galleryBtn, addUnitBtn) }, chartEmpty, top);
 
   const loose = h('ul', { class: 'org-loose' });
@@ -102,12 +120,14 @@ export function mountTeamOrg(container, ctx) {
       const next = neighbour(ids, programId);
       removeMemberDialog(ctx, unitId, programId, () => units.get(unitId)?.focusMember(next));
     } });
-    const chip = programChip(programId, h('span', { class: 'org-member-actions' }, move, remove));
+    const texts = instructionsButton(programId);
+    const chip = programChip(programId, h('span', { class: 'org-member-actions' }, texts.node, move, remove));
     return {
       node: h('li', null, chip.node),
       link: chip.link,
       patch() {
         chip.patch();
+        texts.patch();
         move.setAttribute('aria-label', `Move ${name()} to another unit`);
         remove.setAttribute('aria-label', `Remove ${name()} from this unit`);
         remove.title = `Remove ${name()} from this unit`;
@@ -146,7 +166,7 @@ export function mountTeamOrg(container, ctx) {
       button('Who writes to whom', { icon: 'link', cls: 'ghost small', onClick: () => templateDialog(ctx, id) }),
       button('GPU hours', { icon: 'clock', cls: 'ghost small', onClick: () => gpuHoursDialog(ctx, id) }),
       button('Move to…', { icon: 'chevron', cls: 'ghost small', onClick: () => moveUnitDialog(ctx, id, () => focusUnit(id)) }),
-      button('Add unit below', { icon: 'plus', cls: 'ghost small', onClick: () => addUnitDialog(ctx, id, focusUnit) }),
+      button('Add unit below', { icon: 'plus', cls: 'ghost small', onClick: () => addUnit(id) }),
       button('Delete', { icon: 'trash', cls: 'ghost small danger', onClick: () => {
         const next = gone();
         deleteUnitDialog(ctx, id, () => focusUnit(next));
@@ -178,10 +198,14 @@ export function mountTeamOrg(container, ctx) {
         pauseBtn.title = isPaused ? 'Let the programs in this unit and below it go on' : 'Pause every program in this unit and below it';
         for (const [btn, what] of [[pauseBtn, word], [addBtn, 'Add a program to'], [moreBtn, 'Edit']]) btn.setAttribute('aria-label', `${what} ${unit.name}`);
         if (manager === null || manager.id !== unit.manager_id) {
-          manager = { id: unit.manager_id, chip: unit.manager_id == null ? null : programChip(unit.manager_id, h('span', { class: 'badge badge-pin', text: 'Manager' })) };
+          const texts = unit.manager_id == null ? null : instructionsButton(unit.manager_id);
+          manager = { id: unit.manager_id, texts, chip: texts && programChip(unit.manager_id, [h('span', { class: 'badge badge-pin', text: 'Manager' }), h('span', { class: 'org-member-actions' }, texts.node)]) };
           replace(managerSlot, manager.chip ? manager.chip.node : h('p', { class: 'hint', text: 'No manager.' }));
         }
-        if (manager.chip) manager.chip.patch();
+        if (manager.chip) {
+          manager.chip.patch();
+          manager.texts.patch();
+        }
         // The manager has a line of its own, also when it is a member as well.
         const people = unit.member_ids.filter((p) => p !== unit.manager_id);
         patchList(members, memberEntries, people, (p) => p, (p) => memberRow(id, p));
@@ -241,6 +265,12 @@ export function mountTeamOrg(container, ctx) {
     const over = data.activity ? data.activity.reached : [];
     reached.hidden = !over.length;
     setText(reached, over.length ? `Reached now: ${over.map((n) => LIMIT_LABELS[n]?.label || n).join(', ')}. New runs wait until this falls.` : '');
+    // The gallery has just made this unit and sent the user here.
+    if (state.showUnit != null && units.has(state.showUnit)) {
+      const id = state.showUnit;
+      state.showUnit = null;
+      focusUnit(id);
+    }
   }
 
   if (!programList().length) add(chart, emptyNote('You have no programs yet. Create one first, then put it in a unit.'));

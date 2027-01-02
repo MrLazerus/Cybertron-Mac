@@ -13,6 +13,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import make_templates
 from cybertron import teams
 
 WEB = Path(__file__).resolve().parent.parent / "web"
@@ -171,14 +172,9 @@ class TeamsModelTests(unittest.TestCase):
 
 class GalleryTests(unittest.TestCase):
     def test_the_planned_groups_and_teams(self):
-        source = (WEB / "js" / "views" / "teams-gallery.js").read_text(encoding="utf-8")
-        block = re.search(r"const GROUPS = \[\n(.*?)\n\];", source, re.S)[1]
-        groups = {}
-        for label, team in re.findall(r"label: '([^']+)'|^    \['([^']+)', '", block, re.M):
-            if label:
-                groups[label] = []
-            else:
-                groups[list(groups)[-1]].append(team)
+        """The gallery shows what the server sends, and that comes from this description."""
+        data = make_templates.describe()
+        groups = {group["label"]: [team["name"] for team in data["teams"] if team["group"] == group["id"]] for group in data["groups"]}
         self.assertEqual(groups, {
             "Product & Engineering": ["Software Engineering", "Data & Analytics", "Research & Insights"],
             "Growth & Customers": ["Marketing", "Content Studio", "Sales", "Customer Support"],
@@ -188,9 +184,10 @@ class GalleryTests(unittest.TestCase):
         })
 
     def test_one_look_for_the_info_button(self):
-        """teams.css is loaded last: a rule for .info-btn alone would change the buttons of Settings > Storage too."""
-        css = (WEB / "css" / "teams.css").read_text(encoding="utf-8")
-        self.assertEqual(re.findall(r"(?m)^(?:button)?\.info-btn\b.*", css), [])
+        """These are loaded last: a rule for .info-btn alone would change the buttons of Settings > Storage too."""
+        for name in ("teams.css", "teams-gallery.css"):
+            css = (WEB / "css" / name).read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"(?m)^(?:button)?\.info-btn\b.*", css), [], name)
 
 
 if __name__ == "__main__":

@@ -38,6 +38,11 @@ from check_compat import (LIMITS_FILE, REPO, Failed, commit_of, earlier_tags, gi
                           same_layout)
 from cybertron_common import release
 
+sys.path.insert(0, str(REPO / "server"))
+
+from cybertron import team_library  # noqa: E402
+
+LIBRARY = "server/cybertron/team_library_files/"
 NOTES_FILE = "docs/releases/%s.md"
 HOST_BUNDLE = "host-bundle.tar"
 HOST_SIGNATURES = (HOST_BUNDLE + ".sig", HOST_BUNDLE + ".sig2")     # as for the manifest: two during a change of keys
@@ -217,6 +222,32 @@ def make_tarball(repo: Path, commit: str, top: str, target: Path, more: dict[str
             shutil.copyfileobj(plain, packed)
 
 
+def check_library(read: Callable[[str], bytes], signers: tuple[release.Signer, ...]) -> None:
+    """The team templates of a release: every file is the one in their index, and the index is signed with a key of
+    that release. Otherwise an installation would offer no team. ``read`` is that of release.describe_tree."""
+    def file(name: str) -> bytes:
+        try:
+            return read(LIBRARY + name)
+        except Failed as exc:
+            raise FileNotFoundError(str(exc)) from None
+
+    try:
+        file(team_library.INDEX)
+    except FileNotFoundError:
+        return                                  # a version without team templates
+    library = team_library.open_library(file, signers, official=True)
+    index = LIBRARY + team_library.INDEX
+    sign = ("With the release key: ssh-keygen -Y sign -f <key> -n %s %s. Commit %s.sig and make the tag again (docs/RELEASING.md)"
+            % (team_library.NAMESPACE, index, index))
+    if library.detail:
+        raise Stop("the team templates do not match their index: %s. Look at what changed, run scripts/make_templates.py, and "
+                   "sign the new index. %s" % (library.detail, sign))
+    if library.problem:
+        raise Stop("%s %s" % (library.signature["text"], sign))
+    if library.signature["state"] != "signed":
+        raise Stop("the signature of the team templates cannot be checked here: %s is missing or does not work" % release.SSH_KEYGEN)
+
+
 def check_code(tarball: Path, manifest: release.Manifest, folder: Path) -> Path:
     """What an installation does with the tarball, up to the moment before the code would run."""
     with open(tarball, "rb") as handle:
@@ -248,6 +279,7 @@ def build(repo: Path, tag: str, dist: Path, *, manual: str = "", valid_days: int
     if not notes.strip():
         raise Stop("the release notes are empty")
     limits = read_limits(read(LIMITS_FILE))
+    check_library(read, signers)
 
     history = earlier_tags(repo, version, commit)
     if history:
@@ -306,7 +338,8 @@ def build(repo: Path, tag: str, dist: Path, *, manual: str = "", valid_days: int
             "tarball": {"name": name, "size": (folder / name).stat().st_size, "sha256": sha256,
                         "unpacked_size": unpacked_size, "entries": entries},
             "layout": tree.layout, "manual": bool(manual), "manual_reason": manual, **limits, "notes": notes})
-        check_code(folder / name, release.parse_manifest(raw), folder)
+        code = check_code(folder / name, release.parse_manifest(raw), folder)
+        check_library(team_library.folder_reader(code), signers)        # again: an attribute can change a file in an archive
         dist.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(folder / name, dist / name)
         (dist / release.MANIFEST).write_bytes(raw)
@@ -360,6 +393,7 @@ def verify(repo: Path, dist: Path, *, clock: Callable[[], datetime] = now, say: 
         bundle = host_bundle(dist / manifest.tarball_name, manifest.edition, manifest.version)
         shipped, host_signed = ((code / HOST_FOLDER / made).read_bytes() if (code / HOST_FOLDER / made).is_file() else None
                                 for made in (HOST_BUNDLE, HOST_SIGNATURES[0]))
+        check_library(team_library.folder_reader(code), contained)
     if shipped != bundle or (bundle is None) != (host_signed is None):
         raise Stop("the files for the computer (%s) are missing, or are not those of this release" % HOST_BUNDLE)
     if bundle is not None:

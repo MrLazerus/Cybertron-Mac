@@ -7,7 +7,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 PROGRAM_COLORS = ("cyan", "orange", "green", "magenta", "yellow", "red")
-APPROVAL_MODES = ("auto", "ask")
+OUTSIDE = "outside"         # a card before anything leaves Cybertron; stored as 'ask' + programs.outside_cards
+APPROVAL_MODES = ("auto", "ask", OUTSIDE)
 RESOURCE_KINDS = ("url", "ssh", "smb", "api", "database", "note", "mcp")
 MCP_TRANSPORTS = ("http", "stdio")
 
@@ -79,6 +80,17 @@ def local_network(row: dict) -> list[str]:
     return [str(e) for e in value if isinstance(e, str)] if isinstance(value, list) else []
 
 
+def approval_mode(row: dict) -> str:
+    """The choice of the user, from the two columns it is stored in."""
+    return OUTSIDE if row.get("outside_cards") else row.get("approval_mode") or "auto"
+
+
+def program_template(row: dict | None) -> dict | None:
+    """Program.template, from a row of ``team_template_programs``."""
+    return None if row is None else {"id": row["template"], "role": row["role"], "variant": row["variant"],
+                                     "team_id": row["team_id"], "lead": bool(row["lead"])}
+
+
 def program_static(row: dict) -> dict:
     """The stored part of a Program. ProgramService adds status/desktop/control/last_message."""
     return {
@@ -89,7 +101,7 @@ def program_static(row: dict) -> dict:
         "color": row.get("color") or "cyan",
         "provider_id": row.get("provider_id"),
         "model": row.get("model") or None,
-        "approval_mode": row.get("approval_mode") or "auto",
+        "approval_mode": approval_mode(row),
         "allowed_tools": loads(row.get("allowed_tools"), []),
         "allow_sudo": bool(row.get("allow_sudo")),
         "allow_internet": bool(row.get("allow_internet")),
@@ -177,12 +189,13 @@ def attach_images(db: Any, rows: list[dict]) -> list[dict]:
 
 
 def attach_origins(db: Any, rows: list[dict]) -> list[dict]:
-    """Set ``row["origin"]``, ``row["to"]`` and ``row["gpu"]`` on approvals: they are kept with the message that shows the call."""
+    """Set ``row["origin"]``, ``row["to"]``, ``row["gpu"]`` and ``row["can_always"]`` on approvals: they are kept with
+    the message that shows the call."""
     for row in rows:
         found = db.one("SELECT tool FROM messages WHERE id=?", (row.get("message_id"),))
         tool = loads(found["tool"], {}) if found else {}
         row["origin"], row["to"] = tool.get("origin"), tool.get("to")
-        row["gpu"], row["rule"] = tool.get("gpu"), tool.get("rule")
+        row["gpu"], row["rule"], row["can_always"] = tool.get("gpu"), tool.get("rule"), tool.get("can_always")
     return rows
 
 
@@ -201,6 +214,7 @@ def approval(row: dict) -> dict:
         "origin": row.get("origin"),
         "to": row.get("to"),
         "gpu": row.get("gpu"),
+        "can_always": row.get("can_always") is not False,       # can the user choose "always allow" for this call?
         "created_at": row.get("created_at"),
         **({"code": code} if code is not None else {}),
         # {"text"}: only there when a rule, and not the program's approval mode, wants the question.

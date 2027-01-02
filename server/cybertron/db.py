@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS programs(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, na
      provider_id INTEGER, model TEXT, approval_mode TEXT, allowed_tools TEXT, allow_sudo INTEGER,
      allow_internet INTEGER, max_steps INTEGER, display INTEGER UNIQUE, paused INTEGER, created_at TEXT,
      last_activity_at TEXT, brain_review TEXT DEFAULT 'off', position INTEGER, avatar_version TEXT,
-     local_network TEXT, host_gpu_tools INTEGER);
+     local_network TEXT, host_gpu_tools INTEGER, outside_cards INTEGER);
 CREATE TABLE IF NOT EXISTS program_avatars(program_id INTEGER PRIMARY KEY, mime TEXT, data BLOB, version TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, program_id INTEGER, run_id INTEGER, role TEXT, kind TEXT,
          content TEXT, reasoning TEXT, tool TEXT, source TEXT, image BLOB, created_at TEXT);
@@ -101,6 +101,13 @@ CREATE TABLE IF NOT EXISTS gpu_jobs(job TEXT PRIMARY KEY, program_slug TEXT, pro
 CREATE TABLE IF NOT EXISTS gpu_unit_budgets(unit_id INTEGER PRIMARY KEY, hours_per_week REAL, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS gpu_unit_hours(approval TEXT PRIMARY KEY, unit_id INTEGER, tool TEXT, state TEXT, estimate REAL,
      used REAL, unsure REAL, looked_at TEXT, created_at TEXT, ended_at TEXT);
+CREATE TABLE IF NOT EXISTS team_template_edits(path TEXT PRIMARY KEY, content TEXT, base_sha TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS team_template_teams(id INTEGER PRIMARY KEY AUTOINCREMENT, template TEXT, variant TEXT,
+     version INTEGER, name TEXT, unit_id INTEGER, state TEXT, detail TEXT, plan TEXT, created_at TEXT, ended_at TEXT);
+CREATE TABLE IF NOT EXISTS team_template_programs(program_id INTEGER PRIMARY KEY, slug TEXT, created_at TEXT, team_id INTEGER,
+     template TEXT, variant TEXT, role TEXT, lead INTEGER);
+CREATE TABLE IF NOT EXISTS team_template_files(program_id INTEGER, name TEXT, source TEXT, sha TEXT,
+     PRIMARY KEY(program_id, name));
 
 CREATE INDEX IF NOT EXISTS idx_messages_program ON messages(program_id, id);
 CREATE INDEX IF NOT EXISTS idx_message_images_msg ON message_images(message_id, id);
@@ -212,6 +219,11 @@ class Database:
             # "GPU tools" of a program (gpu.py); NULL = off. gpu_jobs refers to programs by slug and creation
             # time, not by id: an older version on this database may delete a program and use its id again.
             self._conn.execute("ALTER TABLE programs ADD COLUMN host_gpu_tools INTEGER")
+        if "outside_cards" not in columns:
+            # 1 together with approval_mode 'ask' = the third choice, "outside": a card before anything leaves
+            # Cybertron (runtime.needs_approval). An older version reads 'ask' and asks for everything.
+            self._conn.execute("ALTER TABLE programs ADD COLUMN outside_cards INTEGER")
+        self._reconcile_templates()
         columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(resources)").fetchall()}
         # MCP servers (kind 'mcp'): ``mcp`` = configuration incl. secret headers/env (JSON),
         # ``mcp_state`` = cached tool list, server info and last error (JSON). NULL for every
@@ -287,6 +299,31 @@ class Database:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             code_store.reconcile(_Raw(self._conn))
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
+
+    def _reconcile_templates(self) -> None:
+        """Programs made from a team template. An older version does not know these tables: it can delete such a
+        program and give its id to another one, and it can switch one to "acts on its own"."""
+        raw = _Raw(self._conn)
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            # SELECT *, as in teams.reconcile: a start must not fail over a column that an old database lacks.
+            programs = {r["id"]: r for r in raw.q("SELECT * FROM programs")}
+            made = set()
+            for row in raw.q("SELECT program_id, slug, created_at FROM team_template_programs"):
+                program = programs.get(row["program_id"])
+                if program is not None and (program["slug"], program.get("created_at")) == (row["slug"], row["created_at"]):
+                    made.add(row["program_id"])
+                else:
+                    raw.x("DELETE FROM team_template_programs WHERE program_id=?", (row["program_id"],))
+            raw.x("DELETE FROM team_template_files WHERE program_id NOT IN (SELECT program_id FROM team_template_programs)")
+            for program in programs.values():
+                # The safe side for both: nothing leaves without a card until the user chooses otherwise here.
+                if (program["outside_cards"] or program["id"] in made) and program.get("approval_mode") != "ask":
+                    raw.x("UPDATE programs SET approval_mode='ask', outside_cards=1 WHERE id=?", (program["id"],))
         except BaseException:
             self._conn.execute("ROLLBACK")
             raise

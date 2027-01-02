@@ -15,7 +15,7 @@ from aiohttp import web
 
 from . import (
     access, api_programs, api_brain, api_code, api_core, api_gpu, api_providers, api_resources, api_speech, api_storage,
-    api_teams, api_update, auth, hostcheck, hostinfo, vnc,
+    api_teams, api_templates, api_update, auth, hostcheck, hostinfo, vnc,
 )
 from .admin import Admin
 from .api_util import ApiError, error_response, maintenance
@@ -32,6 +32,7 @@ from .gridctl import Gridctl, fake_mode
 from .mcp import McpManager
 from .storage import Storage
 from .team_messages import TeamMessages
+from .team_templates import TemplateService
 from .teams import TeamService
 
 log = logging.getLogger("cybertron.app")
@@ -108,6 +109,7 @@ class Ctx:
     team_messages: TeamMessages     # the messages between programs: storing, delivering, stopping (team_messages.py)
     gpu: Gpu                        # training on the GPU of this computer (gpu.py)
     code: CodeService               # the coding agent of the Code tab (code_agent.py)
+    templates: TemplateService      # ready-made teams (team_templates.py)
     runtime: Any
     audit: Audit
     data_dir: Path
@@ -261,6 +263,7 @@ async def _on_startup(app: web.Application) -> None:
     ctx.code.start()
     ctx.programs.start()
     ctx.team_messages.start()
+    ctx.templates.start()           # removes a team that was only half made when the server ended
     ctx.storage.start()
     await ctx.gpu.start()
     await ctx.admin.start()
@@ -306,6 +309,10 @@ async def _on_cleanup(app: web.Application) -> None:
         await ctx.storage.close()   # its connections to the database end before the one of the server
     except Exception:
         log.exception("storage.close() failed")
+    try:
+        await ctx.templates.close()     # before the programs: it may be making one
+    except Exception:
+        log.exception("templates.close() failed")
     retry = getattr(ctx, "env_retry", None)
     if retry is not None and not retry.done():
         retry.cancel()
@@ -408,6 +415,7 @@ def create_app(
     ctx.mcp = McpManager(ctx)
     ctx.team_messages = TeamMessages(ctx)
     ctx.teams = TeamService(ctx)
+    ctx.templates = TemplateService(ctx)
     ctx.hostinfo = hostinfo.HostInfo(ctx.data_dir)
     ctx.storage = Storage(ctx)
     ctx.updates = api_update.Updates(ctx)
@@ -452,6 +460,7 @@ def create_app(
     api_storage.setup_routes(app)
     api_teams.setup_routes(app)
     api_code.setup_routes(app)
+    api_templates.setup_routes(app)
     api_update.setup_routes(app)
     api_gpu.setup_routes(app)
     ctx.admin.setup_routes(app)

@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
 
-from . import audience, team_tools
+from . import audience, outside, serialize, team_tools
 from .tools_server import IDENTITY_FILE, MEMORY_FILE, BrainAccess
 
 log = logging.getLogger("cybertron.prompt")
@@ -120,6 +120,21 @@ TEAM_TOOL_RULES = (
                       "decision, `team_escalate` puts it on their list. It does not wait either, and until the user has answered "
                       "nothing is decided: the answer starts a later run of yours, as \"[Answer to your escalation N]\"."),
 )
+
+
+OUTSIDE_RULES = """\
+## Approvals
+
+The user approves everything that can leave Cybertron, call by call, before it runs. %s
+
+- Reading files, writing ordinary files in your home folder, your memory and messages to other programs need no card. Prepare as much as possible that way.
+- A call that shows a card can take a while, or come back as "Denied by the user." Never repeat a denied call, and never look for another way to get the same thing out.
+- The user decides on what the card shows. Keep each command short and readable, do one thing in it, and do not hide what it does in a script or an encoded text.
+- An approval counts for that one call. It is not a permission for the next one."""
+OUTSIDE_OPEN = ("You can reach other machines, so shell commands, clicks, typing and other actions in the browser and on the desktop, and "
+                "all `mcp__` tools show the user a card first. So does writing hidden files, files in `~/bin` and files outside your home.")
+OUTSIDE_CLOSED = ("You have no network access, so shell, browser and desktop tools work without a card. All `mcp__` tools show the user "
+                  "a card first.")
 
 
 @dataclass
@@ -383,12 +398,14 @@ def compose(program: dict, env: EnvFacts, selection: BrainSelection, resources: 
     if team is not None and team.get("read_only"):
         resources = [r for r in resources if r.get("kind") != "mcp"]        # not even contacted in such a run
     sections = [identity_section(program), rules, environment_section(env)]
-    mode = approval_mode if approval_mode is not None else program.get("approval_mode")
+    mode = approval_mode if approval_mode is not None else serialize.approval_mode(program)
     if mode == "ask":
         sections.append("## Approvals\n\nThe user reviews actions that change things (commands, file writes, "
                         "clicks, typing) before they run, so a call may wait for a while or come back as "
                         "\"Denied by the user.\" Group work into fewer, well-described steps and never retry "
                         "a denied action.")
+    elif mode == serialize.OUTSIDE:
+        sections.append(OUTSIDE_RULES % (OUTSIDE_OPEN if outside.reaches_out(program) else OUTSIDE_CLOSED))
     if gpu:
         sections.append(GPU_SECTION)
     for extra in (control_section(control), team_section(team) if team is not None else "",

@@ -14,6 +14,7 @@ import tarfile
 import unittest
 from pathlib import Path
 
+from cybertron import team_library
 from cybertron_common import release
 
 REPO = "MrLazerus/Cybertron-Mac"
@@ -53,6 +54,51 @@ def write_tree(root: Path, version: str = "0.3.0", repo: str = REPO, edition: st
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
     return Path(root)
+
+
+def library_index(files: dict[str, str], **changes) -> dict:
+    """The index of a library with one team, for ``files``. ``changes`` replace top-level fields."""
+    def role(id: str, title: str, small: bool = True, **flags) -> dict:
+        return {"id": id, "title": title, "summary": "Does the part of the %s." % title, "lead": False, "checker": False,
+                "optional": False, "vision": False, "checks_in_small": False, "large": "sales/%s.large.md" % id,
+                "small": "sales/%s.small.md" % id if small else None, **flags}
+
+    data = {
+        "schema": 1, "version": 3, "groups": [{"id": "growth", "label": "Growth"}],
+        "teams": [{"id": "sales", "name": "Sales", "short": "Sales", "icon": "hand", "group": "growth", "description": "Sells.",
+                   "internet": True, "code_tab": False, "sample_request": "Made up.",
+                   "rules": {"large": "sales/team-rules.md", "small": "sales/team-rules.md"},
+                   "roles": [role("lead", "Sales Lead", lead=True), role("writer", "Writer", small=False),
+                             role("checker", "Checker", checker=True)]}],
+        "common": {"large": "common/house-rules.md", "small": "common/house-rules.small.md"},
+        "files": {name: {"sha256": hashlib.sha256(text.encode()).hexdigest(), "size": len(text.encode())}
+                  for name, text in sorted(files.items())},
+    }
+    return dict(data, **changes)
+
+
+def write_library(folder: Path, key: Key | None = None, **changes) -> dict:
+    """A small library of team templates in ``folder``, signed when there is a ``key``. Returns its index."""
+    names = ("common/house-rules.md", "common/house-rules.small.md", "sales/team-rules.md", "sales/lead.large.md",
+             "sales/lead.small.md", "sales/writer.large.md", "sales/checker.large.md", "sales/checker.small.md")
+    files = {name: "# %s\n\nCaf\u00e9.\n" % name for name in names}
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(text.encode())
+    index = library_index(files, **changes)
+    sign_library(folder, key, encode(index))
+    return index
+
+
+def sign_library(folder: Path, key: Key | None, raw: bytes | None = None) -> None:
+    """Replace the index by ``raw`` if there is one, and its signatures by one of ``key``, or none."""
+    if raw is not None:
+        (folder / team_library.INDEX).write_bytes(raw)
+    for name in team_library.SIGNATURES:
+        (folder / name).unlink(missing_ok=True)
+    if key:
+        signature = key.sign(team_library.lf((folder / team_library.INDEX).read_bytes()), team_library.NAMESPACE)
+        (folder / team_library.SIGNATURES[0]).write_bytes(signature)
 
 
 def tar_gz(members: list, **options) -> bytes:

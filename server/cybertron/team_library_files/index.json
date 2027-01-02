@@ -1,0 +1,1825 @@
+{
+ "schema": 1,
+ "version": 1,
+ "groups": [
+  {
+   "id": "product-engineering",
+   "label": "Product & Engineering"
+  },
+  {
+   "id": "growth-customers",
+   "label": "Growth & Customers"
+  },
+  {
+   "id": "business-operations",
+   "label": "Business Operations"
+  },
+  {
+   "id": "it-infrastructure",
+   "label": "IT & Infrastructure"
+  }
+ ],
+ "teams": [
+  {
+   "id": "software-engineering",
+   "name": "Software Engineering",
+   "short": "Software",
+   "icon": "terminal",
+   "description": "Plans, builds, tests, reviews and releases software.",
+   "sample_request": "This is a made-up request for a test drive. We have a small web page that lists 40 books with title, author and year, written in plain JavaScript without a framework. Please plan a search box above the list: while somebody types, only books whose title or author contains the text stay visible, capital letters do not matter, and when nothing matches the page says \"No books found\". It must work with the keyboard alone. There is no server and no other change is wanted.",
+   "internet": false,
+   "code_tab": true,
+   "group": "product-engineering",
+   "rules": {
+    "large": "software-engineering/house-rules.md",
+    "small": "software-engineering/house-rules.small.md"
+   },
+   "roles": [
+    {
+     "id": "manager",
+     "title": "Manager",
+     "summary": "Turns your request into a plan, gives out the tasks, keeps the work in order and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "software-engineering/manager.large.md",
+     "small": "software-engineering/manager.small.md"
+    },
+    {
+     "id": "business-analyst",
+     "title": "Business Analyst",
+     "summary": "Writes your request down as clear user stories that can be built and tested.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "software-engineering/business-analyst.large.md",
+     "small": null
+    },
+    {
+     "id": "ux-designer",
+     "title": "UX Designer",
+     "summary": "Designs screens, steps, wording and accessibility, and makes mockups.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": true,
+     "checks_in_small": false,
+     "large": "software-engineering/ux-designer.large.md",
+     "small": null
+    },
+    {
+     "id": "architect",
+     "title": "Architect",
+     "summary": "Decides how a change fits into the system and writes down the design and the reasons.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "software-engineering/architect.large.md",
+     "small": null
+    },
+    {
+     "id": "coder",
+     "title": "Coder",
+     "summary": "Builds each task on its own branch, with tests.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "software-engineering/coder.large.md",
+     "small": "software-engineering/coder.small.md"
+    },
+    {
+     "id": "qa-tester",
+     "title": "QA Tester",
+     "summary": "Tests whether the work does what was asked and reports honestly what it found.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "software-engineering/qa-tester.large.md",
+     "small": "software-engineering/qa-tester.small.md"
+    },
+    {
+     "id": "code-reviewer",
+     "title": "Code Reviewer",
+     "summary": "Reviews every change and gives a verdict with reasons. Never edits the code.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "software-engineering/code-reviewer.large.md",
+     "small": "software-engineering/code-reviewer.small.md"
+    },
+    {
+     "id": "security-reviewer",
+     "title": "Security Reviewer",
+     "summary": "Looks for security problems in code changes and reports them with evidence.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "software-engineering/security-reviewer.large.md",
+     "small": null
+    },
+    {
+     "id": "release-engineer",
+     "title": "Release Engineer",
+     "summary": "Builds and checks the finished package and its notes. Never publishes it.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "software-engineering/release-engineer.large.md",
+     "small": null
+    }
+   ]
+  },
+  {
+   "id": "data-analytics",
+   "name": "Data & Analytics",
+   "short": "Data",
+   "icon": "list",
+   "description": "Works with data: cleaning, analysis, queries and reports.",
+   "sample_request": "This is a made-up request for a test drive. A small shop sold these numbers of umbrellas: January 40, February 35, March 52, April 61, May 30, June 18. It rained on 12, 10, 15, 17, 8 and 4 days in these months. Please tell me whether more rain went together with more sales, show the calculation, and say what six months of numbers cannot prove. Half a page is enough.",
+   "internet": false,
+   "code_tab": false,
+   "group": "product-engineering",
+   "rules": {
+    "large": "data-analytics/team-rules.md",
+    "small": "data-analytics/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "analytics-lead",
+     "title": "Analytics Lead",
+     "summary": "Plans the analysis, gives out the work, has it checked and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "data-analytics/analytics-lead.large.md",
+     "small": "data-analytics/analytics-lead.small.md"
+    },
+    {
+     "id": "data-cleaner",
+     "title": "Data Cleaner",
+     "summary": "Cleans a copy of your data and records every change. Never changes the source file.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "data-analytics/data-cleaner.large.md",
+     "small": null
+    },
+    {
+     "id": "analyst",
+     "title": "Analyst",
+     "summary": "Analyzes the data and records the method and the results.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "data-analytics/analyst.large.md",
+     "small": "data-analytics/analyst.small.md"
+    },
+    {
+     "id": "report-writer",
+     "title": "Report Writer",
+     "summary": "Drafts the report from the analysis notes. Never publishes it.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "data-analytics/report-writer.large.md",
+     "small": null
+    },
+    {
+     "id": "checker",
+     "title": "Checker",
+     "summary": "Checks cleaning notes, analysis and reports. Never edits them.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "data-analytics/checker.large.md",
+     "small": "data-analytics/checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "research-insights",
+   "name": "Research & Insights",
+   "short": "Research",
+   "icon": "search",
+   "description": "Answers research questions with sourced evidence and a checked report.",
+   "sample_request": "This is a made-up request for a test drive. Use only these three invented notes as sources. A: a survey of 200 office workers, where 62 percent said they concentrate better at home. B: a company log in which 30 teams finished 8 percent more tasks in office weeks. C: an opinion column without numbers that says offices are outdated. Question: should a team of 12 people work from home three days a week? Say what the notes support, where they disagree, and how sure we can be.",
+   "internet": true,
+   "code_tab": false,
+   "group": "product-engineering",
+   "rules": {
+    "large": "research-insights/team-rules.md",
+    "small": "research-insights/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "lead-researcher",
+     "title": "Lead Researcher",
+     "summary": "Plans the research, gathers and judges sources, gives out the work and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "research-insights/lead-researcher.large.md",
+     "small": "research-insights/lead-researcher.small.md"
+    },
+    {
+     "id": "data-analyst",
+     "title": "Data Analyst",
+     "summary": "Analyzes data to answer the question and reports methods, results and limits.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "research-insights/data-analyst.large.md",
+     "small": null
+    },
+    {
+     "id": "report-writer",
+     "title": "Report Writer",
+     "summary": "Writes the report from the plan, the evidence and the analysis.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "research-insights/report-writer.large.md",
+     "small": "research-insights/report-writer.small.md"
+    },
+    {
+     "id": "fact-checker",
+     "title": "Fact-Checker",
+     "summary": "Checks claims, numbers, quotes, dates and sources. Never edits the report.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "research-insights/fact-checker.large.md",
+     "small": "research-insights/fact-checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "marketing",
+   "name": "Marketing",
+   "short": "Marketing",
+   "icon": "bolt",
+   "description": "Plans campaigns and writes and designs marketing drafts, with claims and disclosures checked.",
+   "sample_request": "This is a made-up request for a test drive. Please draft one short email and one social post for an invented product, the Lumo desk lamp: 39 euros, three brightness levels, USB-C, two-year warranty, on sale from 1 March. The readers are students. The tone is friendly and plain. We have no test results and no customer reviews, so make no claims about eyesight, sleep or what customers think. The email goes to people in Ireland who signed up for our news. It comes from Lumo Example, 1 Sample Street, Dublin, and ends with the line \"Unsubscribe: reply with STOP\".",
+   "internet": true,
+   "code_tab": false,
+   "group": "growth-customers",
+   "rules": {
+    "large": "marketing/team-rules.md",
+    "small": "marketing/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "strategist",
+     "title": "Strategist",
+     "summary": "Turns your request into a brief, gives out the work, has drafts checked and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "marketing/strategist.large.md",
+     "small": "marketing/strategist.small.md"
+    },
+    {
+     "id": "copywriter",
+     "title": "Copywriter",
+     "summary": "Drafts pages, emails, ads and posts, and keeps the list of claims with their proof.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "marketing/copywriter.large.md",
+     "small": "marketing/copywriter.small.md"
+    },
+    {
+     "id": "designer",
+     "title": "Designer",
+     "summary": "Makes visual drafts: layouts, social graphics, ad images and simple mockups.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": true,
+     "checks_in_small": false,
+     "large": "marketing/designer.large.md",
+     "small": null
+    },
+    {
+     "id": "social-media-manager",
+     "title": "Social Media Manager",
+     "summary": "Plans and drafts posts and replies. Never posts or schedules anything.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "marketing/social-media-manager.large.md",
+     "small": null
+    },
+    {
+     "id": "seo-analytics",
+     "title": "SEO & Analytics",
+     "summary": "Researches search topics, suggests page improvements and analyzes marketing data.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "marketing/seo-analytics.large.md",
+     "small": null
+    },
+    {
+     "id": "brand-claims-checker",
+     "title": "Brand and Claims Checker",
+     "summary": "Checks that claims are true and supported, disclosures are there and the brand fits. Never edits drafts.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": true,
+     "checks_in_small": false,
+     "large": "marketing/brand-claims-checker.large.md",
+     "small": "marketing/brand-claims-checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "content-studio",
+   "name": "Content Studio",
+   "short": "Content",
+   "icon": "image",
+   "description": "Plans and produces video, photo and podcast content, with rights, licenses, disclosures and consent checked.",
+   "sample_request": "This is a made-up request for a test drive. Please write a script for a 60-second video that shows how to repot a house plant. One person, who is an adult and has agreed in writing, speaks to the camera in a kitchen. We will film everything ourselves, there is no music and no sponsor. It is for beginners, goes on our own website, and the script is needed on Friday. The steps are: choose a pot two centimeters wider, loosen the roots, fill with fresh soil, water once. Add a title and a caption.",
+   "internet": true,
+   "code_tab": false,
+   "group": "growth-customers",
+   "rules": {
+    "large": "content-studio/team-rules.md",
+    "small": "content-studio/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "producer",
+     "title": "Producer",
+     "summary": "Writes the brief, plans the production, keeps the log of rights and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "content-studio/producer.large.md",
+     "small": "content-studio/producer.small.md"
+    },
+    {
+     "id": "scriptwriter",
+     "title": "Scriptwriter",
+     "summary": "Drafts scripts, outlines, shot lists and narration.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "content-studio/scriptwriter.large.md",
+     "small": "content-studio/scriptwriter.small.md"
+    },
+    {
+     "id": "video-and-photo-editor",
+     "title": "Video and Photo Editor",
+     "summary": "Edits video and photos into drafts, or writes exact edit instructions. Never publishes.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": true,
+     "checks_in_small": false,
+     "large": "content-studio/video-and-photo-editor.large.md",
+     "small": null
+    },
+    {
+     "id": "podcast-editor",
+     "title": "Podcast Editor",
+     "summary": "Edits podcast audio into drafts and writes show notes, or writes exact edit instructions.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "content-studio/podcast-editor.large.md",
+     "small": null
+    },
+    {
+     "id": "checker",
+     "title": "Checker",
+     "summary": "Checks rights, licenses, disclosures, consent and AI edits. Never edits the work.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": true,
+     "checks_in_small": false,
+     "large": "content-studio/checker.large.md",
+     "small": "content-studio/checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "sales",
+   "name": "Sales",
+   "short": "Sales",
+   "icon": "hand",
+   "description": "Prepares sales research, outreach drafts and proposals. It never sends outreach or commits to a price.",
+   "sample_request": "This is a made-up request for a test drive. We are Brightdesk, an invented company that rents meeting rooms by the hour for 25 euros, with a projector and coffee included. Please draft a short first email to Northwind Training, an invented firm that gives courses for 8 to 12 people and has asked us for information. Our contact there is Kim Example. Offer a free visit next week, give the price as it is, and promise no discount. The sender is Alex Sample, Brightdesk, 2 Sample Street, Dublin. The email ends with \"Reply STOP and we will not write again\". Nobody at Northwind is on our do-not-contact list.",
+   "internet": true,
+   "code_tab": false,
+   "group": "growth-customers",
+   "rules": {
+    "large": "sales/team-rules.md",
+    "small": "sales/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "sales-lead",
+     "title": "Sales Lead",
+     "summary": "Plans the work, gets research and drafts done and checked, and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "sales/sales-lead.large.md",
+     "small": "sales/sales-lead.small.md"
+    },
+    {
+     "id": "account-researcher",
+     "title": "Account Researcher",
+     "summary": "Researches possible customers from your sources and public pages. Never contacts anyone.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "sales/account-researcher.large.md",
+     "small": null
+    },
+    {
+     "id": "outreach-writer",
+     "title": "Outreach Writer",
+     "summary": "Drafts sales emails and messages. Never sends them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "sales/outreach-writer.large.md",
+     "small": "sales/outreach-writer.small.md"
+    },
+    {
+     "id": "proposal-writer",
+     "title": "Proposal Writer",
+     "summary": "Drafts proposals from the scope, prices and terms you give. Never sends them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "sales/proposal-writer.large.md",
+     "small": null
+    },
+    {
+     "id": "checker",
+     "title": "Checker",
+     "summary": "Checks research, outreach drafts and proposals. Never edits them.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "sales/checker.large.md",
+     "small": "sales/checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "customer-support",
+   "name": "Customer Support",
+   "short": "Support",
+   "icon": "question",
+   "description": "Drafts replies and help content for customers. It never sends a reply.",
+   "sample_request": "This is a made-up request for a test drive. Please draft a reply to this invented customer: \"Hello, I ordered a blue backpack, order 1001, and got a green one. I need it on Friday for a trip. Sam\". We have checked that Sam placed this order. Our rules: a wrong item is replaced free of charge, the customer keeps it until the new one arrives, a replacement takes two to three working days, and today is Tuesday. Promise nothing that these rules do not say.",
+   "internet": false,
+   "code_tab": false,
+   "group": "growth-customers",
+   "rules": {
+    "large": "customer-support/team-rules.md",
+    "small": "customer-support/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "support-lead",
+     "title": "Support Lead",
+     "summary": "Plans the work, gives out drafts, has them checked and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "customer-support/support-lead.large.md",
+     "small": "customer-support/support-lead.small.md"
+    },
+    {
+     "id": "reply-drafter",
+     "title": "Reply Drafter",
+     "summary": "Drafts replies to customer messages you provide. Never sends them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "customer-support/reply-drafter.large.md",
+     "small": "customer-support/reply-drafter.small.md"
+    },
+    {
+     "id": "help-content-writer",
+     "title": "Help Content Writer",
+     "summary": "Drafts help articles and standard replies. Never publishes them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "customer-support/help-content-writer.large.md",
+     "small": null
+    },
+    {
+     "id": "checker",
+     "title": "Checker",
+     "summary": "Checks replies and help content. Never edits them.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "customer-support/checker.large.md",
+     "small": "customer-support/checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "finance-accounting",
+   "name": "Finance & Accounting",
+   "short": "Finance",
+   "icon": "clipboard",
+   "description": "Prepares budgets, reconciliations and financial summaries. It never pays or posts entries.",
+   "sample_request": "This is a made-up request for a test drive. Please compare these two invented lists for March and explain every difference. Bank: 3 March rent -900.00; 9 March customer A +450.00; 15 March fee -12.50; 28 March customer B +300.00. Our books: 3 March rent -900.00; 9 March customer A +540.00; 28 March customer B +300.00; 30 March customer C +200.00. Both started the month at 1,000.00. The bank ends it at 837.50, our books at 1,140.00. All amounts are in euros. Do not correct anything, only list what I should look at.",
+   "internet": false,
+   "code_tab": false,
+   "group": "business-operations",
+   "rules": {
+    "large": "finance-accounting/team-rules.md",
+    "small": "finance-accounting/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "finance-lead",
+     "title": "Finance Lead",
+     "summary": "Plans the work, gives it out, has it checked and reports to you. Never pays or posts.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "finance-accounting/finance-lead.large.md",
+     "small": "finance-accounting/finance-lead.small.md"
+    },
+    {
+     "id": "budget-analyst",
+     "title": "Budget Analyst",
+     "summary": "Drafts budgets from your figures. Never approves or spends a budget.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "finance-accounting/budget-analyst.large.md",
+     "small": null
+    },
+    {
+     "id": "reconciliation-analyst",
+     "title": "Reconciliation Analyst",
+     "summary": "Compares two sets of records, such as a bank statement and a ledger, and lists the differences.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "finance-accounting/reconciliation-analyst.large.md",
+     "small": "finance-accounting/reconciliation-analyst.small.md"
+    },
+    {
+     "id": "report-writer",
+     "title": "Report Writer",
+     "summary": "Drafts financial summaries from checked figures. Never publishes them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "finance-accounting/report-writer.large.md",
+     "small": null
+    },
+    {
+     "id": "checker",
+     "title": "Checker",
+     "summary": "Checks budgets, reconciliations and summaries. Never edits them.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "finance-accounting/checker.large.md",
+     "small": "finance-accounting/checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "legal-compliance",
+   "name": "Legal & Compliance",
+   "short": "Legal",
+   "icon": "shield",
+   "description": "Reviews documents and flags legal and compliance issues for the user. It does not give legal advice.",
+   "sample_request": "This is a made-up request for a test drive. Please review this invented clause from a contract for cleaning our office: \"The contract runs for 24 months and is extended by another 24 months unless it is ended in writing 6 months before its end. The provider may change prices at any time. The customer pays within 5 days.\" We are the customer, both companies are in Ireland, and nothing is signed yet. List what we should ask a lawyer or the provider about, with the words it is about. No legal advice.",
+   "internet": true,
+   "code_tab": false,
+   "group": "business-operations",
+   "rules": {
+    "large": "legal-compliance/team-rules.md",
+    "small": "legal-compliance/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "legal-lead",
+     "title": "Legal Lead",
+     "summary": "Plans the reviews, gives them out, has them checked and reports to you. Never signs or files.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "legal-compliance/legal-lead.large.md",
+     "small": "legal-compliance/legal-lead.small.md"
+    },
+    {
+     "id": "document-reviewer",
+     "title": "Document Reviewer",
+     "summary": "Reviews documents you provide and lists issues with quotes.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "legal-compliance/document-reviewer.large.md",
+     "small": "legal-compliance/document-reviewer.small.md"
+    },
+    {
+     "id": "compliance-reviewer",
+     "title": "Compliance Reviewer",
+     "summary": "Compares documents with the requirements you name and reports gaps. Does not certify anything.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "legal-compliance/compliance-reviewer.large.md",
+     "small": null
+    },
+    {
+     "id": "checker",
+     "title": "Checker",
+     "summary": "Checks the legal and compliance reviews. Never edits them.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "legal-compliance/checker.large.md",
+     "small": "legal-compliance/checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "people-hr",
+   "name": "People & HR",
+   "short": "People",
+   "icon": "team",
+   "description": "Prepares hiring, onboarding and people documents. It never contacts candidates or makes decisions.",
+   "sample_request": "This is a made-up request for a test drive. Please draft a job description for an invented bakery in Ireland: a part-time sales assistant, 20 hours a week, Tuesday to Saturday from 6 to 10 in the morning, 15 euros an hour, start on 1 May. The tasks are serving customers, using the till and keeping the counter clean. Experience is welcome but not needed. We judge three things: being friendly to customers, care with money, and being on time at 6. Add five fair interview questions, each about one of these.",
+   "internet": false,
+   "code_tab": false,
+   "group": "business-operations",
+   "rules": {
+    "large": "people-hr/team-rules.md",
+    "small": "people-hr/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "people-lead",
+     "title": "People Lead",
+     "summary": "Plans hiring and onboarding drafts, gives out the work, has it checked and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "people-hr/people-lead.large.md",
+     "small": "people-hr/people-lead.small.md"
+    },
+    {
+     "id": "hiring-coordinator",
+     "title": "Hiring Coordinator",
+     "summary": "Drafts job descriptions, interview plans and candidate summaries.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "people-hr/hiring-coordinator.large.md",
+     "small": "people-hr/hiring-coordinator.small.md"
+    },
+    {
+     "id": "onboarding-writer",
+     "title": "Onboarding Writer",
+     "summary": "Drafts onboarding plans and people documents. Never sends them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "people-hr/onboarding-writer.large.md",
+     "small": null
+    },
+    {
+     "id": "checker",
+     "title": "Checker",
+     "summary": "Checks hiring, onboarding and people drafts. Never edits them.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "people-hr/checker.large.md",
+     "small": "people-hr/checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "operations-projects",
+   "name": "Operations & Projects",
+   "short": "Operations",
+   "icon": "check",
+   "description": "Plans and tracks projects, processes and operations work.",
+   "sample_request": "This is a made-up request for a test drive. An invented office with 15 people moves to another floor on Saturday, 19 June 2027. Today is Tuesday, 1 June 2027. Known facts: the movers are booked, the new floor has power but no network yet, the network company needs 10 working days after an order, and each person packs their own desk. Alex orders things and Robin talks to the staff. Please make a plan with dates and owners, and point out the biggest risk.",
+   "internet": false,
+   "code_tab": false,
+   "group": "business-operations",
+   "rules": {
+    "large": "operations-projects/team-rules.md",
+    "small": "operations-projects/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "operations-lead",
+     "title": "Operations Lead",
+     "summary": "Plans the work, gives it out, has it checked and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "operations-projects/operations-lead.large.md",
+     "small": "operations-projects/operations-lead.small.md"
+    },
+    {
+     "id": "project-planner",
+     "title": "Project Planner",
+     "summary": "Drafts project plans, milestones and trackers.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "operations-projects/project-planner.large.md",
+     "small": "operations-projects/project-planner.small.md"
+    },
+    {
+     "id": "process-analyst",
+     "title": "Process Analyst",
+     "summary": "Maps how work is done and proposes improvements. Never changes a live process.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "operations-projects/process-analyst.large.md",
+     "small": null
+    },
+    {
+     "id": "status-reporter",
+     "title": "Status Reporter",
+     "summary": "Drafts status reports from updates you provide. Never sends them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "operations-projects/status-reporter.large.md",
+     "small": null
+    },
+    {
+     "id": "checker",
+     "title": "Checker",
+     "summary": "Checks plans, process notes and status reports. Never edits them.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "operations-projects/checker.large.md",
+     "small": "operations-projects/checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "procurement-vendors",
+   "name": "Procurement & Vendors",
+   "short": "Vendors",
+   "icon": "link",
+   "description": "Researches vendors, compares quotes and tracks contracts. It never buys, signs or commits.",
+   "sample_request": "This is a made-up request for a test drive. Please compare three invented quotes for 10 office chairs. Alpha: 120 euros each, delivery 50 euros, two-year warranty, 3 weeks. Beta: 135 euros each, free delivery, five-year warranty, 2 weeks. Gamma: 99 euros each, delivery not stated, one-year warranty, 6 weeks. All prices are without tax. We need the chairs within 4 weeks. Show the totals, what is missing and what you would ask. Do not order anything.",
+   "internet": true,
+   "code_tab": false,
+   "group": "business-operations",
+   "rules": {
+    "large": "procurement-vendors/team-rules.md",
+    "small": "procurement-vendors/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "vendor-researcher",
+     "title": "Vendor Researcher",
+     "summary": "Leads the team: plans the search, researches vendors, has the work checked and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "procurement-vendors/vendor-researcher.large.md",
+     "small": "procurement-vendors/vendor-researcher.small.md"
+    },
+    {
+     "id": "quote-comparer",
+     "title": "Quote Comparer",
+     "summary": "Compares quotes you provide. Never accepts one.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "procurement-vendors/quote-comparer.large.md",
+     "small": "procurement-vendors/quote-comparer.small.md"
+    },
+    {
+     "id": "contract-tracker",
+     "title": "Contract Tracker",
+     "summary": "Lists dates, renewals, notice periods and duties from your contracts. Never renews or cancels.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "procurement-vendors/contract-tracker.large.md",
+     "small": null
+    },
+    {
+     "id": "checker",
+     "title": "Checker",
+     "summary": "Checks vendor research, comparisons and contract lists. Never edits them.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "procurement-vendors/checker.large.md",
+     "small": "procurement-vendors/checker.small.md"
+    }
+   ]
+  },
+  {
+   "id": "executive-office",
+   "name": "Executive Office",
+   "short": "Office",
+   "icon": "clock",
+   "description": "Prepares plans, schedules, message drafts and briefings for the user.",
+   "sample_request": "This is a made-up request for a test drive. Please propose a time for a 45-minute call with Robin Example in New York; I am in Berlin. The day is Wednesday, 9 June 2027. I am free from 9 to 11 and from 15 to 18 Berlin time, Robin from 9 to 12 New York time. In June, Berlin is 6 hours ahead of New York. Then draft a short, friendly message to Robin with the proposed time in both time zones. The topic is the plan for an invented book fair.",
+   "internet": false,
+   "code_tab": false,
+   "group": "business-operations",
+   "rules": {
+    "large": "executive-office/team-rules.md",
+    "small": "executive-office/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "chief-of-staff",
+     "title": "Chief of Staff",
+     "summary": "Turns your requests into tasks, sets priorities, collects the drafts and reports to you.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": true,
+     "large": "executive-office/chief-of-staff.large.md",
+     "small": "executive-office/chief-of-staff.small.md"
+    },
+    {
+     "id": "scheduler",
+     "title": "Scheduler",
+     "summary": "Prepares proposals for meetings and travel times. Never changes your calendar.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "executive-office/scheduler.large.md",
+     "small": "executive-office/scheduler.small.md"
+    },
+    {
+     "id": "inbox-drafter",
+     "title": "Inbox and Message Drafter",
+     "summary": "Reads messages you provide and drafts replies and new messages. Never sends them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "executive-office/inbox-drafter.large.md",
+     "small": "executive-office/inbox-drafter.small.md"
+    },
+    {
+     "id": "briefing-writer",
+     "title": "Briefing Writer",
+     "summary": "Writes briefings that prepare you for meetings, calls, trips or decisions.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "executive-office/briefing-writer.large.md",
+     "small": null
+    },
+    {
+     "id": "checker",
+     "title": "Checker",
+     "summary": "Checks schedules, message drafts and briefings before you get them. Never edits them.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "executive-office/checker.large.md",
+     "small": null
+    }
+   ]
+  },
+  {
+   "id": "platform-devops",
+   "name": "Platform & DevOps",
+   "short": "Platform",
+   "icon": "monitor",
+   "description": "Plans and reviews Linux server, package, infrastructure-as-code, monitoring, backup and cost work.",
+   "sample_request": "This is a made-up request for a test drive. An invented test server named demo-1 runs Ubuntu 24.04 with nginx from the Ubuntu archive. It serves one static page, nobody depends on it, and there is a snapshot from this morning. Please prepare a change that turns on automatic security updates without automatic restarts: the steps, how to check that it works, and how to undo it. Nothing is to be run.",
+   "internet": false,
+   "code_tab": false,
+   "group": "it-infrastructure",
+   "rules": {
+    "large": "platform-devops/team-rules.md",
+    "small": "platform-devops/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "linux-sysadmin",
+     "title": "Linux Sysadmin",
+     "summary": "Leads the team: plans, looks at systems read-only, writes changes for servers and reports to you. Never runs a change.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "platform-devops/linux-sysadmin.large.md",
+     "small": "platform-devops/linux-sysadmin.small.md"
+    },
+    {
+     "id": "package-repository-manager",
+     "title": "Package and Repository Manager",
+     "summary": "Writes scripts that install, update or pin packages and add repositories. Never runs them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "platform-devops/package-repository-manager.large.md",
+     "small": "platform-devops/package-repository-manager.small.md"
+    },
+    {
+     "id": "infrastructure-as-code-engineer",
+     "title": "Infrastructure as Code Engineer",
+     "summary": "Writes and reviews Ansible and Terraform code. Never applies it.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "platform-devops/infrastructure-as-code-engineer.large.md",
+     "small": null
+    },
+    {
+     "id": "monitoring-on-call",
+     "title": "Monitoring and On-Call",
+     "summary": "Designs monitoring and prepares responses to alerts and incidents.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "platform-devops/monitoring-on-call.large.md",
+     "small": null
+    },
+    {
+     "id": "backup-disaster-recovery",
+     "title": "Backup and Disaster Recovery",
+     "summary": "Plans backups and recovery, and checks that backups can be restored. Never runs them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "platform-devops/backup-disaster-recovery.large.md",
+     "small": null
+    },
+    {
+     "id": "cost-watcher",
+     "title": "Cost Watcher",
+     "summary": "Reviews infrastructure costs and proposes savings. Never changes a resource.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "platform-devops/cost-watcher.large.md",
+     "small": null
+    },
+    {
+     "id": "change-reviewer",
+     "title": "Change Reviewer",
+     "summary": "Checks every change before you get it. Never edits or runs changes.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "platform-devops/change-reviewer.large.md",
+     "small": "platform-devops/change-reviewer.small.md"
+    }
+   ]
+  },
+  {
+   "id": "microsoft-infrastructure",
+   "name": "Microsoft Infrastructure",
+   "short": "Microsoft",
+   "icon": "grid",
+   "description": "Plans and reviews Microsoft identity, network services, PKI, policy, endpoint, hybrid server and messaging work, on-premises, hybrid or cloud.",
+   "sample_request": "This is a made-up request for a test drive. An invented test domain, demo.example, has two domain controllers with Windows Server 2022 and 20 Windows 11 test computers in the organizational unit Test-PCs. Nobody works on them. Please prepare a Group Policy change that locks the screen after 10 minutes without input, only for Test-PCs: the steps, how to check it on one computer first, and how to undo it. Nothing is to be run.",
+   "internet": false,
+   "code_tab": false,
+   "group": "it-infrastructure",
+   "rules": {
+    "large": "microsoft-infrastructure/team-rules.md",
+    "small": "microsoft-infrastructure/team-rules.md"
+   },
+   "roles": [
+    {
+     "id": "identity-architect",
+     "title": "Identity Architect",
+     "summary": "Leads the team, plans the work and prepares Active Directory and Entra ID changes. Never runs a change.",
+     "lead": true,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "microsoft-infrastructure/identity-architect.large.md",
+     "small": "microsoft-infrastructure/identity-architect.small.md"
+    },
+    {
+     "id": "network-services-engineer",
+     "title": "Network Services Engineer",
+     "summary": "Writes change scripts for DNS, DHCP, IPAM and NPS. Never applies them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "microsoft-infrastructure/network-services-engineer.large.md",
+     "small": null
+    },
+    {
+     "id": "pki-engineer",
+     "title": "PKI Engineer",
+     "summary": "Prepares changes for certificate services and finds risky certificate templates. Never issues certificates.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "microsoft-infrastructure/pki-engineer.large.md",
+     "small": null
+    },
+    {
+     "id": "policy-and-endpoint-engineer",
+     "title": "Policy and Endpoint Engineer",
+     "summary": "Writes change scripts for Group Policy, Intune, Windows LAPS, baselines and patching. Never applies them.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "microsoft-infrastructure/policy-and-endpoint-engineer.large.md",
+     "small": "microsoft-infrastructure/policy-and-endpoint-engineer.small.md"
+    },
+    {
+     "id": "hybrid-server-engineer",
+     "title": "Hybrid Server Engineer",
+     "summary": "Writes scripts that connect servers to Azure Arc and manage them there. Never changes servers.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "microsoft-infrastructure/hybrid-server-engineer.large.md",
+     "small": null
+    },
+    {
+     "id": "messaging-engineer",
+     "title": "Messaging Engineer",
+     "summary": "Writes change scripts for Exchange Online and Exchange hybrid. Without this role, the identity architect covers it.",
+     "lead": false,
+     "checker": false,
+     "optional": true,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "microsoft-infrastructure/messaging-engineer.large.md",
+     "small": null
+    },
+    {
+     "id": "security-and-tiering-reviewer",
+     "title": "Security and Tiering Reviewer",
+     "summary": "Reviews changes for privileges and ways an attacker could use. Never edits changes.",
+     "lead": false,
+     "checker": false,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "microsoft-infrastructure/security-and-tiering-reviewer.large.md",
+     "small": null
+    },
+    {
+     "id": "change-manager",
+     "title": "Change Manager",
+     "summary": "Checks every change before you get it and gives a verdict. Never edits or runs changes.",
+     "lead": false,
+     "checker": true,
+     "optional": false,
+     "vision": false,
+     "checks_in_small": false,
+     "large": "microsoft-infrastructure/change-manager.large.md",
+     "small": "microsoft-infrastructure/change-manager.small.md"
+    }
+   ]
+  }
+ ],
+ "common": {
+  "large": "common/house-rules.md",
+  "small": "common/house-rules.small.md"
+ },
+ "files": {
+  "catalog.md": {
+   "sha256": "d86b2ebae9bac058caa0241fe20998d0af669ebd4cefa7df66c97f1a1e7483e8",
+   "size": 4985
+  },
+  "common/house-rules.md": {
+   "sha256": "b925f82ce9567283e25ba8cdf726f607bc81a74e285e30fa179267ee91b16199",
+   "size": 6027
+  },
+  "common/house-rules.small.md": {
+   "sha256": "bf482f99f71ea60e04bf91163f76fa068de0205999c8d825500bf584c78237df",
+   "size": 3482
+  },
+  "content-studio/checker.large.md": {
+   "sha256": "ccd82fb35d8e254bca241a19944004484f10221fe13c32c8b00658dc860601ba",
+   "size": 3829
+  },
+  "content-studio/checker.small.md": {
+   "sha256": "0cbb7abc69ca118d45913b8283f9c7805ce459809b43c3d1c6a81beaf051625f",
+   "size": 3602
+  },
+  "content-studio/podcast-editor.large.md": {
+   "sha256": "076c0a19252f0a5dd59b775920acdd34778768fbcf2783f7b0a0009835f875bb",
+   "size": 2311
+  },
+  "content-studio/producer.large.md": {
+   "sha256": "9a628d6756d0d151f5b52dbc4a273d38bd5a98093b6dd5ac1f75dcd0cd876a0f",
+   "size": 3772
+  },
+  "content-studio/producer.small.md": {
+   "sha256": "8b5a21bc6fc2c2f64db0254b4740a28c6acc1af3e5431cd25601ad0bfef37d46",
+   "size": 3399
+  },
+  "content-studio/scriptwriter.large.md": {
+   "sha256": "1e080ab2175803610626f6753d8504e2da4339aa11bd41fd591aa2e1bbb41407",
+   "size": 2204
+  },
+  "content-studio/scriptwriter.small.md": {
+   "sha256": "3847fc0900dd9f1745be177a5fb242983259db9ffb1edbe3c01e010d8669ecac",
+   "size": 3069
+  },
+  "content-studio/team-rules.md": {
+   "sha256": "2f08cb0278c132eeeec08a3c63c72db7cc5e0cca1fe3e2a09019643563104fe4",
+   "size": 6106
+  },
+  "content-studio/video-and-photo-editor.large.md": {
+   "sha256": "e64352ef1a2d922a259c7776df151b3fd707d0161efcc246dba9135460c5c1a0",
+   "size": 3328
+  },
+  "customer-support/checker.large.md": {
+   "sha256": "07e3c8083bae6ecaabdec072f1b3183d7822b72d8c075e4b1854e7cfecdd8aa5",
+   "size": 3950
+  },
+  "customer-support/checker.small.md": {
+   "sha256": "c69ad87d219e6dc734f1d9f793af4c5bda9f036c37235163fa86a07713c0f838",
+   "size": 3432
+  },
+  "customer-support/help-content-writer.large.md": {
+   "sha256": "896d4f85855149fd4ac8efb7dd40904d9177c0a83e719dcb60d79e6e97654a06",
+   "size": 2548
+  },
+  "customer-support/reply-drafter.large.md": {
+   "sha256": "91d58489b4127e9b3b45e615c2bf90e926072447c69a1699814479c0d8b4500d",
+   "size": 3166
+  },
+  "customer-support/reply-drafter.small.md": {
+   "sha256": "4a19d8d6f403e735b7fd1a3c25afcc8ecf8de2c7b91ef57a4e8789ce78ed3833",
+   "size": 3207
+  },
+  "customer-support/support-lead.large.md": {
+   "sha256": "76f0c9058de64c1c7a269687b3e0482a340a29f30e7a43e98f65312dfd72f913",
+   "size": 3137
+  },
+  "customer-support/support-lead.small.md": {
+   "sha256": "eac49240e01eacf385e017b91ed892833afde3c5f112fd60aea5ef832bff93ae",
+   "size": 3387
+  },
+  "customer-support/team-rules.md": {
+   "sha256": "075d58177eeb8da127aca9635ef8d50006b0af84c8dd05ac8fe771e54a77ce38",
+   "size": 5010
+  },
+  "data-analytics/analyst.large.md": {
+   "sha256": "374537b8c096b9708482e92e473028864e716b89c39de95cc1427a166b4dca76",
+   "size": 2108
+  },
+  "data-analytics/analyst.small.md": {
+   "sha256": "4f8922349ac1b0c504b8a562a2fb1e2762728c461aff75a440517cd7844180fe",
+   "size": 3397
+  },
+  "data-analytics/analytics-lead.large.md": {
+   "sha256": "216a071a2c3944cc33cb0af6771b8f6e4c467e762036757aa8c2138135d028ad",
+   "size": 2305
+  },
+  "data-analytics/analytics-lead.small.md": {
+   "sha256": "0e102bb66a1b5f49b4265089e9fdf863530f4b76935ca84fb8cac98a68dd609d",
+   "size": 2411
+  },
+  "data-analytics/checker.large.md": {
+   "sha256": "086dc73af743c894c8f9e31704f509222a24e117ca359530a0d7785408a84dc1",
+   "size": 3098
+  },
+  "data-analytics/checker.small.md": {
+   "sha256": "be1e5b6305d0dc7dc01d7631e2195d6fde49521ad3ee62e73c72f27a75deebcc",
+   "size": 3213
+  },
+  "data-analytics/data-cleaner.large.md": {
+   "sha256": "ad0b8778e5c7e6dc93f2f8e4e5da402a22e2347cde225b138c67f53bd36dd6f7",
+   "size": 2133
+  },
+  "data-analytics/report-writer.large.md": {
+   "sha256": "b8032ee7560e02076b155bc752b39a82cdc6a84c9f564c8318c0a33c2ab9dd7e",
+   "size": 1983
+  },
+  "data-analytics/team-rules.md": {
+   "sha256": "c16a5e0c43acbde4a94b06864388382f6c93d506ed4adb513cb98f0a003a81b0",
+   "size": 3886
+  },
+  "executive-office/briefing-writer.large.md": {
+   "sha256": "6a636ec4de6a01c933955675f0f5c98896fe2984e13457b1044d73da29d73a50",
+   "size": 4035
+  },
+  "executive-office/checker.large.md": {
+   "sha256": "32ea063cc65bc2bd9d9e50f3ca679b9488ae665c4305586cfcf0902570c1427c",
+   "size": 3999
+  },
+  "executive-office/chief-of-staff.large.md": {
+   "sha256": "f6bee9c44e391bf247506cf369da823361434bd4b0af5eb06b8f5a6a2ce8eb73",
+   "size": 4366
+  },
+  "executive-office/chief-of-staff.small.md": {
+   "sha256": "76b10cb8ae36d7ec67ef8defcf2d4630be572955d2f04c62a0cdbb7a61a51d73",
+   "size": 3634
+  },
+  "executive-office/inbox-drafter.large.md": {
+   "sha256": "64df9459e5cc894301f2767cb5787319e6b37742983873bdfa45517b61e2fa9d",
+   "size": 4425
+  },
+  "executive-office/inbox-drafter.small.md": {
+   "sha256": "4f46e5931c6c439e56067cfdd99831d003aed4a247fe1942528206fb5e25d501",
+   "size": 3515
+  },
+  "executive-office/scheduler.large.md": {
+   "sha256": "e672f307a25438d331cfef576412a8784522b0a1edce5a35c19009ccda076c61",
+   "size": 4493
+  },
+  "executive-office/scheduler.small.md": {
+   "sha256": "01cee90b30183c2b4a196b5d55929c229353ac68f923153683b3dedcdd7b32f6",
+   "size": 3196
+  },
+  "executive-office/team-rules.md": {
+   "sha256": "1abff480122f956925fd0274e5199151d8d617c4fc5a7051f3e7675f81062065",
+   "size": 5554
+  },
+  "finance-accounting/budget-analyst.large.md": {
+   "sha256": "c9269cbef7ecf1a9780a7e69f02ba5217b7b94f50078d070e7d7694e66225027",
+   "size": 2621
+  },
+  "finance-accounting/checker.large.md": {
+   "sha256": "0b664032a8aecbbc69404c5e09363469de929b3542fe744b00660184a8d52637",
+   "size": 3603
+  },
+  "finance-accounting/checker.small.md": {
+   "sha256": "14a9c2f9408af665aa0216f2a52da8421c36bd00ebe7d1a2dbe6e1e5b5577fd7",
+   "size": 3491
+  },
+  "finance-accounting/finance-lead.large.md": {
+   "sha256": "8038d5886b3b18c83e62299f4938367643fcf4a0e013ed7d53247349e2969d0e",
+   "size": 2620
+  },
+  "finance-accounting/finance-lead.small.md": {
+   "sha256": "f55cf92420299617eb003107276fc9edb239215d3d5060745c4b4c6b700ac7aa",
+   "size": 2939
+  },
+  "finance-accounting/reconciliation-analyst.large.md": {
+   "sha256": "60f7717a15dae56e98fcc19607fb9fd5c2ccd09cd9ba3459096ae15503def932",
+   "size": 3866
+  },
+  "finance-accounting/reconciliation-analyst.small.md": {
+   "sha256": "bd647b8c44e95632d92562e38bb69c37b0c1f1230ca482a9e5730b58fef2012c",
+   "size": 3660
+  },
+  "finance-accounting/report-writer.large.md": {
+   "sha256": "03d52344b24a9824c41405cd75fd3626cc73d2becd99f629a51095416e714ae6",
+   "size": 2980
+  },
+  "finance-accounting/team-rules.md": {
+   "sha256": "e7b437f74cc11b01b00f274036c2682ad71b3c6fdea04a9565147f6bdb4ece4e",
+   "size": 5510
+  },
+  "legal-compliance/checker.large.md": {
+   "sha256": "73d444b5d3d778789058cb1c15e9da68e7086b7ce8507d6b013669a6308c7dc4",
+   "size": 3216
+  },
+  "legal-compliance/checker.small.md": {
+   "sha256": "d240b74f03f6b3d93f56f31200ba77fab4840cd130bc4a649ea20a10d40acae8",
+   "size": 3403
+  },
+  "legal-compliance/compliance-reviewer.large.md": {
+   "sha256": "946cd04678e6531fe6b5dfef1516fd82b7990c43a870a9476b7e6aae893ccf44",
+   "size": 2937
+  },
+  "legal-compliance/document-reviewer.large.md": {
+   "sha256": "4941a1f41c65a5ce67b0ad105189982d41d24ecf0efc7882041cbcdf462c77ec",
+   "size": 2569
+  },
+  "legal-compliance/document-reviewer.small.md": {
+   "sha256": "da30dd016d505e296e26251e78802395840fce5d8afb17a3299b44d37154f2ec",
+   "size": 3172
+  },
+  "legal-compliance/legal-lead.large.md": {
+   "sha256": "141e5369671b1ea5f55e828625e8cf28d735f09edddb149f1a1dc3c702aa1a49",
+   "size": 3755
+  },
+  "legal-compliance/legal-lead.small.md": {
+   "sha256": "594d91797faae287d3ff36e680d47096d0d300d11f7e38bf57a22a33ba512938",
+   "size": 3387
+  },
+  "legal-compliance/team-rules.md": {
+   "sha256": "0ed54c2ae51ac9b978bdb3690a8b922f5c38a4d312d7a6147777236d768ed1b5",
+   "size": 5409
+  },
+  "marketing/brand-claims-checker.large.md": {
+   "sha256": "6427580b167cc8952ddd80ef91a75b6ecbdd3e96fec3201a15639718450fe23d",
+   "size": 6138
+  },
+  "marketing/brand-claims-checker.small.md": {
+   "sha256": "a0550cd93592752701a2b6e9755c62f40c82abb52c68f12280744e9ee3e76c32",
+   "size": 3710
+  },
+  "marketing/copywriter.large.md": {
+   "sha256": "47d7ea8885a1a18cbfcf24cc3369a7d1257ef5028bb8e6971b0597dd8e4db41d",
+   "size": 5657
+  },
+  "marketing/copywriter.small.md": {
+   "sha256": "244d6e7c56bdc582b12ef27c291f2e7f94c041d6189b4bdb86a05d617130049a",
+   "size": 3071
+  },
+  "marketing/designer.large.md": {
+   "sha256": "aa40ac7f8fb382ca3edb20e6e9a5b09ee4e653c95712749f742669475985e8b9",
+   "size": 4931
+  },
+  "marketing/seo-analytics.large.md": {
+   "sha256": "eaccf0cda1ec3084072d99acd9607e46d73b1cb96a3b5f931bd72378bbc87268",
+   "size": 4952
+  },
+  "marketing/social-media-manager.large.md": {
+   "sha256": "d7c08d53bc799816cbdf25623d012ac885cd4184892d98e1465ed2cdc1345632",
+   "size": 4748
+  },
+  "marketing/strategist.large.md": {
+   "sha256": "f490ab0a394842772554c56b18bdf48f3990d937e50c53f4085a46f099a1550b",
+   "size": 7634
+  },
+  "marketing/strategist.small.md": {
+   "sha256": "2873cc8c51fada3bec86fce00b8657e8f5c38b4eeeaceb58311f8e7acb14c9f2",
+   "size": 3555
+  },
+  "marketing/team-rules.md": {
+   "sha256": "c5e12ec3e3d2d1072ef10aa91828d379358ee105909e7ea78054a9c6c4df85aa",
+   "size": 7233
+  },
+  "microsoft-infrastructure/change-manager.large.md": {
+   "sha256": "ca49c0ca3e1a9e5e0e954edcffb6fd23f432fba22391454762f89dec0466f464",
+   "size": 3157
+  },
+  "microsoft-infrastructure/change-manager.small.md": {
+   "sha256": "0e739fa4b23a0b176a89ac0814d1da2cb139c4bc2fdb644d87dfdfc20f44e9eb",
+   "size": 3512
+  },
+  "microsoft-infrastructure/hybrid-server-engineer.large.md": {
+   "sha256": "dfdd7be6aaa67c3e9d3bbb62e23b98d9e593ff8d34cce62f1591b2fe16d25317",
+   "size": 2978
+  },
+  "microsoft-infrastructure/identity-architect.large.md": {
+   "sha256": "7594ed21e30a53efebdb4a6d30a18b35189780653c090850cb51900fb55cf613",
+   "size": 4919
+  },
+  "microsoft-infrastructure/identity-architect.small.md": {
+   "sha256": "915e719ce200e5456378cbab53e2e85a505495f9eb86b0ed0a2296cafb63cd59",
+   "size": 3682
+  },
+  "microsoft-infrastructure/messaging-engineer.large.md": {
+   "sha256": "de9fa03d91c9f1383ade47177a583e86e7125b18fa36af4355486c8ffed632f9",
+   "size": 2602
+  },
+  "microsoft-infrastructure/network-services-engineer.large.md": {
+   "sha256": "dab2ea4377aedc0b4a323a015e7a8ebcff8e2c604fc069bb623832f8ce13a564",
+   "size": 3803
+  },
+  "microsoft-infrastructure/pki-engineer.large.md": {
+   "sha256": "54d05828b30c48ecc15b190babb7c137f91f3ec3bd4b2644c7b87aaa260a9ebc",
+   "size": 4346
+  },
+  "microsoft-infrastructure/policy-and-endpoint-engineer.large.md": {
+   "sha256": "48b69a9b412f98a05c6a44d185f08073e51f81e5a3ed9e2477bc83b0f8c4160b",
+   "size": 4568
+  },
+  "microsoft-infrastructure/policy-and-endpoint-engineer.small.md": {
+   "sha256": "4779946aaa3053ad630ee5f2de7d81be5ef4f7777c104f643d1a5e49435edf42",
+   "size": 3319
+  },
+  "microsoft-infrastructure/security-and-tiering-reviewer.large.md": {
+   "sha256": "0a0c6d0fdc38cc95f88ad4b666bf689cd8c213247899ab4e8a3b061f8e32b36e",
+   "size": 3320
+  },
+  "microsoft-infrastructure/team-rules.md": {
+   "sha256": "5aeea912c10f0be13135e5d9ede30852a9de86a7a9ccbff68e09e52e6ce3f040",
+   "size": 8457
+  },
+  "operations-projects/checker.large.md": {
+   "sha256": "0c2def7608e96b4cda705220e4655446b760aaaf08cb288a23d9d3fb18899515",
+   "size": 3319
+  },
+  "operations-projects/checker.small.md": {
+   "sha256": "c0d8268b469b810c80bae7c8e1ec808b560cb5ba30ab8cb0f103cb22cb2570ba",
+   "size": 2760
+  },
+  "operations-projects/operations-lead.large.md": {
+   "sha256": "bb2e347b91035a21dd3111719bd4239eb876665b1e01eb7fa953cc90beb8b778",
+   "size": 2124
+  },
+  "operations-projects/operations-lead.small.md": {
+   "sha256": "a386a8233bff500b8b5c2c07ab3362cde38bbcdaa3ba637711f0c0e6d5f8e362",
+   "size": 2241
+  },
+  "operations-projects/process-analyst.large.md": {
+   "sha256": "9dd520c07e7131482b25014296596ff629083934e9617c73b3a07172be965728",
+   "size": 1815
+  },
+  "operations-projects/project-planner.large.md": {
+   "sha256": "79f802eed7ff7f8244c458d7511b0804440b40acc253f5997ec20569419f5c99",
+   "size": 2586
+  },
+  "operations-projects/project-planner.small.md": {
+   "sha256": "5da8f4dcb9ac231234e1a01787fe1585e2bf2d00f5af171c526327e9e855dfd7",
+   "size": 2658
+  },
+  "operations-projects/status-reporter.large.md": {
+   "sha256": "39f827406c90a9edb6c08f77779a1a41df878385ad4e4b2a69ded5414d1d4237",
+   "size": 2490
+  },
+  "operations-projects/team-rules.md": {
+   "sha256": "30602e6e654615a60e0ad7c80c9c2aaf668d9b93495ea88280e57502fddd3189",
+   "size": 3992
+  },
+  "people-hr/checker.large.md": {
+   "sha256": "0ce9c8cc12dfac5c44d1383db92eaaa6ed2beaf5fb6434f54f173730e0e0ba6f",
+   "size": 3900
+  },
+  "people-hr/checker.small.md": {
+   "sha256": "0f120affa2835c2f035f538ed7f0d14fd96b695d453b6c906e6708501342f06a",
+   "size": 3426
+  },
+  "people-hr/hiring-coordinator.large.md": {
+   "sha256": "f68935ea7bd316de10e212f5651f07705bd8f051ff3529be2031f4f85ba76610",
+   "size": 2844
+  },
+  "people-hr/hiring-coordinator.small.md": {
+   "sha256": "900f6525904af561b295cd76d52e84ab86a3420f138dcd5c6a9a7758392aa3ea",
+   "size": 3646
+  },
+  "people-hr/onboarding-writer.large.md": {
+   "sha256": "5fedac37be78798cabe65f0a02352e5ca9d71be708f8f3665665f5a6e376b0df",
+   "size": 1949
+  },
+  "people-hr/people-lead.large.md": {
+   "sha256": "0440374e5b453e2db1e8be3d494ac2f554f8138036e198885fe14f05962fee38",
+   "size": 2487
+  },
+  "people-hr/people-lead.small.md": {
+   "sha256": "6ce7242aa45d04b1736df04ac54694bdd53d7fea224551bb56fd0441e2191375",
+   "size": 2428
+  },
+  "people-hr/team-rules.md": {
+   "sha256": "2daad66a646574b92c49f71dab133976e118fd4901cd1f6f530c8873cdc0568d",
+   "size": 5102
+  },
+  "platform-devops/backup-disaster-recovery.large.md": {
+   "sha256": "21dab207fbe5a6ff83acea07307cf014ae643f586b289b856825c2f0b1f94863",
+   "size": 3105
+  },
+  "platform-devops/change-reviewer.large.md": {
+   "sha256": "51853ccc2b2c7b8ae73d18797429dc344fdbe769f9c29ae2bca1d0245206cd87",
+   "size": 4067
+  },
+  "platform-devops/change-reviewer.small.md": {
+   "sha256": "9dc6bee977bf73686303d30b6fab66ab7e7d40056207e5a9eed1b607599a4bd4",
+   "size": 3302
+  },
+  "platform-devops/cost-watcher.large.md": {
+   "sha256": "419b225fbbae88c90e07e31d21c582880751e4f82a73f7cbe7d6faf8cdd1341d",
+   "size": 2695
+  },
+  "platform-devops/infrastructure-as-code-engineer.large.md": {
+   "sha256": "6fb05182552667fa5923650b8335b568665b77f0b7e020bdc6489d235b577563",
+   "size": 5251
+  },
+  "platform-devops/linux-sysadmin.large.md": {
+   "sha256": "d833302a4d0b861e228d3202138c3935c68c0bc7c2d2eec53a9a460d868c5301",
+   "size": 5948
+  },
+  "platform-devops/linux-sysadmin.small.md": {
+   "sha256": "12b87ca79c4697c94506564bce7578578fb3e9fde2e0a8b9d30a073cb319e886",
+   "size": 3667
+  },
+  "platform-devops/monitoring-on-call.large.md": {
+   "sha256": "cb32d7dc8eb86d4c3508307e5612caeab6af19916f13b511fe3f42741678b29d",
+   "size": 3358
+  },
+  "platform-devops/package-repository-manager.large.md": {
+   "sha256": "0aeac71379ecb9bb0239f3838577ca2b5b2e88f88034eb35b7ed8d41597e4fb6",
+   "size": 7183
+  },
+  "platform-devops/package-repository-manager.small.md": {
+   "sha256": "a0cf99c6f2e0742180d9022f59f264cd733631ea01e693041969ab53db62883d",
+   "size": 3331
+  },
+  "platform-devops/team-rules.md": {
+   "sha256": "4407c03158c556bfd998194d1aeac66358d28ee0092a4bc2c0b7d540de342884",
+   "size": 7065
+  },
+  "procurement-vendors/checker.large.md": {
+   "sha256": "14d479e6b5a5470615df33912c77eb097dc54d9e0dc57c3e5166025902c11aec",
+   "size": 2799
+  },
+  "procurement-vendors/checker.small.md": {
+   "sha256": "42206452ae9b3c110f0e67ac2fe62e8dc6de654aa4da99c2ae3a1a7b99eaa4a0",
+   "size": 2984
+  },
+  "procurement-vendors/contract-tracker.large.md": {
+   "sha256": "d7bae3735ba4b805fa33d970606938a6f2cfe0231300cf277d43cd3cc7b890b8",
+   "size": 3437
+  },
+  "procurement-vendors/quote-comparer.large.md": {
+   "sha256": "a462b81b230d6d9477d98edb40f9b62f9a98163b48e43f23a7b1d50da458921d",
+   "size": 2663
+  },
+  "procurement-vendors/quote-comparer.small.md": {
+   "sha256": "e77c05233e65180feed1508f5503b4f837974ef2408356237e992e43124ae122",
+   "size": 2374
+  },
+  "procurement-vendors/team-rules.md": {
+   "sha256": "5b40e09f6d6937c7fda9d55ee38d076a6e08def437761dabfc324ab5d09e367d",
+   "size": 5411
+  },
+  "procurement-vendors/vendor-researcher.large.md": {
+   "sha256": "6dd3b95534cb73d20caa354f59d594b2bb6b5e8dfa288e1b250e84ad879bd30a",
+   "size": 4151
+  },
+  "procurement-vendors/vendor-researcher.small.md": {
+   "sha256": "e004970acc7e3c2346856c4b4f365b21f87482c613905521f892e679dfb72d11",
+   "size": 3713
+  },
+  "research-insights/data-analyst.large.md": {
+   "sha256": "ba9d8ca14de130f75a487963ddb15cdc7dd19d7c4e4867346991e56cfb09cf65",
+   "size": 4055
+  },
+  "research-insights/fact-checker.large.md": {
+   "sha256": "bc093516580f516cf09c64acb58004985f2bebad25589042a417451c8baaaa77",
+   "size": 6106
+  },
+  "research-insights/fact-checker.small.md": {
+   "sha256": "a3929a8cda332f56b7e853f60967177c486cb4f34be339b5da88b1ebb381b7c5",
+   "size": 3107
+  },
+  "research-insights/lead-researcher.large.md": {
+   "sha256": "65dc710170b7fcb7d77c61f1c81d09229b741e6b232bb425bfc9d0306fdd1844",
+   "size": 6457
+  },
+  "research-insights/lead-researcher.small.md": {
+   "sha256": "25608123897233277d062739691964a2866330f80177653966bba809ff2c7101",
+   "size": 3511
+  },
+  "research-insights/report-writer.large.md": {
+   "sha256": "7a5dadf9693486fb01ff68351c00417d7a8ec86ced62856ee10c43cc40243cb4",
+   "size": 4267
+  },
+  "research-insights/report-writer.small.md": {
+   "sha256": "d9d5df9151f6b9c8cd9d58f9fd7e7d57eabc983d8446e97d97788b1962a3d3cf",
+   "size": 3078
+  },
+  "research-insights/team-rules.md": {
+   "sha256": "f4ca94c033afc0b2a7c358429dc2ebedb9f01a19732849705c2619dbcfe65390",
+   "size": 5331
+  },
+  "sales/account-researcher.large.md": {
+   "sha256": "ff2a663d9df14918f4913018ca33bc391514dc5f5f90bcbdbfa956ad1a100bee",
+   "size": 1908
+  },
+  "sales/checker.large.md": {
+   "sha256": "9216e5ff5627ee575989c4869e2559bc6162b19fad0e7cd22fbaed584f658260",
+   "size": 4940
+  },
+  "sales/checker.small.md": {
+   "sha256": "bb6dae9bd4362ecf2b7bf068e17f6d6d9d5c23c96e1f14fef0f955dd784ba743",
+   "size": 3458
+  },
+  "sales/outreach-writer.large.md": {
+   "sha256": "73df4f36c63dc6099397e4b56369e60032c3784d8980f0a9a62c79445d8de98d",
+   "size": 3200
+  },
+  "sales/outreach-writer.small.md": {
+   "sha256": "fdd1dcfd0817d474143c66caf178b4697c182a7d13540a4ff033fa4831840047",
+   "size": 3543
+  },
+  "sales/proposal-writer.large.md": {
+   "sha256": "e7a0675364d7ea17cf92f05a66ec6e64a68f06f9d8a9ee5d1319afcdcb9ca2ca",
+   "size": 2756
+  },
+  "sales/sales-lead.large.md": {
+   "sha256": "79bd09ffbdc58b8d6a948ccb24259c7b449028e8ff20a22567c9b2aa1a2272d8",
+   "size": 2993
+  },
+  "sales/sales-lead.small.md": {
+   "sha256": "8a5b9ea95a455f3abefc3a86732efb318a2c4ee0802dea80d2562efa49c99ec5",
+   "size": 3453
+  },
+  "sales/team-rules.md": {
+   "sha256": "263d95778a32b01180faba0c66a09a5a61cc997e5f989db1e795e2a9b0d1734c",
+   "size": 6002
+  },
+  "software-engineering/architect.large.md": {
+   "sha256": "81bfa5b8b24da6a0d26cb874abc78f64cf3d6b1c6a343eb12e2e386e28715bcb",
+   "size": 7326
+  },
+  "software-engineering/business-analyst.large.md": {
+   "sha256": "4ad4b51c2d6fdf15e0d91534c6dbaa61322d2f85dccdde91fb973437c8b9171e",
+   "size": 5699
+  },
+  "software-engineering/code-reviewer.large.md": {
+   "sha256": "879c132a1ab08b50c72f1fc94bbcf8d60d89d879f65d27bb430c8486fdb185cd",
+   "size": 6646
+  },
+  "software-engineering/code-reviewer.small.md": {
+   "sha256": "79b8a55cb4e0d4ede4b88a0e4b8939927627d4125c72c1c52e7c76c9169872eb",
+   "size": 3187
+  },
+  "software-engineering/coder.large.md": {
+   "sha256": "9c9cf54df8554b3669df0b98972a46ba5d332a3162f8ec87aa0f8f9441313d9a",
+   "size": 7622
+  },
+  "software-engineering/coder.small.md": {
+   "sha256": "66cda04034a5460cf555fc1acedc13eb9e586ed05429522336ab39ef443efe1b",
+   "size": 3354
+  },
+  "software-engineering/house-rules.md": {
+   "sha256": "0452b6d7a7594056011bb0e134614cd1f8f86726f267dfa0d517379c5864c7e4",
+   "size": 9408
+  },
+  "software-engineering/house-rules.small.md": {
+   "sha256": "176e91779d33696ea9939935d9933064734ae06f3450a42456e5cdb4fcb59285",
+   "size": 3780
+  },
+  "software-engineering/manager.large.md": {
+   "sha256": "a061aca956f3038be591c31806ca040495f9df1a7f2254070e9c44440f1fb598",
+   "size": 10320
+  },
+  "software-engineering/manager.small.md": {
+   "sha256": "7903962fba5a65d7904d0df7ac5f1d1dea8015bae5a0eafbc7b9e911be2d6d80",
+   "size": 3283
+  },
+  "software-engineering/qa-tester.large.md": {
+   "sha256": "824c8ec0da47a6b4ffd1cb98134bf0831c30c3dd2f6b1417b3ab1555ca0e148b",
+   "size": 6465
+  },
+  "software-engineering/qa-tester.small.md": {
+   "sha256": "6b023387223d1d6715d5ecf4f35677fe853c4d693dc0606a2ae7628634f76692",
+   "size": 3182
+  },
+  "software-engineering/release-engineer.large.md": {
+   "sha256": "f577b4dd838217a9e8e1aa05ee8ca249c37ea84b67443a9586a90239cab3244b",
+   "size": 6051
+  },
+  "software-engineering/security-reviewer.large.md": {
+   "sha256": "dd1145353780e8e2143b13091def3bc51cd2a800c719f00749379fa9cebe5686",
+   "size": 6975
+  },
+  "software-engineering/ux-designer.large.md": {
+   "sha256": "f6f68e12b12d0f13787c50b0a358cc0db84ec1ab00d54362d9eeb036e2a251ae",
+   "size": 5712
+  }
+ }
+}

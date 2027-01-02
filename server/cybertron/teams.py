@@ -105,6 +105,8 @@ def acts(tool: str) -> bool:
 
 
 def _approval(row: dict) -> str:
+    if row.get("outside_cards"):
+        return "ask"            # all it may always do is open pages: whatever else leaves asks (outside.py)
     mode = str(row.get("approval_mode") or "auto")
     if mode == "ask" and any(isinstance(t, str) and acts(t) for t in serialize.loads(row.get("allowed_tools"), [])):
         return "auto"
@@ -113,8 +115,8 @@ def _approval(row: dict) -> str:
 
 def _programs(db) -> dict[int, Program]:
     """Every program with its reach."""
-    rows = db.q("SELECT id, slug, name, created_at, provider_id, model, approval_mode, allowed_tools, allow_sudo, "
-                "allow_internet, local_network FROM programs ORDER BY id")
+    rows = db.q("SELECT id, slug, name, created_at, provider_id, model, approval_mode, outside_cards, allowed_tools, "
+                "allow_sudo, allow_internet, local_network FROM programs ORDER BY id")
     providers = db.q("SELECT id, protocol, base_url, model, is_default FROM providers ORDER BY id")
     by_id = {p["id"]: p for p in providers}
     # The same choice as Runtime._provider_for: its own, else the default, else the first.

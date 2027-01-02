@@ -104,6 +104,13 @@
 .tool-pre.is-error { color: #ff9fb0; }
 .approval-card { margin-top: var(--s2); padding: var(--s3); border: 1px solid rgba(255, 216, 74, 0.6); border-radius: var(--radius); background: rgba(255, 216, 74, 0.06); display: grid; gap: var(--s3); box-shadow: 0 0 18px rgba(255, 216, 74, 0.14); }
 .approval-text { display: flex; align-items: center; gap: var(--s2); color: var(--yellow); }
+/* The approval card of a team's lead: what would leave, where to, at what cost (also in the topbar popover). */
+.card-rows { display: grid; gap: var(--s2); margin: 0; }
+.card-row { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: var(--s2); align-items: baseline; }
+.card-row.is-long { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.card-row dt { color: var(--muted); font-size: 10.5px; }
+.card-row dd { margin: 0; color: var(--text); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.card-row.is-long dd { padding: var(--s2) 10px; background: var(--inset); border-radius: 4px; max-height: 320px; overflow: auto; }
 .shot-btn { display: block; margin-top: var(--s2); padding: 0; border: 1px solid var(--line-soft); border-radius: 4px; overflow: hidden; background: #02060a; max-width: min(100%, 380px); cursor: zoom-in; }
 .shot-btn:hover:not(:disabled) { border-color: var(--cyan); background: #02060a; }
 .tool-shot { display: block; width: 100%; height: auto; min-height: 40px; }

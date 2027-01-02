@@ -42,7 +42,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(cols, {
             "id", "slug", "name", "role", "color", "provider_id", "model", "approval_mode", "allowed_tools",
             "allow_sudo", "allow_internet", "max_steps", "display", "paused", "created_at", "last_activity_at",
-            "brain_review", "position", "avatar_version", "local_network", "host_gpu_tools"})
+            "brain_review", "position", "avatar_version", "local_network", "host_gpu_tools", "outside_cards"})
 
     def test_q_one_x(self):
         rid = self.db.x("INSERT INTO audit(at, actor, action, detail) VALUES(?,?,?,?)", ("t", "user", "a", "d"))

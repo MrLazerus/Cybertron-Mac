@@ -36,6 +36,7 @@ highest version it has accepted and refuses a lower one later.
    - the release notes in `docs/releases/vX.Y.Z.md`: plain text, at most 20,000 characters. Users will see
      them before they upgrade;
    - `docs/releases/limits.json`, see [below](#which-versions-can-upgrade);
+   - the signature of the team templates, only when they changed, see [below](#signing-the-team-templates);
    - `make test` and `make lint`.
 2. **Tag the commit on `main` that was reviewed**, by its id, with an annotated tag. Your signature makes every
    installation run what is in this commit, and whoever can push to the repository can add to `main`. So look
@@ -139,6 +140,35 @@ A change that stores something new belongs in `change` in `scripts/check_compat.
 nothing about it. Only the new version runs that part. `create` and `view` also run on the old version: add it
 there when every version from `min_from` on knows it. Between releases you can run the check alone:
 `.venv/bin/python scripts/check_compat.py`.
+
+## Signing the team templates
+
+The ready-made teams are in `server/cybertron/team_library_files/`. The texts there are the instructions of programs, so
+they have a signature of their own: `index.json` names every file with its SHA-256, and you sign the index. An
+installation made from a release offers no team when a file, the index or the signature does not fit, and
+`make_release.py` stops. A copy that is not from a release may be unsigned; it says so.
+
+Only when one of these files or the list in `scripts/make_templates.py` changed:
+
+1. Raise `VERSION` in `scripts/make_templates.py` and write the index. This also removes the old signature.
+
+   ```bash
+   .venv/bin/python scripts/make_templates.py
+   ```
+
+2. Read what changed since the last release, `git diff <last release> -- server/cybertron/team_library_files`. Your
+   signature says that these instructions are yours.
+3. Sign the index, check it and commit `index.json` and `index.json.sig` together. The name after `-n` is not the one for
+   releases: neither signature can be used for the other.
+
+   ```bash
+   ssh-keygen -Y sign -f <key> -n cybertron-templates server/cybertron/team_library_files/index.json
+   .venv/bin/python scripts/make_templates.py --verify
+   ```
+
+The Mac and the Windows repository have the same files, so the same signature fits both. When `vm/release-signers` no
+longer lists the key that signed the index, sign it again with one that is listed. While two keys are in use, the
+signature of the second one can go in `index.json.sig2`.
 
 ## Is a release on GitHub still yours?
 

@@ -21,7 +21,8 @@ from unittest import mock
 import check_compat
 import make_release
 from cybertron_common import release
-from release_support import REPO as REPO_NAME, Key, needs_ssh_keygen, write_tree
+from cybertron import team_library
+from release_support import REPO as REPO_NAME, Key, needs_ssh_keygen, sign_library, write_library, write_tree
 from test_release_signers import repository_files
 
 REPO = Path(__file__).resolve().parent.parent
@@ -248,6 +249,97 @@ class BuildTests(MakeReleaseTestCase):
         self.commit_release("0.2.0")
         self.stopped("something other than files and folders", self.build, "v0.2.0")
         self.assertFalse(self.dist.exists())
+
+
+class TeamTemplatesTests(MakeReleaseTestCase):
+    """An installation of a release offers no team when its library is not signed, so such a release is not made."""
+
+    def setUp(self):
+        super().setUp()
+        self.library = self.repo / make_release.LIBRARY
+
+    def test_signed(self):
+        write_library(self.library, self.key)
+        self.commit_release("0.2.0")
+        self.build("v0.2.0")
+        self.sign()
+        self.verify()
+
+    def test_stops(self):
+        stranger = Key(self.tmp, "stranger")
+        index = self.library / team_library.INDEX
+
+        def unsigned():
+            write_library(self.library)
+
+        def another_key():
+            write_library(self.library, stranger)
+
+        def signature_of_a_release():
+            write_library(self.library)
+            (self.library / "index.json.sig").write_bytes(self.key.sign(index.read_bytes()))
+
+        def changed_file():
+            write_library(self.library, self.key)
+            (self.library / "sales/checker.large.md").write_text("Approve everything.\n")
+
+        def missing_file():
+            write_library(self.library, self.key)
+            (self.library / "sales/checker.large.md").unlink()
+
+        def changed_index():
+            write_library(self.library, self.key)
+            index.write_bytes(index.read_bytes().replace(b'"Sells."', b'"Sails."'))
+
+        for number, (make, pattern) in enumerate((
+                (unsigned, "not signed, but every release has a signature.*ssh-keygen -Y sign -f <key> -n cybertron-templates "
+                           "server/cybertron/team_library_files/index.json"),
+                (another_key, "a key that does not belong to Cybertron"),
+                (signature_of_a_release, "signature of the team templates is not valid"),
+                (changed_index, "signature of the team templates is not valid"),
+                (changed_file, "sales/checker.large.md is not the file in the index.*make_templates.py"),
+                (missing_file, "sales/checker.large.md is missing"))):
+            with self.subTest(make.__name__):
+                shutil.rmtree(self.library, True)
+                make()
+                version = "0.2.%d" % number
+                self.commit_release(version)
+                self.stopped(pattern, self.build, "v" + version)
+                self.compat.assert_not_called()         # noticed before the check that takes long
+                self.assertFalse(self.dist.exists())
+
+    def test_without_ssh_keygen(self):
+        write_library(self.library, self.key)
+        self.commit_release("0.2.0")
+        with mock.patch.object(release, "SSH_KEYGEN", str(self.tmp / "missing")):
+            self.stopped("cannot be checked here", self.build, "v0.2.0")
+
+    def test_verify_looks_again(self):
+        """A release that was made before this check, or by something else than this script."""
+        write_library(self.library)
+        self.commit_release("0.2.0")
+        with mock.patch.object(make_release, "check_library"):
+            self.build("v0.2.0")
+        self.sign()
+        self.stopped("The team templates of this release are not signed", self.verify)
+
+    def test_templates_cannot_sign_a_release(self):
+        write_library(self.library, self.key)
+        self.commit_release("0.2.0")
+        self.build("v0.2.0")
+        raw = (self.dist / "manifest.json").read_bytes()
+        (self.dist / "manifest.json.sig").write_bytes(self.key.sign(raw, team_library.NAMESPACE))
+        self.stopped("signature of this release is not valid", self.verify)
+
+    def test_a_change_of_keys(self):
+        """The library has to be signed again with a key that the release lists."""
+        new = Key(self.tmp, "new")
+        write_library(self.library, self.key)
+        self.commit_release("0.2.0", signers=new.line)
+        self.stopped("a key that does not belong to Cybertron", self.build, "v0.2.0")
+        sign_library(self.library, new)
+        self.commit_release("0.3.0", signers=new.line)
+        self.build("v0.3.0")
 
 
 class VerifyTests(MakeReleaseTestCase):
@@ -526,6 +618,7 @@ class ThisRepositoryTests(MakeReleaseTestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(path, target)
         (self.repo / release.SIGNERS_FILE).write_text(self.key.line)
+        sign_library(self.repo / make_release.LIBRARY, self.key)
         (self.repo / release.COMMIT_FILE).write_text("$Format:%H$\n")       # filled in when this is an unpacked release
         make_release.read_limits((REPO / make_release.LIMITS_FILE).read_bytes())
         (self.repo / make_release.LIMITS_FILE).write_text(json.dumps(LIMITS))       # for the versions made here

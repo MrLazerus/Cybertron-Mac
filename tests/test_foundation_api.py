@@ -457,7 +457,7 @@ class ChatTests(ApiCase):
         aid = db.x("INSERT INTO approvals(program_id, message_id, tool, args, status, created_at) VALUES(?,?,?,?,?,?)",
                    (program["id"], 7, "shell_exec", '{"command":"rm -rf x"}', "pending", "t"))
         want = {"id": aid, "program_id": program["id"], "message_id": 7, "tool": "shell_exec", "args": {"command": "rm -rf x"},
-                "status": "pending", "origin": None, "to": None, "gpu": None, "created_at": "t"}
+                "status": "pending", "origin": None, "to": None, "gpu": None, "can_always": True, "created_at": "t"}
         self.assertEqual(await self.call("GET", "/api/approvals"), {"approvals": [want]})
         self.assertEqual((await self.call("GET", "/api/state"))["pending_approvals"], [want])
         await self.call("POST", f"/api/approvals/{aid}", {"decision": "maybe"}, expect=400)
@@ -741,7 +741,7 @@ class StateTests(ApiCase):
             "id", "slug", "name", "role", "color", "provider_id", "model", "approval_mode", "allowed_tools",
             "allow_sudo", "allow_internet", "max_steps", "status", "status_detail", "desktop", "display", "control",
             "alerts", "paused", "last_message", "last_activity_at", "created_at", "position", "avatar_version",
-            "local_network", "paused_by", "own_paused", "team_hold", "team_run", "host_gpu_tools"})
+            "local_network", "paused_by", "own_paused", "team_hold", "team_run", "host_gpu_tools", "template"})
         audit = await self.call("GET", "/api/audit?limit=3")
         self.assertEqual(len(audit["entries"]), 3)
         self.assertEqual(set(audit["entries"][0]), {"id", "at", "actor", "action", "detail"})

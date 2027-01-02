@@ -103,6 +103,8 @@ class ToolRunner:
             self._active[call_id] = entry
         try:
             clean = coerce_args(name, args)
+            if isinstance(args, dict) and args.get("plain_only"):
+                clean["plain_only"] = True      # from the server, not a part of the tool: files.py, _plain
             return await self._dispatch(call_id, name, clean)
         except ToolError as exc:
             return fail(str(exc))
@@ -132,10 +134,10 @@ class ToolRunner:
         if name == "file_read":
             return await asyncio.to_thread(self.files.read, a["path"], a.get("offset"), a.get("limit"))
         if name == "file_write":
-            return await asyncio.to_thread(self.files.write, a["path"], a["content"])
+            return await asyncio.to_thread(self.files.write, a["path"], a["content"], "plain_only" in a)
         if name == "file_edit":
             return await asyncio.to_thread(self.files.edit, a["path"], a["old"], a["new"],
-                                           bool(a.get("replace_all")))
+                                           bool(a.get("replace_all")), "plain_only" in a)
         if name == "file_list":
             return await asyncio.to_thread(self.files.list, a.get("path"))
         if name == "image_view":

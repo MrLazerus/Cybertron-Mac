@@ -87,10 +87,6 @@
 .org-routes { display: grid; gap: var(--s2); margin: var(--s1) 0 var(--s2); }
 .org-routes dt { font-weight: 600; }
 .org-routes dd { margin: 0; color: var(--muted); font-size: 12px; }
-.gallery-tabs { padding: 0; flex-wrap: wrap; overflow: visible; }
-.gallery-tabs .tab { padding-left: var(--s2); padding-right: var(--s2); letter-spacing: 0.06em; }
-.gallery-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: var(--s3); min-height: 110px; align-content: start; }
-.gallery-card { opacity: 0.85; align-content: start; }
 @media (max-width: 560px) {
   .org-tree .org-tree { padding-left: var(--s4); }
   .org-tree .org-tree > .org-node::before, .org-tree .org-tree > .org-node:not(:last-child)::after { left: -9px; }

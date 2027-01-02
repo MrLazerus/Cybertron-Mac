@@ -9,7 +9,7 @@ import { dropTimeline } from '../messages.js';
 import { confirmDialog, promptDialog, toast, toastError } from '../modal.js';
 import { field, segmented, colorPicker, providerSelect, modelField } from '../forms.js';
 import { modelTestView } from '../model-choice.js';
-import { toolLabel } from '../tools.js';
+import { PAGE_TOOLS, toolLabel } from '../tools.js';
 import { heavyCodingCard } from '../code-switch.js';
 
 export function mountProgramSettings(container, programId, ctx) {
@@ -124,10 +124,15 @@ export function mountProgramSettings(container, programId, ctx) {
         view.hint ? h('p', { class: 'hint', text: view.hint }) : null));
   });
   refreshTest();
-  const approval = segmented('Approval mode', [
+  // A program of a team template never acts without asking; the server refuses it, too.
+  const ofTemplate = Boolean(program?.template);
+  const modes = [
     ['auto', 'Auto', 'The program acts without asking'],
+    ['outside', 'Before anything leaves', 'You confirm each call that can send something out of Cybertron'],
     ['ask', 'Ask first', 'You confirm commands, file writes, memory changes and screen actions'],
-  ], program?.approval_mode === 'ask' ? 'ask' : 'auto', () => {
+  ].filter(([mode]) => mode !== 'auto' || !ofTemplate);
+  const currentMode = modes.some(([mode]) => mode === program?.approval_mode) ? program.approval_mode : modes[0][0];
+  const approval = segmented('Approval mode', modes, currentMode, () => {
     mark();
     renderAllowed();
   });
@@ -135,8 +140,9 @@ export function mountProgramSettings(container, programId, ctx) {
   const allowedBox = h('div', { class: 'allowed-box' });
 
   function renderAllowed() {
-    allowedBox.hidden = approval.value !== 'ask';
-    const allowed = shownAllowed();
+    allowedBox.hidden = approval.value === 'auto';
+    const outside = approval.value === 'outside';
+    const allowed = shownAllowed().filter((tool) => !outside || PAGE_TOOLS.includes(tool));
     replace(allowedBox,
       h('span', { class: 'label', text: 'Always allowed tools' }),
       allowed.length
@@ -147,7 +153,11 @@ export function mountProgramSettings(container, programId, ctx) {
             mark();
             renderAllowed();
           } }))))
-        : h('p', { class: 'hint', text: 'None yet. Choose ALWAYS ALLOW on an approval card to add a tool here.' }));
+        : h('p', { class: 'hint', text: outside
+          ? 'None yet. Only opening web pages can be always allowed. An address can carry information to the site it belongs to, so leave it out if you want to see each one.'
+          : 'None yet. Choose ALWAYS ALLOW on an approval card to add a tool here.' }),
+      outside && shownAllowed().length > allowed.length
+        ? h('p', { class: 'hint', text: 'The other tools you have always allowed are taken off this list when you save.' }) : null);
   }
   renderAllowed();
 
@@ -246,7 +256,9 @@ export function mountProgramSettings(container, programId, ctx) {
     testResult,
     h('h2', { text: 'Autonomy' }),
     h('div', { class: 'field' }, h('span', { class: 'label', text: 'Approval mode' }), approval.node,
-      h('p', { class: 'hint', text: 'Ask first: shell commands, file writes, memory changes and clicks wait for your approval. Reading the screen and files never needs approval.' })),
+      h('p', { class: 'hint', text: 'Before anything leaves: with internet, local network or administrator rights, each command, click and typed text waits for your approval, and MCP tools always do. Memory and messages to other programs do not, and neither do files, except those the computer runs or reads by itself. Commands that are already running in the background go on. A program that is cut off needs no cards for commands, so changing it to Ask first restarts its desktop.' }),
+      h('p', { class: 'hint', text: 'Ask first: shell commands, file writes, memory changes and clicks wait for your approval. Reading the screen and files never needs approval.' }),
+      ofTemplate ? h('p', { class: 'hint', text: 'This program was made from a team template, so it cannot act without asking.' }) : null),
     allowedBox,
     field('Max steps per run', maxSteps, { hint: 'The run stops with a notice after this many model calls.', cls: 'narrow' }),
     h('div', { class: 'form-actions' }, saveBtn));

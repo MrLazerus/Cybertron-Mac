@@ -39,7 +39,7 @@ from cybertron_common import hostgpu
 from cybertron_common import images as imagelib
 from cybertron_common.toolspecs import PROGRAM_TOOLS, SCREEN_TOOLS, TOOL_CLASS
 
-from . import attachments, compact, gpu_tools, gpu_units, llm, prompt, storage_data, team_messages, team_tools
+from . import attachments, compact, gpu_tools, gpu_units, llm, outside, prompt, storage_data, team_messages, team_tools
 from .admin import machines as admin_machines
 from .api_util import ApiError, maintenance
 from .llm import FINISH_CONTEXT, LLMClient, LLMError, LLMResult, ProviderConfig
@@ -121,6 +121,8 @@ MODEL_CALL = "model_call"               # an approval card for going on with a r
 ALWAYS_REFUSED = ("\"Always allow\" is not possible here: this run has to do with a message from another program. Approve "
                   "this one call, or allow the tool in the program's settings.")
 GPU_ALWAYS_REFUSED = "\"Always allow\" is not possible for the GPU of this computer. You are asked every time."
+NEVER_ALWAYS = ("\"Always allow\" is not possible here: this call can send something out of Cybertron, so you are asked each "
+                "time. Approve this one call, or deny it.")
 NO_VISION_NOTE = ("\n\n[A screenshot was captured and shown to the user, but this model cannot see images. "
                   "Use browser_snapshot, the window list or shell commands to inspect the screen.]")
 OLD_IMAGE_NOTE = "\n\n[The screenshot from this call is no longer attached; take a new one if you need it.]"
@@ -188,6 +190,12 @@ class AlwaysRefused(PermissionError):
     that for "already decided", and would drop an approval that still waits."""
 
     status, code = 403, "always_refused"
+
+
+class NeverAlways(RuntimeError):
+    """This call gets a card each time, whatever the user wants to choose (outside.py). The card still waits."""
+
+    status, code = 409, "never_always"
 
 
 class _Stop(Exception):
@@ -282,6 +290,8 @@ def clip_result(text: str, limit: int = RESULT_UI_CHARS) -> str:
 
 def tool_summary(name: str, args: dict) -> str:
     """One-line description of a call for status_detail."""
+    if name == outside.CARD_TOOL:
+        return "asks for your approval: %s" % str(args.get("action") or "")[:90]
     for key in ("command", "url", "path", "query", "name", "text", "keys", "key", "js", "question", "reason"):
         value = args.get(key)
         if isinstance(value, str) and value.strip():
@@ -297,6 +307,10 @@ def needs_approval(program: dict, name: str, args: dict) -> bool:
     """SPEC 4.7 "Approvals"."""
     if name in hostgpu.ASKING_TOOLS:
         return True             # the user's own computer: every single time, whatever the mode or the list says
+    if name == outside.CARD_TOOL:
+        return True
+    if outside.chosen(program):
+        return outside.needs_card(program, name, args)
     if (program.get("approval_mode") or "auto") != "ask":
         return False
     if name.startswith(MCP_PREFIX):
@@ -1413,6 +1427,9 @@ class Runtime:
             raise AlwaysRefused(ALWAYS_REFUSED)
         if always and decision == "approve" and self._approval(row).get("rule"):
             raise AlwaysRefused(RULE_ALWAYS_REFUSED)
+        if always and decision == "approve" and not outside.can_always(
+                self._program(row["program_id"]) or {}, row["tool"], _loads(row["args"], {})):
+            raise NeverAlways(NEVER_ALWAYS)
         status = "approved" if decision == "approve" else "denied"
         db.x("UPDATE approvals SET status=? WHERE id=?", (status, approval_id))
         if always and decision == "approve":
@@ -2015,9 +2032,35 @@ class Runtime:
         more = self._admin.machines.tools() if self._admin is not None and not read_only else []
         if more:
             self._set_tools(state, [*state.toolset.tools, *more])
+        if not read_only and self._is_lead(state.program_id):
+            self._set_tools(state, [*state.toolset.tools, outside.CARD_SPEC])
         if read_only:
             self._set_tools(state, [t for t in state.toolset.tools if t["function"]["name"] in team_tools.READ_ONLY_TOOLS])
         return by_resource
+
+    def _is_lead(self, program_id: int) -> bool:
+        """Was it made from a team template, as the lead of the team? Only the lead has the approval card."""
+        try:
+            return outside.is_lead(self.ctx.db, program_id)
+        except Exception:               # a test without these tables
+            log.debug("no template table", exc_info=True)
+            return False
+
+    async def _with_reach(self, state: _ProgramState, program: dict, name: str) -> dict:
+        """The program's row, with what ``outside.needs_card`` needs to know besides. That it has no network is only
+        believed when the VM has said so lately and nobody is changing it."""
+        if not outside.chosen(program) or not outside.depends_on_network(name):
+            return program
+        cut_off = getattr(getattr(self.ctx, "programs", None), "cut_off", None)
+        sure = cut_off is not None and bool(await self._interruptible(state, cut_off(program["id"])))
+        program = dict(self._program(program["id"]) or program)        # again, after the wait
+        program["unsure_reach"] = not sure
+        manager = getattr(self.ctx, "mcp", None)
+        if manager is not None:
+            program["command_servers"] = any(
+                cfg.get("transport") == "stdio" and cfg.get("enabled") is not False
+                for cfg in (_loads(row.get("mcp"), {}) for row in manager.rows_for_program(program["id"])))
+        return program
 
     @staticmethod
     def _set_tools(state: _ProgramState, tools: list[dict]) -> None:
@@ -2644,6 +2687,13 @@ class Runtime:
             self._quick_result(program_id, run_id, call, source, "error", HUMAN_HAS_CONTROL, tool=tool)
             return
         program = self._program(program_id) or program          # allowed_tools may have changed during this run
+        if name == outside.CARD_TOOL:
+            args, refused = outside.check_card(args)
+            if refused:
+                self._quick_result(program_id, run_id, call, source, "error", refused, tool=tool)
+                return
+            tool["args"] = args                 # what the user reads is what is approved
+        program = await self._with_reach(state, program, name)
         slug = program["slug"]
         checker = getattr(getattr(self.ctx, "mcp", None), "changed_tool", None) if mcp_ref is not None else None
         if checker is not None:
@@ -2686,6 +2736,8 @@ class Runtime:
                 if refused := gpu.tools.refused(self._program(program_id) or {}, name):
                     self._quick_result(program_id, run_id, call, source, "error", refused, tool=tool)
                     return
+            if not outside.can_always(program, name, args):
+                tool["can_always"] = False      # the page then has no such button; resolve_approval refuses it as well
             decision, mid = await self._decision(state, run_id, name, args, tool, source)
             if decision != "approved":
                 text = DENIED_RESULT if decision == "denied" else "The approval request expired without an answer."
@@ -2735,6 +2787,8 @@ class Runtime:
                 result = await self._interruptible(state, gpu.tools.execute(program, name, args, tool.get("approval_id")))
             elif self._admin is not None and name in admin_machines.TOOL_NAMES:
                 result = await self._interruptible(state, self._admin.machines.execute(program, name, args))
+            elif name == outside.CARD_TOOL:
+                result = {"ok": True, "text": outside.CARD_APPROVED % args["action"]}
             elif name in SERVER_TOOL_NAMES:
                 secrets = self._secrets_to_hide(program_id)
                 result = await self._interruptible(state, self.server_tools.execute(
@@ -2748,7 +2802,8 @@ class Runtime:
                 state.current_call = (slug, call["id"])
                 state.current_tool = name
                 result = await self._interruptible(state, asyncio.wait_for(
-                    _maybe_await(self.ctx.programd.call_tool(slug, call["id"], name, args, timeout)), timeout + 30))
+                    _maybe_await(self.ctx.programd.call_tool(
+                        slug, call["id"], name, outside.sent_args(program, name, args, "approval_id" in tool), timeout)), timeout + 30))
         except _Stop:
             tool.update(status="cancelled", result=state.stop_reason or CANCELLED_RESULT)
             self._update_message(mid, tool=tool)

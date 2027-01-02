@@ -75,7 +75,7 @@ body.conn-offline .grid-status { color: var(--red); }
 .side-heading { display: flex; align-items: center; justify-content: space-between; padding: var(--s2) var(--s4) var(--s1); }
 .side-count { color: var(--muted); font-size: 10.5px; }
 .side-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: var(--s1) var(--s2) var(--s3); }
-.side-foot { padding: var(--s3); border-top: 1px solid var(--line-soft); }
+.side-foot { display: grid; gap: var(--s2); padding: var(--s3); border-top: 1px solid var(--line-soft); }
 .side-empty { display: grid; gap: var(--s2); justify-items: center; text-align: center; padding: var(--s6) var(--s4); }
 .program-list { display: grid; gap: 2px; }
 .program-item {

@@ -112,7 +112,7 @@ export function mountTeams(container, route, outer) {
     if (!dead && current) current.view.update();
   }, 60);
   for (const topic of ['teams', 'resync', 'team.chain', 'program.deleted']) subs.on(topic, loadSoon);
-  for (const topic of ['program', 'programs']) subs.on(topic, redrawSoon); // names, pictures and status
+  for (const topic of ['program', 'programs', 'teams.unit']) subs.on(topic, redrawSoon); // names, pictures and status; a unit to show
 
   replace(body, h('div', { class: 'state-block' }, h('div', { class: 'spinner' }), h('p', { class: 'empty', text: 'Loading teams…' })));
   renderHead();

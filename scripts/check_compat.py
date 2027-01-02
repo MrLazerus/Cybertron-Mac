@@ -317,6 +317,8 @@ def change(port: int) -> None:
     call(port, "POST", "/api/programs/%d/routines" % second, {
         "name": "Weekly", "schedule": "0 4 * * 1", "prompt": "Look again.", "enabled": False})
     run_program(port, first, "new-first")
+    # One that asks before anything leaves. Not the last one: the old version runs that, and this one would ask there.
+    call(port, "PUT", "/api/programs/%d" % new_program(port, "Careful", provider), {"approval_mode": "outside"})
     third = new_program(port, "Third", provider)
     call(port, "PUT", "/api/programs/%d/brain/NOTES.md" % third, {"content": "notes of Third\n"})
     run_program(port, third, "new-third")
@@ -407,6 +409,8 @@ def view(port: int) -> dict[str, object]:
         found[owner] = [program[key] for key in (
             "slug", "name", "role", "provider_id", "model", "paused", "approval_mode", "allowed_tools", "allow_sudo",
             "allow_internet", "local_network", "max_steps")]
+        if program["approval_mode"] == "outside":       # a version that does not know it must show the stricter "ask"
+            found[owner][6] = "ask"
         for entry in call(port, "GET", path + "/messages?limit=500")["messages"]:
             tool = entry.get("tool") or {}
             found["message %d (%s)" % (entry["id"], owner)] = [entry["role"], entry["kind"], entry["content"],

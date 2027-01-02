@@ -279,7 +279,8 @@ sign-in, so the UI opens straight into the grid, on first run and ever after.
 // Program
 {"id":1,"slug":"scout","name":"Scout","role":"Research analyst","color":"cyan|orange|green|magenta|yellow|red",
  "provider_id":1,"model":null,                    // null = provider default
- "approval_mode":"auto|ask",                      // ask = confirm write/screen tools
+ "approval_mode":"auto|ask|outside",              // ask = confirm write/screen tools; outside = what can leave Cybertron (Deviations "Team templates")
+ "template":{"id":"sales","role":"sales-lead","variant":"large|small","team_id":2,"lead":true}|null,   // made from a team template
  "allowed_tools":["shell_exec"],                  // "always allow" list used in ask mode
  "allow_sudo":false,"allow_internet":true,"max_steps":80,
  "local_network":["192.168.1.20:631"],            // home/office addresses it may reach (Deviations "Local network")
@@ -319,7 +320,8 @@ sign-in, so the UI opens straight into the grid, on first run and ever after.
 
 // Approval
 {"id":3,"program_id":1,"message_id":12,"tool":"shell_exec","args":{...},"status":"pending|approved|denied|expired",
- "origin":Origin|null,"to":{"id","slug","name"}|null,"created_at":"ISO"}     // to: who gets the message that is to be approved
+ "origin":Origin|null,"to":{"id","slug","name"}|null,"created_at":"ISO",     // to: who gets the message that is to be approved
+ "can_always":true}                                       // false: "always" is refused for this call (409 never_always)
 
 // Brain file
 {"name":"IDENTITY.md","size":1200,"mode":"always|reference","enabled":true,"scope":"program|shared","updated_at":"ISO","writable_by_program":false,
@@ -694,6 +696,31 @@ POST /api/programs/{id}/code/sessions/{sid}/messages {"text"}   → 202; while i
                                           this program works; 409 heavy_off
 POST /api/programs/{id}/code/sessions/{sid}/stop   → {"ok":true}
 GET  /api/programs/{id}/code/sessions/{sid}/diff?path=   → {"path","status","known":bool,"hunks":[{"old","new","lines":[[" |-|+",text]]}],"added","removed","cut"}
+GET  /api/templates                     the ready-made teams (server/cybertron/api_templates.py, Deviations "Team templates")
+                                        → {"problem":str|null,"signature":{"state":"signed|unsigned|unverified|bad","text","fingerprint"},"version",
+                                           "groups":[{"id","label"}],"teams":[{"id","name","short","icon","group","description","internet",
+                                             "sample_request","roles":[{"id","title","summary","lead","checker","optional","vision",
+                                             "checks_in_small","variants":["large","small"]}],"counts":{"large","small"},"edited":int,
+                                             "fit":{"large":Level,"small":Level},"in_use":int}],"programs":{"free","max"},
+                                           "hooks":{"code_tab":{"available":false,"teams":[id]}}}
+                                        problem = why no team is offered; teams is empty then. Level = good | warn | none (no provider)
+POST /api/templates/{id}/fit            {"variant":"large|small","resources":Resources,"optional":[role id]}
+                                        → {"level","summary","roles":[{"id","title","provider_id","provider_name","model","level","reasons":[text],
+                                           "need_tokens","context_tokens"}],"programs":{"needed","free","ok"}}
+                                        Resources = {"default":{"provider_id":int|null,"model":str|null},"roles":{role id:the same}}
+GET  /api/templates/{id}/files?variant= → {"files":[{"path","kind":"role|team|common","role","title","size","edited","default_changed"}]}
+GET  /api/templates/file?path=          → {"path","title","content","default","edited","default_changed","updated_at"}
+PUT  /api/templates/file                {"path","content"} → the same; at most 40,000 characters. POST /api/templates/file/reset {"path"} → the same
+POST /api/templates/{id}/teams          {"variant","name","resources","internet","optional","place":"group"|null|unit id} → 202 {"team":MadeTeam}
+GET  /api/templates/teams               → {"teams":[MadeTeam]}   MadeTeam = {"id","template","variant","version","name","unit_id","program_ids",
+                                           "state":"making|ready|failed","done","total","current","detail","created_at","ended_at"}
+POST /api/templates/{id}/trial          {"variant","resources","optional","request"} → 202 {"trial":Trial}   GET /api/templates/trial → {"trial":Trial|null}
+POST /api/templates/trial/stop          → {"trial":Trial|null}   Trial = {"id","template","variant","state":"running|done|stopped|failed","detail",
+                                           "steps":[{"role","title","label","state":"waiting|running|done|failed","text","provider_name","model"}]}
+GET  /api/programs/{id}/instructions    → {"template":{"id","name","variant","role","title","team_id"}|null,"files":[{"name","title","source",
+                                           "state":"default|edited|missing","default_changed","size"}]}
+GET  /api/programs/{id}/instructions/{name}   → {"name","title","content","default":str|null,"state","default_changed"}
+POST /api/programs/{id}/instructions/{name}/reset   → the same. Saving a file: PUT /api/programs/{id}/brain/{name}
 
 GET  /api/audit?limit=200&before=&actor=&action=   → {"entries":[{"id","at","actor":"user|program:<slug>|system","action","detail"}]}
                                         newest first; before = older than this id, action=team also finds team.send
@@ -728,6 +755,8 @@ GET  /api/events                        SSE, see 4.4
 | `team.message` | `{"id","chain_id","from_id","to_id","kind","state"}`: a message is new or its state has changed. No text; the page fetches it |
 | `team.chain` | `{"id","state":"open|done|closed"}` |
 | `teams.updated` | `{"revision":int,"enabled":bool,"needs_you":int}` (something that GET /api/teams shows has changed, also through a program, provider or MCP server; not for a new name of a program, which `program.updated` tells, nor for `exposure`, which changes with `team.message`, nor for `activity`, which changes with every call of a model) |
+| `template.team` | `{"team":MadeTeam}`: a team is being made, is ready, or could not be made |
+| `template.trial` | `{"trial":Trial}`: the whole test drive, at most once a second while a text grows |
 
 ### 4.5 Database schema (owner: `server/cybertron/db.py`; everyone uses it as written)
 
@@ -751,7 +780,8 @@ programs(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, name TEXT, role TEXT, color T
      host_gpu_tools INTEGER,                                -- may it ask for work on the computer's GPU (§14); NULL = no
      brain_review TEXT DEFAULT 'off',                       -- first-start brain review: off | pending | done
      position INTEGER,                                      -- place in the program list, ascending (ties: id)
-     avatar_version TEXT);                                  -- = program_avatars.version of its picture; NULL = none
+     avatar_version TEXT,                                   -- = program_avatars.version of its picture; NULL = none
+     outside_cards INTEGER);                                -- 1, always with approval_mode 'ask' = the choice "outside"
 program_avatars(program_id INTEGER PRIMARY KEY, mime TEXT, data BLOB, version TEXT, updated_at TEXT);
                                                             -- the program's picture (one per program, deleted with it)
 messages(id INTEGER PRIMARY KEY, program_id INTEGER, run_id INTEGER, role TEXT, kind TEXT, content TEXT,
@@ -838,6 +868,15 @@ code_changes(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, path TEXT
 code_rules(program_id INTEGER PRIMARY KEY, slug TEXT, program_created TEXT, rules TEXT);
 code_settings(program_id INTEGER PRIMARY KEY, slug TEXT, program_created TEXT, heavy INTEGER DEFAULT 0, later TEXT, watch TEXT);
           -- later = changed files that something runs later, until a card for the network has shown them
+-- Team templates (team_templates.py). No REFERENCES, for the same reason as above
+team_template_edits(path TEXT PRIMARY KEY, content TEXT, base_sha TEXT, updated_at TEXT);
+          -- the user's version of a shipped file; base_sha = the default it started from
+team_template_teams(id INTEGER PRIMARY KEY AUTOINCREMENT, template TEXT, variant TEXT, version INTEGER, name TEXT, unit_id INTEGER,
+          state TEXT, detail TEXT, plan TEXT, created_at TEXT, ended_at TEXT);   -- state making | ready | failed; plan = JSON
+team_template_programs(program_id INTEGER PRIMARY KEY, slug TEXT, created_at TEXT, team_id INTEGER, template TEXT, variant TEXT,
+          role TEXT, lead INTEGER);                                     -- counts only while slug and created_at fit the program
+team_template_files(program_id INTEGER, name TEXT, source TEXT, sha TEXT, PRIMARY KEY(program_id, name));
+          -- the brain files a program got; sha = SHA-256 of the shipped text, source 'generated' = your-team.md
 ```
 
 JSON columns: `headers`, `extra_body`, `allowed_tools`, `tool`, `msg`, `args`, `env`.
@@ -964,6 +1003,7 @@ for them. Foundation routes only call the methods above for anything run-related
   need approval unless in `allowed_tools`; create Approval, status `waiting_approval`, wait (no
   timeout while the UI is the only client; expire after 24 h). `always:true` adds the tool to the
   program's `allowed_tools`. Deny → tool result "Denied by the user." and the run continues.
+  `approval_mode == "outside"`: which calls get a card is in Deviations "Team templates".
 - Vision: if provider `vision`, a tool result with images is followed by a `user` message holding
   the image (`image_url` data URI); keep only the 3 most recent images in the request. Otherwise
   images are dropped from the LLM request (still stored for the UI). Pictures the user attaches
@@ -1019,7 +1059,7 @@ Single page, Tron look (see `web/css/tron.css` seed tokens below). Layout:
 - **Teams** (`#/teams/<page>/<chain>`; `web/js/views/teams*.js`, sentences and logic without a DOM in `teams-model.js`,
   `web/css/teams.css`): the topbar button shows `needs_you` and opens *Needs you* when something waits, else
   *Organisation*. Four pages: *Organisation* (the switch for messages, the org chart as a nested list, pause and resume,
-  starter units, limits and usage, and the entry "Add a team", which so far only lists the groups that are planned),
+  starter units, limits and usage, and the entry "Add a team", the gallery of ready-made teams, `teams-gallery*.js`),
   *Who can talk* (what waits for a confirmation, open links, rules as sentences, what was confirmed, "Check a pair"),
   *Messages* (the log with filters, and one chain with its messages and runs and "Stop chain") and *Needs you* (items of
   managers with an answer box, held programs, links that closed, limits reached, what cannot be read). Whatever opens or
@@ -1404,6 +1444,10 @@ they can add commits and tags, so the owner tags the commit that was reviewed, n
   changes and adds to it, and the old one is started on it again and must show all of it and run programs; then once
   more with the database as it was before, and on a grid that the new version made from nothing. `make_release.py`
   runs it and stops when it fails, unless the release is `manual`.
+
+**Team templates** have a signature of their own (`server/cybertron/team_library_files/index.json.sig`, made with the same
+keys in the namespace `cybertron-templates`), so neither signature can stand for the other. `make_release.py` stops when it is
+missing or wrong. See Deviations "Team templates".
 
 **Tests** make throw-away keys in a temporary folder. No private key is ever in the repository, and
 `tests/test_release_signers.py` looks for one in every tracked file.
@@ -2331,9 +2375,20 @@ around it, and wherever no launcher has been heard, the state is `unavailable` w
   (8) **How an item ends**: `delivered`, or `closed`: by the user (`POST …/close`, also after an answer that has not been taken), after 7 days without an answer (`finish_days`), when its chain is stopped or closed, by RESET or the delete of its program, by STOP of a run of its program in that chain (STOP of a program that is doing nothing closes no item: the program is held, and an answer waits for the release), by the kill switch, when the task it was written for is called off (`sender`, also where that happened because the program that gave the task was stopped, reset or deleted, or because the user cut the link or changed the rules), or when the request it was written for expires (`request`; which items those are follows from the rule in (4), so one that can be for another open request stays). The program is not told of the last two. If the user had answered and the answer was not taken yet, they are told that it is not delivered, as in (4). An item that closes with its chain has the reason of the chain where the user stopped it (`user`), the kill switch was used (`kill`), or its own program had started the chain; an item of another program says `chain`: it was not that program which was stopped, reset or deleted. The run that works on an answer stops with its chain like every wake run of it: the answer was about work in that chain, and only the user closes a chain. Of an item that expired or that the user closed the program is told once, by an outcome in its inbox: `{"kind":"outcome","your_escalation":7,"ended_as":"expired|closed_by_the_user"}`. A late answer is a 409 `escalation_closed`. A pause, a hold or a restart does not lose an answer that waits: after a restart its program is held like one with open messages, and the answer is delivered after `POST /api/teams/release`. A version without this piece marks the chain of an item as done when it puts the messages in order; the item then closes at the next start of this one, and its answer is not delivered.
   (9) **Kept**: the newest 1,000 items that have ended, and every one that is younger than two hours, in an open chain, or whose outcome or run still waits.
   (10) **Audit**: `team.escalate {"escalation_id","chain_id","chars","read_messages_of"}`, `team.escalation_answer {"escalation_id","chain_id","program","chars","allow_work"}`, `team.escalation_close {"escalation_id","chain_id","program","was"}` (of the user; of `system`, with `"reason":"sender"`, `"chain"` or `"request"`, for an answered item that closed before the answer was delivered without the user having done anything to it, its program or its chain), `team.cancel {"message_id","chain_id","to"}`: ids, names and sizes, never a subject, a text or an answer. A refused `team_escalate` is a `team.refused` or, for `escalations_per_hour`, `open_items` and `hops`, a `team.limit` entry like those of messages.
+- **Team templates** — additions only: routes and events in §4.3 and §4.4, four tables and one column in §4.5. `team_library.py` (the shipped files and their signature), `team_templates.py` (everything else), `outside.py` (which calls get a card), `web/js/views/teams-gallery*.js`, `teams-instructions.js`, `web/js/templates-model.js`.
+  (1) **The library** is `server/cybertron/team_library_files/`: 15 teams in 4 groups, each in a Large and a Small version, and `index.json`, which `scripts/make_templates.py` writes and which names every file with its SHA-256 (line ends as LF). There is no marketplace and no download: new versions come with an upgrade. The research notes of the people who wrote it (`sources.md`) are not in it. A file that is missing, altered or not text, or an index that does not fit, means that no team is offered and the gallery says why. `signature.state`: `signed`; `unsigned`, only where the installation is not from a release, and the page says so; `unverified`, when `ssh-keygen` cannot be run; `bad`, a signature that does not fit or none in a release: nothing is offered.
+  (2) **Making a team** happens in the background, one at a time: one program per role (`approval_mode` `outside`, never `auto`: 409 `template_asks`), its instructions as brain files that are always loaded (`IDENTITY.md` = the role, the rules of the team, `common-…` = the rules for all, and the generated `your-team.md`, which says who is who and how work travels), then in one transaction the unit of the group, if it is missing, and the unit of the team with the lead as its manager. It is all or nothing: after an error or a restart the programs made so far are deleted again, except one the user has already written to, and the team is `failed` with the reason. It never switches messages between programs on and confirms no link. While an upgrade keeps the data as it is, no next program is begun and no instructions are written; a program whose account is being made at that moment is still finished like any other new one. Programs have no shared folder: `your-team.md` says that work travels as text in messages.
+  (3) **Does the model fit?** Compared are the context window with the instructions, the tools and room to work, pictures for roles that need them, the size in the model's name and the output limit. The answer warns and never refuses. Only missing places for programs, units or a missing provider for a test drive stop something.
+  (4) **Instructions.** The user's version of a shipped file is in `team_template_edits` and counts for teams made and test drives started afterwards. A program's own files are its brain files. Neither an upgrade nor a start changes one of them; `default_changed` says that a newer default has come, and only "Reset to default" takes it over.
+  (5) **Test drive.** Four calls of the model, one after the other: the lead plans, one role works, the checker checks, the lead writes the result. No program, tool, message or file; kept in memory only, one at a time, 1,500 tokens and five minutes a step. The kill switch and an upgrade stop it.
+  (6) **`approval_mode` `outside`**: a card for every `mcp__` tool, and, when the program has internet, an entry in `local_network` or sudo, for commands, for every acting browser and desktop tool, and for writing hidden files, files in `~/bin` or outside the home folder (and any file while an MCP server that runs as a command is switched on). That it is cut off is believed only when the row says so and the VM has confirmed it lately. "Always allow" exists only for `browser_navigate`, `browser_back` and `browser_tabs`, for http(s) addresses; other calls have `can_always:false`, and `"always":true` is 409 `never_always` while the card stays open. Choosing `outside` takes the other tools off `allowed_tools`. When a program that was cut off gets a way out, its desktop is stopped first and started again after it, because what it had started ran without a card; the same happens when such a program goes from `outside` to `ask`. A file write without a card is sent to programd with `"plain_only":true`: programd looks where the path really leads (the shell's folder, links) and refuses it when that place needs a card. It is stored as `ask` with `outside_cards` = 1, so an older version asks for everything; one that was set to `auto` there is `outside` again at the next start.
+  (7) **`approval_card`** is a tool that only the lead of a team made from a template has, in runs that may act: `action`, `content`, `destination`, and optional `account`, `cost`, `when`, `version`, `open_findings`. The user sees exactly these fields. Approving returns a text and does nothing by itself; each step that leaves Cybertron still has its own card.
+  (8) **What the cards do not cover**: a start file that was planted while the program was cut off; a program without cards that it writes to; ports of other programs, shared temporary and network folders; what an address carries once opening pages is always allowed (and with `ask`, also in an older version, "always allow" for pages includes `file:` and `data:` pages); what an approved script or background job does later; what an approved page from the program's own files does later (it can load itself or other files again after the program has changed them); and jobs that already ran when the choice was changed from `auto`. A card for a click shows the number of the element, not what it says.
+  (9) **Audit**: `template.team_create`, `template.edit`, `template.reset`, `template.trial`, `template.instructions_reset`: ids, names and sizes, never a text.
+  (10) **For the Code tab**, which is not part of this version: `team_templates.CREATED_HOOKS` (called with `(ctx, team)` after a team is ready), `ctx.templates.find_teams("software-engineering")`, and `hooks.code_tab` in `GET /api/templates`, `available:false` until then.
 - **What a program may do, when a change goes wrong half-way** — older faults, repaired because links between programs rely on these values. No route changes; nothing removed.
   (1) **The VM has the last word on access.** A `gridctl` command that runs into its timeout can still finish, because the server may not end a process of root. The row then said "no sudo" about a program that has it, and it could not be switched off, because nothing would have changed. Every `program-status` (§4.2 `alerts`: whenever the desktop is down, at most once a minute while it is up, and at the next look after a change of access failed) is now compared with the row, and the row is corrected: `sudo`, and, unless it also says `"firewall":"missing"`, `internet` and `localnet`. Audit `program.access_corrected {"slug","from","to"}`, then `program.updated`. An answer that was asked for before or during a change by the user is not used, nor is a field that is missing or cannot be read. About a program that has sudo, by the row or by the answer, only *more* access is believed: it is root there and could make itself look harmless. `GET` of programs and of the state answers with the corrected values. While no page is open, nobody asks except before a message between programs is delivered.
-  (2) **`PUT /api/programs/{id}`** checks `paused` before it stores anything. Changes of access to one program wait for each other, so that "off" sent while "on" is under way is a change; a request without access fields does not wait. After a command for `allow_sudo`, `allow_internet` or `local_network` failed, the next request for that field goes to `gridctl` even if the row has the value already. If the program was deleted while the request arrived or `gridctl` worked, the answer is 404, and nothing is written to another program that has its id by then. The same holds for `PUT …/resources`, for a second `DELETE` that waited for the first, and for the `DELETE` of a program that was still being made when its create failed. A create whose program was deleted meanwhile is a 404 too.
+  (2) **`PUT /api/programs/{id}`** checks `paused` before it stores anything. Changes of access to one program wait for each other, so that "off" sent while "on" is under way is a change; `approval_mode` waits with them, and a request with none of these fields does not wait. After a command for `allow_sudo`, `allow_internet` or `local_network` failed, the next request for that field goes to `gridctl` even if the row has the value already. If the program was deleted while the request arrived or `gridctl` worked, the answer is 404, and nothing is written to another program that has its id by then. The same holds for `PUT …/resources`, for a second `DELETE` that waited for the first, and for the `DELETE` of a program that was still being made when its create failed. A create whose program was deleted meanwhile is a 404 too.
   (3) **A program that could not be created** leaves nothing behind: messages, resources (with the header values of MCP servers), routines, picture, brain files and a run that had begun are removed like those of a deleted one, and `program.deleted` is sent. Brain files that were there before the create stay. Its id goes to the next program.
   (4) **Resources and grants**: a changed or removed MCP server and the "always allow" grants it ends are stored in one transaction (own and shared resources, and the audience of a shared one). If the command for a program's env file fails, or its resources cannot be stored after it, the file is written again with the next change or start. When the definition of a tool changes, its grants are removed from all programs before the first `program.updated` is sent.
   (5) JSON nested too deeply is a 400 `Invalid JSON`, not a 500.

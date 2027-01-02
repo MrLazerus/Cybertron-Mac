@@ -18,11 +18,11 @@ import { state, getProgram, scope, on } from '../store.js';
 import { timeline, loadLatest, loadOlder, dropTimeline, addLocal } from '../messages.js';
 import { setMarkdown } from '../markdown.js';
 import { act, openModal, confirmDialog, toast, toastError } from '../modal.js';
-import { approvalActions, gpuApproval, originNote } from '../approvals.js';
+import { approvalActions, cardDetails, gpuApproval, originNote } from '../approvals.js';
 import { isGpuTool } from '../gpu-texts.js';
 import { holdText, teamsHash, unitPauseText, wakeLine } from '../teams-model.js';
 import { kindBadge, setText } from './teams-parts.js';
-import { toolIcon, toolLabel, toolSummary, toolStatusLabel, toolImageNoun, prettyArgs } from '../tools.js';
+import { APPROVAL_CARD, toolIcon, toolLabel, toolSummary, toolStatusLabel, toolImageNoun, prettyArgs } from '../tools.js';
 import { talkControl, insertIntoPrompt } from '../speech.js';
 import { spliceText } from '../speech-model.js';
 
@@ -173,8 +173,8 @@ function renderMessage(message, program, prev = null) {
       inbox.length ? h('div', { class: 'label', text: 'Messages it read' }) : null,
       inbox.length ? h('ul', { class: 'inbox-list' }, inbox.map((m) => h('li', null, kindBadge(m.kind), h('span', { text: `${m.message_id} from ${m.name || 'Cybertron'}` }),
         m.chain_id == null ? null : h('a', { class: 'small', href: teamsHash({ page: 'messages', chainId: m.chain_id }), 'aria-label': `Open the chain of message ${m.message_id}`, text: 'Open chain' })))) : null,
-      h('div', { class: 'label', text: 'Arguments' }),
-      h('pre', { class: 'tool-pre', text: prettyArgs(tool.args) }));
+      cardDetails(tool.name, tool.args) || [h('div', { class: 'label', text: 'Arguments' }),
+        h('pre', { class: 'tool-pre', text: prettyArgs(tool.args) })]);
     if (tool.result) {
       add(body, h('div', { class: 'label', text: status === 'error' ? 'Error' : 'Result' }),
         h('pre', { class: ['tool-pre', status === 'error' ? 'is-error' : ''], text: tool.result }));
@@ -187,11 +187,13 @@ function renderMessage(message, program, prev = null) {
       add(el, h('div', { class: 'approval-card' },
         isGpuTool(tool.name) ? gpuApproval(tool.gpu, tool.args, program?.name, wasOpen('.approval-detail'))
           : h('p', { class: 'approval-text' }, icon('shield'),
-            h('span', { text: tool.name === 'model_call' ? `${program?.name || 'The program'} wants to go on with this run. Allow it?`
+            h('span', { text: tool.name === APPROVAL_CARD
+              ? `${program?.name || 'The program'} asks you to approve what the card above says. It counts once, for exactly this.`
+              : tool.name === 'model_call' ? `${program?.name || 'The program'} wants to go on with this run. Allow it?`
               : `${program?.name || 'The program'} wants to run ${tool.name}. Allow it?` })),
         originNote(message.origin),
         tool.rule && tool.rule.text ? h('p', { class: 'approval-rule', text: tool.rule.text }) : null,
-        approvalActions(tool.approval_id, tool.name, message.origin, tool.rule)));
+        approvalActions(tool.approval_id, tool.name, message.origin, tool.rule, tool.can_always)));
     }
     if (tool.has_image) {
       const src = `/api/programs/${message.program_id}/messages/${message.id}/image`;

@@ -728,8 +728,10 @@ export function mountResources(container, programId, ctx = null) {
   });
   const lanAdd = button('Allow', { icon: 'plus', cls: 'small' });
   const lanOff = h('p', { class: 'hint lan-off', text: 'Internet access is off, so this list has no effect: the program reaches nothing outside its own machine.', hidden: true });
+  const restarts = h('p', { class: 'hint', hidden: true, text: 'This program asks before anything leaves Cybertron. If it is cut off now and you open one of these, its desktop restarts and the work it is doing right now ends.' });
   const access = h('div', { class: 'card access-card' },
     h('h2', { text: 'Access' }),
+    restarts,
     withInfo(h('label', { class: 'toggle-row' },
       h('span', { class: 'switch' }, internet, h('span', { class: 'switch-track' })),
       h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: 'Internet access' }),
@@ -853,6 +855,7 @@ export function mountResources(container, programId, ctx = null) {
     sudo.checked = Boolean(program.allow_sudo);
     sudoLocked.hidden = !locked;
     if (locked) sudo.disabled = !program.allow_sudo;
+    restarts.hidden = program.approval_mode !== 'outside';
     renderLan(program);
     renderGpu(program);
   }

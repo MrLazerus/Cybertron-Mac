@@ -23,7 +23,7 @@ import unicodedata
 from cybertron_common import hostgpu, localnet
 from cybertron_common import images as imagelib
 
-from . import audience, code_store, serialize, teams
+from . import audience, code_store, outside, serialize, teams
 from .api_util import ApiError, as_bool, as_int, as_str, maintenance, refuse_while_frozen, runtime_call
 from .programd_client import ProgramdError, image_mime
 from .gridctl import GridctlBusy, GridctlError
@@ -58,9 +58,20 @@ _SLUG_MAX = 24
 
 EDITABLE = (
     "name", "role", "color", "provider_id", "model", "approval_mode", "allowed_tools",
-    "allow_sudo", "allow_internet", "max_steps", "host_gpu_tools",
+    "allow_sudo", "allow_internet", "max_steps", "host_gpu_tools", "outside_cards",
 )
 GPU_IS_ON = "Use GPU is on, and a program with sudo cannot run beside it. Turn Use GPU off in Settings first."
+NEVER_AUTO = ("This program was made from a team template. It can ask first, or ask before anything leaves Cybertron, but it "
+              "cannot act without asking.")
+NETWORK_OPENED = ("This program can reach other machines now. Before that it was cut off and its commands needed no approval card, so its "
+                  "desktop was restarted to end everything it had started. Its files stay. If it has set something up that "
+                  "starts by itself with the desktop, or changed the files of an MCP server that runs as a command, that can use "
+                  "the network without a card.")
+NETWORK_OPENED_OFF = ("This program can reach other machines now. Before that it was cut off and its commands needed no approval card. If "
+                      "it has set something up then that starts by itself with the desktop, or changed the files of an MCP server "
+                      "that runs as a command, that can use the network without a card.")
+CARDS_LEFT = ("You are asked before every change now. Before that this program was cut off and its commands needed no approval card, so "
+              "its desktop was restarted to end everything it had started.")
 
 
 class ProgramDict(dict):
@@ -135,6 +146,7 @@ class ProgramService:
         self._change_count = 0              # goes up at the start and the end of each of those
         self._unsure: set[tuple[str, str]] = set()      # (slug, column) whose last gridctl command did not end well
         self._access_seen: dict[str, float] = {}        # slug -> when the VM last said what the row says about its access
+        self._no_firewall: set[str] = set()             # slugs whose firewall rules were not active at that time
         self._locks: dict[tuple[str, int], asyncio.Lock] = {}       # (_one_at_a_time)
         self._probes: dict[str, asyncio.Task] = {}
         self._watchers: dict[str, asyncio.Task] = {}
@@ -216,6 +228,7 @@ class ProgramService:
         program["control"] = "user" if live.get("control") == "user" else "program"
         program["alerts"] = [text for _, text in sorted(self._alerts.get(row["slug"], {}).items())]
         program["last_message"] = self._last_message(row["id"])
+        program["template"] = serialize.program_template(outside.template_row(self.ctx.db, row["id"]))
         messages = self._messages
         program.update(messages.program_info(row["id"]) if messages is not None else
                        {"paused_by": [], "own_paused": None, "team_hold": None, "team_run": None})
@@ -424,7 +437,22 @@ class ProgramService:
     @staticmethod
     def _check_mode(value) -> str:
         if value not in serialize.APPROVAL_MODES:
-            raise ApiError(400, "approval_mode must be 'auto' or 'ask'")
+            raise ApiError(400, "approval_mode must be 'auto', 'ask' or 'outside'")
+        return value
+
+    @staticmethod
+    def _stored_mode(mode: str) -> dict[str, object]:
+        """The columns for a choice. An older version only knows the first one, and then asks for everything."""
+        return {"approval_mode": "auto" if mode == "auto" else "ask", "outside_cards": 1 if mode == serialize.OUTSIDE else 0}
+
+    @staticmethod
+    def _check_template(value) -> dict | None:
+        """Only the server itself says this (team_templates.py), so a mistake here is one in the code."""
+        if value is None:
+            return None
+        if (not isinstance(value.get("team_id"), int) or not isinstance(value.get("lead"), (bool, int))
+                or not all(isinstance(value.get(key), str) and value[key] for key in ("template", "variant", "role"))):
+            raise ValueError("template needs team_id, template, variant, role and lead")
         return value
 
     @staticmethod
@@ -465,13 +493,18 @@ class ProgramService:
         return n
 
     # -- create / update / delete ------------------------------------------------------------------
-    async def create(self, data: dict) -> ProgramDict:
+    async def create(self, data: dict, *, template: dict | None = None) -> ProgramDict:
+        """``template``: for a program of a team template, {"team_id", "template", "variant", "role", "lead"}."""
         ctx = self.ctx
+        template = self._check_template(template)
         name = as_str(data, "name", max_len=60, required=True)
         role = as_str(data, "role", max_len=400)
         provider_id = self._check_provider(data.get("provider_id"))
         model = self._check_model(data)
-        mode = self._check_mode(data.get("approval_mode") or "auto")
+        mode = self._check_mode(data.get("approval_mode") or ("auto" if template is None else serialize.OUTSIDE))
+        if template is not None and mode == "auto":
+            raise ApiError(409, NEVER_AUTO, code="template_asks")
+        stored_mode = self._stored_mode(mode)
         identity = data.get("identity")
         if identity is not None and not isinstance(identity, str):
             raise ApiError(400, "identity must be text")
@@ -498,12 +531,18 @@ class ProgramService:
                 program_id = ctx.db.x(
                     "INSERT INTO programs(slug, name, role, color, provider_id, model, approval_mode, allowed_tools, "
                     "allow_sudo, allow_internet, max_steps, display, paused, created_at, last_activity_at, "
-                    "brain_review, position) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(position), 0) + 1 FROM programs))",
-                    (slug, name, role, color, provider_id, model, mode, "[]", 0, 1 if internet else 0, max_steps,
-                     display, 0, now, now, review),
+                    "brain_review, outside_cards, position) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(position), 0) + 1 FROM programs))",
+                    (slug, name, role, color, provider_id, model, stored_mode["approval_mode"], "[]", 0, 1 if internet else 0,
+                     max_steps, display, 0, now, now, review, stored_mode["outside_cards"]),
                 )
                 teams.add_program(ctx.db, program_id, slug, now)
+                # An older version may have given this id out before, and deleted that program.
+                self._forget_template(program_id)
+                if template is not None:
+                    ctx.db.x("INSERT INTO team_template_programs(program_id, slug, created_at, team_id, template, variant, role, lead) "
+                             "VALUES(?,?,?,?,?,?,?,?)", (program_id, slug, now, template["team_id"], template["template"],
+                                                         template["variant"], template["role"], int(bool(template["lead"]))))
             self._desk[slug] = ("starting", time.monotonic())
             created: dict = {}
             try:
@@ -511,6 +550,10 @@ class ProgramService:
                 with self._access_changes(slug):
                     created = await ctx.gridctl.run("program-create", slug, str(display), *extra) or {}
             except BaseException as exc:
+                if template is not None and isinstance(exc, asyncio.CancelledError):
+                    # The server ends, and root may still finish the account. Its row stays, so that the next start
+                    # finds it and removes both (team_templates.py); otherwise nobody would know the account.
+                    raise
                 # It was in the list while its desktop was being made, so the user may have given it
                 # messages, MCP servers or a place in a unit. The id goes to the next program.
                 self._delete_rows(program_id)
@@ -558,6 +601,10 @@ class ProgramService:
             program["warning"] = warning        # only in the reply to the create request
         return program
 
+    def _forget_template(self, program_id: int) -> None:
+        for table in ("team_template_programs", "team_template_files"):
+            self.ctx.db.x(f"DELETE FROM {table} WHERE program_id=?", (program_id,))
+
     async def _deliver_shared_env(self, program_id: int, slug: str) -> None:
         """A new program starts with an empty env file; the variables of the shared resources
         belong in it from the start. A failure is not fatal: it is retried with the next
@@ -602,9 +649,10 @@ class ProgramService:
         row = self.row(program_id)
         if row is None:
             raise ApiError(404, "No such program")
-        if not any(key in data for key in ("allow_sudo", "allow_internet", "local_network")):
+        if not any(key in data for key in ("allow_sudo", "allow_internet", "local_network", "approval_mode")):
             return await self._update(row, data)        # a pause does not wait for the VM
-        # "off" sent while "on" is still under way must see what "on" did, or it is no change.
+        # "off" sent while "on" is still under way must see what "on" did, or it is no change. The choice for
+        # approvals can wait for the desktop too (_desktop_off).
         async with self._one_at_a_time("access", row):
             refuse_while_frozen(self.ctx)       # an upgrade may have got that far during the wait
             return await self._update(self.row(program_id), data)
@@ -622,10 +670,20 @@ class ProgramService:
             changes["provider_id"] = self._check_provider(data["provider_id"])
         if "model" in data:
             changes["model"] = self._check_model(data)
+        mode = before = serialize.approval_mode(row)
         if "approval_mode" in data:
-            changes["approval_mode"] = self._check_mode(data["approval_mode"])
+            mode = self._check_mode(data["approval_mode"])
+            if mode == "auto" and outside.template_row(self.ctx.db, program_id) is not None:
+                raise ApiError(409, NEVER_AUTO, code="template_asks")
+            if mode != before:
+                changes.update(self._stored_mode(mode))
         if "allowed_tools" in data:
             changes["allowed_tools"] = serialize.dumps(self._check_tools(data["allowed_tools"]))
+        if mode == serialize.OUTSIDE:
+            # Only opening pages can be always allowed there. The rest goes, and does not come back with another choice.
+            tools = serialize.loads(changes.get("allowed_tools", row.get("allowed_tools")), [])
+            if outside.kept_tools(tools) != tools:
+                changes["allowed_tools"] = serialize.dumps(outside.kept_tools(tools))
         if "max_steps" in data:
             changes["max_steps"] = as_int(data, "max_steps", 80, 1, 1000)
         if "allow_sudo" in data:
@@ -649,9 +707,16 @@ class ProgramService:
         if changes.get("host_gpu_tools") == 0 and not row.get("host_gpu_tools"):
             del changes["host_gpu_tools"]       # NULL is off, too
         unsure = set(self._unsure)
+        opens = (mode != "auto" and serialize.OUTSIDE in (mode, before) and not outside.reaches_out(row)
+                 and bool(changes.get("allow_sudo") or changes.get("allow_internet") or network))
+        # Opened later, as "ask", nobody would know any more that something was started without a card.
+        leaves = mode == "ask" and before == serialize.OUTSIDE and not outside.reaches_out(row)
         try:
+            if changes.get("outside_cards"):        # first the cards, then what they are for
+                self._store_fields(row, {k: changes.pop(k) for k in ("approval_mode", "outside_cards", "allowed_tools") if k in changes})
             with self._access_changes(slug):
-                await self._store_changes(row, changes, network)
+                async with self._desktop_off(row, *((NETWORK_OPENED, NETWORK_OPENED_OFF) if opens else (CARDS_LEFT, "") if leaves else ("", ""))):
+                    await self._store_changes(row, changes, network)
             if paused is not None:
                 await self.set_paused(program_id, paused)
         finally:
@@ -664,6 +729,45 @@ class ProgramService:
         if program is None:                 # deleted while this was waiting
             raise ApiError(404, "No such program")
         return program
+
+    @contextlib.asynccontextmanager
+    async def _desktop_off(self, row: dict, notice: str, notice_off: str):
+        """A program that asks before anything leaves gets a way out, or another choice. While it had no way out, nothing
+        it ran needed a card, and a command that is still running could use one later. So the desktop, and with it every
+        process of the program, ends before the firewall opens. What is in its files stays, and the notices say so:
+        ``notice`` after a restart, ``notice_off`` when the desktop was off. No ``notice``: nothing to do."""
+        if not notice:
+            yield
+            return
+        was_off = await self.refresh(row["slug"], force=True) == "stopped"
+        if not was_off:
+            await self.desktop_action(row["id"], "stop")        # when that fails, nothing is opened
+        self.require_same(row)
+        done = False
+        try:
+            refuse_while_frozen(self.ctx)       # an upgrade may have got that far during the wait
+            yield
+            done = True
+        finally:
+            now = self.row(row["id"])
+            if now is not None and (now["slug"], now["created_at"]) == (row["slug"], row["created_at"]):
+                # Of several changes the first can have opened it before the next one failed.
+                if done or (notice_off and (outside.reaches_out(now) or any(slug == row["slug"] for slug, _ in self._unsure))):
+                    text = notice_off if was_off else notice
+                    if text:
+                        self.ctx.runtime.add_notice(row["id"], text)
+                if not was_off:
+                    try:
+                        await self.desktop_action(row["id"], "start")
+                    except Exception:       # what was changed stays, and the page shows that the desktop is off
+                        log.warning("the desktop of %s did not start again after a change of its access", row["slug"], exc_info=True)
+
+    def _store_fields(self, row: dict, values: dict[str, object]) -> None:
+        self.require_same(row)              # it can be gone after the wait for gridctl
+        assert all(k in EDITABLE for k in values)
+        self.ctx.db.x("UPDATE programs SET %s WHERE id=?" % ", ".join(f"{k}=?" for k in values), (*values.values(), row["id"]))
+        fields = {"approval_mode" if k == "outside_cards" else k for k in values}
+        self.ctx.audit.log("user", "program.update", {"slug": row["slug"], "fields": sorted(fields)})
 
     async def _store_changes(self, row: dict, changes: dict[str, object], network: list[str] | None) -> None:
         ctx, slug = self.ctx, row["slug"]
@@ -705,13 +809,11 @@ class ProgramService:
                                                          "to": network})
         rest = {k: v for k, v in changes.items() if k not in ("allow_sudo", "allow_internet")}
         if rest:
-            assert all(k in EDITABLE for k in rest)
-            store(rest)
+            self._store_fields(row, rest)
             if "host_gpu_tools" in rest:
                 ctx.audit.log("user", "program.host_gpu_tools", {"slug": slug, "value": "on" if rest["host_gpu_tools"] else "off"})
                 if not rest["host_gpu_tools"] and (ender := getattr(ctx.runtime, "expire_gpu_approvals", None)) is not None:
                     ender(row["id"])
-            ctx.audit.log("user", "program.update", {"slug": slug, "fields": sorted(rest)})
 
     async def _end_gpu(self, slug: str) -> None:
         """Before a program gets sudo, or starts with it (gpu.py). Raises when it is not safe to go on."""
@@ -749,6 +851,7 @@ class ProgramService:
         except GridctlError as exc:
             log.warning("program-status %s: %s", slug, exc)
             return None, False
+        (self._no_firewall.add if st.get("firewall") == "missing" else self._no_firewall.discard)(slug)
         if slug in self._changing or count != self._change_count:
             return st, False
         corrected = self._correct_access(slug, st)
@@ -768,6 +871,22 @@ class ProgramService:
             if corrected:
                 self.publish(program_id)        # which also closes the links that no longer fit
         return self.access_is_certain(program_id)
+
+    async def cut_off(self, program_id: int) -> bool:
+        """Before a call without an approval card: is it certain that nothing on this program's computer gets out?
+        The row alone does not say so: a command that failed can have opened the firewall all the same, and
+        its rules can be missing. In doubt: no."""
+        row = self.row(program_id)
+        if row is None or outside.reaches_out(row):
+            return False
+        if not self._seen_lately(row["slug"]):
+            _, corrected = await self._program_status(row["slug"])
+            if corrected:
+                self.publish(program_id)
+            row = self.row(program_id)
+        return (row is not None and not outside.reaches_out(row) and self._seen_lately(row["slug"])
+                and row["slug"] not in self._changing and row["slug"] not in self._no_firewall
+                and not any(slug == row["slug"] for slug, _ in self._unsure))
 
     def _seen_lately(self, slug: str) -> bool:
         # A simulation has no VM to ask.
@@ -932,6 +1051,7 @@ class ProgramService:
             # Out of every unit, rule and confirmation, for the same reason.
             teams.remove_program(db, program_id)
             code_store.remove_program(db, program_id)
+            self._forget_template(program_id)
         env_file = getattr(self.ctx, "env_writing", {}).get(program_id)
         if env_file is not None:                # somebody is writing it: the next program starts with an empty one
             env_file.text, env_file.failed = "", False
@@ -1024,6 +1144,7 @@ class ProgramService:
         self._alerts.pop(slug, None)
         self._fw_checked.pop(slug, None)
         self._access_seen.pop(slug, None)
+        self._no_firewall.discard(slug)
         self._unsure = {entry for entry in self._unsure if entry[0] != slug}
         self._shots.pop(program_id, None)
         self._shot_locks.pop(program_id, None)
