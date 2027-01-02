@@ -86,6 +86,13 @@ MODEL_CALL = "model_call"       # on a card: a rule about costs, tokens or hours
 HELPER_ASKS = ("A rule of the user wants to be asked about this, and nobody is asked on behalf of a helper. Go on without it, and say so in "
                "your answer, so that the agent can do it itself.")
 NOT_ALLOWED_ON = "Stopped, because you did not allow this run to go on. "
+RULES_MEANWHILE = "Not done: the user's rules changed each time while the user was being asked. Tell the user."
+
+
+def _new_question(now: AdminVerdict, tool: dict) -> bool:
+    """Does a rule want to ask that the answered card did not show? It may have been added while the card was waiting."""
+    shown = ((tool.get("rule") or {}).get("text") or "").split("\n")
+    return now.action == ASK and any(line not in shown for line in now.text.split("\n"))
 
 
 class _Failed(Exception):
@@ -712,7 +719,9 @@ class CodeService:
             return sum(compact.estimate_tokens(part) for part in (system, history, tools))
         admin, program = self.ctx.admin, self._program(run.program_id)
         verdict = await admin.before_model(program, run.info, client.cfg, model, size)
-        if verdict.action == ASK:
+        for _ in range(MAX_CARDS):
+            if verdict.action != ASK:
+                break
             tool = {"name": MODEL_CALL, "args": {"model": model}, "result": ""}
             answer, mid = await self._ask_by_rule(run, program, row, tool, tool["args"], verdict)
             approved = answer == "approved"
@@ -722,7 +731,12 @@ class CodeService:
                 raise _Halted((NOT_ALLOWED_ON if answer == "denied" else "Stopped, because nobody answered. ") + verdict.text)
             admin.model_approved(run.info, verdict)
             await self._gate(run)
+            asked = (verdict.rule or {}).get("keys") or []
             verdict = await admin.before_model(self._program(run.program_id), run.info, client.cfg, model, size)     # a rule may be new
+            if verdict.action != ASK or all(key in asked for key in (verdict.rule or {}).get("keys") or []):
+                break                                               # nothing to ask, or only what was answered just now
+        else:
+            verdict = AdminVerdict(BLOCK, RULES_MEANWHILE)
         if verdict.action == BLOCK:
             raise _Halted(verdict.text)
 
@@ -822,10 +836,16 @@ class CodeService:
                 if name == "todo":
                     whole = {"task": "\n".join("[%s] %s" % (t["status"], t["text"]) for t in code_tools.clean_todos(args["items"]))}
                     tool["args"] = self._shown_args(whole)
-                answer, mid = await self._ask_by_rule(run, self._program(run.program_id), row, tool, whole, rule)
-                if answer == "approved":
+                for _ in range(MAX_CARDS):
+                    answer, mid = await self._ask_by_rule(run, self._program(run.program_id), row, tool, whole, rule, mid)
+                    if answer != "approved":
+                        break
                     await self._gate(run)
                     rule = await self._by_rules(run, name, args, again=True)
+                    if not _new_question(rule, tool):
+                        break
+                else:
+                    rule = AdminVerdict(BLOCK, RULES_MEANWHILE)
                 if answer != "approved" or rule.action == BLOCK:
                     text = rule.text if answer == "approved" else DENIED if answer == "denied" else NOBODY
                     tool.update(status="denied", result=text)
@@ -874,7 +894,7 @@ class CodeService:
         def log(ran: bool = True) -> None:
             self.ctx.audit.log("program:" + program["slug"], "code." + name + ("" if ran else "_not_run"), {
                 "session": run.session_id, "what": code_tools.summary(name, said), "network": verdict.outside})
-        card, seen_by = verdict, ""
+        card, seen_by, stuck = verdict, "", CHANGED_MEANWHILE
         for _ in range(MAX_CARDS):
             if verdict.effect == "ask" or rule.action == ASK:
                 # It may be the second card of the same call: then the answer to the first one does not count any more.
@@ -902,6 +922,10 @@ class CodeService:
                 now = await self._by_rules(run, name, args, path, again=True)
                 if now.action == BLOCK:
                     return failed(now.text, "denied")
+                if _new_question(now, tool):
+                    rule, tool["rule"], stuck = now, {"text": now.text}, RULES_MEANWHILE
+                    continue
+                stuck = CHANGED_MEANWHILE
                 if verdict.outside:
                     code_store.set_setting(self.db, program, later=[], watch="")         # these have been shown
                     more, _, _, seen_by, problem = await self._look_later(run, program, shown)
@@ -932,7 +956,7 @@ class CodeService:
             verdict = dataclasses.replace(verdict, effect="ask")        # whatever it was: now the user has to see it
             card = dataclasses.replace(verdict, reason=AGAIN + verdict.reason)
         else:
-            return failed(CHANGED_MEANWHILE)
+            return failed(stuck)
         if result["changes"]:
             self._note_changes(run, result["changes"])
             tool["files"] = [c["path"] for c in result["changes"]][:50]
@@ -953,11 +977,15 @@ class CodeService:
         folder = self._row(run)["folder"] or "."
         return await code_admin.check_tool(self.ctx, run.info, self._program(run.program_id), name, args, folder, path, again)
 
-    async def _ask_by_rule(self, run: _Run, program: dict, row: dict, tool: dict, args: dict, rule: AdminVerdict) -> tuple[str, int]:
+    async def _ask_by_rule(self, run: _Run, program: dict, row: dict, tool: dict, args: dict, rule: AdminVerdict,
+                           mid: int | None = None) -> tuple[str, int]:
         """A card that only an admin rule wants, for what is no file and no command. ``args``: whole, so that the card says how much
-        of them it leaves out. (answer, number of the message)"""
+        of them it leaves out. ``mid``: of its message, when it was asked about before. (answer, number of the message)"""
+        for old in ("approval_id", "approved"):
+            tool.pop(old, None)
         tool.update(rule={"text": rule.text}, status="awaiting_approval")
-        mid = self._say(run.session_id, "tool", "tool", tool=tool)
+        if mid is None:
+            mid = self._say(run.session_id, "tool", "tool", tool=tool)
         answer = await self._approve(run, program, row, tool["name"], args, "", code_rules.Verdict("ask"), mid, tool)
         if answer == "approved":
             tool.update(status="running", approved=True)

@@ -212,6 +212,56 @@ def test_a_rule_that_comes_while_a_card_waits(data_dir, mock_llm):
     run(data_dir, scenario)
 
 
+@pytest.mark.parametrize("name,args", [("run_command", {"command": "make"}), ("write_file", {"path": "n.txt", "content": "x"})])
+def test_a_question_that_is_new_while_a_card_waits_is_asked(data_dir, mock_llm, name, args):
+    async def scenario(g):
+        await ready(g, mock_llm, approval_mode="ask")
+        await g.say(tool(name, **args) + "!say ok", ("waiting_approval",))
+        first = await g.card()
+        await add(g, "Ask me before doing anything")
+        g.backend.calls.clear()
+        await g.answer(first)
+        second = await g.next_card(first)
+        assert "rule" not in first and second["rule"]["text"] and not second["code"]["always"] and did(g) == []
+        await g.answer(second)
+        got = await g.until("idle")
+        assert tools_of(got)[0]["status"] == "ok" and len(did(g)) == 1              # one message, done once
+    run(data_dir, scenario)
+
+
+def test_a_new_question_about_the_steps_is_asked(data_dir, mock_llm):
+    async def scenario(g):
+        await ready(g, mock_llm, "Ask me before doing anything")
+        await g.say(tool("todo", items=[{"text": "one", "status": "doing"}]) + "!say ok", ("waiting_approval",))
+        first = await g.card()
+        await add(g, "Ask me before you do anything")
+        await g.answer(first)
+        second = await g.next_card(first)
+        assert second["tool"] == "code_todo" and len(second["rule"]["text"].split("\n")) == 2
+        await g.answer(second)
+        got = await g.until("idle")
+        assert [t["status"] for t in tools_of(got)] == ["ok"] and got["session"]["todos"]
+    run(data_dir, scenario)
+
+
+def test_a_new_question_about_the_run_is_asked(data_dir, mock_llm):
+    async def scenario(g):
+        await ready(g, mock_llm)
+        g.ctx.admin.rules.now = lambda: datetime(2027, 1, 2, 12, 0)                 # a Saturday
+        await add(g, "Ask me before working on weekends")
+        await g.say(tool("todo", items=[{"text": "one", "status": "doing"}]) + "!say ok", ("waiting_approval",))
+        first = await g.card()
+        await add(g, "Ask me before using more than 10 tokens per run")
+        await g.answer(first)
+        second = await g.next_card(first)
+        assert (first["tool"], second["tool"]) == ("code_model_call",) * 2 and "tokens" in second["rule"]["text"] and mock_llm.requests == []
+        await add(g, "Never work on weekends")
+        await g.answer(second)
+        got = await g.until("idle")
+        assert got["messages"][-1]["kind"] == "notice" and mock_llm.requests == []  # and a block still wins
+    run(data_dir, scenario)
+
+
 # -- hours, costs and tokens -------------------------------------------------------------------------
 def test_hours_end_the_run(data_dir, mock_llm):
     async def scenario(g):
