@@ -95,11 +95,37 @@ take() {
     mv -f "$DOWNLOADS/.new" "$DOWNLOADS/$1"
 }
 
-# unpack SHA256 FOLDER: exactly one folder with the expected name is in the archive.
+# The official source archive of llama.cpp has one top folder, llama.cpp-<commit>. Keep only the converter and its files.
+llama_converter() {
+    local work="$1" top suffix
+    top="$(ls -A "$work")"
+    case "$top" in llama.cpp-*) ;; *) return 1 ;; esac
+    suffix="${top#llama.cpp-}"
+    [ "${#suffix}" -eq 40 ] || return 1
+    case "$suffix" in *[!0-9a-f]*) return 1 ;; esac
+    top="$work/$top"
+    [ -d "$top" ] && [ ! -L "$top" ] || return 1
+    [ -f "$top/convert_hf_to_gguf.py" ] && [ -d "$top/conversion" ] && [ -d "$top/gguf-py" ] &&
+        [ -d "$top/models" ] && [ ! -L "$top/models" ] && [ -d "$top/models/templates" ] && [ -f "$top/LICENSE" ] || return 1
+    mkdir "$work/converter" "$work/converter/models" &&
+        mv "$top/convert_hf_to_gguf.py" "$top/conversion" "$top/gguf-py" "$top/LICENSE" "$work/converter/" &&
+        mv "$top/models/templates" "$work/converter/models/templates" || return 1
+    [ -z "$(find "$work/converter" ! -type d ! -type f -print)" ] || return 1
+    rm -rf "$top"
+}
+
+# unpack SHA256 FOLDER: exactly one folder with the expected name is in the archive,
+# or the official source of llama.cpp for the converter.
 unpack() {
-    local work
+    local work ok=0
     work="$(mktemp -d "$BASE/.unpack.XXXXXX")" || return 1
-    if tar -C "$work" --no-same-owner -xzf "$DOWNLOADS/$1" && [ "$(ls -A "$work")" = "$(basename "$2")" ]; then
+    if tar -C "$work" --no-same-owner -xzf "$DOWNLOADS/$1"; then
+        ok=1
+        if [ "$(basename "$2")" = converter ] && [ "$(ls -A "$work")" != converter ]; then
+            llama_converter "$work" || ok=0
+        fi
+    fi
+    if [ "$ok" = 1 ] && [ "$(ls -A "$work")" = "$(basename "$2")" ]; then
         rm -rf "$2" && mv "$work/$(basename "$2")" "$2" && rm -rf "$work"
     else rm -rf "$work"; return 1; fi
 }

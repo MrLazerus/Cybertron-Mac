@@ -201,17 +201,33 @@ def check_pins(entries, models):
                     assert f["package"] and f["version"]
 
 
-def test_lists_are_pinned_and_not_released_yet():
+def test_lists_are_pinned_and_released_only_with_both_minimums():
+    """A released Windows list needs min_driver and min_wsl; while one is empty it stays unreleased and "not yet"."""
+    import re
     for name, lists in (("gpu-install.json", ("install", "converter")), ("gpu-models.json", ("models",))):
         table = json.loads((WINDOWS / name).read_text())
-        assert table["format"] == 1 and table["released"] is False
+        assert table["format"] == 1 and isinstance(table["released"], bool)
         for one in lists:
+            assert table[one]
+            check_pins(table[one], one == "models")
             if one == "converter":
-                assert table[one] == []
-            else:
-                check_pins(table[one], one == "models")
+                for item in table[one]:
+                    folders = [f for f in item["files"] if f["kind"] == "folder"]
+                    assert len(folders) == 1
+                    assert re.fullmatch(r"https://github\.com/ggml-org/llama\.cpp/archive/[0-9a-f]{40}\.tar\.gz", folders[0]["url"])
+                    assert "sentencepiece" in {f.get("package") for f in item["files"] if f["kind"] == "wheel"}
     install = json.loads((WINDOWS / "gpu-install.json").read_text())
-    assert install["min_driver"] == "" and install["min_wsl"] == ""
+    models = json.loads((WINDOWS / "gpu-models.json").read_text())
+    for value in (install["min_driver"], install["min_wsl"]):
+        assert isinstance(value, str) and (value == "" or re.fullmatch(r"[0-9]+(\.[0-9]+){1,3}", value))
+    assert install["min_driver"] == "572.61"
+    if install["released"] or models["released"]:
+        assert install["released"] is True and models["released"] is True
+        assert install["min_driver"] and install["min_wsl"]
+    else:
+        # Without a documented WSL minimum the Windows list stays closed.
+        assert install["min_wsl"] == ""
+        assert models["released"] is False
     kinds = [f["kind"] for e in install["install"] for f in e["files"]]
     assert kinds.count("rootfs") == 1 and kinds.index("runtime") < kinds.index("wheel")
 
@@ -361,6 +377,31 @@ def test_a_damaged_list_installs_nothing(distro, plan):
     sha = take(distro, b"x")
     done = distro("install", "install", data=plan.replace("SHA", sha).encode())
     assert done.returncode == 1 and b"list is damaged" in done.stderr and not (distro.base / "venv").exists()
+
+
+def test_the_official_llama_cpp_archive_becomes_the_converter(distro, tmp_path):
+    distro("setup")
+    top = "llama.cpp-" + "a" * 40
+    good = {top + "/convert_hf_to_gguf.py": "# converter", top + "/conversion/__init__.py": "",
+            top + "/gguf-py/gguf/__init__.py": "", top + "/models/templates/x.jinja": "x",
+            top + "/LICENSE": "MIT", top + "/src/llama.cpp": "not needed"}
+
+    def put(files):
+        sha = take(distro, archive(tmp_path / "llama.tgz", files))
+        return distro("install", "converter", data=("folder %s llama.tar.gz - -" % sha + chr(10)).encode())
+
+    done = put(good)
+    assert done.returncode == 0, done.stderr
+    got = distro.base / "converter"
+    assert (got / "convert_hf_to_gguf.py").read_text() == "# converter"
+    assert (got / "models/templates/x.jinja").is_file() and not (got / "src").exists()
+    assert (distro.data / "gpu/converter").is_symlink()
+    for bad in ({k: v for k, v in good.items() if not k.endswith("convert_hf_to_gguf.py")},
+                {k.replace(top, "llama.cpp-master"): v for k, v in good.items()},
+                {**good, "other/file": "x"}):
+        assert put(bad).returncode != 0
+        assert (got / "convert_hf_to_gguf.py").read_text() == "# converter"
+    assert not list(distro.base.glob(".unpack.*"))
 
 
 def test_an_archive_with_more_than_its_folder_is_refused(distro, tmp_path):

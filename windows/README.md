@@ -428,7 +428,7 @@ checked by size and SHA-256 on Windows, and again inside the distribution. For w
 | Field | Meaning |
 |---|---|
 | `released` | `true` only when every value was taken from the files themselves and the whole way was run on Windows with an NVIDIA card |
-| `min_driver`, `min_wsl` | The oldest NVIDIA driver and WSL version that were tried. While one is empty, nothing can be turned on |
+| `min_driver`, `min_wsl` | The oldest NVIDIA driver and WSL version that were tried. While one is empty, nothing can be turned on. `min_driver` is `572.61`, the Windows driver that the CUDA 12.8 Update 1 release notes name for CUDA 12.8 (the pinned `nvidia-cuda-runtime-cu12` is 12.8.90) |
 | `install`, `converter` | Entries with `name`, `title`, `version`, `size_mb` and `files` |
 | `models` | Entries with `name`, `title`, `billions`, `bits`, `size_mb`, `license` and `files` |
 | `files` | `name`, `url` (https), `size` in bytes, `sha256`. In `gpu-install.json` also `kind`, and for a wheel `package` and `version` |
@@ -437,7 +437,8 @@ Kinds: `rootfs` (exactly one in `install`: the root file system, which needs `ta
 `useradd`, `runuser` and `ps`), `runtime` (the private Python: a `.tar.gz` with one folder
 `python`), `deb` (system packages, `bubblewrap` among them), `wheel` (every package, dependencies
 included, because nothing else is looked up) and `folder` (the converter: a `.tar.gz` with one
-folder `converter`). `runtime` comes before the wheels.
+folder `converter`, or the official source archive of llama.cpp at one commit, with the one top folder
+`llama.cpp-<40 hex>`; of that archive only the converter and its files are kept). `runtime` comes before the wheels.
 
 ---
 

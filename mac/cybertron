@@ -2137,10 +2137,29 @@ gpu_sum() {
     printf '%s' "$sum"
 }
 
+# The official source archive of llama.cpp has one top folder, llama.cpp-<commit>. Keep only the converter and its files.
+gpu_llama_converter() {
+    local work="$1" top suffix
+    top="$(ls -A "$work")"
+    case "$top" in llama.cpp-*) ;; *) return 1 ;; esac
+    suffix="${top#llama.cpp-}"
+    [ "${#suffix}" -eq 40 ] || return 1
+    case "$suffix" in *[!0-9a-f]*) return 1 ;; esac
+    top="$work/$top"
+    [ -d "$top" ] && [ ! -L "$top" ] || return 1
+    [ -f "$top/convert_hf_to_gguf.py" ] && [ -d "$top/conversion" ] && [ -d "$top/gguf-py" ] &&
+        [ -d "$top/models" ] && [ ! -L "$top/models" ] && [ -d "$top/models/templates" ] && [ -f "$top/LICENSE" ] || return 1
+    mkdir "$work/converter" "$work/converter/models" &&
+        mv "$top/convert_hf_to_gguf.py" "$top/conversion" "$top/gguf-py" "$top/LICENSE" "$work/converter/" &&
+        mv "$top/models/templates" "$work/converter/models/templates" || return 1
+    [ -z "$(find "$work/converter" ! -type d ! -type f -print)" ] || return 1
+    rm -rf "$top"
+}
+
 # gpu_install LIST: installs the fixed list "install" (the private Python and the packages) or
 # "converter", only below $GPU_DIR, only from files that were checked, without the network.
 gpu_install() {
-    local list="$1" table n i=0 m j p kind name version sha size total sum=0 wheels wants unpack rc=0
+    local list="$1" table n i=0 m j p kind name version sha size total sum=0 wheels wants unpack unpack_ok rc=0
     table="$(gpu_table)"
     gpu_released || { gpu_fail other "Use GPU is not in this version yet."; return 1; }
     n="$(gpu_tbl "$table" "$list")"; is_uint "$n" && [ "$n" -gt 0 ] || { gpu_fail other "There is nothing to install in this version."; return 1; }
@@ -2180,9 +2199,15 @@ gpu_install() {
     while read -r kind sha; do
         unpack="$(mktemp -d "$GPU_DIR/.unpack.XXXXXX")" || { rc=1; break; }
         if [ "$kind" = runtime ]; then name="$GPU_RUNTIME"; else name="$GPU_CONVERTER"; fi
-        # Exactly one folder with the expected name is in the archive.
-        if [ "$(gpu_sha "$GPU_DOWNLOADS/$sha")" = "$sha" ] && tar -C "$unpack" -xzf "$GPU_DOWNLOADS/$sha" 2>/dev/null </dev/null &&
-            [ "$(ls -A "$unpack")" = "$(basename "$name")" ]; then
+        # Exactly one folder with the expected name is in the archive, or the official source of llama.cpp for the converter.
+        unpack_ok=0
+        if [ "$(gpu_sha "$GPU_DOWNLOADS/$sha")" = "$sha" ] && tar -C "$unpack" -xzf "$GPU_DOWNLOADS/$sha" 2>/dev/null </dev/null; then
+            unpack_ok=1
+            if [ "$kind" = folder ] && [ "$(ls -A "$unpack")" != "$(basename "$name")" ]; then
+                gpu_llama_converter "$unpack" >/dev/null 2>&1 || unpack_ok=0
+            fi
+        fi
+        if [ "$unpack_ok" = 1 ] && [ "$(ls -A "$unpack")" = "$(basename "$name")" ]; then
             rm -rf "$name" && mv "$unpack/$(basename "$name")" "$name" || rc=1
         else rc=1; fi
         rm -rf "$unpack"

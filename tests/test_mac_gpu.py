@@ -316,15 +316,68 @@ class TestShipped(MacRig):
         if entry == "install":
             self.assertEqual([f["kind"] for f in entries[0]["files"]], ["runtime"])
 
-    def test_the_lists_hold_nothing_yet_and_say_so(self):
+    def test_the_shipped_lists_are_released_and_complete(self):
+        """Released means every shipped file is pinned, the GGUF converter among them."""
         for name, lists in (("gpu-install.json", ("install", "converter")), ("gpu-models.json", ("models",))):
             data = json.loads((REPO / "mac" / name).read_text())
-            self.assertEqual((data["format"], data["released"]), (1, False))
+            self.assertEqual((data["format"], data["released"]), (1, True))
             for entry in lists:
-                if entry == "converter" and data[entry] == []:
-                    continue          # the optional GGUF converter is not pinned yet
                 self.check_pins(data[entry], entry)
-        self.assertEqual(json.loads((REPO / "mac" / "gpu-install.json").read_text())["converter"], [])
+        converter = json.loads((REPO / "mac" / "gpu-install.json").read_text())["converter"]
+        self.assertTrue(converter)
+        for item in converter:
+            folders = [f for f in item["files"] if f["kind"] == "folder"]
+            self.assertEqual(len(folders), 1)
+            self.assertRegex(folders[0]["url"], r"^https://github\.com/ggml-org/llama\.cpp/archive/[0-9a-f]{40}\.tar\.gz$")
+            self.assertTrue(all(f["kind"] in ("folder", "wheel") for f in item["files"]))
+            packages = {f["package"] for f in item["files"] if f["kind"] == "wheel"}
+            self.assertLessEqual({"torch", "setuptools", "sympy", "networkx", "mpmath"}, packages)
+        self.source("gpu_make_offer")
+        offer, _ = hostgpu.check_offer((self.gpu / "run" / "offer.json").read_bytes())
+        verbs = ["off", "on", "test", "model-add", "model-remove", "remove-install", "clear-halt", "host-update"]
+        if converter:
+            verbs.append("converter-add")
+        self.assertEqual((offer["situation"], offer["released"], offer["verbs"]), ("ready", True, verbs))
+        self.assertEqual([m["name"] for m in offer["models"]],
+                         [m["name"] for m in json.loads((REPO / "mac" / "gpu-models.json").read_text())["models"]])
+        self.assertNotIn("not in this version yet", self.run_cli("gpu").stdout)
+        self.assertIn("Use GPU", self.run_cli("status").stdout)
+
+    def test_the_official_llama_cpp_archive_becomes_the_converter(self):
+        self.release()
+        proc = self.install()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        top = "llama.cpp-" + "a" * 40
+        good = [(top + "/convert_hf_to_gguf.py", b"# converter" + bytes([10])), (top + "/conversion/__init__.py", b""),
+                (top + "/gguf-py/gguf/__init__.py", b""), (top + "/models/templates/x.jinja", b"x"),
+                (top + "/LICENSE", b"MIT"), (top + "/src/llama.cpp", b"not needed")]
+
+        def put(entries):
+            table = json.loads((self.home / "share" / "gpu-install.json").read_text())
+            table["converter"][0]["files"] = [dict(self.put("llama.tar.gz", tar_of(entries, "w:gz")), kind="folder")]
+            self.write_table(table)
+            counts = self.gpu / "counts" / "installs"
+            if counts.exists():
+                counts.unlink()
+            return self.install("converter")
+
+        proc = put(good)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = self.gpu / "converter"
+        self.assertEqual((got / "convert_hf_to_gguf.py").read_bytes(), good[0][1])
+        self.assertTrue((got / "models/templates/x.jinja").is_file())
+        self.assertFalse((got / "src").exists())
+        for bad in (good[1:], [(name.replace(top, "llama.cpp-master"), data) for name, data in good],
+                    good + [("other/file", b"x")]):
+            self.assertNotEqual(put(bad).returncode, 0)
+            self.assertEqual((got / "convert_hf_to_gguf.py").read_bytes(), good[0][1])
+
+    def test_a_list_that_is_not_released_offers_nothing(self):
+        for name in ("gpu-install.json", "gpu-models.json"):
+            path = self.home / "share" / name
+            table = json.loads(path.read_text())
+            table["released"] = False
+            path.write_text(json.dumps(table))
         self.source("gpu_make_offer")
         offer, _ = hostgpu.check_offer((self.gpu / "run" / "offer.json").read_bytes())
         self.assertEqual((offer["situation"], offer["released"], offer["verbs"]), ("not-yet", False, ["off", "host-update"]))

@@ -2,7 +2,7 @@
   "format": 1,
   "released": false,
   "about": "What 'Use GPU' installs on Windows, in a WSL distribution of its own, and nothing else. See 'The two lists of Use GPU' in windows/README.md. released stays false until every version, size and SHA-256 was taken from the files themselves and the whole way was run on Windows with an NVIDIA card.",
-  "min_driver": "",
+  "min_driver": "572.61",
   "min_wsl": "",
   "install": [
     {
@@ -608,5 +608,30 @@
       ]
     }
   ],
-  "converter": []
+  "converter": [
+    {
+      "name": "converter",
+      "title": "GGUF converter (llama.cpp b13895)",
+      "version": "b13895",
+      "size_mb": 46,
+      "files": [
+        {
+          "kind": "folder",
+          "name": "llama.cpp-af9545a50850bd6ccde01ff25f4b419139dacd29.tar.gz",
+          "url": "https://github.com/ggml-org/llama.cpp/archive/af9545a50850bd6ccde01ff25f4b419139dacd29.tar.gz",
+          "size": 43822591,
+          "sha256": "ee9912c111ae532dc9078f5ab3a8ab98a594ab9a74fb4ed9cdf2f9e6241345fa"
+        },
+        {
+          "kind": "wheel",
+          "name": "sentencepiece-0.2.3-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/51/72/42952e5b9f254aa2952c04360b38ed614ca4f5600ee2b0cf8e1c0f6661c5/sentencepiece-0.2.3-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+          "size": 1716727,
+          "sha256": "cc3189b79c1ffda767f71b04238c27ac746f3b7abc263eab9a41c4cf46aee49e",
+          "package": "sentencepiece",
+          "version": "0.2.3"
+        }
+      ]
+    }
+  ]
 }

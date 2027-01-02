@@ -349,7 +349,7 @@ the witness lines.
 
 Both are part of a release and of its signature. Nothing outside them is ever downloaded. Every
 `size` (bytes) and `sha256` has to be taken from the file itself, never from a web page. `released`
-stays `false` until that was done for every file and a real Mac passed `gpu test`.
+is `true` once that was done for every file. Then Settings offers Use GPU.
 
 `gpu-install.json` has two lists, `install` and `converter`, of
 
@@ -361,7 +361,9 @@ stays `false` until that was done for every file and a real Mac passed `gpu test
 - `runtime`: a `.tar.gz` with exactly one top folder, `python/`, in it `bin/python3`.
 - `wheel`: also `"package"` and `"version"`; every dependency has to be listed, because pip runs
   without the network and without looking for dependencies.
-- `folder` (only in `converter`): a `.tar.gz` with exactly one top folder, `converter/`.
+- `folder` (only in `converter`): a `.tar.gz` with exactly one top folder, `converter/`, or the official
+  source archive of llama.cpp at one commit, with the one top folder `llama.cpp-<40 hex>`. Of that archive
+  only `convert_hf_to_gguf.py`, `conversion/`, `gguf-py/`, `models/templates/` and `LICENSE` are kept.
 
 `gpu-models.json` has `models`:
 
