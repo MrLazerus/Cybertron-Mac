@@ -1625,6 +1625,258 @@ to remove it then. The next creation fails and names it ("display 12 is already 
 `gridctl update-cancel` on the command line in the same moment in which the last program finishes can come too late without
 saying so: the upgrade then starts. Cancel on the page does not have this gap.
 
+## 13. Admin power features (`server/cybertron/admin/`)
+
+One object, `ctx.admin`, holds a `Feature` for each part. The runtime calls it at fixed places: `note` (something happened; never raises),
+`before_model`, `before_tool`, `before_execute` and `run_ended`. The questions fail closed: when a check breaks, the call is refused. All
+routes are below `/api/admin/` and get every check of `/api/` from `auth_middleware` (section 4): Origin, `Sec-Fetch-Site`, `X-Cybertron`,
+the session in password mode, and the freeze during an upgrade. Programs cannot reach them (firewall, section 2). Every change is written to
+the audit log and to the flight recorder. New data is only in tables and settings that begin with `admin_`, which an older version ignores.
+
+### 13.1 Flight recorder
+
+`admin/recorder.py`, page `web/js/admin/recorder.js`. The runtime tells it about every step (`Admin.note`), the audit log about every entry (`audit.listener`). It writes one row per event and never starts, repeats or changes anything: a replay is a walk over stored rows in the page.
+
+Table `admin_events`: at, run_id, program_id, kind, category (`runs`, `security`, `admin`), actor, title, status, ms, tokens_in, tokens_out, cost, detail (JSON, at most 6,000 characters), size. Kinds: run_started, model_call, tool, file, approval, question, answer, rule, snapshot, trigger, machine, phone, suggestion, scorecard, run_ended, and change for an audit entry.
+
+Secrets are hidden before a text is cut and before it is stored (`admin/redact.py`): every value Cybertron keeps itself (keys of providers, secrets of resources and MCP servers, keys of the admin features; also base64 and URL encoded), text in the form of well-known keys, and what stands behind names such as password or token. An ordinary word that is a password and was typed into a chat cannot be recognized. Only the first 200,000 characters of a text are looked at; what follows is never kept.
+
+Limits: 30 days (1 to 365), 200 MB (10 to 2,000) and 500,000 events; the oldest go first, checked every 200 events and every hour. SQLite reuses the freed space; the database file does not shrink by itself. While an upgrade runs nothing is written.
+
+Cost: `admin_prices` holds dollars per million tokens per provider and model. Without a price the cost is "not known" and never counted as zero. When a server does not report tokens, they are estimated and marked.
+
+A changed file is listed when a program used the file tools. What a shell command changed cannot be told from the command; the event says so.
+
+| Route | |
+|---|---|
+| GET `/api/admin/recorder/runs` | `program`, `outcome` (`problems` or a run status), `text`, `before`, `limit` (1 to 200) |
+| GET `/api/admin/recorder/runs/{id}` | the run and up to 500 events after `after` |
+| GET `/api/admin/recorder/chains/{id}` | all runs of one chain between programs, up to 100 runs and 3,000 events |
+| GET `/api/admin/recorder/changes` | events outside runs, `before` |
+| GET, PUT `/api/admin/recorder/settings` | `on`, `days`, `max_mb` |
+| GET, PUT `/api/admin/recorder/prices` | `prices: [{provider_id, model, price: {in, out} or null}]` |
+| POST `/api/admin/recorder/clear` | deletes all events |
+
+SSE `admin.recorder` `{run_id, program_id}`, at most about once a second per run.
+
+### 13.2 Forwarding to a log collector
+
+`admin/syslog.py`. Off by default. What the recorder notes is also sent to a collector as RFC 5424 messages over TLS with octet counting (RFC 5425), port 6514 unless changed. TLS 1.3 when the collector can, 1.2 otherwise, nothing older. There is no unencrypted way, neither UDP nor TCP. Forwarding works while recording is off.
+
+The collector's certificate and name are checked against the authorities of the system, or against one that the user pastes. With a client certificate and key the collector can check the sender too (mutual TLS). The key is never sent to the page again.
+
+Message: facility 10 (security), 13 (changes) or 16 (runs); severity 3 error, 4 denied or stopped, 5 security, 6 other; APP-NAME `cybertron`, MSGID the kind; structured data `cybertron@32473` (the number RFC 5612 reserves for examples) with uid, category, program, program_id, run_id, actor, status, ms, tokens_in, tokens_out, cost, tool, action, what. Control characters are written as `\u001b`, so no text can pass for another message. At most 8,192 bytes. Contents (commands, paths, questions, what was written) are left out unless switched on; secrets are hidden either way.
+
+Queue: table `admin_syslog_queue`, 50 MB (1 to 1,000). When it is full the oldest lines are dropped, this is noted in the audit log, and the collector gets one message with their number. Syslog has no receipt: a line leaves the queue when its connection has lived for 5 more seconds, and is sent again after a break, so lines can arrive twice (same uid). Retry after 2 seconds, doubling to 5 minutes.
+
+Routes: GET and PUT `/api/admin/syslog` (`on, host, port, verify, contents, categories, max_mb, ca, cert, key`), POST `/api/admin/syslog/test` (sends one event with the given values over its own connection), POST `/api/admin/syslog/clear`. SSE `admin.syslog`.
+
+### 13.3 Snapshots
+
+A snapshot is a copy of the home folder of a program. It is taken by itself before something risky, or by the user, and
+the files can go back to it.
+
+**When.** `before_execute` is the last moment before a tool call runs. `risk()` sorts calls with the shell judge of 13.4:
+harmless, *changes* files (writing, `mkdir`, the mouse and keyboard of the desktop), or *destroys* (deleting, every MCP
+tool, and every command whose effect cannot be told). A run gets one before its first step that changes or destroys, and
+another before a step that destroys when the last one is older than five minutes. When nothing has changed since the
+newest snapshot, none is added. When none can be made, the work goes on, the chat says so once, and the recorder notes it.
+
+**Who does the work.** The files belong to the program and the store belongs to root, so `vm/cybertron-snapshot` does it,
+loaded by gridctl. Root never opens a file in the home: a child process becomes the program's user for good
+(`setgroups`, `setgid`, `setuid`) and sends the contents through a pipe. It opens files with `O_NOFOLLOW`, so a link leads
+nowhere, and the parent checks every path that arrives.
+
+| Command | |
+|---|---|
+| `snapshot-create <slug> auto\|manual <max_mb>` | `{"why", "run_id"}` on stdin; answers `{id, files, size, added, left_out, removed}` or `{id, unchanged}` |
+| `snapshot-list <slug>` | `{snapshots, bytes, unfinished}`, newest first |
+| `snapshot-compare <slug> <id>` | what going back would do; the first 100 names of each kind |
+| `snapshot-restore <slug> <id> <max_mb>` | `{safety, written, deleted, failed}` |
+| `snapshot-delete <slug> <id>` | |
+
+**The store** is `/var/lib/cybertron-snapshots/<slug>` (0700, root). Contents are kept once, compressed, under their
+SHA-256; a snapshot is a list of entries. A file is read again only when its size, mtime, ctime or inode has changed; a
+program cannot set its ctime. `gridctl program-delete` and uninstalling remove the store.
+
+**Left out**, and left alone by a restore: `.cache`, the trash, the browser profile and `terminal.log`; pipes, sockets and
+devices; files over 1 GB or that the program cannot read; other file systems. Extended attributes are not kept, and hard
+links come back as separate files. What a program with sudo changes outside its home is not covered.
+
+**Limits.** 100,000 entries in one snapshot; `max_mb` for the store of one program (100 to 100,000, default 2048); 30
+automatic, 5 safety and 50 manual snapshots; none is made with less than 2 GB free. The oldest automatic ones make room.
+Manual ones, the newest safety one and the one being gone back to are never removed by themselves. When those fill the
+space, the new one is refused and everything else stays. Only a safety snapshot may go over the limit.
+
+**Going back.**
+1. Refused (409, `code: "working"`) while the program has a run, unless the request says `stop`. Runs that start from now on wait before their first step.
+2. gridctl stops the desktop and ends every process of the program.
+3. A safety snapshot is taken, so that going back can be undone.
+4. Everything new is written to `~/.cybertron-restore`. Until all of it is there and its SHA-256 is right, nothing has changed.
+5. The journal `restore.json` is written. Then files are deleted and moved into place, one rename each.
+6. The journal goes, and the desktop starts when it ran before. The chat and the history of the program say what happened.
+
+Cut off in step 5, the files are a mixture. The journal then blocks new snapshots, and the restore is run again when the
+server starts, or with "Finish it" on the page. That is safe: what is right already is not touched. The journal and the
+"everything is ready before anything changes" order are taken from the upgrade (section 12); its code works on the
+installation and the database as a whole, so it is not shared. Both commands are refused while an upgrade copies.
+
+**Settings**: `admin_snapshots` = `{"auto": true, "max_mb": 2048}`. Nothing else is in the database.
+
+| Route | |
+|---|---|
+| `GET /api/admin/snapshots` | settings, limits, and the number and size for each program |
+| `PUT /api/admin/snapshots/settings` | `{auto?, max_mb?}` |
+| `GET /api/admin/snapshots/{program}` | `{snapshots, bytes, unfinished, restoring, result, working, settings}` |
+| `POST /api/admin/snapshots/{program}` | `{name?}`: make one |
+| `GET …/{program}/{id}/changes` | what going back would do |
+| `POST …/{program}/{id}/restore` | `{stop?}`: 202; the event `admin.snapshots` and the `GET` tell when it is done |
+| `DELETE …/{program}/{id}` | |
+
+### 13.4 Rules in plain language
+
+`admin/rule_text.py` (sentence to check, check to words), `admin/shell_judge.py` (what a command does), `admin/rules.py` (enforcement, routes), page `web/js/admin/rules.js`.
+
+**Sentences.** A sentence becomes a check only when every word of it is accounted for. Otherwise it is "guidance only": programs are told about it in their prompt, nothing enforces it, and the page says so. No model takes part. Kinds of checks: files (read, change, delete; inside or outside a folder, or anywhere), commands, groups of tools, websites, cost and tokens (per run or per day), hours and weekdays, everything. The actions are block ("never", "only") and ask ("ask me before", "without asking me"). The preview is written from the stored check, never from the sentence.
+
+**Enforcement.** `Admin.before_tool` runs before every tool call, and again after an approval, in the server, outside of the reach of the program and its model. The outcome is nothing, an approval card (whatever the approval mode of the program, without "always allow"), or a refusal. A block beats a question. When a check breaks, or a stored check cannot be read, the call is refused.
+
+*Commands.* The judge knows simple commands, quoting, `;`, `&&`, `||`, pipes, redirections, `cd`, and about 50 well-known commands with their options. Everything else (variables, substitutions, functions, scripts, interpreters, unknown programs or options) is "unknown", and then the user is asked. Per rule the user can let unknown commands through; the rule is then marked "Enforced, with gaps". What is plain in a command is still judged when another part is not.
+
+*Files.* Paths are resolved by the program's tool daemon (`POST /v1/paths`: the entry itself, and where it leads to when links are followed), so links and the working directory count. A delete rule also asks before a file that exists is overwritten. Changing hidden files at the top of the home folder, or anything in `~/bin`, asks, because they can change what commands do. Connected tools (MCP) and the mouse and keyboard ask, because their effect cannot be read off the call.
+
+*Websites.* The addresses of `browser_navigate` and `browser_tabs`, and of `curl` and `wget`. Links that are clicked and pages that forward are not covered.
+
+*Cost.* Before every model call: what was used so far, plus the size of the next request. A model without a price asks once per run. An approval allows the same amount again. `admin_spend` holds the sums per day and program, also while the recorder is off. The answer to the last call can go over the limit.
+
+**Limits of the files check.** Time passes between the check and the action, so a process that a program started earlier could exchange a link in between. The tool daemon runs as the program's user. A program that changed its own shell settings before the rule existed is not noticed. Whoever needs a wall against a hostile program must not give it the shell at all ("never use the shell").
+
+**Built in**, shown and not editable: the kill switch; a tool call that contains a key of a provider or of an admin feature is refused; approvals and rules cannot be reached by programs; a check that fails refuses.
+
+**Extra AI check**, off by default: after the fixed rules let a risky call pass, the program's model is asked whether the user wanted it. It can only add a question. When it fails, the fixed rules stand alone.
+
+Tables: `admin_rules(text, kind, compiled, enabled, program_ids, unsure)`, `admin_spend(day, program_id, cost, tokens)`. At most 100 rules of 300 characters.
+
+Routes: GET, POST `/api/admin/rules`; PUT, DELETE `/api/admin/rules/{id}`; POST `/api/admin/rules/preview`; POST `/api/admin/rules/test` (`program_id, tool, args`, and `rule` for one that is not saved; nothing is run); PUT `/api/admin/rules/settings` (`ai`). Every change is logged with category security. SSE `admin.rules`.
+
+### 13.5 Model scorecards
+
+`admin/scorecards.py` (queue, numbers, routes), `admin/score_tasks.py` (questions and checks), `admin/score_code.py` (judges code without running it), page `web/js/admin/scorecards.js`.
+
+**A test** asks a model 33 questions in a round (1, 2 or 4 rounds): 9 coding, 8 writing to an exact order, 8 following instructions, 8 using tools, and the tasks of the user. The rounds ask different questions; the same round asks every model the same ones. Every answer is judged by a fixed check, never by a model. So "writing" means that a text keeps to its length, form and facts, not that it is beautiful.
+
+**Code is never executed.** The server holds all keys, so a function that a model wrote is read as a syntax tree and worked through by a small interpreter of its own: numbers, texts, lists, loops, functions. It has no imports, no attributes besides a list of methods, and limits for steps, memory, number size and depth. Code that uses an unknown part of Python counts as "not judged", neither right nor wrong.
+
+**Numbers.** Each share comes with its 95 % range (Wilson). Two models are called different only when the range of their difference (Newcombe) does not hold zero; otherwise the page says "Too close to call". A role is a weighted mix of the four kinds:
+
+| Role | Coding | Writing | Instructions | Tools |
+|---|---|---|---|---|
+| Manager | | 20 % | 45 % | 35 % |
+| Developer | 50 % | | 25 % | 25 % |
+| Reviewer | 25 % | 25 % | 50 % | |
+| Researcher | | 25 % | 35 % | 40 % |
+| Writer | | 60 % | 40 % | |
+| Assistant | 25 % | 25 % | 25 % | 25 % |
+
+The kind of role of a program is found by words in its role text. `scorecards.fit(provider_id, model, role)` answers `good`, `ok`, `poor` or `unknown` with a sentence; the page shows it for every program ("Your programs"), and a later team check can call it. Tasks of the user count in a comparison only when both models got the same ones.
+
+**Warnings.** When a program gets another model that did clearly worse for its role than the one before, and when a model did clearly worse than in its own test before. Also in the recorder.
+
+**When it runs.** One test at a time, only while no program has a run, the kill switch is off and no upgrade runs. When a program begins to work, the question that is open is given up and asked again later. A test can be stopped, and goes on after a restart. Three failures in a row end it. Testing new models by themselves is a switch, off by default. Before a test the page says how many questions and tokens it takes, and the cost when a price is known. The cost of tests does not count towards cost rules (13.4).
+
+**Memory and context length** come from Ollama (`/api/show`, `/api/ps`), and only when the server is on this machine or in this network. Other servers do not tell them; then the page says "Not known".
+
+Tables: `admin_scores` (30 tests kept for each model, answers cut at 600 characters), `admin_score_tasks` (at most 50). Settings: `admin_scorecards_auto`, `admin_scorecards_seen` (the model a program had before).
+
+Routes: GET `/api/admin/scorecards`; GET `/api/admin/scorecards/model?provider_id=&model=`; POST `/api/admin/scorecards/run` (`provider_id, model, rounds`), `/stop` (`id`, or all), `/seen` (`program_id`: hides its warning), `/tasks` (`name, kind, task, how: exact | contains | without, answer`); DELETE `/api/admin/scorecards/tasks/{id}`; PUT `/api/admin/scorecards/settings` (`auto`). SSE `admin.scorecards`.
+
+### 13.6 Triggers
+
+`admin/triggers.py` (queue, limits, routes), `admin/trigger_sources.py` (looking at the sources), page `web/js/admin/triggers.js`.
+
+A trigger has a source, a task in the user's words, and a program or a team that does it (for a team: its manager at that moment). It is made switched off. Switching it on shows what starts it, who starts, the task and the limits. What was there before does not count as new.
+
+| Source | How it is looked at |
+|---|---|
+| time | the schedules of routines: every N minutes, hours or days, or five cron fields |
+| folder of the program | every 20 s through the tool daemon; a new name counts once its size is the same in two looks; at most 5000 files, hidden files are left out |
+| email | every 2 min, IMAP over TLS with a checked certificate, read-only, nothing is marked as read; at most 5 messages in one look and 256 KB of each; attachments are only named |
+| code push | every 3 min, the branches of a git server over https, as `git ls-remote` does; no redirects are followed |
+| web form | `POST /hook/<secret>` on the encrypted listener (13.7), form or JSON up to 64 KB; only the hash of the secret is kept |
+
+**From an event to a run.** An event becomes a row in a queue: at most 20 waiting for each trigger, what comes on top is dropped and listed, and what has waited for 24 hours is dropped. A trigger has one run at a time, and limits per hour (6, at most 60) and per day (24, at most 500). All triggers together start at most 60 runs an hour. Nothing starts while the kill switch is on, an upgrade runs, the program is paused, or the program is busy. A time that comes while the last run is not finished is skipped. A failing source is asked less and less often, up to every 4 hours, and its trigger is switched off after 10 failures in a row; also after 5 failed runs in a row.
+
+**What such a run may do.** What arrived was not written by the user. It reaches the model between two lines with a random mark, as information. That alone is no protection, so the server decides: in a run that a trigger started, only a fixed list of tools works without a question (reading, writing files that are not hidden and not in a `bin` folder, looking at the screen or the page, commands whose whole effect is known and that contact nobody). Everything else waits for an approval card, also in a program whose approvals are switched off, and the card says that a trigger started the work. A tool that is added to Cybertron later asks by default. Rules (13.4) apply on top.
+
+**Limits.** A program can put files into the folder that it watches and so start itself again; only the limits stop that. The sender of an email can be faked. Who knows the address of a form can use it. Signatures of web hooks are not checked.
+
+Tables: `admin_triggers`, `admin_trigger_runs` (the contents of an event are deleted when its run starts or it is dropped; rows go after 30 days). Mail passwords and repository keys are kept like the keys of providers, never returned, and hidden in the recorder. Changing the mail server or the account needs the password again.
+
+Routes: GET, POST `/api/admin/triggers` (`name, kind, program_id | unit_id, task, config, secret, per_hour, per_day`); PUT, DELETE `/api/admin/triggers/{id}` (`enabled` too); POST `/api/admin/triggers/{id}/test` (looks at the source, starts nothing); POST `/api/admin/triggers/{id}/address` (form: a new address, shown once); GET `/api/admin/triggers/{id}/runs`. At most 50 triggers. SSE `admin.triggers`.
+
+### 13.7 The connection for other devices
+
+`admin/devices.py`, page part `web/js/admin/devices.js` (shown under Machines, Phones and Triggers).
+
+The pages and the API have no login by default because nobody else reaches them. So another device never gets there. It talks to a second listener on port 7718 (7719 when the pages use 7718), which is off until the user switches it on, speaks TLS 1.2 or newer only, and knows only the routes below and those of 13.6, 13.8 and 13.9. None of the pages and none of `/api/` exist there. Programs cannot reach it: `gridctl` adds a firewall rule for the port next to the one for the pages (`link-port any`).
+
+**Certificate.** It makes its own (P-256, in `link/` of the data folder, readable by the server only). There is no authority for a computer at home, so the pairing link carries the SHA-256 fingerprint, and a device must compare it before it sends anything.
+
+**Pairing.** The user makes a link `cybertron://pair?address=&port=&kind=phone|machine&code=&certificate=`. The code works once and for 10 minutes. `POST /v1/pair {kind, code, name}` answers with a token and a six-digit number. The device can do nothing until the user has confirmed it on the page, where the same number must be shown. A device that is not confirmed within 10 minutes is forgotten. The token (256 bit) is sent as `Authorization: Bearer <id>.<secret>`; only its SHA-256 is kept. Removing a device cuts it off at once, also an open stream. Switching the connection off cuts off all.
+
+Limits: 50 devices, 20 wrong codes or form addresses a minute from one address, 200 requests at the same time, 64 KB for a body except job files. Every pairing, confirmation and removal is logged with category security.
+
+**Where it cannot be reached.** The launcher for the Mac passes only the port of the pages on, and only to the Mac itself, so there other devices cannot connect. Under WSL it needs a forwarded port. On such a computer Cybertron can work for another one (13.8), but cannot be the main one for phones, machines or web forms. The Machines page says so.
+
+Table `admin_devices`; setting `admin_devices` (`on`, `address`). Routes of the page: GET `/api/admin/devices`; PUT `/api/admin/devices/settings`; POST `/api/admin/devices/code` (`kind`); POST `/api/admin/devices/{id}/confirm`; DELETE `/api/admin/devices/{id}`. Routes of a device: POST `/v1/pair`, GET `/v1/me`, POST `/v1/unpair`.
+
+### 13.8 Extra machines
+
+`admin/machines.py` (hands out jobs), `admin/worker.py` (does them), page `web/js/admin/machines.js`.
+
+A worker is another Cybertron, on a Mac, a PC or a Linux server. It connects to the main one and never the other way round, so it works behind a router and in a virtual machine. On the worker the user pastes the pairing link and chooses the program that does the jobs.
+
+**A job** is a text of up to 20,000 characters, up to 20 files of up to 200 MB from the home of a program, and the wish for a certain machine or for a graphics card. It leaves this computer only after a yes to exactly this job: in the dialog of the page, or on the approval card when a program uses the tool `machine_job`. That tool always asks, also in a program whose approvals are switched off. `machine_job_result` reads the state and the result. Both tools exist only while a machine is paired.
+
+**On the worker** the job is a message to the chosen program. It runs in that program's sandbox, with its model, its approval mode and the rules of the worker. The main computer decides what is asked, never how much is allowed. Files go to `~/work/<number>`; what the program puts into `results` there is sent back, to `~/jobs/<number>/results` of the program that asked. The result is marked as written by a program.
+
+**Order and failures.** A worker does one job at a time and waits for the next one with a request that stays open for 25 seconds. At most 30 jobs are open, and the last 200 are kept. A job that did not arrive is sent again, at most three times. A job whose worker was restarted fails and is not started twice. Cancel, and the kill switch on either side, stop it.
+
+**Not covered.** A program is not moved as a whole: its desktop, its brain and its conversation stay where they are, and jobs are what is spread. A job is not divided over several machines. The worker reports processors, memory and NVIDIA graphics cards (`nvidia-smi`); other cards are not noticed.
+
+Tables `admin_jobs`, `admin_work`; setting `admin_worker`. Routes of the page: GET `/api/admin/machines`; POST `/api/admin/machines/jobs`; GET `/api/admin/machines/jobs/{id}`; POST `/api/admin/machines/jobs/{id}/cancel`; POST `/api/admin/machines/worker/pair`; PUT, DELETE `/api/admin/machines/worker`. Routes of a worker: POST `/v1/work/next`, `/v1/work/{id}/report`, `/v1/work/leave`; GET `/v1/work/{id}/files/{n}`; PUT `/v1/work/{id}/results/{name}`. SSE `admin.machines`.
+
+### 13.9 Phones
+
+`admin/phones.py`, page `web/js/admin/phones.js`. This is the part that a later app for iOS or Android talks to. No hosted service takes part: the app holds a stream open or asks from time to time. A push that wakes a sleeping phone needs the services of Apple or Google and is not part of this.
+
+| Route | |
+|---|---|
+| GET `/v1/alerts?after=<cursor>` | new alerts, everything that waits for an answer, the programs and whether they work, the kill switch |
+| GET `/v1/stream` | server-sent events `alert`, a sign of life every 25 seconds |
+| POST `/v1/approvals/{id}` | `decision` approve or deny, and the `nonce` of the alert |
+| POST `/v1/programs/{id}/stop` | stops the run of a program |
+| POST `/v1/kill` | the kill switch, on only |
+
+Alerts are: an approval is needed, it was answered, a run has finished, failed or reached its step limit. The last 200 are kept in memory. The cursor changes with every start of the server; an old one gives everything.
+
+An answer goes through `Runtime.resolve_approval`, as a click in the browser does, with the same checks. The nonce ties it to exactly what was shown, so an answer that was recorded or comes late does nothing. A phone can do less than the browser: it cannot allow a tool for good, change a setting, give work, or switch the kill switch off, and what is too long to show (3,000 characters) it can only deny. Every action is logged with the name of the phone. Secrets are hidden in what it gets.
+
+POST `/api/admin/phones/{id}/test` sends a test alert.
+
+### 13.10 Role suggestions
+
+`admin/suggestions.py`, page `web/js/admin/suggestions.js`.
+
+**A review** looks at the runs of a program since its last review in which something failed, was denied or ran out of steps (at most the last 10, 24,000 characters, secrets hidden), and asks the program's own model for at most five small changes to its instructions, the brain file `IDENTITY.md`. When nothing went wrong, no model is asked. The user starts a review, or switches on that they start by themselves: after runs with problems, when the program is free, at most every 6 hours. That switch is off by default.
+
+**A suggestion** is an exact text that occurs once in the instructions, what stands there afterwards (at most 2,000 characters), and a reason. One that does not fit, or was decided before, is dropped. The page shows the difference line by line.
+
+**Nothing changes without a click.** What the model read can come from a web page or a mail, and can try to get itself into the instructions. So a suggestion is only stored. Accepting it sends the hash of the instructions the user has seen; the server writes only when they are still the same. Fixed checks mark suggestions that speak of approvals, passwords, addresses, commands, hiding something or ignoring something. A program has no tool and no route for any of this.
+
+**Undo.** An accepted change can be taken back. When the instructions were changed elsewhere since, only this part is taken back; when its place was changed too, the page says so.
+
+Tables `admin_reviews` (20 for each program), `admin_suggestions` (200); setting `admin_suggestions_auto`. Routes: GET `/api/admin/suggestions`; PUT `/api/admin/suggestions/settings` (`auto`); POST `/api/admin/suggestions/review` (`program_id`), `/{id}/accept` (`hash`), `/{id}/reject`, `/{id}/undo`. SSE `admin.suggestions`.
 ## 14. Use GPU
 
 Programs can have models trained on the GPU of the computer that Cybertron runs on. The VM has no access to the GPU. A service on

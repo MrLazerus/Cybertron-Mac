@@ -333,8 +333,26 @@ def change(port: int) -> None:
     # Use GPU: a program that may ask for it, and GPU hours for the unit.
     call(port, "PUT", "/api/programs/%d" % third, {"host_gpu_tools": True})
     call(port, "PUT", "/api/gpu/units/%d" % made["created"]["unit_ids"][0], {"hours": 2.5})
+    change_admin(port, first, provider)
     tidy(port)
     call(port, "POST", "/api/kill", {"on": True})
+
+
+def change_admin(port: int, program: int, provider: int) -> None:
+    """The admin power features (SPEC section 13): something in each of their tables and settings that needs no
+    other computer. The older version knows none of them, and must not be disturbed."""
+    at = "/api/admin/"
+    call(port, "PUT", at + "recorder/settings", {"days": 20})
+    call(port, "POST", at + "rules", {"text": "Never delete anything outside Projects"})
+    call(port, "POST", at + "triggers", {"kind": "schedule", "name": "Morning", "task": "Look around.", "program_id": program,
+                                         "config": {"schedule": "0 5 * * *"}})
+    call(port, "PUT", at + "triggers/1", {"enabled": True})
+    call(port, "POST", at + "scorecards/tasks", {"name": "Own", "kind": "writing", "task": "Say hello", "answer": "hello"})
+    call(port, "POST", at + "scorecards/run", {"provider_id": provider, "model": "mock-1", "rounds": 1})
+    call(port, "POST", at + "scorecards/stop", {})
+    call(port, "PUT", at + "suggestions/settings", {"auto": True})
+    call(port, "POST", at + "suggestions/review", {"program_id": program})
+    call(port, "POST", at + "snapshots/%d" % program, {})
 
 
 def tidy(port: int) -> None:

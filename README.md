@@ -585,6 +585,30 @@ files stay until you or the program delete them.
 
 Logins you perform stay in that program's browser profile (`~/.cybertron/chrome-profile`).
 
+## Power features
+
+All of these are in **Settings**. Nothing here needs a terminal, and every switch has an **i** button that says what it does, what it changes and how to undo it. Only the flight recorder and the automatic snapshots are on from the start.
+
+**Flight recorder.** Shows for every run each model call, tool, file change and approval, with the time and the cost. Replay walks through a run step by step; it only shows, and never does anything again. It keeps 30 days and 200 MB (both can be changed). Type in what your models cost under *Prices* to see dollars. Passwords and keys that Cybertron knows are hidden; a password that you typed into a chat as an ordinary word cannot be recognized.
+
+**Log forwarding.** Sends the events to a log collector such as Splunk or Elastic, as syslog (RFC 5424) over TLS. Choose which kinds go out. Message contents stay here unless you switch them on. While the collector is away, events wait on disk. *Test* sends one event and says how it went.
+
+**Snapshots.** Before risky steps Cybertron keeps the files of a program as they are. Under a program's *Snapshots* you can see what going back would change, and go back with one click. The state before that is kept too, so going back can itself be undone. Snapshots cover the home folder of the program. They do not cover what a program with sudo changed elsewhere, or anything it did on the internet.
+
+**Rules.** Write a rule in your own words, such as "Never delete anything outside Projects" or "Ask me before anything costs over $5". Before you save it you see exactly what will be enforced. A rule that cannot be turned into an exact check is marked *Guidance only*: programs are told about it, but nothing stops them. Try a rule with *Test*. An AI can look at risky actions too, but only to ask you more often, never less.
+
+**Model scorecards.** Short tests of your own models, with answers that can be checked, such as whether code gives the right result. Each model has a tab with its scores, speed, memory use and history. When two models are too close to call, it says so. Tests run while no program works. With a paid provider they cost tokens; you see how many first.
+
+**Triggers.** Let work start at a time, or when a file, an email, new code or a web form arrives. A trigger is off until you switch it on, and has a limit per hour and per day. In work that a trigger started, every step that could reach something outside waits for your approval, even in a program that otherwise does not ask.
+
+**Machines.** Another computer with Cybertron can do jobs for this one, for example a PC with a big graphics card. Make a pairing link here, paste it there under *This computer as a worker*, compare the two numbers and confirm. Every job needs your yes. The main computer must be reachable in your network on port 7718. On a Mac, and on Windows with WSL, Cybertron runs in a virtual machine that only this computer reaches, so there it can be the worker but not the main one.
+
+**Phones.** The side of Cybertron that a phone app will use for alerts, approve, deny and stop. The apps come later.
+
+**Role suggestions.** A program looks back at what went wrong and suggests changes to its own instructions. You see each change before you accept it, and can take it back. Nothing changes by itself.
+
+What these features do not protect against is in [SPEC.md](SPEC.md), section 13.
+
 ## Security model and its limits
 
 What Cybertron enforces:
