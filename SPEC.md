@@ -1638,6 +1638,12 @@ the audit log and to the flight recorder. New data is only in tables and setting
 recorder is told is kept in memory and written afterwards with its own time (`maintenance_over`); and other devices get 503, except for the
 kill switch, which ends the copying as it does in the browser, and the files of a job, which are not in the database. The copying does not start while files are put back to a snapshot (`Admin.busy`).
 
+**Together with Use GPU (section 14).** A rule, or the limits of a trigger, can ask about any `gpu_*` tool, also about one that otherwise
+only looks; that card has no `gpu` part. Where both want a question there is one card, and "always" is refused either way. Rules about files
+cover `gpu_dataset_upload` (reads) and `gpu_artifact_fetch` (changes), whose paths count from the home folder. A phone can deny a GPU job but
+not approve it, because it does not get the whole card. Work that a trigger or another machine has started cannot ask for a job at all. A
+desktop that a restore starts again gets a fresh private `/dev`, as with `desktop-restart`.
+
 ### 13.1 Flight recorder
 
 `admin/recorder.py`, page `web/js/admin/recorder.js`. The runtime tells it about every step (`Admin.note`), the audit log about every entry (`audit.listener`). It writes one row per event and never starts, repeats or changes anything: a replay is a walk over stored rows in the page.
@@ -1892,6 +1898,7 @@ POST `/api/admin/phones/{id}/test` sends a test alert.
 **Undo.** An accepted change can be taken back. When the instructions were changed elsewhere since, only this part is taken back; when its place was changed too, the page says so.
 
 Tables `admin_reviews` (20 for each program), `admin_suggestions` (200); setting `admin_suggestions_auto`. Routes: GET `/api/admin/suggestions`; PUT `/api/admin/suggestions/settings` (`auto`); POST `/api/admin/suggestions/review` (`program_id`), `/{id}/accept` (`hash`), `/{id}/reject`, `/{id}/undo`. SSE `admin.suggestions`.
+
 ## 14. Use GPU
 
 Programs can have models trained on the GPU of the computer that Cybertron runs on. The VM has no access to the GPU. A service on

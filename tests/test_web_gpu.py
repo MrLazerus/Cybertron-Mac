@@ -546,9 +546,10 @@ class GpuStaticTests(unittest.TestCase):
     def source(self, name):
         return strip_js_comments((WEB / "js" / name).read_text(encoding="utf-8"))
 
-    def test_the_tab_is_between_storage_and_audit_log(self):
+    def test_the_tab_is_after_storage_and_before_the_audit_log(self):
         ids = re.findall(r"\{ id: '([\w-]+)', label:", self.source("views/settings.js"))
-        self.assertEqual(ids[ids.index("storage"):ids.index("audit") + 1], ["storage", "gpu", "audit"])
+        self.assertEqual(ids[ids.index("storage"):][:2], ["storage", "gpu"])
+        self.assertIn("audit", ids[ids.index("gpu"):])
         self.assertIn("{ id: 'gpu', label: 'Use GPU'", self.source("views/settings.js"))
 
     def test_it_is_turned_on_only_through_the_question(self):

@@ -119,6 +119,7 @@ class EverySwitchTests(unittest.TestCase):
                 buttons = len(re.findall(r"(?<!function )\b(?:withInfo|infoButton|infoIcon|infoTip)\(", text))
                 found[name] = (switches, buttons)
         self.assertEqual(found, {
+            "admin/common.js": (1, 1),              # toggle(), every switch of the admin pages (SPEC section 13)
             "feature-toggle.js": (1, 2),            # one in each of withInfo() and featureToggle()
             "info.js": (1, 1),                      # infoToggle(), the switches of Settings > Storage
             "views/teams-parts.js": (1, 2),         # one in each of withInfo() and switchRow()

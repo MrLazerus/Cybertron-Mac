@@ -29,7 +29,7 @@ RETRY_S = (60.0, 1800.0)        # finishing a restore that was cut off
 AT_ONCE = 4
 CHANGES, DESTROYS = 1, 2
 RISK = {"file_write": CHANGES, "file_edit": CHANGES, "desktop_click": CHANGES, "desktop_type": CHANGES, "desktop_key": CHANGES,
-        "desktop_launch": CHANGES}
+        "desktop_launch": CHANGES, "gpu_artifact_fetch": CHANGES}
 SHELL = ("shell_exec", "shell_background")
 RESTORED = ("[Cybertron] The user has put the files in your home folder back to how they were at %s. Files you have made or changed since "
             "then may be gone or different. Look before you rely on them.")

@@ -90,7 +90,8 @@ class Phones(Feature):
 
     def _approval(self, approval: dict) -> dict:
         """What is asked, without secrets, and short enough for a phone. ``cut``: not everything is shown, and only the browser
-        can approve. That is so too when something was hidden: it need not have been a secret."""
+        can approve. That is so too when something was hidden: it need not have been a secret. And for a GPU job, whose card
+        (time, memory, warnings) is not sent to the phone."""
         whole = approval.get("args") or {}
         args = self.admin.redactor.value(whole)
         text = clip(args, ARGS_CHARS)
@@ -98,7 +99,7 @@ class Phones(Feature):
         nonce = self._nonces.setdefault(number, secrets.token_urlsafe(16))
         rule = approval.get("rule")
         return {"id": number, "program_id": approval.get("program_id"), "program": self._name(approval.get("program_id")), "tool": approval.get("tool"),
-                "args": serialize.loads(text, {}), "cut": args != whole or len(json.dumps(args, ensure_ascii=False, default=str)) > ARGS_CHARS,
+                "args": serialize.loads(text, {}), "cut": bool(approval.get("gpu")) or args != whole or len(json.dumps(args, ensure_ascii=False, default=str)) > ARGS_CHARS,
                 "why": self.admin.redactor.text(rule.get("text") or "") if isinstance(rule, dict) else "", "created_at": approval.get("created_at"), "nonce": nonce}
 
     def _open_approvals(self) -> list[dict]:

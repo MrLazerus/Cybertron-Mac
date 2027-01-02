@@ -2619,6 +2619,7 @@ def cmd_snapshot_restore(slug: str, number: str, max_mb: int, force: bool) -> di
             if read_conf(slug):             # it may have been deleted meanwhile
                 firewall_ensure(slug)
                 ensure_program_tmp(slug)
+                ensure_program_dev(slug, fresh=True)
                 start_units(slug)
         finally:
             release()

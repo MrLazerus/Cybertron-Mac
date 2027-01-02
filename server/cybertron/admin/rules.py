@@ -14,6 +14,8 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+from cybertron_common import hostgpu
+
 from .. import audience, serialize, team_tools
 from ..api_util import ApiError, as_bool, as_str, json_response, path_int, read_json
 from . import ASK, BLOCK, GO, Feature, Verdict, ask, prices, strictest
@@ -26,7 +28,8 @@ log = logging.getLogger("cybertron.admin.rules")
 MAX_RULES = 100
 SHELL = ("shell_exec", "shell_background")
 HANDS = ("desktop_click", "desktop_type", "desktop_key", "desktop_launch")      # can do anything a person at the screen can
-FILE_TOOLS = {"file_read": "read", "file_list": "read", "image_view": "read", "file_write": "change", "file_edit": "change"}
+FILE_TOOLS = {"file_read": "read", "file_list": "read", "image_view": "read", "file_write": "change", "file_edit": "change",
+              "gpu_dataset_upload": "read", "gpu_artifact_fetch": "change"}
 GROUP_PREFIX = {"browser": ("browser_",), "desktop": ("desktop_",), "shell": ("shell_exec", "shell_background"), "mcp": ("mcp__",),
                 "team": tuple(sorted(team_tools.SENDING_TOOLS)), "memory": ("memory_write",)}
 AI_TOOLS = (*SHELL, "file_write", "file_edit", "browser_type", "browser_eval", "desktop_type", "desktop_launch", "team_send", "team_task")
@@ -468,7 +471,7 @@ class _Call:
         """A change to a file that makes later commands do something else: the next harmless one would run it. ``deep``: hidden
         files and folders everywhere, not only at the top of the home folder."""
         if self.name in FILE_TOOLS:
-            effects = [shell_judge.Effect(FILE_TOOLS[self.name], str(self.args.get("path") or "."))]
+            effects = [self._file()]
         else:
             effects = self.judged().effects if self.name in SHELL else []
         effects = [e for e in effects if e.access != "read"][:151]
@@ -482,6 +485,12 @@ class _Call:
             return self._hidden(where, home, effect) or deep and any(
                 part.startswith(".") or part == "bin" for spot in (where["location"], where["real"]) if _within(spot, home) for part in spot[len(home):].split("/"))
         return (None, HIDDEN) if any(found(e) for e in effects) else None
+
+    def _file(self) -> shell_judge.Effect:
+        path = str(self.args.get("path") or ".")
+        if self.name in hostgpu.TOOLS:          # these count from the home folder, wherever the shell is
+            path = "~/" + path
+        return shell_judge.Effect(FILE_TOOLS[self.name], path)
 
     def _home(self) -> str:
         return "/home/program-" + str(self.program.get("slug") or "")
@@ -544,8 +553,7 @@ class _Call:
     async def _files(self, check: dict) -> tuple[bool, str] | None:
         effects, unknown, firm = [], "", ""
         if self.name in FILE_TOOLS:
-            access = FILE_TOOLS[self.name]
-            effects = [shell_judge.Effect(access, str(self.args.get("path") or "."))]
+            effects = [self._file()]
         elif self.name in SHELL:
             judged = self.judged()
             effects, unknown = judged.effects, judged.unknown
