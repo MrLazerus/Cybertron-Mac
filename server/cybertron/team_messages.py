@@ -225,13 +225,20 @@ class TeamMessages:
             changed |= self._close_escalation(after, row, self._with_its_chain(row, row["why"], row["starter"]))
         # Time. A request that was opened once keeps the later limit, also if it has to wait again.
         finish = _ago(limits["finish_days"] * 86400)
-        for row in db.q("SELECT * FROM team_escalations WHERE state='open' AND created_at < ?", (finish,)):
-            changed |= self._close_escalation(after, row, "expired", tell=True)
-        for row in db.q(f"SELECT id FROM team_messages WHERE state IN ('waiting','opened') AND ("
+        for row in db.q(f"SELECT {_LIGHT} FROM team_messages WHERE state IN ('waiting','opened') AND ("
                         f"(kind IN {_REQ} AND opened_at IS NULL AND created_at < ?) OR (kind IN {_REQ} AND opened_at < ?) "
                         f"OR (kind NOT IN {_REQ} AND state='waiting' AND created_at < ?))",
                         (_ago(limits["open_hours"] * 3600), finish, finish)):
-            changed |= self._end(after, row["id"], "expired")
+            if self._end(after, row["id"], "expired"):
+                changed = True
+                # The items that were written for it close too, answered or not: an answer that is given or delivered
+                # later would start a run for a request that has ended. The program is not told: it has nothing left
+                # to do for them.
+                for item in self._items_for(row) if row["kind"] in REQUESTS else ():
+                    self._close_escalation(after, item, "request")
+        # After the requests: an item that goes with its request starts no run that says it was not answered in time.
+        for row in db.q("SELECT * FROM team_escalations WHERE state='open' AND created_at < ?", (finish,)):
+            changed |= self._close_escalation(after, row, "expired", tell=True)
         # Whoever asked hears that a request ended without a reply he can read.
         for row in db.q(f"SELECT m.* FROM team_messages m JOIN team_chains c ON c.id=m.chain_id AND c.state='open' "
                         f"WHERE m.kind IN {_REQ} AND m.state NOT IN ('waiting','opened') AND m.quiet=0 AND m.from_id IS NOT NULL "
@@ -338,34 +345,48 @@ class TeamMessages:
             db.x("UPDATE team_messages SET quiet=1 WHERE id=?", (row["reply_to"],))     # its work here has ended
             self._end(after, row["id"], "blocked", reason)
 
-    def _cancel(self, after: _After, request: dict, reason: str) -> None:
-        """Its sender has no use for the answer: it ends, and so does what its receiver passed on for it."""
-        db, receiver, chain_id = self.db, request["to_id"], request["chain_id"]
-        # Asked before anything ends: while it is open and waits for nothing that was passed on, every wake run of
-        # its level counts as working on it (``_worked_on``), also one that never opened it.
-        lone = request["state"] == "opened" and not self._passed_on(request)
-        if not self._end(after, request["id"], "cancelled", reason, quiet=True) or receiver is None:
-            return
-        # What it passed on for this one is what it sent since it opened it
-        #  - in a run at the level of this request: a run for a question works on no task, and a run for a task on
-        #    no question. So a task that its sender gave meanwhile is not taken for one that was passed on for a
-        #    question, and the cascade does not come round and end what nobody called off;
-        #  - and before it opened another request of that level which it still has open: what it sent after that
-        #    may be for the other one. (All of it, if there is none. Nothing, if it had one of those open before
-        #    this one.) Two tasks that are called off one after the other leave nothing behind that way, whichever
-        #    goes first.
-        # A task takes with it what was sent at the lower level, too, unless its receiver has a question open that
-        # this can be for: otherwise an item or a request for a question that is answered already would stay, and
-        # with it the work it leads to. Never the other way round: what a run with all tools sent does not go with
-        # a question.
-        full = int(request["level"] == FULL)
+    def _sent_for(self, request: dict) -> tuple:
+        """What counts as passed on for a request that has just ended, as the parameters (chain, receiver, after this
+        number, before this number, both levels?, level) of the queries that look for it: what its receiver sent, or
+        put on the user's list, since it opened it
+
+        - in a run at the level of this request: a run for a question works on no task, and a run for a task on no
+          question. So a task that its sender gave meanwhile is not taken for one that was passed on for a question,
+          and the cascade does not come round and end what nobody called off;
+        - and before it opened another request of that level which it still has open: what it sent after that may be
+          for the other one. (All of it, if there is none. Nothing, if it had one of those open before this one.)
+          Two tasks that are called off one after the other leave nothing behind that way, whichever goes first.
+
+        A task takes with it what was sent at the lower level, too, unless its receiver has a question open that this
+        can be for: otherwise an item or a request for a question that is answered already would stay, and with it the
+        work it leads to. Never the other way round: what a run with all tools sent does not go with a question."""
+        db, receiver, chain_id, full = self.db, request["to_id"], request["chain_id"], int(request["level"] == FULL)
         other = db.one(f"SELECT MIN(COALESCE(opened_no, 0)) AS n FROM team_messages WHERE chain_id=? AND to_id=? AND kind IN {_REQ} "
                        "AND state IN ('waiting','opened') AND opened_at IS NOT NULL AND (COALESCE(level, '')='full')=?",
                        (chain_id, receiver, full))["n"]
         both = int(bool(full) and db.one(
             f"SELECT 1 AS n FROM team_messages WHERE chain_id=? AND to_id=? AND kind IN {_REQ} AND state IN ('waiting','opened') "
             "AND opened_at IS NOT NULL AND COALESCE(level, '') != 'full' LIMIT 1", (chain_id, receiver)) is None)
-        since = (chain_id, receiver, request["opened_no"], other if other is not None else 2 ** 62, both, full)
+        return chain_id, receiver, request["opened_no"], other if other is not None else 2 ** 62, both, full
+
+    def _items_for(self, request: dict) -> list[dict]:
+        """The items that the receiver of a request which has just ended has put on the user's list for it."""
+        if request["opened_no"] is None or request["to_id"] is None:
+            return []
+        return self.db.q("SELECT * FROM team_escalations WHERE chain_id=? AND program_id=? AND sent_no > ? AND sent_no < ? "
+                         "AND (? OR (COALESCE(level, '')='full')=?) ORDER BY id", self._sent_for(request))
+
+    def _cancel(self, after: _After, request: dict, reason: str, quiet: bool = True) -> None:
+        """Nobody has a use for the answer: it ends, and so does what its receiver passed on for it. ``quiet``: its
+        sender is not told, because it was the sender who called it off. What was passed on always ends quietly."""
+        db, receiver, chain_id = self.db, request["to_id"], request["chain_id"]
+        # Asked before anything ends: while it is open and waits for nothing that was passed on, every wake run of
+        # its level counts as working on it (``_worked_on``), also one that never opened it.
+        lone = request["state"] == "opened" and not self._passed_on(request)
+        if not self._end(after, request["id"], "cancelled", reason, quiet=quiet) or receiver is None:
+            return
+        full, since = request["level"] == FULL, self._sent_for(request)
+        items = self._items_for(request)                # before the cascade, which can end what the rule looks at
         about = {request["id"]}                         # ... and every answer to what it passed on
         if request["opened_no"] is not None:
             about |= {row["id"] for row in db.q(
@@ -383,8 +404,7 @@ class TeamMessages:
             # ... and what it has put on the user's list since, with the word that such an item was closed. For the
             # item it is always the task that was called off: a reset or a delete happened to the program that gave
             # the task, not to the one that wrote the item.
-            for row in db.q("SELECT * FROM team_escalations WHERE chain_id=? AND program_id=? AND sent_no > ? AND sent_no < ? "
-                            "AND (? OR (COALESCE(level, '')='full')=?)", since):
+            for row in items:
                 self._close_escalation(after, row, "sender")
                 if row["told_by"] is not None:
                     self._end(after, row["told_by"], "blocked", reason)
@@ -402,7 +422,7 @@ class TeamMessages:
                         "AND user_wrote=0 AND COALESCE(started_by, '') != 'answer'", (receiver, chain_id)):
             ids = {i for i in serialize.loads(run["named"], []) if isinstance(i, int)}
             ids |= {r["message_id"] for r in db.q("SELECT message_id FROM team_opened WHERE team_run_id=?", (run["id"],))}
-            on_it = bool(ids & about) or (lone and (run["level"] == FULL) == bool(full))
+            on_it = bool(ids & about) or (lone and (run["level"] == FULL) == full)
             if on_it and not any(self._is_work(i) for i in ids - about) and (run["level"] == FULL) not in needed:
                 after.stop.setdefault(run["id"], "cancelled")
 
@@ -414,20 +434,27 @@ class TeamMessages:
 
     def recheck(self, rules: Policy) -> dict:
         """The rules have changed, as part of the change that is open now. What they no longer allow ends at
-        once; what only waits for the user goes on waiting. Returns what ended, without any text."""
+        once; what only waits for the user goes on waiting. A request ends as if it had been called off: the run
+        that works on it stops, its items close, and what was passed on for it ends, too (``_cancel``). Only its
+        sender is told, who did not do it. Returns everything that ended, without any text."""
         out: dict[str, list[dict]] = {"ending": [], "blocked": []}
         if rules.org.problems:
             return out
         with self.change() as after:
-            for row in self.db.q(f"SELECT {_LIGHT} FROM team_messages WHERE kind != 'outcome' AND (state='waiting' "
-                                 f"OR (state='opened' AND kind IN {_REQ}))"):
+            rows = self.db.q(f"SELECT {_LIGHT} FROM team_messages WHERE kind != 'outcome' AND (state='waiting' "
+                             f"OR (state='opened' AND kind IN {_REQ})) ORDER BY id")
+            for row in rows:
                 # What was opened has been read already. Only its two ends still count.
                 via = self._via(row) if row["state"] == WAITING else ()
                 if not self._decide(rules, row, via, preview=True).lasting:
                     continue
-                request = row["kind"] in REQUESTS
-                if self._end(after, row["id"], "cancelled" if request else "blocked", "policy"):
-                    out["ending" if request else "blocked"].append({
+                if row["kind"] in REQUESTS:
+                    self._cancel(after, row, "policy", quiet=False)
+                else:
+                    self._end(after, row["id"], "blocked", "policy")
+            for row in rows:                            # also what ended because of another one
+                if self.db.one("SELECT state FROM team_messages WHERE id=?", (row["id"],))["state"] not in (WAITING, OPENED):
+                    out["ending" if row["kind"] in REQUESTS else "blocked"].append({
                         "id": row["id"], "chain_id": row["chain_id"], "kind": row["kind"], "from_name": row["from_name"], "to_name": row["to_name"]})
             after.poke = True
         return out
@@ -509,6 +536,9 @@ class TeamMessages:
             row = self.db.one("SELECT * FROM team_runs WHERE id=?", (run.id,)) or {}
             ids |= {i for i in serialize.loads(row.get("named"), []) if isinstance(i, int)}
             ids |= set(self._led_to(row))               # the user's answer is about these, opened or not
+            item = self._answer_of(row)
+            if item is not None:                        # ... and the item was written after reading these
+                ids |= {m["id"] for m in self._read_for(item["program_id"], item["team_run_id"], item["chain_id"], item["sent_no"])}
         messages = []
         for message_id in sorted(ids):
             row = self.db.one("SELECT m.kind, m.reply_to, m.from_name, q.to_name FROM team_messages m LEFT JOIN team_messages q "
@@ -938,12 +968,17 @@ class TeamMessages:
             raise TeamError("There is no open request with that number that you have read. It may have been answered already, or "
                             "ended.", "no_request")
         row = self._own_run(run)
-        self._may_send(row)             # also when the request belongs to another chain
+        self._may_send(row)
         if request["kind"] == TASK and row["level"] != FULL:
             # Its sender reads the reply with all tools, as the result of work. A run that may only look things up
             # was not started for that work, and whoever asked the question must not be able to end it.
             raise TeamError("Not possible in this run: you can look things up, but not finish a task. Only a run that works on "
                             "task %d can finish it." % request["id"], "read_only")
+        if row["kind"] == WAKE and request["chain_id"] != row["chain_id"]:
+            # Whoever started this run, by a message or by an answer to an item, has nothing to do with that request.
+            # A run of the program's own has no chain that it was started for, and may finish what is open.
+            raise TeamError("Not possible in this run: request %d does not belong to the messages that this run is about. Only a "
+                            "run that works on it can finish it." % request["id"], "other_chain")
         chain = db.one("SELECT state FROM team_chains WHERE id=?", (request["chain_id"],))
         if chain is None or chain["state"] != OPEN:
             raise TeamError("The messages this request belongs to were stopped.", "chain_closed")
@@ -1188,29 +1223,33 @@ class TeamMessages:
         if hop > limits["hops"]:
             raise TeamError("Not put on the list: this chain of messages has gone back and forth %d times, which is the limit. "
                             "Finish with what you have." % limits["hops"], "limit", limit="hops")
-        if db.one(f"SELECT COUNT(*) AS n FROM team_escalations WHERE program_id=? AND state IN {_LIVE}", (me,))["n"] >= team_tools.MAX_OPEN_ITEMS:
-            raise TeamError("Not put on the list: %d of your items there still wait for the user or for their answer to reach you, "
-                            "which is the limit. Finish what you can do without it." % team_tools.MAX_OPEN_ITEMS, "limit", limit="open_items")
-        recent = "program_id=? AND created_at > ?"              # rows from the future count too, as for messages
-        if db.one(f"SELECT COUNT(*) AS n FROM team_escalations WHERE {recent}", (me, _ago(3600)))["n"] >= limits["escalations_per_hour"]:
-            oldest = db.one(f"SELECT created_at FROM team_escalations WHERE {recent} ORDER BY created_at DESC LIMIT 1 OFFSET ?",
-                            (me, _ago(3600), limits["escalations_per_hour"] - 1))["created_at"]
-            raise TeamError("Not put on the list: you have done that %d times within an hour, which is the limit. Try again after %s."
-                            % (limits["escalations_per_hour"], self._in_an_hour(oldest)), "limit", limit="escalations_per_hour")
-        now, program = serialize.now_iso(), org.programs[me]
-        chain_id = self._chain_of(after, run, row, program.name, now)
         # The level of the run that writes it, as far as it lasts: the next item after an answer is again what the
         # first one was, so that the permission is asked for each time and the question behind it stays its request.
         level = self._lasting(row)
+        # Two allowances of the same size: one for items that another program's question led to, and one for those of
+        # tasks and of the program's own work. Whoever may only ask cannot use up the places that work needs.
+        mine, asked = (me, int(level == FULL)), "" if level == FULL else " that questions of other programs led to"
+        same = "program_id=? AND (COALESCE(level, '')='full')=?"
+        if db.one(f"SELECT COUNT(*) AS n FROM team_escalations WHERE {same} AND state IN {_LIVE}", mine)["n"] >= team_tools.MAX_OPEN_ITEMS:
+            raise TeamError("Not put on the list: %d of your items there%s still wait for the user or for their answer to reach you, "
+                            "which is the limit. Finish what you can do without it." % (team_tools.MAX_OPEN_ITEMS, asked),
+                            "limit", limit="open_items")
+        recent = same + " AND created_at > ?"                   # rows from the future count too, as for messages
+        if db.one(f"SELECT COUNT(*) AS n FROM team_escalations WHERE {recent}", (*mine, _ago(3600)))["n"] >= limits["escalations_per_hour"]:
+            oldest = db.one(f"SELECT created_at FROM team_escalations WHERE {recent} ORDER BY created_at DESC LIMIT 1 OFFSET ?",
+                            (*mine, _ago(3600), limits["escalations_per_hour"] - 1))["created_at"]
+            raise TeamError("Not put on the list: you have done that %d times within an hour%s, which is the limit. Try again after %s."
+                            % (limits["escalations_per_hour"], " for items" + asked if asked else "", self._in_an_hour(oldest)),
+                            "limit", limit="escalations_per_hour")
+        now, program = serialize.now_iso(), org.programs[me]
+        chain_id = self._chain_of(after, run, row, program.name, now)
         # What led to it: the requests of this chain that a run with these tools works on. After the user's
         # answer the program may read them again, and no others.
         requests = [m["id"] for m in db.q(f"SELECT id FROM team_messages WHERE chain_id=? AND to_id=? AND kind IN {_REQ} AND state='opened' "
                                           "AND level=? ORDER BY id", (chain_id, me, level))]
         # Whose messages are behind it: those this run has opened, and the earlier runs of this program in the chain.
         # Whatever else the program has ever read is counted for the page from its exposure (``other_exposure``).
-        behind = {m["from_id"] for m in db.q("SELECT m.from_id FROM team_opened o JOIN team_runs r ON r.id=o.team_run_id "
-                                             "JOIN team_messages m ON m.id=o.message_id WHERE r.program_id=? AND (r.id=? OR r.chain_id=?)",
-                                             (me, row["id"], chain_id))} - {me, 0, None}
+        behind = {m["from_id"] for m in self._read_for(me, row["id"], chain_id)} - {me, 0, None}
         origins = [[p, org.programs[p].created_at] for p in sorted(behind) if p in org.programs]
         escalation_id = db.x(
             "INSERT INTO team_escalations(program_id, program_name, program_created, team_run_id, chain_id, level, hop, requests, subject, "
@@ -1225,7 +1264,8 @@ class TeamMessages:
 
     # Why an answer of the user is not delivered any more, where that was not the user's own doing.
     _LOST = {"sender": "the work that the item belonged to was called off first",
-             "chain": "the messages that the item belonged to had ended first"}
+             "chain": "the messages that the item belonged to had ended first",
+             "request": "the request that the item belonged to had expired first"}
 
     def _close_escalation(self, after: _After, item: dict, reason: str, tell: bool = False) -> bool:
         """Close an item that is open or answered. An answer that the program has not got is not delivered any
@@ -1273,6 +1313,13 @@ class TeamMessages:
         answered = self._answer_of(run)
         return FULL if answered is not None and answered["level"] == FULL else READ         # no item: the lower one
 
+    def _read_for(self, program_id: int | None, team_run: int | None, chain_id: int, before: int | None = None) -> list[dict]:
+        """The messages behind an item that this run writes, or has written as number ``before`` in the one order of
+        everything: what the run has opened, and the earlier runs of its program in the chain. Notes and replies too."""
+        return self.db.q("SELECT DISTINCT m.id, m.from_id FROM team_opened o JOIN team_runs r ON r.id=o.team_run_id "
+                         "JOIN team_messages m ON m.id=o.message_id WHERE r.program_id=? AND (r.id=? OR (r.chain_id=? AND r.id < ?)) "
+                         "AND COALESCE(m.opened_no, 0) < ?", (program_id, team_run, chain_id, team_run, 2 ** 62 if before is None else before))
+
     def _led_to(self, run: dict) -> list[int]:
         """The requests that led to the item whose answer has started this run."""
         item = self._answer_of(run)
@@ -1307,7 +1354,8 @@ class TeamMessages:
         "stopped": "This item was closed because its program was stopped while it was working on it.",
         "reset": "This item was closed because its program was reset, and no longer knows what it asked.",
         "deleted": "This item was closed because its program was deleted.",
-        "sender": "This item was closed because the task it belongs to was called off.",
+        "sender": "This item was closed because the work it belongs to was called off.",
+        "request": "This item was closed because the request it belongs to has expired.",
     }
 
     def _too_late(self, item: dict) -> ApiError:

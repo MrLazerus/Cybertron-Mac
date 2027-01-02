@@ -1250,12 +1250,24 @@ class ChangeTests(TeamRunCase):
         self.assertEqual(self.chain(), ("done", None))
         self.assertEqual(self.exposure("Nova"), [])             # an outcome has no text
 
+    async def test_a_cut_stops_a_run_that_has_not_opened_it_yet(self):
+        await self.team("Nova", "Atlas")
+        self.plays["Atlas"] = [lambda body: self.now(self.cut("Nova", "Atlas")) or inbox(), DONE]
+        await self.tell("Nova", send("atlas", text="THE QUESTION"), DONE, inbox(), DONE)
+        self.assertEqual((self.runs(program_id=self.ids["Atlas"])[0]["outcome"], self.states()[0][3]), ("stopped", "cancelled"))
+        self.assertNotIn("THE QUESTION", json.dumps(self.seen["Atlas"]))
+        self.assertEqual((self.outcome_for("Nova")["ended_as"], self.exposure("Atlas")), ("cancelled", []))
+
     async def test_a_cut_before_it_is_opened(self):
+        """The rules are asked once more when a message is opened, whoever has changed them: here nobody has looked
+        at what waits, so the run goes on."""
         await self.team("Nova", "Atlas")
         self.quiet_server()
         await self.act("Nova", "team_send", to="atlas", kind="note", subject="s", text="THE NOTE")
         await self.act("Nova", "team_send", to="atlas", kind="question", subject="s", text="THE QUESTION")
-        self.plays["Atlas"] = [lambda body: self.now(self.cut("Nova", "Atlas")) or inbox(), DONE]
+        self.plays["Atlas"] = [lambda body: self.db.x(
+            "INSERT INTO team_rules(effect, from_kind, from_id, to_kind, to_id, kinds, created_at) VALUES('deny','program',?,'program',?,'*',?)",
+            (self.ids["Nova"], self.ids["Atlas"], "2027-01-01T00:00:00.000Z")) and inbox(), DONE]
         self.deliver()
         await self.rest()
         self.assertNotIn("THE NOTE", json.dumps(self.seen["Atlas"]))

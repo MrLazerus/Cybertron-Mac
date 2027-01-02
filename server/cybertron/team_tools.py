@@ -104,7 +104,9 @@ READ_ONLY_TOOLS = frozenset({
 STATUS_WORDS = {"idle": "idle", "error": "idle", "working": "working", "waiting_user": "waiting for the user",
                 "waiting_approval": "waiting for the user", "paused": "paused", "offline": "offline", "starting": "offline"}
 MAX_TASKS_LISTED = 30
-MAX_OPEN_ITEMS = 10                 # items of one program on the user's list that are not finished
+# Items of one program on the user's list that are not finished: so many that questions of other programs led to,
+# and as many of its tasks and its own work.
+MAX_OPEN_ITEMS = 10
 ANSWER_CHARS = 8000                 # the user's answer to an escalation
 # Below an answer that brings no permission to act. It stays in the conversation, where a later run with all
 # tools reads it again: there it must not look like a "yes".

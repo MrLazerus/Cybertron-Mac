@@ -718,6 +718,11 @@ section 4.3. What to expect once it is on:
 - **A manager can put a matter on your list.** Your answer goes to that program alone, as a new run, and
   is never taken as the answer to something else it has asked you. If a question from another program
   led to the matter, the run with your answer can still only look things up, unless you allow it to act.
+  Matters that questions led to have a limit of their own, so they cannot crowd out those about work.
+- **Cutting a link stops the work that came over it,** with everything that was passed on for it, unless
+  you have written in that run yourself. The matters on your list for that work close, and so do those
+  for a request that has expired. If you had already answered one, you are told that your answer was not
+  delivered.
 - **Two programs with different access need your confirmation** before they can exchange messages, and
   again when the access of one changes or its provider moves, for example from a local model to one in
   the cloud. Another model at the same provider does not count as a difference.

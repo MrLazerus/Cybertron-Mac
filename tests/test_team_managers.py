@@ -681,7 +681,7 @@ class FollowingTests(ManagerCase):
         entry = (await self.log_of("team.cancel"))[-1]
         self.assertEqual((entry["actor"], entry["detail"]), ("program:nova", {"message_id": 1, "chain_id": 1, "to": "atlas"}))
         said = await self.answer_item(1, expect=409)
-        self.assertEqual(said, {"error": "This item was closed because the task it belongs to was called off.", "code": "escalation_closed"})
+        self.assertEqual(said, {"error": "This item was closed because the work it belongs to was called off.", "code": "escalation_closed"})
 
     async def test_a_run_the_user_wrote_in_goes_on(self):
         await self.org()
@@ -1715,7 +1715,7 @@ class EndingTests(ManagerCase):
         await self.rest()
         self.assertEqual(self.states(kind="task"), [("task", "Nova", "Atlas", "stopped"), ("task", "Atlas", "Iris", "cancelled")])
         self.assertEqual((self.item()["state"], self.item()["reason"], self.chain()), ("closed", "sender", ("done", None)))
-        await self.late("This item was closed because the task it belongs to was called off.")
+        await self.late("This item was closed because the work it belongs to was called off.")
         self.assertEqual(self.outcomes("Nova"), [(1, "stopped")])
 
     async def test_delete(self):
@@ -1991,6 +1991,321 @@ class BesideTheUserTests(ManagerCase):
         self.assertIn("USER:\n" + framed(1, "Yes, ORDER-WORD."), runtime_mod.compact.render_transcript(S.history(self.db, self.ids["Nova"])))
         # The key is the server's: the provider does not get it.
         self.assertNotIn("_team_answer", json.dumps(self.seen["Nova"][-1]))
+
+
+class ChangedRulesTests(ManagerCase):
+    """The user cuts a link or changes a rule while somebody works on what was sent over it. That is a call-off,
+    too: the run stops, the items close, and what was passed on ends. Whoever sent it is told."""
+    def outcome_of(self, name):
+        return [r["outcome"] for r in self.runs(kind="wake") if r["program_name"] == name]
+
+    async def test_a_cut_stops_the_work_on_a_task(self):
+        """Atlas works on a task of Nova, has given Iris a part of it and has asked the user. Mara works on another
+        task of Nova in the same chain. Nova and Atlas are cut: all that belongs to the first task ends, and
+        Mara's work goes on."""
+        await self.org("Atlas", "Mara", below=("Iris",))
+        hold = asyncio.Event()
+        self.plays["Atlas"] = [inbox(), calls(("team_task", {"to": "iris", "subject": "s", "text": "t"}),
+                                              ("team_escalate", {"subject": "s", "text": "t"})), {"content": "x", "hold": hold}]
+        self.plays["Iris"] = [inbox(), {"content": "x", "hold": hold}]
+        self.plays["Mara"] = [inbox(), {**reply_to(2, "42", "done"), "hold": hold}, DONE]
+        await self.tell("Nova", calls(("team_task", {"to": "atlas", "subject": "s", "text": "t"}), ("team_task", {"to": "mara", "subject": "s", "text": "t"})),
+                        DONE, wait=False)
+        await self.until(lambda: [len(self.seen.get(n, [])) for n in ("Atlas", "Iris", "Mara")] == [3, 2, 2])
+        self.plays["Nova"] = [inbox(), DONE, inbox(), DONE]
+        preview = await self.change(self.cut("Nova", "Atlas"), dry_run=True)
+        self.assertEqual([(m["id"], m["from_name"], m["to_name"]) for m in preview["requests_ending"]], [(1, "Nova", "Atlas"), (3, "Atlas", "Iris")])
+        self.assertEqual((self.outcome_of("Atlas"), self.item()["state"], [s[3] for s in self.states()]), ([None], "open", ["opened"] * 3))
+        saved = await self.change(self.cut("Nova", "Atlas"))
+        self.assertEqual(saved["requests_ending"], preview["requests_ending"])
+        await self.until(lambda: self.outcome_of("Atlas") == ["stopped"] and self.outcome_of("Iris") == ["stopped"])
+        self.assertEqual(self.outcome_of("Mara"), [None])
+        hold.set()
+        await self.rest()
+        self.assertEqual([(m["from_name"], m["to_name"], m["state"], m["reason"]) for m in self.rows(kind="task")], [
+            ("Nova", "Atlas", "cancelled", "policy"), ("Nova", "Mara", "done", None), ("Atlas", "Iris", "cancelled", "policy")])
+        self.assertEqual((self.outcome_of("Atlas"), self.outcome_of("Iris"), self.outcome_of("Mara")), (["stopped"], ["stopped"], ["done"]))
+        self.assertIn(runtime_mod.STOP_REASONS["cancelled"], self.chat("Atlas", "notice"))
+        # Nova is told, because it was not Nova that did it. Atlas is not: nobody wants that work any more.
+        self.assertEqual((self.outcomes("Nova"), self.rows(kind="outcome", to_name="Atlas"), self.chain()), ([(1, "cancelled")], [], ("done", None)))
+        self.assertEqual((self.item()["state"], self.item()["reason"]), ("closed", "sender"))
+        self.assertEqual((await self.answer_item(1, expect=409))["code"], "escalation_closed")
+
+    async def test_an_answer_on_its_way_is_not_delivered_after_a_cut(self):
+        await self.org("Atlas", below=("Iris",))
+        self.plays["Atlas"] = [inbox(), escalate(), DONE]
+        await self.tell("Nova", task("atlas"), DONE)
+        await self.post("/api/programs/%d/pause" % self.ids["Atlas"])
+        await self.answer_item(1, "Yes, count them.")
+        self.plays["Nova"] = [inbox(), DONE]
+        await self.change(self.cut("Nova", "Atlas"))
+        self.assertEqual((self.item()["state"], self.item()["reason"]), ("closed", "sender"))
+        await self.post("/api/programs/%d/resume" % self.ids["Atlas"])
+        await self.rest()
+        self.assertEqual((self.answers_in("Atlas"), self.runs(started_by="answer")), ([], []))
+        self.assertIn("Your answer to item 1 on your list was not delivered: the work that the item belonged to was called off "
+                      "first, and the item is closed.", self.chat("Atlas", "notice"))
+        self.assertEqual([(e["actor"], e["detail"]["was"], e["detail"]["reason"]) for e in await self.log_of("team.escalation_close")],
+                         [("system", "answered", "sender")])
+
+    async def test_a_rule_for_tasks_leaves_a_question_alone(self):
+        """Nova may not give Atlas tasks any more, and may still ask. The item for the question stays."""
+        await self.org("Atlas", below=("Iris",))
+        self.quiet_server()
+        await self.run_of("Nova", "full", ("team_task", {"to": "atlas", "subject": "One", "text": "Count the bolts."}),
+                          ("team_send", {"to": "atlas", "kind": "question", "subject": "Bolts", "text": "Which ones are new?"}), own=True)
+        await self.run_of("Atlas", "full", ("team_task", {"to": "iris", "subject": "Count", "text": "Count shelf 1."}))
+        await self.run_of("Atlas", "read", ("team_escalate", {"subject": "Bolts", "text": "Which ones are new?"}))
+        await self.change(self.rule("deny", "Nova", "Atlas", "task"))
+        self.assertEqual(([m["state"] for m in self.rows(kind="task")], self.rows(kind="question")[0]["state"], self.item()["state"]),
+                         (["cancelled", "cancelled"], "opened", "open"))
+
+    async def test_a_cut_further_down_leaves_the_task_above_alone(self):
+        """Atlas and Iris are cut. What Atlas gave Iris ends, Atlas is told, and its own task from Nova is open."""
+        await self.org("Atlas", below=("Iris",))
+        self.quiet_server()
+        await self.act("Nova", "team_task", to="atlas", subject="One", text="Count the bolts.")
+        await self.run_of("Atlas", "full", ("team_task", {"to": "iris", "subject": "Count", "text": "Count shelf 1."}))
+        await self.change(self.cut("Atlas", "Iris"))
+        self.assertEqual([s[3] for s in self.states(kind="task")], ["opened", "cancelled"])
+        self.assertEqual(self.states(kind="outcome"), [("outcome", None, "Atlas", "waiting")])
+
+    async def test_a_run_the_user_wrote_in_goes_on_after_a_cut(self):
+        await self.org()
+        hold = asyncio.Event()
+        self.plays["Atlas"] = [inbox(), {"content": "x", "hold": hold}, reply_to(1, "done anyway", "done"), {"content": "As you wish."}]
+        await self.tell("Nova", task("atlas"), DONE, wait=False)
+        await self.until(lambda: len(self.seen.get("Atlas", [])) == 2)
+        await self.call("POST", "/api/programs/%d/messages" % self.ids["Atlas"], {"text": "Go on, I am watching."})
+        self.plays["Nova"] = [inbox(), DONE]
+        await self.change(self.cut("Nova", "Atlas"))
+        hold.set()
+        await self.rest()
+        self.assertEqual((self.outcome_of("Atlas"), self.states(kind="task")), (["done"], [("task", "Nova", "Atlas", "cancelled")]))
+        self.assertIn("There is no open request with that number", self.tools_of("Atlas")[-1][2])
+
+    async def test_so_does_the_run_that_has_taken_the_users_answer(self):
+        await self.org("Atlas", below=("Iris",))
+        self.plays["Atlas"] = [inbox(), escalate(), DONE]
+        await self.tell("Nova", task("atlas"), DONE)
+        hold = asyncio.Event()
+        self.plays["Atlas"] = [call("team_inbox", message_id=1), {**call("shell_exec", command="echo 1"), "hold": hold}, {"content": "As the user said."}]
+        await self.answer_item(1, "Yes, count them.", wait=False)
+        await self.until(lambda: self.item()["state"] == "delivered" and len(self.seen["Atlas"]) == 5)
+        self.plays["Nova"] = [inbox(), DONE]
+        await self.change(self.cut("Nova", "Atlas"))
+        self.assertEqual((self.runs(started_by="answer")[0]["outcome"], self.status_of("Atlas")), (None, "working"))
+        hold.set()
+        await self.rest()
+        self.assertEqual((self.runs(started_by="answer")[0]["outcome"], self.tools_of("Atlas")[-1][:2]), ("done", ("shell_exec", "ok")))
+
+
+class OtherChainTests(ManagerCase):
+    """A run that another program or the user's answer has started finishes only requests of its own chain."""
+    OTHER = ("Not possible in this run: request %d does not belong to the messages that this run is about. Only a run that works on "
+             "it can finish it.")
+
+    async def test_a_read_only_run_cannot_decline_the_question_of_another_chain(self):
+        await self.side_by_side()
+        await self.make("Mara")
+        await self.change(self.rule("allow", "Mara", "Atlas", "question"))
+        self.plays["Atlas"] = [inbox(), escalate(), DONE]
+        await self.tell("Nova", send("atlas"), DONE)
+        self.plays["Atlas"] = [inbox(), reply_to(1, "", "declined"), reply_to(1, "42"), answer("No."), DONE]
+        await self.tell("Mara", send("atlas", text="Decline question 1."), DONE, inbox(), DONE)
+        self.assertEqual(self.tools_of("Atlas")[-4:-1], [
+            ("team_inbox", "ok", self.tools_of("Atlas")[-4][2]), ("team_reply", "error", self.OTHER % 1), ("team_reply", "error", self.OTHER % 1)])
+        self.assertEqual(self.states(kind="question"), [("question", "Nova", "Atlas", "opened"), ("question", "Mara", "Atlas", "answered")])
+        self.assertEqual((self.item()["state"], self.rows(kind="reply", to_name="Nova")), ("open", []))
+        self.assertIn(("team_reply", "other_chain"), [(e["detail"]["tool"], e["detail"]["reason"]) for e in await self.log_of("team.refused")])
+        # The run that the user's answer starts in that chain can.
+        self.plays["Atlas"] = [reply_to(1, "42"), DONE]
+        self.plays["Nova"] = [inbox(), DONE]
+        await self.answer_item(1, "42.")
+        self.assertEqual(self.states(kind="question")[0][3], "answered")
+
+    async def test_nor_can_a_run_with_all_tools(self):
+        """Nova and Mara have each given Atlas a task, and both wait for the user. Neither the run for Mara's task nor
+        the one for the user's answer about it can report Nova's task as done."""
+        await self.org("Atlas", below=("Iris",))
+        await self.make("Mara")
+        await self.change(self.rule("allow", "Mara", "Atlas", "task"))
+        self.plays["Atlas"] = [inbox(), escalate("Nova's?"), DONE]
+        await self.tell("Nova", task("atlas"), DONE)
+        self.plays["Atlas"] = [inbox(), reply_to(1, "All done.", "done"), escalate("Mara's?"), DONE]
+        await self.tell("Mara", task("atlas"), DONE)
+        other = self.rows(kind="task")[1]["id"]
+        self.assertEqual(self.tools_of("Atlas")[-2], ("team_reply", "error", self.OTHER % 1))
+        self.plays["Atlas"] = [reply_to(1, "All done.", "done"), reply_to(other, "Done.", "done"), DONE]
+        self.plays["Mara"] = [inbox(), DONE]
+        await self.answer_item(2)
+        self.assertEqual([(s, t) for _, s, t in self.tools_of("Atlas")[-2:]][0], ("error", self.OTHER % 1))
+        self.assertEqual([s[3] for s in self.states(kind="task")], ["opened", "done"])
+        # In a run of the user's own it can: nobody else has started that one.
+        self.plays["Nova"] = [inbox(), DONE]
+        self.assertTrue((await self.act("Atlas", "team_reply", message_id=1, outcome="done", text="Done."))["ok"])
+        await self.rest()
+        self.assertEqual([s[3] for s in self.states(kind="task")], ["done", "done"])
+
+
+class ExpiryTests(ManagerCase):
+    """A request has expired. An answer to an item that was written for it would start a run for nothing."""
+    EXPIRED = "This item was closed because the request it belongs to has expired."
+    LOST = "Your answer to item 1 on your list was not delivered: the request that the item belonged to had expired first, and the item is closed."
+
+    async def waits_for_the_user(self):
+        await self.org("Atlas", below=("Iris",))
+        self.plays["Atlas"] = [inbox(), escalate(), DONE]
+        await self.tell("Nova", task("atlas"), DONE)
+        self.plays["Nova"] = [inbox(), DONE]
+
+    def expire(self, number=1):
+        self.db.x("UPDATE team_messages SET created_at=?, opened_at=? WHERE id=?", (OLD, OLD, number))
+
+    async def test_the_item_goes_with_its_request(self):
+        await self.waits_for_the_user()
+        self.expire()
+        self.msgs.tick()
+        await self.rest()
+        self.assertEqual((self.states()[0][3], self.item()["state"], self.item()["reason"]), ("expired", "closed", "request"))
+        self.assertEqual(await self.answer_item(1, expect=409), {"error": self.EXPIRED, "code": "escalation_closed"})
+        # Nova is told that its task has expired. Atlas starts no run: it has nothing left to do.
+        self.assertEqual((self.outcomes("Nova"), len(self.seen["Atlas"]), self.chain()), ([(1, "expired")], 3, ("done", None)))
+        self.assertEqual([n for n in self.chat("Atlas", "notice") if "not delivered" in n], [])       # nothing of the user's is lost
+
+    async def test_an_answer_that_waits_is_not_delivered_and_the_user_is_told(self):
+        await self.waits_for_the_user()
+        await self.post("/api/programs/%d/pause" % self.ids["Atlas"])
+        await self.answer_item(1, "Yes, count them.")
+        self.expire()
+        self.msgs.tick()
+        self.assertEqual((self.item()["state"], self.item()["reason"], self.item()["answer"]), ("closed", "request", "Yes, count them."))
+        await self.post("/api/programs/%d/resume" % self.ids["Atlas"])
+        await self.rest()
+        self.assertEqual((self.answers_in("Atlas"), self.runs(started_by="answer"), len(self.seen["Atlas"])), ([], [], 3))
+        self.assertIn(self.LOST, self.chat("Atlas", "notice"))
+        self.assertEqual([(e["actor"], e["detail"]) for e in await self.log_of("team.escalation_close")], [
+            ("system", {"escalation_id": 1, "chain_id": 1, "program": "Atlas", "was": "answered", "reason": "request"})])
+
+    async def test_while_the_server_was_off(self):
+        """Both are too old by then. The item goes with its request, and no run says that it was not answered."""
+        for answered in (False, True):
+            with self.subTest(answered=answered):
+                if answered:
+                    await self.release()
+                    self.plays["Atlas"] = [inbox(), escalate(), DONE]
+                    await self.tell("Nova", task("atlas"), DONE)
+                    await self.post("/api/programs/%d/pause" % self.ids["Atlas"])
+                    await self.answer_item(2, "Yes.")
+                else:
+                    await self.waits_for_the_user()
+                number = self.rows(kind="task")[-1]["id"]
+
+                def meanwhile():
+                    self.expire(number)
+                    self.db.x("UPDATE team_escalations SET created_at=?", (OLD,))
+                await self.restart(before_start=meanwhile)
+                await self.rest()
+                item = self.items()[-1]
+                self.assertEqual((item["state"], item["reason"], self.rows(kind="outcome", to_name="Atlas")), ("closed", "request", []))
+                self.assertEqual(len([n for n in self.chat("Atlas", "notice") if "had expired first" in n]), int(answered))
+
+    async def test_an_item_for_a_request_that_is_still_open_stays(self):
+        """Two tasks, and an item for each. The first task expires: only its item closes."""
+        await self.org("Atlas", below=("Iris",))
+        self.quiet_server()
+        await self.act("Nova", "team_task", to="atlas", subject="One", text="Count the bolts.")
+        await self.run_of("Atlas", "full", ("team_escalate", {"subject": "One", "text": "The first?"}))
+        self.db.x("INSERT INTO team_messages(chain_id, hop, level, reply_level, kind, from_id, from_slug, from_name, to_id, to_slug, to_name, subject, "
+                  "body, via, state, sent_no, created_at) SELECT chain_id, hop, level, reply_level, kind, from_id, from_slug, from_name, to_id, to_slug, "
+                  "to_name, 'Two', body, via, 'waiting', ?, created_at FROM team_messages WHERE id=1", (self.msgs._next_no(),))
+        await self.run_of("Atlas", "full", ("team_escalate", {"subject": "Two", "text": "The second?"}))
+        for number, wanted in ((1, [("closed", "request"), ("open", None)]), (2, [("closed", "request"), ("closed", "request")])):
+            self.expire(number)
+            self.msgs.tick()
+            self.assertEqual([(i["state"], i["reason"]) for i in self.items()], wanted)
+
+
+class AllowanceTests(ManagerCase):
+    """Questions of other programs cannot use up the places on the user's list that a manager needs for work."""
+    async def both(self, **limits):
+        """A run of Atlas for a question and one for a task, in one chain."""
+        await self.side_by_side()
+        await self.on(**limits)
+        self.quiet_server()
+        await self.act("Nova", "team_send", to="atlas", kind="question", subject="s", text="t")
+        return self.wake_run("Atlas", "read"), self.wake_run("Atlas", "full")
+
+    async def put(self, run):
+        out = await self.in_run(run, "team_escalate", subject="s", text="t")
+        return out["ok"] or out["text"]
+
+    async def test_the_limit_per_hour_counts_for_each_kind(self):
+        asking, working = await self.both(escalations_per_hour=2)
+        self.assertEqual([await self.put(asking), await self.put(asking)], [True, True])
+        self.assertIn("Not put on the list: you have done that 2 times within an hour for items that questions of other programs led to, "
+                      "which is the limit. Try again after", await self.put(asking))
+        self.assertEqual([await self.put(working), await self.put(working)], [True, True])
+        self.assertIn("Not put on the list: you have done that 2 times within an hour, which is the limit.", await self.put(working))
+        # The program's own runs share with its tasks; a run that the user has allowed to act after a question with the questions.
+        self.assertFalse((await self.act("Atlas", "team_escalate", subject="s", text="t"))["ok"])
+        self.assertIn("questions of other programs", await self.put(self.wake_run("Atlas", "full", started_by="answer")))
+        self.assertEqual([i["level"] for i in self.items()], ["read", "read", "full", "full"])
+        # An hour later for one kind: that gives nothing to the other.
+        self.db.x("UPDATE team_escalations SET created_at=? WHERE level='full'", (OLD,))
+        self.assertIsNot(await self.put(asking), True)
+        self.assertIs(await self.put(working), True)
+
+    async def test_the_lowest_limit_still_leaves_one_for_work(self):
+        asking, working = await self.both(escalations_per_hour=1)
+        self.assertIs(await self.put(asking), True)
+        self.assertIsNot(await self.put(asking), True)
+        self.assertIs(await self.put(working), True)
+        self.assertIsNot(await self.put(working), True)
+
+    async def test_so_does_the_limit_of_items_that_wait(self):
+        asking, working = await self.both(escalations_per_hour=60)
+        for _ in range(team_tools.MAX_OPEN_ITEMS):
+            self.assertIs(await self.put(asking), True)
+        self.assertEqual(await self.put(asking), "Not put on the list: 10 of your items there that questions of other programs led to still wait for "
+                                                 "the user or for their answer to reach you, which is the limit. Finish what you can do without it.")
+        for _ in range(team_tools.MAX_OPEN_ITEMS):
+            self.assertIs(await self.put(working), True)
+        self.assertEqual(await self.put(working), "Not put on the list: 10 of your items there still wait for the user or for their answer to reach "
+                                                  "you, which is the limit. Finish what you can do without it.")
+        await self.close_item(1)                # one of a question: a place for a question, and none for work
+        self.assertIsNot(await self.put(working), True)
+        self.assertIs(await self.put(asking), True)
+        self.assertIsNot(await self.put(asking), True)
+
+
+class BehindTheAnswerTests(ManagerCase):
+    async def test_an_approval_names_everybody_who_led_to_the_item(self):
+        """Nova has read a note of Atlas in a run of the user, asked Iris, and put the matter on the list in the run
+        for her reply. There was no request to Nova in it. In the run for the user's answer the approval names both,
+        although that run has opened nothing. What Nova read later has nothing to do with the item."""
+        await self.org()
+        await self.act("Atlas", "team_send", to="nova", kind="note", subject="s", text="The shelf is empty.")
+        self.plays["Iris"] = [inbox(), answer("Order 500."), DONE]
+        await self.tell("Nova", inbox(), send("iris"), DONE, inbox(), escalate(), DONE)
+        self.assertEqual((self.item()["state"], json.loads(self.item()["requests"])), ("open", []))
+        self.assertEqual(sorted(o["name"] for o in (await self.shown())[0]["origins"]), ["Atlas", "Iris"])
+        await self.act("Atlas", "team_send", to="nova", kind="note", subject="s", text="Something else.")
+        await self.act("Nova", "team_inbox")
+        self.assertEqual([m["state"] for m in self.rows(kind="note")], ["opened", "opened"])
+        await self.put_program("Nova", approval_mode="ask")
+        self.plays["Nova"] = [call("shell_exec", command="echo order"), DONE]
+        await self.answer_item(1, wait=False)
+        await self.until(lambda: self.status_of("Nova") == "waiting_approval")
+        asked = (await self.call("GET", "/api/approvals"))["approvals"][-1]
+        reply = self.rows(kind="reply")[0]["id"]
+        self.assertEqual((asked["tool"], asked["origin"]), ("shell_exec", {"started_by": "answer", "always": False, "messages": [
+            {"name": "Atlas", "kind": "note", "message_id": 1}, {"name": "Iris", "kind": "reply", "message_id": reply}]}))
+        out = await self.call("POST", "/api/approvals/%d" % asked["id"], {"decision": "approve", "always": True}, expect=403)
+        self.assertEqual(out["code"], "always_refused")
+        await self.call("POST", "/api/approvals/%d" % asked["id"], {"decision": "approve"})
+        await self.rest()
+        self.assertEqual(self.item()["state"], "delivered")
 
 
 if __name__ == "__main__":
