@@ -4,6 +4,7 @@ without their key, and never lost. The keystores are folders with throw-away key
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import secrets
 import shutil
@@ -13,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from cybertron import api_resources, secretbox, secrets_keeper, vault
+from cybertron import api_resources, secret_guard, secretbox, secrets_keeper, vault
 from cybertron.db import Database
 from cybertron.gridctl import GridctlError
 from cybertron.llm import LLMClient, LLMError
@@ -248,6 +249,18 @@ class KeyTests(VaultCase):
         (self.run_dir / "local.key").unlink()
         self.assertEqual(self.read(self.open()), self.values)
 
+    def test_with_both_keys_at_the_first_time_either_opens_it(self):
+        self.fill_plain()
+        self.put_key("local")
+        self.put_key("host")
+        db = self.open()
+        self.assertEqual((db.vault.store, db.vault.waits_for_root()), ("host", db.vault.host_key()))
+        for name in ("host", "local"):
+            key = (self.run_dir / (name + ".key")).read_text()
+            (self.run_dir / (name + ".key")).unlink()
+            self.assertEqual(self.read(self.open()), self.values, name)
+            (self.run_dir / (name + ".key")).write_text(key)
+
     def test_a_cipher_that_does_not_work_changes_nothing(self):
         self.fill_plain()
         self.put_key("local")
@@ -310,6 +323,34 @@ class CopyTests(VaultCase):
         restored.vault.unlock()
         self.assertEqual(self.read(restored), self.values)
 
+    def test_an_older_copy_without_all_columns(self):
+        copy = self.root / "data" / "update" / "previous.db"
+        copy.parent.mkdir(parents=True)
+        self.fill_plain(copy)
+        conn = sqlite3.connect(copy)
+        for table, column in (("resources", "mcp"), ("messages", "reasoning")):
+            conn.execute("ALTER TABLE %s DROP COLUMN %s" % (table, column))
+        conn.execute("INSERT INTO messages(program_id, role, kind, content, created_at) VALUES(1, 'user', 'text', ?, 'x')", (self.values["key"],))
+        conn.execute("DROP TABLE audit")
+        conn.commit()
+        conn.close()
+        self.put_key("local")
+        db = self.open()
+        self.assertTrue(db.vault.seal_copy(copy))
+        with contextlib.closing(vault.Copy(copy)) as old:
+            self.assertNotIn("mcp", old.q("SELECT * FROM resources")[0])
+            self.assertTrue(secretbox.is_token(old.q("SELECT api_key FROM providers")[0]["api_key"]))
+            self.assertTrue(asyncio.run(secret_guard.Scrubber(old, secret_guard.Guard(self.filled())).run(lambda: False)))
+            old.finish()
+        self.assert_nothing_plain(copy.parent)
+
+    def filled(self) -> Database:
+        path = self.root / "other" / "grid.db"
+        self.fill_plain(path)
+        db = Database(path)
+        self.addCleanup(db.close)
+        return db
+
     def test_a_copy_that_is_no_database_or_a_link_is_left_alone(self):
         self.put_key("local")
         db = self.open()
@@ -336,6 +377,8 @@ class Grid:
         self.updates = self.audit = self.events = self.gridctl = self.programs = self.runtime = self
         self.busy: list[dict] = []
         self.at_adoption = lambda: None
+        self.recorded: str | None = None                        # what root has written down
+        self.at_status = lambda: None
         self.teams = None
 
     def frozen(self):
@@ -359,9 +402,14 @@ class Grid:
             raise GridctlError("gridctl %s failed: no" % cmd)
         if cmd == "secrets-adopt":
             self.at_adoption()
+            self.recorded = args[0]
         if cmd == "program-env":
             self.env[args[0]] = stdin
-        return {"ok": True, "env": {"old": "etc", **{slug: "run" for slug in self.env}}}
+        if cmd == "secrets-status":
+            self.at_status()
+        own = (self.data_dir.parent / "run" / "local.key").exists()
+        return {"ok": True, "env": {"old": "etc", **{slug: "run" for slug in self.env}}, "key_id": self.recorded,
+                "store": "host" if self.recorded else "local" if own else "none"}
 
     def ran(self, name):
         return [call for call in self.calls if call[0] == name]
@@ -396,6 +444,191 @@ class KeeperTests(VaultCase):
         (self.run_dir / "local.key").unlink()                   # what gridctl does then
         self.assertTrue(self.tick())
         self.assertEqual(len(self.grid.ran("program-env")), 1)
+        self.assert_nothing_plain()
+
+    def test_without_a_key_of_this_machine_root_records_the_other_one(self):
+        """systemd-creds does not work there, so the first key is the one of the keystore."""
+        host = secretbox.key_id(self.put_key("host"))
+        copy = self.root / "data" / "update" / "previous.db"
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(b"damaged " * 400)                     # no reason to wait: nothing is deleted
+        self.tick()
+        self.assertEqual(self.grid.ran("secrets-adopt"), [("secrets-adopt", host)])
+        copy.unlink()
+        self.assertTrue(self.tick())
+        self.keeper = secrets_keeper.Keeper(self.grid)          # after a restart of the server it asks, and that is all
+        self.assertTrue(self.tick())
+        self.assertTrue(self.tick())
+        self.assertEqual(len(self.grid.ran("secrets-adopt")), 1)
+
+    def noted(self, **more) -> None:
+        """What root says: a key was handed over, and is neither recorded nor here."""
+        real = self.grid.run
+
+        async def run(cmd, *args, **given):
+            return {**await real(cmd, *args, **given), "pending_id": "0" * 16, "host": False, **more}
+        self.grid.run = run
+
+    def test_a_note_about_a_key_that_was_never_used_is_removed(self):
+        self.noted()
+        self.tick()                                             # nothing is encrypted, and no key is here
+        self.tick()
+        self.assertEqual(len(self.grid.ran("secrets-settle")), 1)
+        self.put_key("local")                                   # or it is, with root's own key
+        self.keeper = secrets_keeper.Keeper(self.grid)
+        self.tick()
+        self.assertEqual((self.grid.db.vault.state, len(self.grid.ran("secrets-settle"))), ("ready", 2))
+        self.assertEqual(self.grid.ran("secrets-forget"), [])
+
+    def test_the_note_stays_while_something_may_depend_on_that_key(self):
+        self.put_key("local")
+        self.put_key("host")
+        self.grid.fail = "secrets-adopt"
+        self.noted()
+        self.tick()
+        (self.run_dir / "host.key").unlink()
+        for local in (True, False):                             # opened with root's own key, and locked
+            if not local:
+                (self.run_dir / "local.key").unlink()
+            self.grid.db = self.open(unlock=False)
+            self.keeper = secrets_keeper.Keeper(self.grid)
+            self.tick()
+            self.assertEqual(self.grid.db.vault.state, "ready" if local else "locked")
+        self.grid.db.set_setting(vault.RING, None)              # damaged
+        self.tick()
+        self.assertEqual(self.grid.ran("secrets-settle"), [])
+
+    def test_the_note_stays_while_the_key_is_here_or_an_upgrade_begins(self):
+        self.noted(host=True)
+        self.tick()
+        self.noted()
+        self.grid.at_status = lambda: setattr(self.grid, "is_frozen", True)
+        self.tick()
+        self.assertEqual(self.grid.ran("secrets-settle"), [])
+        self.grid.at_status, self.grid.is_frozen = (lambda: None), False
+        self.tick()
+        self.assertEqual(len(self.grid.ran("secrets-settle")), 1)
+
+    def test_starting_over_when_nothing_is_stored(self):
+        """The key was made and lost before the first secret was entered."""
+        self.put_key("host")
+        self.grid.db.x("DELETE FROM providers")
+        self.grid.db.x("DELETE FROM resources")
+        self.tick()
+        (self.run_dir / "host.key").unlink()
+        self.grid.db = self.open()
+        self.keeper = secrets_keeper.Keeper(self.grid)
+        self.assertEqual((self.grid.db.vault.state, self.grid.db.vault.public()["unreadable"]), ("locked", []))
+        asyncio.run(self.keeper.reset())
+        self.assertEqual((self.grid.db.vault.state, len(self.grid.ran("secrets-forget"))), ("plain", 1))
+        self.put_key("host")
+        self.tick()
+        self.assertEqual(self.grid.db.vault.state, "ready")
+
+    def test_that_it_is_recorded_is_tried_again_without_hurry(self):
+        """Nothing is in danger while it waits, so the log and root are left alone for a minute."""
+        self.put_key("host")
+        self.grid.fail = "secrets-adopt"
+        self.assertTrue(self.tick())
+        self.assertIsNone(self.grid.recorded)
+        self.grid.fail = "secrets-status"                       # the env files are done: only this asks for it
+        asked = len(self.grid.ran("secrets-status"))
+        self.assertTrue(self.tick())
+        self.assertEqual(len(self.grid.ran("secrets-status")), asked + 1)
+        self.grid.fail = ""
+        self.assertTrue(self.tick())
+        self.assertIsNotNone(self.grid.recorded)
+
+    def test_a_key_of_this_machine_that_cannot_be_opened_waits_for_the_copies(self):
+        """It is on the disk and not in memory: only root knows of it."""
+        self.put_key("host")
+        folder = self.root / "data" / "update"
+        folder.mkdir(parents=True)
+        (folder / "previous.db").write_bytes(b"damaged " * 400)
+        real = self.grid.run
+
+        async def run(cmd, *args, **more):
+            out = await real(cmd, *args, **more)
+            return {**out, "store": "local"} if cmd == "secrets-status" else out
+        self.grid.run = run
+        self.assertFalse(self.tick())
+        self.assertEqual(self.grid.ran("secrets-adopt"), [])
+        (folder / "previous.db").unlink()
+        self.tick()
+        self.assertEqual(len(self.grid.ran("secrets-adopt")), 1)
+
+    def test_an_upgrade_that_begins_while_root_is_asked(self):
+        copy = self.root / "data" / "update" / "previous.db"
+        copy.parent.mkdir(parents=True)
+        self.fill_plain(copy)
+        before = copy.read_bytes()
+        self.put_key("local")
+        self.put_key("host")
+        self.grid.at_status = lambda: setattr(self.grid, "is_frozen", True)
+        with mock.patch.object(self.grid.db.vault, "clean") as clean:
+            self.assertFalse(self.tick())
+        self.assertEqual((clean.call_count, copy.read_bytes(), self.grid.ran("secrets-adopt")), (0, before, []))
+        self.grid.at_status = lambda: None
+        self.grid.is_frozen = False
+        self.tick()
+        self.assertNotEqual(copy.read_bytes(), before)
+
+    def test_an_upgrade_that_begins_before_root_records_the_key(self):
+        self.put_key("host")
+        self.tick()
+        self.grid.recorded, self.keeper._adopted = None, None
+        asked = len(self.grid.ran("secrets-adopt"))
+        self.grid.at_status = lambda: setattr(self.grid, "is_frozen", True)
+        self.assertFalse(self.tick())
+        self.assertEqual(len(self.grid.ran("secrets-adopt")), asked)
+
+    def scrubbing(self, *names) -> list[Path]:
+        """Copies that are encrypted already, with a conversation in each that has a secret in it."""
+        self.grid.guard = secret_guard.Guard(self.grid.db)
+        folder = self.root / "data" / "update" / "replaced"
+        folder.mkdir(parents=True)
+        out = []
+        for name in names:
+            self.fill_plain(folder / name)
+            conn = sqlite3.connect(folder / name)
+            conn.execute("INSERT INTO messages(program_id, role, kind, content, created_at) VALUES(1, 'user', 'text', ?, 'x')", (self.values["key"],))
+            conn.commit()
+            conn.close()
+            out.append(folder / name)
+        self.put_key("host")
+        self.assertTrue(self.tick())
+        return out
+
+    def test_a_copy_that_is_deleted_does_not_stop_the_others(self):
+        first, second, third = self.scrubbing("grid.db", "grid.db.1", "grid.db.2")
+        first.unlink()
+        real = secret_guard.Scrubber.run
+
+        async def run(scrubber, stop):
+            if getattr(scrubber.db, "path", None) == second:
+                second.unlink()                                 # while it is being worked on
+            return await real(scrubber, stop)
+        with mock.patch.object(secret_guard.Scrubber, "run", run):
+            self.assertTrue(asyncio.run(self.keeper.scrub()))
+        self.assertEqual(list(self.keeper._copies), [str(third)])
+        self.assertFalse(first.exists() or second.exists())
+        self.assert_nothing_plain()
+        third.unlink()
+        self.assertTrue(self.tick())
+        self.assertEqual(self.keeper._copies, {})
+
+    def test_a_copy_that_cannot_be_read_does_not_stop_the_others(self):
+        first, second = self.scrubbing("grid.db", "grid.db.1")
+        real = secret_guard.Scrubber.run
+
+        async def run(scrubber, stop):
+            if getattr(scrubber.db, "path", None) == first:
+                raise sqlite3.OperationalError("disk I/O error")
+            return await real(scrubber, stop)
+        with mock.patch.object(secret_guard.Scrubber, "run", run):
+            self.assertFalse(asyncio.run(self.keeper.scrub()))
+        self.assertNotIn(self.values["key"].encode(), second.read_bytes())
+        self.assertTrue(asyncio.run(self.keeper.scrub()))
         self.assert_nothing_plain()
 
     def test_during_an_upgrade_the_store_and_the_copies_stay(self):

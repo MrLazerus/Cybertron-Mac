@@ -7,7 +7,7 @@ what makes the secrets unreadable everywhere else:
     1. encrypt what is stored; go over to the key of the user's keystore when it is there
     2. write the env files of programs anew that are not in memory yet (``gridctl program-env``)
     3. clear the database of leftovers, and encrypt the secrets in the copies that the updater keeps
-    4. tell root that its own key is no longer needed (``gridctl secrets-adopt``)
+    4. have root write down which key of the keystore the secrets depend on, and delete its own (``gridctl secrets-adopt``)
     5. take the values of secrets out of the conversations and logs from before (secret_guard.py)
 
 Nothing but the first half of 1 is done while an upgrade works: until it has ended, the copy from before it must stay
@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,8 @@ class Keeper:
         self._told = ""                         # the last failure that was written to the log
         self._clean_at = 0.0                    # not before this moment (time.monotonic)
         self._busy_since: float | None = None
+        self._note_dropped = False              # see _drop_old_note
+        self._adopted: str | None = None        # the key of the keystore of which is known that root has written it down
 
     def start(self) -> None:
         self._task = asyncio.get_running_loop().create_task(self._run())
@@ -91,8 +94,12 @@ class Keeper:
         if box.unlock(may_change_store=not frozen):
             self.changed()
         if frozen or box.state != "ready":
+            if not frozen:
+                await self._drop_old_note()
             return False
         done = await self._env_files() if self._env_due else True
+        if ctx.updates.frozen():                # an upgrade has begun meanwhile: its copy and the database stay as they are
+            return False
         if not box.cleaned() and time.monotonic() >= self._clean_at and self._quiet() and not box.clean():
             self._clean_at = time.monotonic() + CLEAN_AGAIN_SECONDS
         if box.loose_copies and time.monotonic() >= self._clean_at:
@@ -100,18 +107,53 @@ class Keeper:
             for path in box.loose_copies:
                 self._copies.pop(path, None)
         copies = self._seal_copies()
-        key_id = box.waits_for_root() if copies else None
-        if key_id is not None:
-            # Root deletes its key now. That the data key is encrypted with the other one has to be on the disk before.
-            if not ctx.db.checkpoint():
-                return False
-            try:
-                await ctx.gridctl.run("secrets-adopt", key_id)
-            except GridctlError as exc:
-                self._note("the key of this machine could not be retired yet: %s" % exc)
-                return False
-            box.root_is_done()
+        if not await self._tell_root(copies):
+            return False
+        await self._drop_old_note()
         return done and copies and box.store != "local"
+
+    async def _drop_old_note(self) -> None:
+        """Root has noted a key that was handed over and then never used here. If that key is lost, no other one would be
+        taken any more. Once per start of the server is enough."""
+        if self._note_dropped or not self.ctx.db.vault.needs_no_host_key():
+            return
+        try:
+            known = await self.ctx.gridctl.run("secrets-status")
+            if self.ctx.updates.frozen() or known.get("host"):
+                return
+            if known.get("pending_id"):
+                await self.ctx.gridctl.run("secrets-settle")
+            self._note_dropped = True
+        except GridctlError as exc:
+            self._note("the note about an older key could not be removed: %s" % exc)
+
+    async def _tell_root(self, copies: bool) -> bool:
+        """The secrets depend on a key of the keystore: root has to know which one, or a launcher could make another one
+        after the next restart. And root's own key goes, when there is one and no copy needs it any more. False when
+        this has to be tried again soon."""
+        ctx, box = self.ctx, self.ctx.db.vault
+        key_id, own = box.host_key(), box.waits_for_root() is not None
+        if key_id is None or (key_id == self._adopted and not own):
+            return True
+        try:
+            if not own:
+                known = await ctx.gridctl.run("secrets-status")
+                if known.get("store") == "host" and known.get("key_id") == key_id:
+                    self._adopted = key_id
+                    return True
+                own = known.get("store") == "local"         # one that could not be opened, so it is not in memory
+            if own and not copies:
+                return False
+            # That the data key is encrypted with this key has to be on the disk before root deletes the other one.
+            if ctx.updates.frozen() or not ctx.db.checkpoint():
+                return False
+            await ctx.gridctl.run("secrets-adopt", key_id)
+        except GridctlError as exc:
+            self._note("the key for the stored secrets could not be recorded yet: %s" % exc)
+            return not own
+        self._adopted = key_id
+        box.root_is_done()
+        return True
 
     def _quiet(self) -> bool:
         """A moment in which a large file can be written in one piece: the server does nothing else meanwhile."""
@@ -129,25 +171,38 @@ class Keeper:
         ctx, frozen = self.ctx, self.ctx.updates.frozen
         if not frozen() and not secret_guard.Scrubber(ctx.db, ctx.guard).done():
             await secret_guard.Scrubber(ctx.db, ctx.guard).run(frozen)
+        good = True
         for path in [Path(path) for path in self._copies]:
-            if frozen() or self._copies.get(str(path)) != self._stamp(path):
+            if frozen():
                 return False
-            with contextlib.closing(vault.Copy(path)) as copy:
-                work = secret_guard.Scrubber(copy, ctx.guard)
-                if work.done():
-                    continue
-                if not self._quiet():
-                    return False
-                if not await work.run(frozen):
-                    return False
-                ctx.db.vault.compact_copy(copy)
-            self._copies[str(path)] = self._stamp(path)
-        return not frozen()
+            try:
+                good = await self._scrub_copy(path) and good
+            except (OSError, sqlite3.Error) as exc:
+                if os.path.lexists(path):
+                    self._note("the conversations in %s could not be checked yet: %s" % (path.name, type(exc).__name__))
+                    good = False
+                else:
+                    self._copies.pop(str(path), None)       # the updater has deleted it, also while this was at work
+        return good and not frozen()
+
+    async def _scrub_copy(self, path: Path) -> bool:
+        ctx, frozen = self.ctx, self.ctx.updates.frozen
+        if self._copies.get(str(path)) != self._stamp(path):
+            return False
+        with contextlib.closing(vault.Copy(path)) as copy:
+            work = secret_guard.Scrubber(copy, ctx.guard)
+            if work.done():
+                return True
+            if not self._quiet() or not await work.run(frozen):
+                return False
+            ctx.db.vault.compact_copy(copy)
+        self._copies[str(path)] = self._stamp(path)
+        return True
 
     def changed(self) -> None:
         """The secrets can be read now, or no longer."""
         ctx, box = self.ctx, self.ctx.db.vault
-        self._env_due, self._copies = True, {}
+        self._env_due, self._copies, self._adopted = True, {}, None
         ctx.audit.log("system", "secrets.state", {"state": box.state, "store": box.store})
         log.info("stored secrets: %s%s", box.state, " (key: %s)" % box.store if box.store else "")
         ctx.events.publish("secrets.updated", {"state": box.state})
@@ -207,7 +262,9 @@ class Keeper:
             else:
                 self._note("the secrets in %s could not be encrypted yet" % path.name)
                 good = False
-        self.ctx.db.vault.loose_copies &= {str(path) for path in found if path.exists()}
+        there = {str(path) for path in found if os.path.lexists(path)}
+        self._copies = {path: stamp for path, stamp in self._copies.items() if path in there}
+        self.ctx.db.vault.loose_copies &= there
         return good
 
     @staticmethod

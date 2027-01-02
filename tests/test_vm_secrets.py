@@ -184,11 +184,7 @@ class HostKeyTests(KeyCase):
         self.call("secrets-load")
         old = self.local()
         self.deliver()
-        self.creds.works = False                                # no new key: everything stays
-        self.refused("secrets-forget")
-        self.creds.works = True
-        self.assertEqual(self.local(), old)
-        self.assertEqual(sorted(p.name for p in self.etc.iterdir()), ["local.cred"])
+        self.assertEqual(sorted(p.name for p in self.etc.iterdir()), ["local.cred", "pending.json"])
         self.call("secrets-adopt", self.id)
         self.assertEqual(self.call("secrets-forget")["store"], "local")
         self.assertNotEqual(self.local(), old)
@@ -196,17 +192,130 @@ class HostKeyTests(KeyCase):
         self.assertFalse((self.run / "host.key").exists())
         self.assertTrue(self.deliver(secrets.token_hex(32))["ok"])      # any key can come now
 
+    def test_starting_over_where_only_the_keystore_has_a_key(self):
+        self.creds.works = False
+        self.refused("secrets-load")
+        self.deliver()
+        self.call("secrets-adopt", self.id)
+        self.assertEqual(self.call("secrets-forget"), {"ok": True, "store": "host", "key_id": self.id})
+        self.assertEqual((self.run / "host.key").read_text().strip(), self.key)     # the server starts over with it
+        status = self.call("secrets-status")
+        self.assertEqual((status["store"], status["key_id"], status["pending_id"], status["host_id"]), ("none", None, self.id, self.id))
+        self.assertEqual(sorted(p.name for p in self.etc.iterdir()), ["pending.json"])
+        self.assertEqual(self.call("secrets-adopt", self.id)["store"], "host")
+
+    def test_starting_over_when_every_key_is_lost(self):
+        for how in ("recorded", "noted", "damaged"):
+            with self.subTest(how):
+                self.creds.works = False
+                self.deliver()
+                if how != "noted":
+                    self.call("secrets-adopt", self.id)
+                if how == "damaged":
+                    (self.etc / "store.json").write_text("{}")
+                (self.run / "host.key").unlink()                # a restart, and the keystore does not have it any more
+                other = secrets.token_hex(32)
+                self.refused("secrets-key", stdin=other.encode())
+                self.assertEqual(self.call("secrets-forget"), {"ok": True, "store": "none", "key_id": None})
+                self.assertEqual(list(self.etc.iterdir()), [])
+                self.assertTrue(self.deliver(other)["ok"])      # a launcher can bring a new one
+                self.call("secrets-forget")
+                (self.run / "host.key").unlink()
+                self.call("secrets-forget")
+
+    def test_the_note_goes_when_nothing_depends_on_it(self):
+        self.creds.works = False
+        self.deliver()
+        self.assertEqual(self.call("secrets-settle"), {"ok": True})
+        self.assertEqual(self.call("secrets-status")["pending_id"], self.id)    # the key is here, so it may be in use
+        (self.run / "host.key").unlink()
+        self.call("secrets-settle")
+        self.assertIsNone(self.call("secrets-status")["pending_id"])
+        self.deliver()
+        self.call("secrets-adopt", self.id)
+        (self.run / "host.key").unlink()
+        self.call("secrets-settle")                             # never what is recorded
+        self.assertEqual(self.call("secrets-status")["key_id"], self.id)
+
+    def test_no_key_of_this_machine_beside_one_that_is_in_use(self):
+        """systemd-creds works again after the restart: a key made then would open nothing, and look as if it did."""
+        self.creds.works = False
+        self.deliver()
+        (self.run / "host.key").unlink()
+        self.creds.works = True
+        self.assertEqual(self.call("secrets-load"), {"ok": True, "store": "none", "key_id": None})
+        self.assertFalse((self.etc / "local.cred").exists() or (self.run / "local.key").exists())
+        self.assertIs(self.call("secrets-status")["replaceable"], False)
+        self.assertIn("another key", self.refused("secrets-key", stdin=secrets.token_hex(32).encode()))
+
+    def test_a_key_of_this_machine_that_can_be_opened_again(self):
+        """It could not when the other one came, so it does not open what was encrypted with that."""
+        self.call("secrets-load")
+        (self.run / "local.key").unlink()
+        self.creds.works = False
+        self.deliver()
+        (self.run / "host.key").unlink()
+        self.creds.works = True
+        self.assertEqual(self.call("secrets-load")["store"], "local")
+        self.assertIs(self.call("secrets-status")["replaceable"], False)
+        self.assertIn("another key", self.refused("secrets-key", stdin=secrets.token_hex(32).encode()))
+        self.assertTrue(self.deliver()["ok"])
+
+    def test_starting_over_with_a_key_of_this_machine_that_cannot_be_opened(self):
+        self.call("secrets-load")
+        (self.run / "local.key").unlink()
+        self.creds.works = False
+        self.deliver()
+        self.assertEqual(self.call("secrets-forget")["store"], "host")
+        self.assertEqual(sorted(p.name for p in self.etc.iterdir()), ["pending.json"])
+
+    def test_a_key_that_is_not_recorded_yet_is_remembered(self):
+        """No key of this machine: the server encrypts with the one of the keystore at once, and then the power fails."""
+        self.creds.works = False
+        self.refused("secrets-load")
+        self.assertIsNone(self.call("secrets-status")["pending_id"])
+        with mock.patch.object(self.ctl, "put_run_key", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.deliver()
+        self.assertEqual(self.call("secrets-status")["pending_id"], self.id)        # it was written down before
+        self.assertEqual(stat.S_IMODE((self.etc / "pending.json").stat().st_mode), 0o600)
+        self.assertNotIn(self.key, (self.etc / "pending.json").read_text())
+        self.call("secrets-load")
+        self.assertIn("another key", self.refused("secrets-key", stdin=secrets.token_hex(32).encode()))
+        self.assertFalse((self.run / "host.key").exists())
+        self.assertTrue(self.deliver()["ok"])
+        self.assertEqual(self.call("secrets-adopt", self.id)["store"], "host")
+        self.assertEqual(sorted(p.name for p in self.etc.iterdir()), ["store.json"])
+        self.assertIsNone(self.call("secrets-status")["pending_id"])
+
+    def test_with_a_key_of_this_machine_another_one_can_still_come(self):
+        self.call("secrets-load")
+        self.deliver()
+        (self.run / "host.key").unlink()
+        self.call("secrets-load")
+        self.assertIs(self.call("secrets-status")["replaceable"], True)
+        other = secrets.token_hex(32)
+        self.assertTrue(self.deliver(other)["ok"])
+        self.assertEqual(self.call("secrets-status")["pending_id"], secretbox.key_id(bytes.fromhex(other)))
+
+    def test_a_damaged_note_about_a_key_counts_as_none(self):
+        self.creds.works = False
+        self.etc.mkdir()
+        for text in ("", "[]", "{}", '{"key_id":"zz"}', '{"key_id":7}'):
+            (self.etc / "pending.json").write_text(text)
+            self.assertIsNone(self.call("secrets-status")["pending_id"])
+        self.assertTrue(self.deliver()["ok"])
+
     def test_during_an_upgrade_only_the_delivery_works(self):
         self.call("secrets-load")
         (self.root / "var/lib/cybertron-update").mkdir(parents=True)
         (self.root / "var/lib/cybertron-update/in-progress.json").write_text('{"state": "checking"}')
         self.assertTrue(self.deliver()["ok"])
-        for command in (("secrets-adopt", self.id), ("secrets-forget",), ("program-env", "scout")):
+        for command in (("secrets-adopt", self.id), ("secrets-settle",), ("secrets-forget",), ("program-env", "scout")):
             self.assertIn("upgrade", self.refused(*command))
         self.assertTrue(self.call("secrets-load")["ok"])
 
     def test_the_server_knows_the_same_commands(self):
-        for name in ("secrets-status", "secrets-adopt", "secrets-forget"):
+        for name in ("secrets-status", "secrets-adopt", "secrets-settle", "secrets-forget"):
             self.assertIn(name, client.COMMANDS)
             self.assertIn("  %s " % name, self.ctl.USAGE)
         self.assertNotIn("secrets-key", client.COMMANDS)        # only the launcher, as root

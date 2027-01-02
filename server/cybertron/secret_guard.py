@@ -18,7 +18,7 @@ import json
 import logging
 from typing import Any, Callable
 
-from cybertron_common.redact import Redactor, header_values, secret_values
+from cybertron_common.redact import Redactor, header_values, label, secret_values
 
 from . import audience, serialize, vault
 
@@ -39,6 +39,7 @@ class Guard:
         self.latest = NOTHING
         self._stamp: str | None = None
         self._made: dict[int | None, Redactor] = {}
+        self._named: dict[int | None, dict[str, str | None]] = {}
         # (resource, its program; 0 = shared, {value: name}, does a program that has the resource get the values?)
         self._rows: list[tuple[int | None, int | None, dict[str, str], bool]] = []
 
@@ -68,7 +69,7 @@ class Guard:
             secret_values(self._readable(cfg.get("env")), found)
             rows.append((row["id"], row["program_id"] or 0, found, row["delivery"] != "server"))
             rows.append((row["id"], row["program_id"] or 0, header_values(self._readable(cfg.get("headers"))), False))
-        self._rows, self._made, self._stamp = rows, {}, stamp
+        self._rows, self._made, self._named, self._stamp = rows, {}, {}, stamp
         self.latest = self._made[None] = self._make(None)
 
     @staticmethod
@@ -107,7 +108,17 @@ class Guard:
                         cut.add(value)
                 elif program_id is None or len(value) >= FOREIGN_MIN:
                     others.setdefault(value, "")
+        back: dict[str, str | None] = {}
+        for value, name in named.items():
+            back[label(name)] = value if value in cut and label(name) not in back else None
+        self._named[program_id] = back
         return Redactor({**others, **named}, cut=cut)
+
+    def named(self, program_id: int) -> dict[str, str | None]:
+        """What ``[secret NAME hidden]`` stands for in the texts of this program, for ``fill_in``. None: it must not be
+        put back, because the name stands for more than one value, or the program does not get the value."""
+        self.of(program_id)
+        return self._named.get(program_id) or {}
 
     def text(self, text: str, program_id: int | None = None) -> str:
         return self.of(program_id).text(text) if isinstance(text, str) and text else text
@@ -207,6 +218,10 @@ TABLES: dict[str, tuple[str, str | None, dict[str, Callable[[Redactor, str], str
 def scrub_rows(db: Any, red_of: Callable[[int | None], Redactor], table: str, after: int) -> int | None:
     """One step. Returns the id to go on after, or None at the end of the table. ``db`` has q, x and tx."""
     key, owner, columns = TABLES[table]
+    there = {row["name"] for row in db.q("PRAGMA table_info(%s)" % table)}
+    columns = {name: how for name, how in columns.items() if name in there}     # an older copy may not have all of them
+    if not columns or not {key, owner or key} <= there:
+        return None
     names = ", ".join([key, *([owner] if owner else []), *columns])
     rows = db.q("SELECT %s FROM %s WHERE %s>? ORDER BY %s LIMIT ?" % (names, table, key, key), (after, SCRUB_ROWS))
     changes = []

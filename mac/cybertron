@@ -915,7 +915,7 @@ keychain_new() {
 # the key the grid runs, keeps its secrets encrypted, and says in the UI what is missing.
 give_key() {
     { set +x; } 2>/dev/null
-    local status store id key rc made=0
+    local status store id key rc made=0 pending own
     status="$(guest sudo "$GUEST_GRIDCTL" secrets-status 2>/dev/null </dev/null | tail -n 1)"
     store="$(printf '%s' "$status" | plutil -extract store raw -o - - 2>/dev/null)" || return 0    # an older grid
     [ "$(printf '%s' "$status" | plutil -extract host raw -o - - 2>/dev/null)" = true ] && return 0
@@ -932,8 +932,27 @@ give_key() {
             fi
             printf '%s\n' "$id" > "$KEY_ID_FILE" ;;
         local|none)
-            id="$(head -n 1 "$KEY_ID_FILE" 2>/dev/null)"
-            if is_key_id "$id"; then key="$(keychain_get "$id")"; rc=$?; fi
+            # A key that was handed over and is not recorded yet: the secrets may depend on it already. Another one is only
+            # made when the grid says that it can take the place of that one.
+            pending="$(printf '%s' "$status" | plutil -extract pending_id raw -o - - 2>/dev/null)"
+            own="$(printf '%s' "$status" | plutil -extract replaceable raw -o - - 2>/dev/null)"
+            if is_key_id "$pending"; then
+                key="$(keychain_get "$pending")"; rc=$?
+                if [ "$rc" -eq 0 ]; then
+                    printf '%s\n' "$pending" > "$KEY_ID_FILE"
+                elif [ "$own" != true ]; then
+                    if [ "$rc" -eq 1 ]; then
+                        warn "the key for Cybertron's stored API keys and passwords is not in this Mac's keychain, so they stay locked. No other key was made. Settings > Stored secrets in the UI says what to do."
+                    else
+                        warn "this Mac's keychain is locked, so Cybertron's stored API keys and passwords stay locked too. Nothing is lost. Log in at the Mac itself and open Cybertron there: that hands over the key."
+                    fi
+                    return 0
+                fi
+            fi
+            if [ "$rc" -eq 1 ]; then
+                id="$(head -n 1 "$KEY_ID_FILE" 2>/dev/null)"
+                if is_key_id "$id"; then key="$(keychain_get "$id")"; rc=$?; fi
+            fi
             if [ "$rc" -eq 1 ]; then key="$(keychain_new)" || rc=3; [ "$rc" -eq 3 ] || { rc=0; made=1; }; fi
             if [ "$rc" -ne 0 ]; then
                 info "the key for stored secrets stays in the grid for now: this Mac's keychain did not take or give one (is it locked?)"

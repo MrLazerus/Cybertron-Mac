@@ -147,6 +147,31 @@ class KeyTests(unittest.TestCase):
         self.assertIn("stay locked", self.give())
         self.assertEqual((self.got(), len(self.items()), self.id_file.exists()), ([], 1, False))
 
+    def pending(self, number: str, replaceable: bool) -> None:
+        self.grid("local")
+        self.status.write_text(json.dumps({**json.loads(self.status.read_text()), "pending_id": number, "replaceable": replaceable}))
+
+    def test_a_key_that_is_not_recorded_yet_is_handed_over_again(self):
+        self.put_item()
+        number, key = self.put_item()
+        for replaceable in (False, True):
+            self.pending(number, replaceable)
+            self.assertEqual(self.give(), "")
+            self.assertEqual((self.got()[-1], self.id_file.read_text().strip(), len(self.items())), (key, number, 2))
+
+    def test_no_other_key_is_made_while_the_secrets_may_depend_on_one(self):
+        other, _ = self.put_item()
+        self.id_file.write_text(other + "\n")
+        self.pending("0123456789abcdef", replaceable=False)
+        said = self.give()
+        self.assertIn("stay locked", said)
+        self.assertIn("No other key was made", said)
+        self.assertIn("keychain is locked", self.give(STUB_LOCKED="1"))
+        self.assertEqual((self.got(), len(self.items()), self.id_file.read_text().strip()), ([], 1, other))
+        self.pending("0123456789abcdef", replaceable=True)            # the grid has its own, which opens everything
+        self.give()
+        self.assertEqual(len(self.got()), 1)
+
     def test_a_locked_keychain_is_not_an_empty_one(self):
         number, _ = self.put_item()
         self.grid("host", number)

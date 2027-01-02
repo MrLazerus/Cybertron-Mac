@@ -173,6 +173,7 @@ USAGE = """usage: gridctl <command> [args]
   secrets-status            which key protects the stored secrets, and where the env files are (read-only)
   secrets-key               take over the key from the keystore of the user's computer (on stdin)
   secrets-adopt <key id>    the stored secrets use that key now: retire the one of this machine
+  secrets-settle            no stored secret depends on a key that was handed over and is not recorded: remove the note about it
   secrets-forget            start over with a new key, after the user gave up what cannot be read
   secrets-load              (internal: ExecStartPre of the control server)
   list
@@ -2300,7 +2301,7 @@ TAG_RE = re.compile(r"v(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}")
 UPDATE_EARLY = frozenset(("preflight", "downloading", "verifying"))
 NOT_DURING_UPDATE = frozenset(
     "program-create program-delete program-env program-sudo program-internet program-localnet "
-    "snapshot-create snapshot-restore secrets-adopt secrets-forget".split())
+    "snapshot-create snapshot-restore secrets-adopt secrets-settle secrets-forget".split())
 
 
 def check_tag(value: str) -> str:
@@ -2743,6 +2744,37 @@ def secrets_record() -> tuple:
     return "unknown", None
 
 
+def secrets_pending() -> tuple:
+    """(the id of a key that was handed over and is not recorded yet, may another one take its place?). The server uses
+    a key as soon as it is in SECRETS_RUN, and records it a little later (secrets-adopt): a restart in between must not
+    lead to another one. Only when this machine had a key of its own at that time, and has it now, does that one open
+    everything until then."""
+    data = read_json_file(SECRETS_ETC + "/pending.json")
+    key_id = data.get("key_id")
+    if not isinstance(key_id, str) or not KEY_ID_RE.fullmatch(key_id):
+        return None, True
+    return key_id, data.get("alone") is False and read_run_key("local") is not None
+
+
+def note_pending_key(key: str) -> None:
+    write_secrets_file("pending.json", {"key_id": secrets_key_id(key), "alone": read_run_key("local") is None})
+
+
+def write_secrets_file(name: str, data: dict) -> None:
+    """Into SECRETS_ETC, and on the disk when this returns."""
+    if files_are_real():
+        os.makedirs(os.path.dirname(P(SECRETS_ETC)), mode=0o755, exist_ok=True)
+        make_root_dir(P(SECRETS_ETC), 0o700)
+    write_file(P("%s/%s" % (SECRETS_ETC, name)), json.dumps(data) + "\n", 0o600)
+    if files_are_real():
+        for folder in (SECRETS_ETC, os.path.dirname(SECRETS_ETC)):
+            fd = os.open(P(folder), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
 def secrets_lock():
     """Of its own: secrets-load runs while the server starts, and must not wait for a long gridctl command."""
     if not files_are_real():
@@ -2816,9 +2848,11 @@ def cmd_secrets_load() -> dict:
         store, recorded = secrets_record()
         if store != "none":
             if store == "host":                     # secrets-adopt was interrupted
-                remove_file(P(SECRETS_ETC + "/local.cred"))
-                remove_file(P(SECRETS_RUN + "/local.key"))
+                for path in (SECRETS_ETC + "/local.cred", SECRETS_ETC + "/pending.json", SECRETS_RUN + "/local.key"):
+                    remove_file(P(path))
             return {"ok": True, "store": store, "key_id": recorded}
+        if secrets_pending()[0] is not None and not os.path.lexists(P(SECRETS_ETC + "/local.cred")):
+            return {"ok": True, "store": "none", "key_id": None}        # a key made now would open nothing
         try:
             key = local_key(create=True)
         except GridError as exc:
@@ -2841,8 +2875,9 @@ def cmd_secrets_status() -> dict:
     store, recorded = secrets_record()
     if store == "none" and os.path.lexists(P(SECRETS_ETC + "/local.cred")):
         store = "local"
-    host = read_run_key("host")
-    return {"ok": True, "store": store, "key_id": recorded, "local": read_run_key("local") is not None,
+    host, (pending, replaceable) = read_run_key("host"), secrets_pending()
+    return {"ok": True, "store": store, "key_id": recorded, "pending_id": pending if recorded is None else None, "replaceable": replaceable,
+            "local": read_run_key("local") is not None,
             "host": host is not None, "host_id": secrets_key_id(host) if host else None, "env": {slug: env_place(slug) for slug, _ in all_confs()}}
 
 
@@ -2864,6 +2899,11 @@ def cmd_secrets_key() -> dict:
         # learns from secrets-status (host_id) which one that is.
         if recorded is None and read_run_key("host") not in (None, key):
             raise GridError("another key was handed over already")
+        pending, replaceable = secrets_pending()
+        if recorded is None and pending != secrets_key_id(key):
+            if not replaceable:
+                raise GridError("the stored secrets of this grid may be encrypted with another key")
+            note_pending_key(key)               # before the server can use it
         put_run_key("host", key)
     return {"ok": True, "key_id": secrets_key_id(key)}
 
@@ -2876,18 +2916,25 @@ def cmd_secrets_adopt(key_id: str) -> dict:
         key = read_run_key("host")
         if key is None or secrets_key_id(key) != key_id:
             raise GridError("the key from the user's computer is not here")
-        if files_are_real():
-            os.makedirs(os.path.dirname(P(SECRETS_ETC)), mode=0o755, exist_ok=True)
-            make_root_dir(P(SECRETS_ETC), 0o700)
         # First the record, then the key goes: cut off in between, secrets-load finishes it.
-        write_file(P(SECRETS_ETC + "/store.json"), json.dumps({"store": "host", "key_id": key_id}) + "\n", 0o600)
-        remove_file(P(SECRETS_ETC + "/local.cred"))
-        remove_file(P(SECRETS_RUN + "/local.key"))
+        write_secrets_file("store.json", {"store": "host", "key_id": key_id})
+        for path in (SECRETS_ETC + "/local.cred", SECRETS_ETC + "/pending.json", SECRETS_RUN + "/local.key"):
+            remove_file(P(path))
     return {"ok": True, "store": "host", "key_id": key_id}
 
 
+def cmd_secrets_settle() -> dict:
+    """Said by the server, which has looked into its database. Not while a key is here: it may be using that one by now."""
+    with contextlib.closing(secrets_lock() or io.StringIO()):
+        if read_run_key("host") is None:
+            remove_file(P(SECRETS_ETC + "/pending.json"))
+    return {"ok": True}
+
+
 def cmd_secrets_forget() -> dict:
-    """The new key first: if that fails, nothing has changed."""
+    """The new key first. Where this machine cannot have a key of its own, the one from the keystore that is here is the
+    new one: the server starts over with it. Without that one too, every record goes, so that a launcher can bring a new
+    key: otherwise whoever has lost the key could never store a secret again."""
     with contextlib.closing(secrets_lock() or io.StringIO()):
         old = P(SECRETS_ETC + "/local.cred")
         aside = old + ".old"
@@ -2898,9 +2945,17 @@ def cmd_secrets_forget() -> dict:
         except BaseException:
             if os.path.lexists(aside) and files_are_real():
                 os.replace(aside, old)
-            raise
+            if not isinstance(sys.exc_info()[1], GridError):
+                raise
+            host = read_run_key("host")
+            remove_file(P(SECRETS_RUN + "/local.key"))
+            if host is not None:
+                note_pending_key(host)
+            for path in [SECRETS_ETC + "/local.cred", SECRETS_ETC + "/store.json"] + ([] if host else [SECRETS_ETC + "/pending.json"]):
+                remove_file(P(path))
+            return {"ok": True, "store": "host" if host else "none", "key_id": secrets_key_id(host) if host else None}
         put_run_key("local", key)
-        for path in (aside, P(SECRETS_ETC + "/store.json"), P(SECRETS_RUN + "/host.key")):
+        for path in (aside, P(SECRETS_ETC + "/store.json"), P(SECRETS_ETC + "/pending.json"), P(SECRETS_RUN + "/host.key")):
             remove_file(path)
     return {"ok": True, "store": "local", "key_id": secrets_key_id(key)}
 
@@ -3774,6 +3829,9 @@ def dispatch(command: str, args: list) -> dict:
     if command == "secrets-adopt":
         need(args, 1)
         return cmd_secrets_adopt(check_key_id(args[0]))
+    if command == "secrets-settle":
+        need(args, 0)
+        return cmd_secrets_settle()
     if command == "secrets-forget":
         need(args, 0)
         return cmd_secrets_forget()

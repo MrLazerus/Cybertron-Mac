@@ -43,7 +43,9 @@ _TOKEN = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}")
 # Set by this server, or they would change who gets the request or where it ends.
 _NOT_YOURS = frozenset(("host", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer", "expect", "keep-alive",
                         "accept-encoding", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
-                        "x-http-method-override", "x-method-override", "x-original-url", "x-rewrite-url"))
+                        "x-http-method-override", "x-method-override", "x-original-url", "x-rewrite-url",
+                        # A piece from the middle of an answer can begin or end inside a secret, and nobody would see that it is one.
+                        "range", "if-range", "request-range", "x-range"))
 _SHOWN_HEADERS = re.compile(r"content-type|location|link|retry-after|etag|last-modified|x-request-id|(?:x-)?ratelimit-[a-z-]+|x-total-count")
 _SCHEME = re.compile(r"\s*(?:bearer|basic|token|apikey|digest)\s+\S", re.I)
 # Of other character sets the same bytes could be read as something else, and turned back by the program.
@@ -380,7 +382,9 @@ def _result(answer: aiohttp.ClientResponse, data: bytes, complete: bool, clean: 
     lines += ["%s: %s" % (name, clean(value)[:1000]) for name, value in answer.headers.items() if _SHOWN_HEADERS.fullmatch(name.lower())]
     if 300 <= answer.status < 400 and "Location" in answer.headers:
         lines.append("(The redirect was not followed. If it stays at the address of the resource, ask for it yourself.)")
-    if b"\0" in data[:4096]:
+    if answer.status == 206 or "Content-Range" in answer.headers:       # not asked for (_NOT_YOURS), and sent all the same
+        body = "(Only a part of the answer came. It is not shown, because a secret at its edge could not be recognised.)"
+    elif b"\0" in data[:4096]:
         body = "(%d bytes that are not text)" % len(data)
     else:
         charset = (answer.charset or "utf-8").lower()

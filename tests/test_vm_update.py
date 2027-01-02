@@ -346,7 +346,7 @@ class GridctlTests(FolderCase):
         changes = (["program-create", "scout", "10"], ["program-delete", "scout"], ["program-env", "scout"],
                    ["program-sudo", "scout", "on"], ["program-internet", "scout", "off"], ["program-localnet", "scout", "off"],
                    ["snapshot-create", "scout", "auto", "100"], ["snapshot-restore", "scout", "20270101-000000-0000", "100"],
-                   ["secrets-adopt", "0" * 16], ["secrets-forget"])
+                   ["secrets-adopt", "0" * 16], ["secrets-settle"], ["secrets-forget"])
         self.assertEqual({change[0] for change in changes}, self.gridctl.NOT_DURING_UPDATE)
         with mock.patch.object(self.gridctl.sys, "stdin", io.StringIO("")):
             for state in STATES + ("", "something else"):

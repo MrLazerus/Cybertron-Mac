@@ -218,10 +218,91 @@ class FillInTests(Case):
         tool = await self.use("file_read", path="app.ini")
         self.assertIn("key = " + GONE, tool["result"])
 
+    TOOLS = (("file_write", {"path": "a"}, "content"), ("file_edit", {"path": "a", "old_string": "x"}, "new_string"),
+             ("file_edit", {"path": "a", "new_string": "x"}, "old_string"), ("browser_type", {"ref": 1}, "text"), ("desktop_type", {}, "text"))
+
+    async def refused(self, text):
+        before = len(self.ctx.programd.backend.calls)
+        for name, args, field in self.TOOLS:
+            with self.subTest(name + " " + field):
+                tool = await self.use(name, **args, **{field: "one\n%s\ntwo" % text})
+                self.assertEqual((tool["status"], tool["result"]), ("error", runtime.EDIT_THE_REST))
+        self.assertEqual(len(self.ctx.programd.backend.calls), before)
+
+    async def written(self, text, value):
+        for name, args, field in self.TOOLS:
+            with self.subTest(name + " " + field):
+                tool = await self.use(name, **args, **{field: "a %s b" % text})
+                self.assertEqual(self.ctx.programd.backend.calls[-1][2][field], "a %s b" % value)
+                self.assertIn(text, tool["args"][field])
+        self.nowhere(value)
+
     async def test_only_what_the_program_has(self):
+        await self.refused("[secret OTHER hidden]")
         await self.put({"name": "S", "kind": "api", "location": "https://shop.example", "delivery": "server", "env": {"SHOP_KEY": self.key}})
-        await self.use("file_write", path="a", content=GONE + "[secret OTHER hidden]")
-        self.assertEqual(self.ctx.programd.backend.calls[-1][2]["content"], GONE + "[secret OTHER hidden]")
+        await self.refused(GONE)
+
+    async def test_what_was_encoded_and_what_has_no_name(self):
+        for text in ("[secret SHOP_KEY hidden, encoded]", "[secret hidden]", GONE + " [secret hidden]"):
+            await self.refused(text)
+        blob = base64.b64encode(("user:" + self.key).encode()).decode()
+        shown = self.ctx.guard.text("auth = " + blob, self.program["id"])       # as a file with it is shown
+        self.assertIn("encoded", shown)
+        await self.refused(shown)
+
+    async def test_a_part_comes_back_and_only_the_right_one(self):
+        password, token = fake_key(), fake_key()
+        url = "https://me:%s@shop.example/v1?api_key=%s" % (password, token)
+        await self.put(env("FEED_URL", url))
+        line = "FEED_URL=%s # and %s\n" % (url, token)
+        shown = self.ctx.guard.text(line, self.program["id"])
+        self.assertEqual(shown, "FEED_URL=https://me:[secret FEED_URL_password hidden]@shop.example/v1?api_key=[secret FEED_URL_parameter_api_key hidden]"
+                                " # and [secret FEED_URL_parameter_api_key hidden]\n")
+        await self.use("file_write", path=".env", content=shown)
+        self.assertEqual(self.ctx.programd.backend.calls[-1][2]["content"], line)
+        await self.written("[secret FEED_URL_password hidden]", password)
+        await self.written("[secret FEED_URL_parameter_api_key hidden]", token)
+        await self.refused("[secret FEED_URL_user hidden]")
+        await self.put(env("FEED_URL", url.replace("me:%s@" % password, "")))       # changed since the text was shown
+        await self.refused("[secret FEED_URL_password hidden]")
+        await self.written("[secret FEED_URL_parameter_api_key hidden]", token)
+
+    async def test_tools_that_would_pass_it_on(self):
+        before = len(self.ctx.programd.backend.calls)
+        for name, args in (("browser_eval", {"expression": "x.value = '[secret hidden]'"}), ("browser_eval", {"expression": GONE})):
+            tool = await self.use(name, **args)
+            self.assertEqual((tool["status"], tool["result"]), ("error", runtime.LEAVE_IT_OUT))
+        self.assertEqual(len(self.ctx.programd.backend.calls), before)
+        state = self.ctx.runtime._states[self.program["id"]]
+        for name in ("mcp__files__write_file", "secret_http_request"):
+            for text in (GONE, "[secret hidden]", "[secret SHOP_KEY hidden, encoded]"):
+                self.assertEqual(self.ctx.runtime._refused_here(state, name, {"a": {"body": ["x " + text]}}), runtime.LEAVE_IT_OUT)
+            self.assertEqual(self.ctx.runtime._refused_here(state, name, {"a": "a secret, hidden"}), "")
+
+    async def test_a_name_that_stands_for_two_values(self):
+        other = fake_key()
+        await self.put({**env("SHOP_KEY", self.key), "name": "A"}, {**env("SHOP_KEY", other), "name": "B"})
+        await self.refused(GONE)
+        await self.put({**env("SHOP_KEY", self.key), "name": "A"}, {**env("SHOP_KEY", self.key), "name": "B"})
+        await self.written(GONE, self.key)
+
+    async def test_the_user_is_not_asked_about_what_is_refused(self):
+        await self.call("PUT", self.url, {"approval_mode": "ask"})
+        await self.refused("[secret hidden]")
+        self.assertEqual(self.ctx.db.q("SELECT id FROM approvals"), [])
+
+    async def test_a_secret_that_goes_while_the_user_is_asked(self):
+        await self.call("PUT", self.url, {"approval_mode": "ask"})
+        before = len(self.ctx.programd.backend.calls)
+        self.stub.script += [{"tool_calls": [S.tool_call("file_write", {"path": "a", "content": GONE}, "c1")]}, {"content": "ok"}]
+        await self.say(wait=False)
+        await S.wait_until(lambda: self.ctx.db.q("SELECT id FROM approvals WHERE status='pending'"), 10)
+        await self.put()
+        await self.call("POST", "/api/approvals/%d" % self.ctx.db.one("SELECT id FROM approvals")["id"], {"decision": "approve"})
+        await self.quiet()
+        tool = (await self.tools())[-1]
+        self.assertEqual((tool["status"], tool["result"]), ("error", runtime.EDIT_THE_REST))
+        self.assertEqual(len(self.ctx.programd.backend.calls), before)
 
     async def test_a_command_with_it_is_refused(self):
         before = len(self.ctx.programd.backend.calls)

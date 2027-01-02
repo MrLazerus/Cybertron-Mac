@@ -9,9 +9,9 @@ import random
 import secrets
 import time
 import unittest
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
-from cybertron_common.redact import Redactor, fill_in, header_values, secret_values
+from cybertron_common.redact import Redactor, fill_in, header_values, label, secret_values
 
 
 def fake_key(size: int = 32) -> str:
@@ -97,8 +97,10 @@ class FindTests(unittest.TestCase):
     def test_filled_in_again(self):
         text = self.red.text("password=%s;" % self.key)
         self.assertEqual(fill_in({"a": [text, 1]}, {"API_KEY": self.key}), {"a": ["password=%s;" % self.key, 1]})
-        for other in ("[secret OTHER hidden]", "[secret API_KEY part hidden]", "[secret API_KEY hidden, encoded]", "[secret hidden]"):
+        for other in ("[secret OTHER hidden]", "[secret API_KEY part hidden]", "[secret API_KEY_part hidden]",
+                      "[secret API_KEY hidden, encoded]", "[secret hidden]"):
             self.assertEqual(fill_in(other, {"API_KEY": self.key}), other)
+        self.assertEqual(fill_in("a [secret API_KEY_part hidden]", {"API_KEY": "x", "API_KEY_part": self.key}), "a " + self.key)
 
     def test_nothing_to_hide(self):
         red = Redactor({})
@@ -162,7 +164,87 @@ class WhichTests(unittest.TestCase):
     def test_in_a_url(self):
         word = "p%40" + secrets.token_hex(8)
         self.assertEqual(self.names(DATABASE_URL="postgres://me:%s@db.example.com/app" % word),
-                         {word: "DATABASE_URL part", word.replace("%40", "@"): "DATABASE_URL part"})
+                         {word: "DATABASE_URL password", word.replace("%40", "@"): "DATABASE_URL password decoded"})
+
+    def test_a_token_as_the_user_name_of_a_url(self):
+        token = fake_key()
+        for rest in ("", ":", ":x-oauth-basic"):
+            self.assertEqual(self.names(REPO_URL="https://%s%s@git.example.com/a/b.git" % (token, rest)), {token: "REPO_URL user"}, rest)
+        raw = secrets.token_hex(8) + "%2F" + secrets.token_hex(4)
+        self.assertEqual(set(self.names(REPO_URL="https://%s@git.example.com/a" % raw)), {raw, raw.replace("%2F", "/")})
+        whole = "https://%s@errors.example.com/42" % secrets.token_hex(16)
+        self.assertEqual(self.names(SENTRY_DSN=whole)[whole], "SENTRY_DSN")
+        for user in ("somebody", "application-readonly-user", "ann.smith1985%40example.com", "backup-user-prod-01", "ApplicationReadonlyUser",
+                     "ApplicationReadonlyUserAccount", "svc_reporting_2026", "SERVICE_ACCOUNT_01"):
+            self.assertEqual(self.names(DATABASE_URL="postgres://%s@db.example.com/app" % user), {}, user)
+
+    def test_secrets_in_the_query_of_a_url(self):
+        word = "q/%s=" % secrets.token_hex(8)
+        for name in ("api_key", "access%5Ftoken", "apiKey", "X-Amz-Signature", "sig", "password"):
+            found = self.names(FEED_URL="https://api.example.com/v1?limit=10000000&%s=%s&format=something" % (name, quote(word, safe="")))
+            part = "FEED_URL parameter " + unquote(name)
+            self.assertEqual(found, {quote(word, safe=""): part, word: part + " decoded"}, name)
+        plus = secrets.token_hex(6) + "+" + secrets.token_hex(6)
+        self.assertEqual(set(self.names(FEED_URL="https://x.example.com/?token=" + plus)), {plus, plus.replace("+", " ")})
+        both = secrets.token_hex(6) + "+%2F" + secrets.token_hex(6)
+        self.assertEqual(self.names(DATABASE_URL="postgres://me:%s@db.example.com/app" % both), {
+            both: "DATABASE_URL password", unquote(both): "DATABASE_URL password decoded",
+            unquote(both).replace("+", " "): "DATABASE_URL password decoded as a form"})
+        word = fake_key()
+        for url in ("https://x.example.com/#access_token=" + word, "jdbc:postgresql://db.example.com/app?user=somebody&password=" + word,
+                    "jdbc:sqlserver://db.example.com:1433;databaseName=application;password=" + word):
+            self.assertEqual(list(self.names(FEED_URL=url)), [word], url[:30])
+        self.assertEqual(self.names(
+            FEED_URL="mongodb://db.example.com/app?authSource=administration&authMechanism=SCRAM-SHA-256&sslkey=/etc/ssl/private/app.pem"
+                     "&token_uri=https://login.example.com/token&limit=10000000"), {})
+        self.assertEqual(self.names(
+            FEED_URL="https://x.example.com/items?sort_key=created_at&keywords=wireless-charger&author=somebody-else&page_token=abcdefgh12345678"
+                     "&key=description&session=morning-group&auth=enabledness&certificate=standard-one"), {})
+        self.assertEqual(list(self.names(MAPS_URL="https://x.example.com/?key=" + word)), [word])      # a weak name, but it looks like one
+
+    def test_names_of_any_length(self):
+        """Once this did not come to an end."""
+        pem = "-----BEGIN SOMETHING-----\n" + "\n".join(secrets.token_hex(32) for _ in range(30)) + "\n-----END SOMETHING-----\n"
+        for size in (1, 56, 57, 63, 64, 79, 80, 81, 200):
+            name, word = "A" * size, "q%2F" + secrets.token_hex(8)
+            for variables in ({name: "https://x.example.com/?access_token=%s&access_token=%s" % (word, fake_key())},
+                              {name: json.dumps({"private_key": pem, name: "Bearer " + word})}, {"X_URL": "https://x.example.com/?%sapi_key=%s" % (name, word)}):
+                found = secret_values(variables)
+                self.assertGreaterEqual(len(found), 2)
+                for one in found.values():
+                    self.assertLessEqual(len(label(one)), 80)
+            self.assertEqual(len(header_values({name: "Bearer " + word})), 2)
+            labels = [label(one) for one in secret_values({name: json.dumps({"private_key": pem})}).values()]
+            self.assertEqual(len(labels), len(set(labels)), size)       # every line can be put back
+
+    def test_parameters_that_hold_no_value(self):
+        for one in ("${SHOP_API_KEY}", "$SHOP_API_KEY", "{your_api_key}", "{{ shop_api_key }}", "<your-api-key>", "%SHOP_API_KEY%"):
+            self.assertEqual(self.names(FEED_URL="https://x.example.com/?api_key=" + quote(one)), {}, one)
+        self.assertEqual(self.names(FEED_URL="https://x.example.com/?compass=northwest&bypass=sometimes"), {})
+        for name in ("pass", "db_pass", "dbPass", "PASS"):
+            self.assertEqual(len(self.names(FEED_URL="https://x.example.com/?%s=northwest" % name)), 1, name)
+
+    def test_a_password_with_odd_characters_makes_no_parameter(self):
+        word = base64.b64encode(secrets.token_bytes(10)).decode()
+        self.assertIn("==", word)
+        self.assertEqual(self.names(DATABASE_URL="postgres://svc_auth:%s@db.example.com/app" % word.replace("/", "x")),
+                         {word.replace("/", "x"): "DATABASE_URL password", **(
+                             {word.replace("/", "x").replace("+", " "): "DATABASE_URL password decoded as a form"} if "+" in word else {})})
+
+    def test_both_a_password_and_a_query(self):
+        password, token = fake_key(), fake_key()
+        self.assertEqual(self.names(FEED_URL="https://me:%s@x.example.com/?token=%s" % (password, token)),
+                         {password: "FEED_URL password", token: "FEED_URL parameter token"})
+        only = self.names(FEED_URL="https://x.example.com/?token=" + token)     # the name stays when the password comes later
+        self.assertEqual(only, {token: "FEED_URL parameter token"})
+        twice = self.names(FEED_URL="https://x.example.com/?token=%s&token=%s" % (password, token))
+        self.assertEqual(twice, {password: "FEED_URL parameter token", token: "FEED_URL parameter token"})
+
+    def test_the_names_of_parts_do_not_depend_on_other_variables(self):
+        """programd and the server look at them in different company, and have to call them the same."""
+        password, token = fake_key(), fake_key()
+        url = "https://me:%s@x.example.com/?token=%s" % (password, token)
+        self.assertEqual(self.names(A_PASSWORD=password, FEED_URL=url), {password: "A_PASSWORD", token: "FEED_URL parameter token"})
 
     def test_a_key_file(self):
         lines = [secrets.token_hex(32) for _ in range(3)]
@@ -176,7 +258,7 @@ class WhichTests(unittest.TestCase):
     def test_headers(self):
         word = fake_key()
         self.assertEqual(header_values({"Authorization": "Bearer " + word, "User-Agent": "something/1.0", "Accept": "application/json"}),
-                         {"Bearer " + word: "Authorization", word: "Authorization part"})
+                         {"Bearer " + word: "Authorization", word: "Authorization value"})
         basic = base64.b64encode(("me:" + word).encode()).decode()
         self.assertIn(word, header_values({"Authorization": "Basic " + basic}))
 

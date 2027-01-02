@@ -106,7 +106,13 @@ export function mountSecrets(container) {
   const places = (list) => h('ul', { class: 'secret-places' }, list.map((one) => h('li', { text: secretPlace(one) })));
 
   async function giveUp(btn) {
-    const yes = await confirmDialog({
+    const none = !state.secrets.unreadable.length;
+    const yes = await confirmDialog(none ? {
+      title: 'Start over with a new key?',
+      message: 'No API key or password is stored at the moment, so nothing is removed. New ones can be saved again when Cybertron has a new key.',
+      detail: 'If Cybertron was only started without its key, start it with its usual shortcut instead.',
+      confirmLabel: 'Start over',
+    } : {
       title: 'Remove the locked secrets?',
       message: 'The API keys and passwords in the list are removed for good, and you have to enter them again.',
       detail: 'Do this only if their key is really gone. If Cybertron was only started without it, start it with its usual shortcut instead: then nothing is lost.',
@@ -117,7 +123,7 @@ export function mountSecrets(container) {
     try {
       const res = await busy(btn, () => api.post('/api/secrets/reset', { confirm: true }));
       setSecrets(res);
-      toast('Removed. Enter them again in the places listed here.', { kind: 'ok' });
+      toast(none ? 'Done. If new secrets cannot be saved yet, start Cybertron once with its usual shortcut.' : 'Removed. Enter them again in the places listed here.', { kind: 'ok' });
     } catch (err) {
       toastError(err);
     }
@@ -135,6 +141,11 @@ export function mountSecrets(container) {
       btn.addEventListener('click', () => giveUp(btn));
       add(todo, h('div', { class: 'card stack' }, h('h3', { text: 'These cannot be read at the moment' }), places(secrets.unreadable),
         h('div', null, btn)));
+    } else if (secrets.state === 'locked') {
+      const btn = button('Start over with a new key', { icon: 'restart' });
+      btn.addEventListener('click', () => giveUp(btn));
+      add(todo, h('div', { class: 'card stack' }, h('h3', { text: 'Nothing is stored that could be lost' }),
+        h('p', { class: 'hint', text: 'If the key is really gone, Cybertron can begin with a new one.' }), h('div', null, btn)));
     }
     if (secrets.lost.length) {
       const btn = button('I have entered them', { icon: 'check' });

@@ -56,7 +56,7 @@ COMMANDS = frozenset({
     "update-policy", "update-wait", "update-cancel", "update-apply", "update-web", "feature-lock",
     "gpu-link", "gpu-request",
     "snapshot-create", "snapshot-list", "snapshot-compare", "snapshot-restore", "snapshot-delete",
-    "secrets-status", "secrets-adopt", "secrets-forget",
+    "secrets-status", "secrets-adopt", "secrets-settle", "secrets-forget",
 })
 # Of these the server uses only some forms: it may look at the locks, and has no way to set or remove one.
 # It can cut the connection to the GPU and ask the host for something, but it cannot make the connection.
@@ -66,7 +66,7 @@ _ONLY_FORMS = {"feature-lock": frozenset({()}), "update-web": frozenset({("on",)
 NOT_DURING_UPDATE = frozenset({
     "program-create", "program-delete", "program-env", "program-sudo", "program-internet", "program-localnet",
     "snapshot-create", "snapshot-restore",
-    "secrets-adopt", "secrets-forget"})
+    "secrets-adopt", "secrets-settle", "secrets-forget"})
 UPGRADE_RUNNING = "An upgrade is running. Try again when it has finished."
 
 
@@ -207,7 +207,7 @@ class FakeBackend:
             return {"ok": True}
         if cmd == "secrets-status":     # where each env file is: run (memory), etc (an older version), none
             return {"ok": True, "env": {slug: "run" if program["env"] else "none" for slug, program in self.programs.items()}}
-        if cmd in ("secrets-adopt", "secrets-forget"):      # the keys of a simulation are vault.FakeKeys
+        if cmd in ("secrets-adopt", "secrets-settle", "secrets-forget"):      # the keys of a simulation are vault.FakeKeys
             return {"ok": True}
         if cmd == "update-policy":
             locked = self.locks["web-updates"]

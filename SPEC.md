@@ -77,10 +77,11 @@ print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
 | `desktop-start|desktop-stop|desktop-restart <slug>` | start/stop/restart both units (desktop then programd) |
 | `program-status <slug>` | `{"desktop":"active|inactive|failed|activating","programd":"...","display":N}` |
 | `program-env <slug>` | replace `<slug>.env` with stdin (validated `^[A-Z_][A-Z0-9_]*=.*$` lines), restart programd |
-| `secrets-status` | read-only: `{"store":"host|local|none|unknown","key_id","local":bool,"host":bool,"host_id","env":{slug:"run|etc|none"}}` (§13) |
-| `secrets-key` | takes the key of the user's keystore from stdin into `/run` |
-| `secrets-adopt <key id>` | the stored secrets use that key now: the one of this machine is deleted |
-| `secrets-forget` | a new key, after the user gave up what cannot be read |
+| `secrets-status` | read-only: `{"store":"host|local|none|unknown","key_id","pending_id","replaceable":bool,"local":bool,"host":bool,"host_id","env":{slug:"run|etc|none"}}` (§13) |
+| `secrets-key` | takes the key of the user's keystore from stdin into `/run`; as long as none is recorded, its id is written down first (`pending_id`) |
+| `secrets-adopt <key id>` | the stored secrets use that key now: it is recorded, and the one of this machine, if there is one, is deleted |
+| `secrets-settle` | the server says that nothing depends on the key of `pending_id`: the note goes, unless that key is in `/run` |
+| `secrets-forget` | a new key, after the user gave up what cannot be read; where none can be made, the one of the keystore that is in `/run`, or none until a launcher brings one |
 | `secrets-load` | `ExecStartPre` of the server: the key of this machine into `/run`, made when there is none yet |
 | `program-sudo <slug> on|off` | add/remove `/etc/sudoers.d/cybertron-program-<slug>` (NOPASSWD ALL) |
 | `program-internet <slug> on|off` | record in conf (`INTERNET=on|off`), firewall-sync |
@@ -1991,6 +1992,13 @@ A new grid begins with a key of `systemd-creds`; when the launcher's has come, t
 is deleted (`secrets-adopt`), after the change has reached the disk. Until then the data key is encrypted with both, so a restart in between,
 or a launcher that then brings another key, locks nothing. While the machine runs, the first key that arrives counts and another one is refused.
 
+Where `systemd-creds` does not work, there is no key of this machine and the first one is the launcher's. So root writes down the id of a key
+before it puts it into `/run` (`/etc/cybertron/secrets/pending.json`), and the server has every key of a keystore that the database depends on
+recorded (`secrets-adopt`, `store.json`), also when there is no other one to delete. As long as an id is written down, the launchers make no other key,
+root takes none and makes none of its own. The exception (`replaceable`): this machine had its own key when that one came, and has it now, so that it
+opens everything. When nothing is encrypted with a key of a keystore, the server has the note removed (`secrets-settle`). Starting over (`POST /api/secrets/reset`) always leads to a state
+in which a new key can come.
+
 | State (`GET /api/secrets`) | |
 |---|---|
 | `ready` | encrypts and decrypts |
@@ -2023,6 +2031,8 @@ http(s) location and variables, but not in a run that another program may only a
 (bearer, basic, header, query); the server puts the value in.
 
 - Only to the scheme, host and port of the location. Redirects are reported, not followed. No cookies, no proxy, certificates are always checked.
+- Never a piece from the middle: `Range` and `If-Range` are refused, and the body of an answer 206 or with `Content-Range` is not shown, because
+  a secret that begins or ends outside of the piece could not be recognised.
 - The firewall of the program does not see this request, so the server checks the same: no public address with internet access off, a local
   address only when `local_network` has it, never this machine. Each address of the name is checked, and the checked ones are used.
 - Access is looked up for every call, and again after an approval.
@@ -2036,14 +2046,18 @@ MCP servers over HTTP and model providers are contacted by the server as before.
 
 **In texts** (`common/cybertron_common/redact.py`, `secret_guard.py`). The values of stored secrets are replaced by `[secret NAME hidden]` in the chat, the
 history, events, approvals, the audit log, the log of the server, answers with errors, results of tools and `terminal.log`. Also found: base64 at any offset, hex,
-URL, JSON and HTML escapes, a token behind `Bearer`, the password in a URL, lines of a PEM key. The log and the audit log do not say the name:
+URL, JSON and HTML escapes, a token behind `Bearer`, lines of a PEM key, and in a URL the password, a user name that looks like a token (long and mixed,
+not words and numbers) and the values of parameters that are called like a secret (`api_key`, `token`, `sig`; for weaker names such as `key` only what looks like a
+token). Such parts are called after what they are: `NAME_password`, `NAME_user`, `NAME_parameter_api_key`. The log and the audit log do not say the name:
 `[secret hidden]`. Left alone, because replacing them would damage other text: values of fewer than 8 characters; everyday words such as `production`;
-paths; addresses, except for the password in them or when the name of the variable says that it is a secret; variables that are called like a user, host,
+paths; addresses, except for the secrets in them or when the name of the variable says that it is a secret; variables that are called like a user, host,
 region or id (`*_USER`, `*_HOST`, `*_ID`); and a single word under a name that does not sound like a secret (`NAS=correcthorse` is not replaced,
 `NAS_PASSWORD=correcthorse` is). Secrets that the program does not have, or may use but not see, are replaced in its texts from 16 characters on, those of others
 without the name: otherwise it could print a list of guesses and see which one disappears. What was stored earlier is gone through once,
-and again after a new secret. When the model writes the marker in `file_write`, `file_edit`, `browser_type` or `desktop_type`, the program's own value is put
-in; in a shell command it is refused, because there the variable does it.
+and again after a new secret. When the model writes the marker in `file_write`, `file_edit`, `browser_type` or `desktop_type`, the program's own value, or that part of it, is put
+in. What cannot be put back is refused, before anybody is asked: `[secret NAME hidden, encoded]`, `[secret hidden]`, a name that stands for more than one value,
+and a secret that the server keeps from the program. Writing it would destroy what stands there. In a shell command every marker is refused, because there the variable does it,
+and in `secret_http_request`, `browser_eval` and the tools of MCP servers, because those would pass it on.
 
 This is a net, not a wall: a program that has a value can change it into something that is not recognised. Not covered are files that the program writes,
 brain files, pictures, and values that were replaced or removed before the text was written.

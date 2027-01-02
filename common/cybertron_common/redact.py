@@ -16,12 +16,11 @@ import html
 import json
 import re
 from typing import Any, Iterable, Mapping
-from urllib.parse import quote, quote_plus, unquote, urlsplit
+from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlsplit
 
 MIN_VALUE = 8
 MIN_LINE = 16               # one line of a longer secret (a private key)
 MIN_PIECE = 10              # of base64: the characters at both ends depend on what is next to the secret
-PART = " part"
 MIN_CUT = 6                 # so much of a secret right next to a place where a text was cut is taken out too
 MAX_CUTS = 32               # from both ends of a text; the server makes a few, and somebody else could write thousands
 
@@ -37,7 +36,17 @@ _PLAIN_HEADERS = frozenset((
 _EVERYDAY = frozenset((
     "password", "passwort", "changeme", "username", "disabled", "required", "optional", "undefined", "localhost", "127.0.0.1",
     "production", "development", "staging", "testing", "default", "postgres", "postgresql", "database", "standard", "internal",
-    "external", "administrator", "anonymous", "readonly", "read-only", "read-write", "utf-8", "us-east-1", "eu-west-1"))
+    "external", "administrator", "anonymous", "readonly", "read-only", "read-write", "utf-8", "us-east-1", "eu-west-1",
+    "x-oauth-basic", "x-access-token", "x-token-auth"))         # what stands next to a token in a URL
+_TOKEN = re.compile(r"[\w.~+/=:-]{16,}", re.ASCII)
+_WORD_PART = re.compile(r"[a-z]+\d{0,4}|[A-Z][a-z]+\d{0,4}|[A-Z]{1,8}\d{0,4}|\d{1,4}")
+_PLACEHOLDER = re.compile(r"\$?\{+[^{}]*\}+|\$\(?\w+\)?|<[^<>]*>|%\w+%")     # in the text of a program or a manual
+# Parameters of a URL, in small letters and digits only: what is always a secret, and what only sounds like one.
+_SECRET_PARAMETER = re.compile(
+    r"(?:password|passwd|passphrase|pwd|secret|token|credentials?|signature|jwt|bearer)$|^sig$|"
+    r"(?:api|app|access|secret|private|auth|account|client|master|service|subscription|license|signing|encryption|shared|webhook)key$")
+_NO_SECRET_PARAMETER = re.compile(r"^auth(?:source|mechanism|type|method|mode|or)|^(?:token|key)type$|(?:page|continuation|sync)token$|"
+                                  r"(?:sort|order|primary|partition|group|cache)key$|keywords?$|algorithm$|signedheaders$")
 _PATH = re.compile(r"(?:~|/(?:home|root|etc|opt|var|usr|run|tmp|srv|mnt|media|data))(?:/[^/\s]+)+/?")
 # What the server and programd write where they have cut a text (the same marks as in team_tools.py).
 _CUT = re.compile(r"(?:\[\.\.\.|\u2026 \[)[^\n\[\]]{0,400}\]")
@@ -47,42 +56,89 @@ _WORD = re.compile(r"[a-z]+|[A-Z]+|[A-Z][a-z]+|\d{1,9}")
 
 
 # -- which values are secrets --------------------------------------------------------------------------
+def label(name: str) -> str:
+    """A name as it stands in a marker. Two can become the same one: ``Guard.named`` looks at that. Of a long one the
+    end stays, because it says which part it is."""
+    name = re.sub(r"[^\w.-]+", "_", name).strip("_")
+    return name if len(name) <= 80 else name[:50] + ".." + name[-28:]
+
+
 def _add(found: dict[str, str], value: str, name: str, minimum: int = MIN_VALUE) -> None:
     value = value.strip()
     if len(value) >= minimum and value.lower() not in _EVERYDAY and len(set(value)) > 2:
         found.setdefault(value, name)
 
 
+def _add_part(found: dict[str, str], value: str, name: str, part: str, minimum: int = MIN_VALUE) -> None:
+    """``found``: of this one variable. A part is called after what it is, as in "NAME password": a text with the name
+    alone stands for the whole value, and each of the others for one part (``fill_in``). Not by its place among the
+    parts, or a marker from before the user has changed the variable could stand for another one afterwards. Two of the
+    same name (a parameter that is there twice) keep it, and then none of them can be put back."""
+    _add(found, value, "%s %s" % (name, part), minimum)
+
+
 def _add_secret(found: dict[str, str], value: str, name: str) -> None:
-    """The value, and the parts of it that are secret by themselves. Those are called "NAME part": a text with the
-    name alone stands for the whole value (``fill_in``)."""
+    """The value, and the parts of it that are secret by themselves."""
     _add(found, value, name)
-    name = name if name.endswith(PART) else name + PART
     scheme, _, rest = value.strip().partition(" ")
     if scheme.lower() in ("bearer", "basic", "token", "apikey", "digest") and rest:
-        _add(found, rest, name)
+        _add_part(found, rest, name, "value")
         if scheme.lower() == "basic":
             try:
-                _add(found, base64.b64decode(rest, validate=True).decode("utf-8").partition(":")[2], name)
+                _add_part(found, base64.b64decode(rest, validate=True).decode("utf-8").partition(":")[2], name, "password")
             except (binascii.Error, ValueError):
                 pass
     lines = value.splitlines()
     if len(lines) > 1:
-        for line in lines:
+        for number, line in enumerate(lines, 1):
             if not line.startswith("-----"):
-                _add(found, line, name, MIN_LINE)
+                _add_part(found, line, name, "line %d" % number, MIN_LINE)
 
 
-def _url_password(value: str) -> tuple[bool, list[str]]:
-    """(is it a URL, the passwords in it)"""
+def _merge(found: dict[str, str], new: Mapping[str, str]) -> None:
+    for value, name in new.items():
+        found.setdefault(value, name)
+
+
+def _like_a_token(text: str) -> bool:
+    """Long and mixed, as keys are. Not the name of an account ("backup-user-prod-01"), an address or a date."""
+    text = unquote(text)
+    if not _TOKEN.fullmatch(text) or not re.search(r"[A-Za-z]", text):
+        return False
+    if re.search(r"\d", text):
+        return not all(_WORD_PART.fullmatch(one) for one in re.split(r"[-_.~+/:=]+", text) if one)
+    return len(text) >= 24 and min(sum(map(str.isupper, text)), sum(map(str.islower, text))) * 4 >= len(text)
+
+
+def _secret_parameter(name: str, value: str) -> bool:
+    """A parameter of a URL. One that is called like a secret beyond doubt, or only a bit and looks like one."""
+    whole_word = re.search(r"(?i:(?:^|[^a-z])pass)$|[a-z]Pass$", name)
+    name = re.sub(r"[^a-z0-9]", "", name.lower())
+    if "://" in value or _PLACEHOLDER.fullmatch(value) or _PATH.fullmatch(value) or _NO_SECRET_PARAMETER.search(name):
+        return False
+    return bool(whole_word or _SECRET_PARAMETER.search(name)) or (bool(_SECRET_NAME.search(name.upper())) and _like_a_token(value))
+
+
+def _url_secrets(value: str) -> tuple[bool, bool, list[tuple[str, str]]]:
+    """(is it a URL, has it a password, every secret in it with what it is)"""
+    value = re.sub(r"^jdbc:(?=[a-z][a-z0-9+.-]*:)", "", value.strip())
     try:
-        parts = urlsplit(value.strip())
-        if "://" not in value or not parts.scheme or any(c.isspace() for c in value.strip()):
-            return False, []
-        password = parts.password
+        parts = urlsplit(value)
+        if "://" not in value or not parts.scheme or any(c.isspace() for c in value):
+            return False, False, []
+        user, password = parts.username, parts.password
     except ValueError:
-        return False, []
-    return True, [password, unquote(password)] if password else []
+        return False, False, []
+    found = [(password, "password")] if password else []
+    if user and _like_a_token(user):
+        found.append((user, "user"))
+    place = parts.netloc.rpartition("@")[2]         # "host;password=..." too, and what stands after a "#"
+    for piece in re.split(r"[?&;#]", "%s%s?%s#%s" % (place, parts.path, parts.query, parts.fragment))[1:]:
+        name, _, one = piece.partition("=")
+        name = unquote_plus(name)
+        if one and _secret_parameter(name, unquote(one)):
+            found.append((one, "parameter " + name))
+    return True, bool(password), found
 
 
 def is_plain_name(name: str) -> bool:
@@ -97,13 +153,17 @@ def secret_values(variables: Mapping[str, Any], found: dict[str, str] | None = N
     for name, value in variables.items():
         name, value = str(name), str(value if value is not None else "")
         secret = bool(_SECRET_NAME.search(name.upper()))
-        is_url, passwords = _url_password(value)
-        for password in passwords:
-            _add(found, password, name + PART)
+        own: dict[str, str] = {}
+        is_url, has_password, parts = _url_secrets(value)
+        for one, part in parts:
+            _add_part(own, one, name, part)
+            _add_part(own, unquote(one), name, part + " decoded")
+            _add_part(own, unquote_plus(one), name, part + " decoded as a form")
         if is_url:
             # An address is everywhere. One that is a secret itself (a webhook) has a name that says so.
-            if secret and not passwords:
-                _add_secret(found, value, name)
+            if secret and not has_password:
+                _add_secret(own, value, name)
+            _merge(found, own)
             continue
         if _PATH.fullmatch(value.strip()):
             continue
@@ -112,19 +172,21 @@ def secret_values(variables: Mapping[str, Any], found: dict[str, str] | None = N
             with contextlib.suppress(ValueError, RecursionError):
                 data = json.loads(value)
         if isinstance(data, dict):              # the key file of a service account
-            for one in secret_values({str(key): one for key, one in data.items() if isinstance(one, str)}):
-                found.setdefault(one, name + PART)
+            for one, part in secret_values({str(key): one for key, one in data.items() if isinstance(one, str)}).items():
+                _add_part(own, one, name, part)
         elif not secret and (_PLAIN_NAME.search(name.upper()) or _WORD.fullmatch(value.strip())):
             continue
-        _add_secret(found, value, name)
+        _add_secret(own, value, name)
+        _merge(found, own)
     return found
 
 
 def fill_in(value: Any, variables: Mapping[str, str]) -> Any:
-    """The other way round, in the arguments of a tool: ``[secret NAME hidden]`` becomes the value of the variable.
-    So a program that was shown a file without its secrets can write it back whole."""
+    """The other way round, in the arguments of a tool: ``[secret NAME hidden]`` becomes the value with that name
+    (``label``), also of a part. So a program that was shown a file without its secrets can write it back whole. Not for
+    one that was encoded, because nobody knows how, and not for one without a name."""
     if isinstance(value, str):
-        return re.sub(r"\[secret ([A-Z_][A-Z0-9_]*) hidden\]", lambda m: variables.get(m.group(1), m.group()), value)
+        return re.sub(r"\[secret ([\w.-]+) hidden\]", lambda m: variables.get(m.group(1), m.group()), value)
     if isinstance(value, dict):
         return {key: fill_in(one, variables) for key, one in value.items()}
     return [fill_in(one, variables) for one in value] if isinstance(value, list) else value
@@ -134,7 +196,9 @@ def header_values(headers: Mapping[str, Any], found: dict[str, str] | None = Non
     found = {} if found is None else found
     for name, value in headers.items():
         if str(name).lower() not in _PLAIN_HEADERS:
-            _add_secret(found, str(value), str(name))
+            own: dict[str, str] = {}
+            _add_secret(own, str(value), str(name))
+            _merge(found, own)
     return found
 
 
@@ -174,7 +238,7 @@ def forms(value: str) -> set[str]:
 
 
 def marker(name: str, encoded: bool = False) -> str:
-    name = re.sub(r"[^\w.-]+", "_", name)[:80].strip("_")
+    name = label(name)
     return "[secret %shidden%s]" % (name + " " if name else "", ", encoded" if encoded else "")
 
 

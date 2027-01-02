@@ -165,6 +165,24 @@ class RequestTests(Case):
             self.assertIn("was cut", result)
             self.assertNotIn(self.key[:3], result)
 
+    async def test_no_pieces_from_the_middle(self):
+        await self.put(self.shop())
+        for name in ("Range", "If-Range", "range"):
+            tool = await self.ask(headers={name: "bytes=10-20"})
+            self.assertEqual(tool["status"], "error")
+            self.assertIn("cannot be set", tool["result"])
+            tool = await self.ask({"type": "header", "name": name, "prefix": "bytes=5-", "variable": "SHOP_KEY"})
+            self.assertEqual(tool["status"], "error")
+        self.assertEqual(self.seen, [])
+        # A service that answers with a piece although nobody asked for one.
+        for status, headers in ((206, {}), (200, {"Content-Range": "bytes 10-40/100"}), (206, {"Content-Range": "bytes 10-40/100"})):
+            self.answer = lambda request: web.Response(status=status, text=self.key[9:] + " and more " + self.key[:9], headers=headers)
+            result = (await self.ask())["result"]
+            self.assertIn("HTTP %d" % status, result)
+            self.assertIn("It is not shown", result)
+            self.assertNotIn(self.key[9:15], result)
+            self.assertNotIn(self.key[:9], result)
+
     async def test_what_is_taken_away_while_the_name_is_looked_up(self):
         await self.put(self.shop(location="http://shop.test:%d/" % self.service.port))
 

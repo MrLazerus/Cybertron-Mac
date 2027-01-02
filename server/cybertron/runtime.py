@@ -165,6 +165,14 @@ SHELL_TOOLS = frozenset({"shell_exec", "shell_background"})
 _HIDDEN = re.compile(r"\[secret (?:[\w.-]+ )?hidden(?:, encoded)?\]")
 USE_THE_NAME = ("Not run: the command contains \"[secret ... hidden]\", which stands where the value of a secret was taken out. "
                 "In a shell command use the variable by its name, for example \"$NAME\".")
+EDIT_THE_REST = ("Not run: the arguments contain \"[secret ... hidden]\" in a form that cannot be turned back into the value, and "
+                 "writing it would destroy the secret that stands there. Change only the part that you mean to change, with "
+                 "file_edit, and leave every line with such a text out of old_string and new_string. To write a secret of your "
+                 "own, use its variable in a shell command, for example \"$NAME\".")
+# What could write such a text over the secret somewhere else. Nothing is filled in there.
+PASSING_ON_TOOLS = frozenset({secret_requests.NAME, "browser_eval"})
+LEAVE_IT_OUT = ("Not run: the arguments contain \"[secret ... hidden]\", which stands where the value of a secret was taken out. This "
+                "tool would pass on these words instead of the value, and could overwrite the secret with them. Leave that part out.")
 
 _TRUNCATED_FINISH = ("length", "max_tokens")
 # Generation stopped because prompt + output filled the model's context window (llm.FINISH_CONTEXT).
@@ -2853,12 +2861,14 @@ class Runtime:
                 # server's own timeout and never raises for a failing server.
                 result = await self._interruptible(state, self.ctx.mcp.call(program, mcp_ref, args))
             else:
-                timeout = tool_timeout(name, args)
-                state.current_call = (slug, call["id"])
-                state.current_tool = name
-                result = await self._interruptible(state, asyncio.wait_for(_maybe_await(self.ctx.programd.call_tool(
-                    slug, call["id"], name, outside.sent_args(program, name, self._filled_in(program_id, name, args), "approval_id" in tool),
-                    timeout)), timeout + 30))
+                timeout, filled = tool_timeout(name, args), self._filled_in(program_id, name, args)
+                if self._cannot_be_written(name, filled):       # once more: an approval can take a day
+                    result = {"ok": False, "text": EDIT_THE_REST}
+                else:
+                    state.current_call = (slug, call["id"])
+                    state.current_tool = name
+                    result = await self._interruptible(state, asyncio.wait_for(_maybe_await(self.ctx.programd.call_tool(
+                        slug, call["id"], name, outside.sent_args(program, name, filled, "approval_id" in tool), timeout)), timeout + 30))
         except _Stop:
             tool.update(status="cancelled", result=state.stop_reason or CANCELLED_RESULT)
             self._update_message(mid, tool=tool)
@@ -2966,10 +2976,17 @@ class Runtime:
     def _filled_in(self, program_id: int, name: str, args: dict) -> dict:
         """The model is shown ``[secret NAME hidden]`` in place of a value. Where it types or writes exactly that, the
         value of the program's own variable takes its place again: a form can be filled in, and a file that was read
-        and is written back keeps what it had. Nothing else sees it, also not the chat or an approval."""
-        if name not in FILL_IN_TOOLS or "[secret " not in _dumps(args):
+        and is written back keeps what it had. Nothing else sees it, also not the chat or an approval. What is left
+        after that is refused (``_cannot_be_written``)."""
+        if name not in FILL_IN_TOOLS or not _HIDDEN.search(_dumps(args)):
             return args
-        return fill_in(args, api_resources.program_variables(self.ctx, program_id))
+        guard = getattr(self.ctx, "guard", None)
+        values = {**api_resources.program_variables(self.ctx, program_id), **(guard.named(program_id) if guard is not None else {})}
+        return fill_in(args, {key: value for key, value in values.items() if value is not None})
+
+    @staticmethod
+    def _cannot_be_written(name: str, filled: dict) -> bool:
+        return name in FILL_IN_TOOLS and bool(_HIDDEN.search(_dumps(filled)))
 
     def _refused_here(self, state: _ProgramState, name: str, args: dict) -> str:
         """Why this run may not do what the program may do otherwise: because of what it has read from other
@@ -2977,6 +2994,10 @@ class Runtime:
         teams, team = self._teams, state.team
         if name in SHELL_TOOLS and _HIDDEN.search(str(args.get("command") or "")):
             return USE_THE_NAME
+        if self._cannot_be_written(name, self._filled_in(state.program_id, name, args)):
+            return EDIT_THE_REST
+        if (name in PASSING_ON_TOOLS or name.startswith(MCP_PREFIX)) and _HIDDEN.search(_dumps(args)):
+            return LEAVE_IT_OUT
         if teams is None or team is None:
             return ""
         if teams.read_only(team):

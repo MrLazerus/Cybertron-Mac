@@ -251,9 +251,12 @@ class Vault:
         return ring if good else {}
 
     @staticmethod
+    def _ring_part(store_key: bytes, data_key: bytes) -> dict:
+        return {"kek_id": key_id(store_key), "dek": secretbox.seal(store_key, data_key.hex(), RING_PURPOSE)}
+
+    @staticmethod
     def _make_ring(store: str, store_key: bytes, data_key: bytes, local: dict | None = None) -> str:
-        ring = {"v": 1, "store": store, "kek_id": key_id(store_key), "dek_id": key_id(data_key),
-                "dek": secretbox.seal(store_key, data_key.hex(), RING_PURPOSE)}
+        ring = {"v": 1, "store": store, "dek_id": key_id(data_key), **Vault._ring_part(store_key, data_key)}
         return _dumps({**ring, "local": local} if local else ring)
 
     @staticmethod
@@ -279,6 +282,16 @@ class Vault:
         if self.state != "ready" or self.store != "host" or not ring or self.keys is None:
             return None
         return ring["kek_id"] if "local" in ring or "local" in self.keys.get() else None
+
+    def host_key(self) -> str | None:
+        """The id of the key of the keystore, when the secrets here depend on it: root has to have written that down."""
+        ring = self._ring()
+        return ring["kek_id"] if self.state == "ready" and self.store == "host" and ring and self.keys is not None else None
+
+    def needs_no_host_key(self) -> bool:
+        """Nothing here is encrypted with a key of the keystore: nothing at all, or only with root's own."""
+        text = self.db.get_setting(RING)
+        return text is None and self.state == "plain" or bool((self._ring() or {}).get("store") == "local" and self.state == "ready")
 
     def root_is_done(self) -> None:
         ring = self._ring()
@@ -322,7 +335,9 @@ class Vault:
             store = next(name for name in STORES if name in keys)
             data_key = secretbox.new_key()
             with self.db.tx():                          # the ring and the first tokens: both or none
-                self.db.set_setting(RING, self._make_ring(store, keys[store], data_key))
+                # With both keys here, either of them has to open it until root has deleted its own (``waits_for_root``).
+                local = self._ring_part(keys["local"], data_key) if store == "host" and "local" in keys else None
+                self.db.set_setting(RING, self._make_ring(store, keys[store], data_key, local))
                 self._seal_plain(self.db.raw, self.db.x, data_key)
                 self.db.set_setting(CLEANED, None)
             return self._set("ready", "", store, data_key)
@@ -348,7 +363,11 @@ class Vault:
     # -- walking through a database ------------------------------------------------------------------
     @staticmethod
     def _rows(q: Callable) -> Iterator[tuple[str, int, dict]]:
-        for table, columns in (("providers", ("api_key", "headers")), ("resources", ("env", "mcp"))):
+        for table, wanted in (("providers", ("api_key", "headers")), ("resources", ("env", "mcp"))):
+            there = {row["name"] for row in q("PRAGMA table_info(%s)" % table)}
+            columns = [name for name in wanted if name in there]        # an older copy may not have all of them
+            if not columns:
+                continue
             for row in q("SELECT id, %s FROM %s" % (", ".join(columns), table)):
                 yield table, row["id"], {name: row[name] for name in columns}
 

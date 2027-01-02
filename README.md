@@ -794,7 +794,7 @@ set up: an existing installation is changed over at the first start after the up
   to that address, not to where it redirects. With *Keep the secrets from the program* this is the only way. Without it the program can still read the variables, and for
   ssh, databases, file shares and command line tools it has to.
 - **In chats and logs** the value of a stored secret is replaced by `[secret NAME hidden]` (in logs by `[secret hidden]`). Not replaced are values of fewer than 8
-  characters and ones that look like a word, a path, a web address or a user name. Give a variable a name that says what it is: `NAS_PASSWORD=correcthorse` is
+  characters and ones that look like a word, a path, a web address or a user name. Passwords and keys inside a web address are replaced too. Give a variable a name that says what it is: `NAS_PASSWORD=correcthorse` is
   replaced, `NAS=correcthorse` is not. A program that has a value can also disguise it. Treat this as a safety net.
 
 What can still read them: a program with *allow sudo* and anyone who is root in the VM, and every process of your own user on the Mac or PC.
