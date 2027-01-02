@@ -1,1 +1,24 @@
-/* Settings > Model scorecards */
+/* Settings > Model scorecards (SPEC section 13.5). The lists are styled in admin-devices.css. */
+.score-head { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: center; justify-content: space-between; max-width: 980px; }
+.score-tabs { display: flex; gap: var(--s1); overflow-x: auto; min-width: 0; max-width: 100%; border-bottom: 1px solid var(--line-soft); }
+.score-tab { flex: none; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: var(--s2) var(--s3); border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); text-transform: none; letter-spacing: 0; }
+.score-tab.is-open { color: var(--text); border-bottom-color: var(--cyan); }
+.score-active { display: flex; gap: var(--s4); align-items: center; justify-content: space-between; max-width: 980px; padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--inset); }
+.score-active p { margin: 0; overflow-wrap: anywhere; }
+.score-kind { display: grid; gap: var(--s1); }
+.score-kind > p { margin: 0; }
+.score-bar { display: block; width: 100%; overflow: visible; }
+.score-track { fill: var(--grid); }
+.score-fill { fill: var(--cyan); opacity: 0.55; }
+.score-range { stroke: var(--text); stroke-width: 1.5; }
+.score-chart { display: block; width: 100%; max-width: 760px; height: auto; touch-action: pan-y; }
+.score-grid { stroke: var(--line-soft); stroke-width: 1; }
+.score-cross { stroke: var(--line); stroke-width: 1; }
+.score-line { fill: none; stroke: var(--cyan); stroke-width: 2; stroke-linejoin: round; }
+.score-dot { fill: var(--cyan); stroke: var(--panel-solid); stroke-width: 2; }
+.score-axis { fill: var(--muted); font: 12px var(--mono); }
+.score-table { border-collapse: collapse; font-size: 12.5px; }
+.score-table th, .score-table td { padding: var(--s1) var(--s4) var(--s1) 0; text-align: left; border-bottom: 1px solid var(--line-soft); }
+.score-answers { list-style: none; margin: var(--s3) 0 0; padding: 0; display: grid; gap: var(--s3); }
+.score-answers p { margin: 0 0 var(--s1); }
+.score-said { margin: 0; padding: var(--s2) var(--s3); max-height: 140px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: var(--radius); background: var(--inset); font-size: 12px; }
