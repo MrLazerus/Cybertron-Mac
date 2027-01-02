@@ -66,6 +66,7 @@ export function gpuApproval(gpu, args, programName, open = false) {
     view.facts.length ? h('dl', { class: 'facts' }, view.facts.map(([label, value]) => h('div', null, h('dt', { text: label }), h('dd', { text: value })))) : null,
     view.warnings.length ? h('ul', { class: 'gpu-warnings' }, view.warnings.map((text) => h('li', null, icon('warn'), h('span', { text })))) : null,
     details);
+}
 
 // What "Always allow" keeps for the coding agent: a rule of the Code tab (code_agent.py, _add_rule).
 const ALWAYS_TITLE = {

@@ -395,8 +395,7 @@ class ApiContractTests(unittest.TestCase):
         for event in ("program.updated", "program.deleted", "message.created", "message.delta", "message.updated", "message.deleted",
                       "approval.created", "approval.resolved", "grid.updated", "providers.updated",
                       "brain.updated", "resources.updated", "settings.updated", "storage.updated",
-                      "teams.updated", "team.chain", "team.message", "gpu.updated"):
-                      "teams.updated", "team.chain", "team.message",
+                      "teams.updated", "team.chain", "team.message", "gpu.updated",
                       "code.session", "code.session_deleted", "code.message", "code.delta", "code.changes"):
             self.assertIn(f"case '{event}':", store, f"store.js does not handle {event}")
 
