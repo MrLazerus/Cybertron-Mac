@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from unittest import mock
 
 from admin_runtime_support import RuntimeCase, tool_call, wait_until
 
@@ -168,6 +169,18 @@ class GoingBackTests(SnapshotCase):
         self.assertEqual((result["ok"], result["text"]), (False, "The files could not be put back: a part of this snapshot is damaged; nothing was changed."))
         await self.say("go", DONE)
         await self.quiet()
+
+    async def test_a_desktop_that_stays_off_beside_the_gpu_is_said(self):
+        number, real = await self.make(), self.ctx.gridctl.run
+
+        async def run(command, *args, **kw):
+            done = await real(command, *args, **kw)
+            return {**done, "desktop": "off_beside_gpu"} if command == "snapshot-restore" else done
+        with mock.patch.object(self.ctx.gridctl, "run", run):
+            await self.call("POST", "%s/%s/restore" % (self.root, number), {}, expect=202)
+            result = await self.restored()
+        self.assertTrue(result["ok"])
+        self.assertIn("The desktop stays off, because Use GPU is on", result["text"])
 
     async def test_an_interrupted_one_is_finished_at_the_start(self):
         number = await self.make()

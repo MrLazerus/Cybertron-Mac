@@ -2617,6 +2617,11 @@ def cmd_snapshot_restore(slug: str, number: str, max_mb: int, force: bool) -> di
             held.append(acquire_lock())
         try:
             if read_conf(slug):             # it may have been deleted meanwhile
+                try:
+                    refuse_sudo_beside_gpu(slug)        # Use GPU may have been turned on since; the lock keeps it from doing so now
+                except GridError:
+                    left_off.append(True)               # the files are not the reason, so the restore is finished all the same
+                    return
                 firewall_ensure(slug)
                 ensure_program_tmp(slug)
                 ensure_program_dev(slug, fresh=True)
@@ -2642,14 +2647,15 @@ def cmd_snapshot_restore(slug: str, number: str, max_mb: int, force: bool) -> di
 
     require_conf(slug)
     ran, started = unit_state(unit_desktop(slug)) not in ("inactive", "failed"), False
-    stopped = []
+    stopped, left_off = [], []
 
     def impatient() -> None:
         """A snapshot is being made, and that is work of a process which the program can stop. It ends with the program."""
         stopped.append(True)
         stop()
     try:
-        return with_snapshots(slug, job, impatient)
+        result = with_snapshots(slug, job, impatient)
+        return {**result, "desktop": "off_beside_gpu"} if left_off else result
     finally:
         if stopped and ran and not started:
             start()

@@ -1642,7 +1642,9 @@ kill switch, which ends the copying as it does in the browser, and the files of 
 only looks; that card has no `gpu` part. Where both want a question there is one card, and "always" is refused either way. Rules about files
 cover `gpu_dataset_upload` (reads) and `gpu_artifact_fetch` (changes), whose paths count from the home folder. A phone can deny a GPU job but
 not approve it, because it does not get the whole card. Work that a trigger or another machine has started cannot ask for a job at all. A
-desktop that a restore starts again gets a fresh private `/dev`, as with `desktop-restart`.
+desktop that a restore starts again gets a fresh private `/dev`, as with `desktop-restart`. If Use GPU was
+turned on while the files were put back, the desktop of a program with sudo stays off; the restore counts as finished and says so
+(`"desktop": "off_beside_gpu"`).
 
 ### 13.1 Flight recorder
 

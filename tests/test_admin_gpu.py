@@ -12,7 +12,7 @@ from test_vm_gridctl import load_module
 from test_vm_snapshot import SnapshotCase
 
 from cybertron.admin import syslog
-from cybertron.admin.snapshots import CHANGES, risk
+from cybertron.admin.snapshots import CHANGES, _step, risk
 from cybertron_common import hostgpu
 
 FETCH = "gpu_artifact_fetch"
@@ -112,6 +112,8 @@ class ListTests(unittest.TestCase):
     def test_a_result_that_is_copied_counts_as_a_change_of_files(self):
         self.assertEqual(risk(FETCH, {"path": "a"}), CHANGES)
         self.assertEqual(risk("gpu_job_status", {}), 0)
+        plain = mock.Mock(text=lambda text: text)
+        self.assertEqual(_step(FETCH, {"path": "Models/a"}, None, plain), "copying a GPU result to Models/a")
 
     def test_the_log_collector_gets_the_names_of_the_tools(self):
         for name in hostgpu.TOOLS:
@@ -128,6 +130,22 @@ class RestoreTests(SnapshotCase):
                 mock.patch.object(ctl, "start_units", lambda slug: order.append("start")):
             done = ctl.cmd_snapshot_restore("scout", number, 100, False)
         self.assertEqual(order, ["stop", "dev, fresh", "start"], json.dumps(done))
+
+    def test_use_gpu_that_was_turned_on_meanwhile_does_not_leave_the_restore_unfinished(self):
+        number = self.create()["id"]
+        ctl, order, marked = load_module(self.root), [], []
+
+        def stop(slug, **_):
+            order.append("stop")
+            marked.append(True)         # Use GPU is turned on while the program is stopped
+        with mock.patch.object(ctl, "unit_state", lambda unit: "active"), mock.patch.object(ctl, "stop_units", stop), \
+                mock.patch.object(ctl, "gpu_marked", lambda: bool(marked)), \
+                mock.patch.object(ctl, "sudoers_path", lambda slug: self.root), \
+                mock.patch.object(ctl, "start_units", lambda slug: order.append("start")):
+            done = ctl.cmd_snapshot_restore("scout", number, 100, False)
+        self.assertEqual(order, ["stop"], "no desktop with sudo beside the GPU")
+        self.assertEqual(done["desktop"], "off_beside_gpu")
+        self.assertIsNone(self.ok("snapshot-list", "scout")["unfinished"])
 
 
 del SnapshotCase        # or its tests are collected here too

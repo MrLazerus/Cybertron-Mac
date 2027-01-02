@@ -227,6 +227,8 @@ class Snapshots(Feature):
                 text += " %d could not be changed and were left as they are." % failed
             if done.get("aside"):
                 text += " %d that could not be kept were moved aside; their names end in .before-going-back." % done["aside"]
+            if done.get("desktop") == "off_beside_gpu":
+                text += " The desktop stays off, because Use GPU is on and this program has sudo. Start it when you want it back."
             result = {"ok": True, "id": number, "safety": done.get("safety"), "failed": failed, "text": text}
             self.admin.note("snapshot", run_id=None, program_id=pid, snapshot_id=number, what="restored", text="Went back to a snapshot. %s" % text,
                             why="", size=0)
@@ -360,7 +362,7 @@ def _sentence(text: str) -> str:
 def _step(name: str, args: dict, mcp: Any, redactor: Any) -> str:
     if mcp is not None:
         return "a tool of %s" % mcp.resource_name
-    what = {"file_write": "writing %s", "file_edit": "changing %s"}.get(name)
+    what = {"file_write": "writing %s", "file_edit": "changing %s", "gpu_artifact_fetch": "copying a GPU result to %s"}.get(name)
     if what:
         return redactor.text(what % str(args.get("path") or "a file"))[:200]
     if name in SHELL:
