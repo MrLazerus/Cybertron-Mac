@@ -43,6 +43,7 @@ log = logging.getLogger("cybertron.vault")
 # settings: {"v", "store", "kek_id", "dek", "dek_id"}, and "local": {"kek_id", "dek"} from when the key of the keystore
 # has come until root has deleted its own: so long either of them opens the data key.
 RING = "secrets_keyring"
+ANEW = "secrets_written_anew"       # settings: "1" when storage.py has done that, and only the log is still to be emptied
 CLEANED = "secrets_cleaned"         # settings: "1" once what was there before encryption is out of the file
 BEHIND = "secrets_env_behind"       # settings: "1" when env files were written while the secrets were locked
 LOST = "secrets_lost"               # settings: what a reset has removed and the user has to enter again
@@ -348,6 +349,7 @@ class Vault:
                 self.db.set_setting(RING, self._make_ring(store, keys[store], data_key, local))
                 self._seal_plain(self.db.raw, self.db.x, data_key)
                 self.db.set_setting(CLEANED, None)
+                self.db.set_setting(ANEW, None)
             return self._set("ready", "", store, data_key)
         if not ring:
             return self._set("locked", DAMAGED)
@@ -366,6 +368,7 @@ class Vault:
             with self.db.tx():
                 if self._seal_plain(self.db.raw, self.db.x, data_key):
                     self.db.set_setting(CLEANED, None)
+                    self.db.set_setting(ANEW, None)
         self._set("ready", "", store, data_key)
 
     # -- walking through a database ------------------------------------------------------------------
@@ -545,6 +548,13 @@ class Vault:
         if self.cleaned():
             return True
         try:
+            if self.db.get_setting(ANEW) == "1":
+                if not self.db.checkpoint():
+                    return False
+                with self.db.tx():
+                    self.db.set_setting(CLEANED, "1")
+                    self.db.set_setting(ANEW, None)
+                return True
             if self.db.path != ":memory:":
                 size = os.path.getsize(self.db.path)
                 if size > VACUUM_MAX_BYTES or shutil.disk_usage(os.path.dirname(self.db.path) or ".").free < 3 * size:
@@ -560,9 +570,10 @@ class Vault:
             return False
 
     def written_anew(self) -> None:
-        """storage.py has done what ``clean`` does, since the secrets were encrypted. It can also do it with a large file."""
-        if not self.cleaned() and self.db.checkpoint():
-            self.db.set_setting(CLEANED, "1")
+        """storage.py has done what ``clean`` does, since the secrets were encrypted, and also with a large file. The log
+        still has to be emptied, which ``clean`` does, perhaps only after the next start."""
+        if not self.cleaned():
+            self.db.set_setting(ANEW, "1")
 
     def seal_copy(self, path: str | os.PathLike) -> bool:
         """A copy of the database that the updater keeps (``update/previous.db``, ``update/replaced``): the same for
@@ -576,7 +587,11 @@ class Vault:
                 conn, q = copy.conn, copy.q
                 old = _object(next((row["value"] for row in q("SELECT value FROM settings WHERE key=?", (RING,))), None))
                 if old is not None and old.get("dek_id") != key_id(key):
-                    return not self._plain_left(q)      # of other keys: nothing here can open or improve it
+                    if self._plain_left(q):             # of other keys: nothing here can open or encrypt it
+                        return False
+                    if not copy.cleaned():              # but texts in it were changed
+                        self.compact_copy(copy)
+                    return True
                 if old == _object(ring) and not self._plain_left(q) and copy.cleaned():
                     self.loose_copies.discard(str(path))
                     return True

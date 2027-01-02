@@ -699,7 +699,7 @@ class KeeperTests(VaultCase):
             self.assertFalse(self.grid.db.vault.cleaned())
             self.assertFalse(asyncio.run(self.keeper.scrub()))
             self.assertFalse(scrubber.done())
-        self.keeper._clean_at = 0.0
+        self.keeper._clean_at = self.keeper._copies_at = 0.0
         self.assertTrue(self.tick())
         self.assertTrue(asyncio.run(self.keeper.scrub()))
         self.assertTrue(self.grid.db.vault.cleaned() and scrubber.done())
@@ -736,6 +736,54 @@ class KeeperTests(VaultCase):
             self.assertEqual(finish.call_count, 1)
         self.assertTrue(asyncio.run(self.keeper.scrub()))
         self.assert_nothing_plain()
+
+    def test_what_storage_has_written_anew_only_needs_its_log_emptied(self):
+        """Also after a restart in between, and when the file is too large for the server to do it itself."""
+        self.grid.guard = secret_guard.Guard(self.grid.db)
+        self.put_key("host")
+        box = self.grid.db.vault
+        with mock.patch.object(vault, "VACUUM_MAX_BYTES", 1):
+            self.tick()
+            self.assertFalse(box.cleaned())
+            box.written_anew()
+            self.assertFalse(box.cleaned())
+            with mock.patch.object(self.grid.db, "checkpoint", return_value=False):
+                self.assertFalse(box.clean())
+            self.grid.db = self.open()
+            self.keeper = secrets_keeper.Keeper(self.grid)
+            self.tick()
+            box = self.grid.db.vault
+            self.assertTrue(box.cleaned())
+            # What an older version has written since then needs all of it again.
+            self.grid.db.set_setting(vault.CLEANED, None)
+            box.written_anew()
+            self.grid.db.x("UPDATE providers SET api_key=?", (secrets.token_hex(16),))
+            box.unlock()
+            self.assertFalse(box.clean())
+
+    def test_a_copy_with_an_older_data_key_is_written_anew_too(self):
+        copy, = self.scrubbing("grid.db")
+        with contextlib.closing(sqlite3.connect(copy)) as conn:
+            ring = json.loads(conn.execute("SELECT value FROM settings WHERE key=?", (vault.RING,)).fetchone()[0])
+            conn.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps({**ring, "dek_id": "0" * 16}), vault.RING))
+            conn.execute("DELETE FROM settings WHERE key=?", (vault.CLEANED,))
+            conn.commit()
+        with mock.patch.object(vault.Copy, "finish", autospec=True, side_effect=vault.Copy.finish) as finish:
+            self.assertTrue(self.tick())
+            self.assertTrue(self.tick())
+        self.assertEqual(finish.call_count, 1)
+
+    def test_a_copy_that_is_too_large_does_not_put_off_the_database(self):
+        self.scrubbing("grid.db")
+        box = self.grid.db.vault
+        box.loose_copies.add(str(next(iter(self.keeper._copies))))
+        self.grid.db.set_setting(vault.CLEANED, None)
+        self.grid.busy = [{"id": 1}]
+        self.tick()
+        self.assertFalse(box.cleaned())
+        self.grid.busy = []
+        self.tick()
+        self.assertTrue(box.cleaned())
 
     def test_while_the_whole_database_is_copied_nothing_is_written(self):
         """A write would end the copying, which the user has asked for."""
@@ -860,10 +908,10 @@ class KeeperTests(VaultCase):
         self.assertEqual(len(self.grid.ran("secrets-adopt")), 1)        # the secrets in it are encrypted
         self.assertIs(self.grid.db.vault.public()["compacted"], False)
         with mock.patch.object(vault, "VACUUM_MAX_BYTES", 10):
-            self.keeper._clean_at = 0
+            self.keeper._clean_at = self.keeper._copies_at = 0.0
             self.tick()
             self.assertIs(self.grid.db.vault.public()["compacted"], False)
-        self.keeper._clean_at = 0
+        self.keeper._clean_at = self.keeper._copies_at = 0.0
         self.tick()
         self.assertIs(self.grid.db.vault.public()["compacted"], True)
         self.assert_nothing_plain()
@@ -885,7 +933,6 @@ class KeeperTests(VaultCase):
         self.addCleanup(reader.close)
         reader.execute("BEGIN")
         reader.execute("SELECT count(*) FROM settings").fetchone()
-        self.grid.db.x("PRAGMA busy_timeout=50")
         self.grid.db.set_setting("x", "y")
         self.assertFalse(self.grid.db.checkpoint())
         reader.execute("COMMIT")
@@ -915,7 +962,7 @@ class KeeperTests(VaultCase):
             self.assertTrue(self.tick())
             self.assertEqual(warning.call_count, 1)
             self.assertIs(self.grid.db.vault.public()["compacted"], False)
-            self.keeper._clean_at = 0
+            self.keeper._clean_at = self.keeper._copies_at = 0.0
         self.tick()
         self.assertIs(self.grid.db.vault.public()["compacted"], True)
         self.assert_nothing_plain()

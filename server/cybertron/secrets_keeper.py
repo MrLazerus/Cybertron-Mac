@@ -56,6 +56,7 @@ class Keeper:
         self._env_due = True                    # the env files are still to be looked at
         self._told = ""                         # the last failure that was written to the log
         self._clean_at = 0.0                    # not before this moment (time.monotonic)
+        self._copies_at = 0.0                   # the same for the copies
         self._busy_since: float | None = None
         self._note_dropped = False              # see _drop_old_note
         self._adopted: str | None = None        # the key of the keystore of which is known that root has written it down
@@ -110,8 +111,8 @@ class Keeper:
             return False
         if not box.cleaned() and time.monotonic() >= self._clean_at and self._quiet() and not box.clean():
             self._clean_at = time.monotonic() + CLEAN_AGAIN_SECONDS
-        if box.loose_copies and time.monotonic() >= self._clean_at:
-            self._clean_at = time.monotonic() + CLEAN_AGAIN_SECONDS
+        if box.loose_copies and time.monotonic() >= self._copies_at:
+            self._copies_at = time.monotonic() + CLEAN_AGAIN_SECONDS
             for path in box.loose_copies:
                 self._copies.pop(path, None)
         copies = self._seal_copies()

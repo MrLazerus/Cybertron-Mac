@@ -258,6 +258,11 @@ class Storage:
         keeper = getattr(self.ctx, "secrets", None)
         return bool(getattr(self.ctx, "env_writing", None)) or (keeper is not None and keeper.working())
 
+    async def _env_written(self) -> None:
+        until = time.monotonic() + self.env_wait
+        while self._writes_follow() and time.monotonic() < until:
+            await asyncio.sleep(0.05)
+
     def status_of_database(self) -> dict:
         space = self.db.space()
         mode = "steps" if space["converted"] else "full"
@@ -348,6 +353,8 @@ class Storage:
         result: dict = {}
         try:
             result = await run(job)
+            if result.get("compact"):       # _after_removal goes on with it
+                await self._env_written()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -460,9 +467,8 @@ class Storage:
                 reader.stop()
             await asyncio.wait({self._measuring}, timeout=10)
         mode = "steps" if self.db.space()["converted"] else "full"
-        until = time.monotonic() + self.env_wait
-        while mode == "full" and self._writes_follow() and time.monotonic() < until:
-            await asyncio.sleep(0.05)
+        if mode == "full":
+            await self._env_written()
         reason = self.why_not(mode)
         if reason:
             raise ApiError(409, reason)
@@ -598,9 +604,11 @@ class Storage:
             outcome = "done"                # it was ended after the copy had been taken over
         job.phase = "finishing"
         result = self._report(job, outcome, before)
+        if outcome == "done" and encrypted:
+            self.db.vault.written_anew()
         await self._finish(job)             # always: a copy that was ended can have left a large file too
         if outcome == "done" and encrypted and not self.owed():
-            self.db.vault.written_anew()
+            self.db.vault.clean()           # only the log is left to empty; if that fails, Keeper does it
         result["bytes_after"] = self.db.space()["bytes"]
         result["seconds"] = round(time.monotonic() - job.started, 1)
         return result

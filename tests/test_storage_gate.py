@@ -81,10 +81,10 @@ class FullRunTests(StorageCase):
         written, real = asyncio.Event(), self.ctx.gridctl.run
 
         async def run(cmd, *args, **more):
-            if cmd == "program-env":
+            if cmd == held:
                 await written.wait()
             return await real(cmd, *args, **more)
-        for by_keeper in (False, True):
+        for by_keeper, held in ((False, "program-env"), (True, "secrets-status")):
             written.clear()
             with mock.patch.object(self.ctx.gridctl, "run", run):
                 if by_keeper:
@@ -93,7 +93,8 @@ class FullRunTests(StorageCase):
                     writing = asyncio.ensure_future(self.ctx.secrets.tick())
                 else:
                     writing = asyncio.ensure_future(api_resources.sync_program_env(self.ctx, program))
-                await self.until(lambda: self.ctx.env_writing, "the env file is being written")
+                await self.until(self.ctx.secrets.working if by_keeper else lambda: self.ctx.env_writing, "it is at work")
+                self.assertEqual(bool(self.ctx.env_writing), not by_keeper)
                 self.storage.env_wait = 0.1
                 answer = await self.call("POST", "/api/storage/compact", expect=409)
                 self.assertEqual(answer["error"], storagemod.WRITING_ENV)
@@ -113,13 +114,37 @@ class FullRunTests(StorageCase):
         await self.ctx.secrets.close()
         self.assertEqual(self.db.vault.state, "ready")
         self.fill.empty_space(4)
-        for state, cleaned in (("locked", None), ("ready", "1")):
+        real = self.storage._report
+
+        def report(*args):                      # the key arrives when the copy has been made
+            self.db.vault.state = "ready"
+            return real(*args)
+        with mock.patch.object(self.storage, "_report", report), mock.patch.object(self.db.vault, "clean"):
             self.db.set_setting(vault.CLEANED, None)
+            self.db.vault.state = "locked"
             self.storage._begin_compact("full")
-            with mock.patch.object(self.db.vault, "state", state):
-                await asyncio.sleep(0)
-                await self.until(lambda: self.storage.job is None, "it has ended")
-            self.assertEqual(self.db.get_setting(vault.CLEANED), cleaned)
+            await self.job_done()
+        self.assertEqual((self.db.get_setting(vault.ANEW), self.db.get_setting(vault.CLEANED)), (None, None))
+        self.storage._begin_compact("full")
+        with mock.patch.object(self.db, "vacuum") as vacuum:
+            await self.job_done()
+        self.assertFalse(vacuum.called)
+        self.assertEqual((self.db.get_setting(vault.ANEW), self.db.get_setting(vault.CLEANED)), (None, "1"))
+
+    async def test_after_a_clean_up_it_waits_in_the_same_way(self):
+        ada = self.fill.program("Ada")
+        self.fill.empty_space(4)
+        self.fill.card(ada, 100)
+        self.fill.message(ada, 95)
+        await self.ctx.secrets.close()
+        plan = await self.call("POST", "/api/storage/preview", {"days": {"details": 90}})
+        self.ctx.env_writing[ada] = mock.Mock()
+        await self.call("POST", "/api/storage/cleanup", {"plan": plan["plan"], "compact": True}, expect=202)
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.storage.job.kind, "cleanup")
+        self.ctx.env_writing.clear()
+        await self.until(lambda: any(r["kind"] == "compact" for r in self.storage.results), "it goes on with the copy")
+        self.assertEqual([(r["kind"], r["outcome"]) for r in self.storage.results], [("cleanup", "done"), ("compact", "done")])
 
     async def test_the_gate_is_closed_before_the_helper_exists(self):
         seen = []
