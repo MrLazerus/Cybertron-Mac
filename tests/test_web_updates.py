@@ -101,6 +101,12 @@ check('shell_hint', m.shellHint('Free some space, then run: sudo apt clean', 'li
   && m.shellHint('See journalctl -u x.', 'wsl').command === 'wsl -d Cybertron -u root' && m.shellHint('See journalctl -u x.', 'wsl').text.includes('PowerShell'));
 check('no_shell_hint', m.shellHint('See journalctl -u x.', 'linux') === null && m.shellHint('The new version did not start.', 'lima') === null);
 
+// giving empty space back first
+check('space_note', m.spaceNote(null) === '' && m.spaceNote({ empty_bytes: 0, first: false }) === '' && m.spaceNote({ empty_bytes: 5e8, first: true }).includes('up to 3 minutes')
+  && m.spaceNote({ empty_bytes: 5e8, first: false }) === 'About 500 MB of the backup will be empty space. You can give it back first in Settings > Storage.', m.spaceNote({ empty_bytes: 5e8, first: false }));
+check('wait_text', m.waitText({ starts_in: 0 }) === 'It starts now.' && m.waitText({ starts_in: 9 }).includes('within a minute')
+  && m.waitText({ preparing: 'space' }).includes('so the backup is smaller') && m.waitText({ preparing: 'tidying' }).includes('still tidying'));
+
 // launcher and programs
 check('launcher', m.launcherText(null) === null && m.launcherText({ kind: 'mac', version: '0.1.0', wanted: '0.2.0', command: 'x' }).text.includes('is version 0.1.0, and the newest release needs 0.2.0')
   && m.launcherText({ kind: 'windows', version: '', wanted: '0.2.0', command: 'x' }).text.includes('not known'));
@@ -327,8 +333,10 @@ grid.status = idle;
 await poll();
 
 // --- the question before it starts ------------------------------------------------------------------
+grid.storage = { empty_bytes: 5e8, first: true };
 await click(offered('Upgrade to 0.3.0'));
 let d = dialog();
+check('says_that_space_is_given_back', shown(d).includes('First Cybertron gives back empty space'), shown(d));
 check('asks_first', d && d.open && posts().every((p) => p.url !== '/api/update/apply'), posts());
 check('says_it_goes_back', shown(d).includes('goes back to version 0.2.0 by itself') && shown(d).includes('the data from just before the upgrade'), shown(d));
 check('careful_focus', document.activeElement === buttonOf(d, 'Not now'));
@@ -501,6 +509,9 @@ check('focus_stays_on_cancel', document.activeElement === cancelButton && offere
 grid.status = { ...grid.status, starts_in: 0 };
 await poll();
 check('waiting_no_longer', text().includes('It starts now.'), text());
+grid.status = { ...grid.status, preparing: 'space' };
+await poll();
+check('waiting_for_space', text().includes('giving back empty space first') && document.activeElement === cancelButton, text());
 await click(cancelButton);
 check('cancelled', text().includes('The upgrade to 0.3.0 was cancelled') && posts().at(-1).url === '/api/update/cancel', text());
 check('focus_after_cancel', page.contains(document.activeElement) && document.activeElement.className === 'update-part', document.activeElement.className);

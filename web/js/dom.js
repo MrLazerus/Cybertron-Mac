@@ -93,6 +93,7 @@ const ICONS = {
   globe: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', 'M3 12h18', 'M12 3c3 3 3 15 0 18', 'M12 3c-3 3-3 15 0 18'],
   cursor: ['M6 4l12 7-5 1.5L11 18z'],
   brain: ['M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 0V7a3 3 0 0 0-3-3z', 'M15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 0'],
+  info: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', 'M12 11v6', 'M12 7.500v.5'],
   question: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', 'M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7', 'M12 16.5v.5'],
   check: ['M5 12.5l4.5 4.5L19 7.5'],
   chevron: ['M9 6l6 6-6 6'],
@@ -218,6 +219,19 @@ export function bytes(n) {
     i += 1;
   }
   return `${v >= 10 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+/** A size on a disk, in the units that disks are sold in: 21500000000 → '21.5 GB'. The server writes the same
+ *  (storage.py, size_text). */
+export function size(n) {
+  let value = Math.max(Number(n) || 0, 0);
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (value >= 999.5 && i < units.length - 1) {
+    value /= 1000;
+    i += 1;
+  }
+  return `${i < 2 || value >= 99.5 ? Math.round(value) : Math.round(value * 10) / 10} ${units[i]}`;
 }
 
 export function truncate(text, max) {

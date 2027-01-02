@@ -53,6 +53,7 @@ const shotJobs = new WeakMap(); // <img> waiting to be loaded → () => void
 const shotUrl = (key, path) => shots.url(key, path);
 
 on('program.deleted', (programId) => shots.forget(programId));
+on('storage', ({ programs }) => programs.forEach((programId) => shots.forget(programId)));
 
 const shotObserver = typeof IntersectionObserver === 'function'
   ? new IntersectionObserver((entries) => {
@@ -85,6 +86,9 @@ function openImage(src, caption) {
 
 /** One picture of a user message: a thumbnail that opens the image viewer. */
 function attachedImage(message, picture, index) {
+  if (picture.removed) {
+    return h('p', { class: 'hint msg-image-gone' }, icon('image'), h('span', { text: `${picture.name || `Image ${index + 1}`}: removed to save space` }));
+  }
   const src = `/api/programs/${message.program_id}/messages/${message.id}/images/${picture.id}`;
   const key = shotKey(message, picture);
   const label = picture.name || `Image ${index + 1}`;
@@ -151,14 +155,15 @@ function renderMessage(message, program, prev = null) {
   } else if (kind === 'tool_call') {
     const tool = message.tool || {};
     const status = tool.status || 'running';
-    const card = h('details', { class: ['tool-card', `ts-${status}`] });
+    const card = h('details', { class: ['tool-card', `ts-${status}`, tool.trimmed ? 'is-trimmed' : ''] });
     card.open = wasOpen('.tool-card') ?? status === 'awaiting_approval';
     add(card, h('summary', null,
       h('span', { class: 'tool-icon' }, icon(toolIcon(tool.name))),
       h('span', { class: 'tool-name', text: toolLabel(tool.name) }),
-      h('span', { class: 'tool-args', text: toolSummary(tool.name, tool.args) }),
+      h('span', { class: 'tool-args', text: toolSummary(tool.name, tool.args, tool.trimmed?.args) }),
       h('span', { class: 'tool-status' }, h('span', { class: 'dot' }), toolStatusLabel(status))));
     const body = h('div', { class: 'tool-body' },
+      tool.trimmed ? h('p', { class: 'hint', text: 'Details removed to save space' }) : null,
       h('div', { class: 'label', text: 'Arguments' }),
       h('pre', { class: 'tool-pre', text: prettyArgs(tool.args) }));
     if (tool.result) {

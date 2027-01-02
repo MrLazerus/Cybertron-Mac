@@ -146,6 +146,43 @@ check('stitch_code_point_overlap', stitch(rocket, 3, '\u{1F680} now') === `${roc
   check('hidden_cache_drops_events', !cache.byId.has(50) && cache.pending.length === 0);
 }
 
+// --- a clean-up: nothing of what was loaded before may stay, also not of a page that is on its way ------
+{
+  dropTimeline(1);
+  const cache = timeline(1);
+  let load = loadLatest(1);
+  await tick();
+  answer([msg(60, { kind: 'tool_call', tool: { status: 'ok', result: 'long' } })]);
+  await load;
+  const other = timeline(2);
+  other.loaded = true;
+  events.length = 0;
+  store.emit('storage', { programs: [1, 99] });
+  check('cleanup_empties_the_cache', cache.list.length === 0 && cache.byId.size === 0 && cache.loaded === false && events.join() === 'stale', events.join());
+  check('cleanup_leaves_others', other.loaded === true);
+  load = loadLatest(1);
+  await tick();
+  store.emit('storage', { programs: [1] });
+  answer([msg(60, { kind: 'tool_call', tool: { status: 'ok', result: 'long' } })]);
+  await load;
+  await tick();
+  check('cleanup_loads_once_more', waiting.length === 1, String(waiting.length));
+  answer([msg(60, { kind: 'tool_call', tool: { status: 'ok', result: 'l', trimmed: {} } })]);
+  await cache.loading;
+  await tick();
+  cache.hasMore = true;
+  const older = (await mod('messages.js')).loadOlder(1);
+  await tick();
+  store.emit('storage', { programs: [1] });
+  answer([msg(5)]);
+  check('cleanup_drops_an_older_page', (await older).length === 0 && cache.list.length === 0 && cache.loadingOlder === null);
+  load = loadLatest(1);
+  await tick();
+  answer([msg(60, { kind: 'tool_call', tool: { status: 'ok', result: 'l', trimmed: {} } })]);
+  await load;
+  check('cleanup_settles', cache.loaded === true && cache.byId.get(60).tool.result === 'l');
+}
+
 console.log(JSON.stringify(results));
 process.exit(0);
 """
@@ -202,6 +239,9 @@ class TimelineCacheTests(unittest.TestCase):
     def test_resync_reloads_and_keeps_events(self):
         self._ok("resync_marks_stale", "resync_refetches_again", "created_during_resync_kept", "resync_settles",
                  "hidden_cache_drops_events")
+
+    def test_cleanup_reloads(self):
+        self._ok("cleanup_empties_the_cache", "cleanup_leaves_others", "cleanup_loads_once_more", "cleanup_drops_an_older_page", "cleanup_settles")
 
     def test_every_check_passed(self):
         failed = {k: v for k, v in self.results.items() if v is not True}

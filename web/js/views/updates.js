@@ -9,7 +9,7 @@ import { openModal, toast, toastError } from '../modal.js';
 import { segmented, commandLine, nextId } from '../forms.js';
 import {
   checkResult, doing, installerLine, launcherText, onHost, plainVersion, platformName, policyHelp, progressRows,
-  resultOf, runningHelp, shellHint, shortCommit,
+  resultOf, runningHelp, shellHint, shortCommit, spaceNote, waitText,
 } from '../update-texts.js';
 
 const ACTIVE_MS = 2000;
@@ -77,7 +77,8 @@ function askForUpgrade(info, check) {
         h('ul', { class: 'update-points' },
           h('li', { text: 'While the upgrade runs, nothing can be changed and no program works.' }),
           h('li', { text: `If it fails, Cybertron goes back to version ${from} by itself, and to the data from just before the upgrade.` }),
-          h('li', { text: 'The programs, their files and your settings are kept.' })),
+          h('li', { text: 'The programs, their files and your settings are kept.' }),
+          spaceNote(info.storage) ? h('li', { text: spaceNote(info.storage) }) : null),
         what, error),
       actions: [cancel, ok],
       onClose: () => resolve(started),
@@ -192,7 +193,7 @@ export function mountUpdates(container) {
       h('h2', { text: `Upgrade to ${plainVersion(status.tag)} is waiting` }),
       paragraph(status.resumed ? 'The server was restarted in the meantime. The upgrade is still planned.' : ''),
       running.length ? [h('p', { text: 'It starts when these programs have finished:' }), programList(running)]
-        : h('p', { text: status.starts_in ? 'No program is working, so it starts within a minute.' : 'It starts now.' }),
+        : h('p', { text: waitText(status) }),
       h('p', { class: 'hint', text: `${until}Until then no new work starts.${
         running.length ? ' The kill switch ends their work, so the upgrade starts then too.' : ''}` }),
       h('div', { class: 'form-actions' }, cancelBtn));
@@ -343,7 +344,7 @@ export function mountUpdates(container) {
 
   function whatToSay(live) {
     if (status.active) {
-      if (status.state === 'waiting') return 'The upgrade is waiting for the running programs';
+      if (status.state === 'waiting') return 'The upgrade is waiting to start';
       if (status.interrupted) return 'The upgrade was interrupted';
       if (lostSince) return longGone() ? 'The server has not answered for some minutes' : 'The server is restarting';
       return progressRows(status).find((row) => row.state === 'now')?.label;

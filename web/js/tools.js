@@ -34,8 +34,8 @@ export function toolLabel(name) {
   return str(name).replace(/_/g, ' ').toUpperCase() || 'TOOL';
 }
 
-/** One-line, human-readable summary of a call's arguments. */
-export function toolSummary(name, args) {
+/** One-line, human-readable summary of a call's arguments. lengths: of those that a clean-up has shortened. */
+export function toolSummary(name, args, lengths = null) {
   const a = args && typeof args === 'object' ? args : {};
   let text;
   switch (name) {
@@ -97,7 +97,7 @@ export function toolSummary(name, args) {
       text = str(a.query);
       break;
     case 'memory_write':
-      text = `${str(a.mode || 'append')} · ${str(a.content).length} chars`;
+      text = `${str(a.mode || 'append')} · ${lengths?.content ?? str(a.content).length} chars`;
       break;
     case 'ask_user':
       text = str(a.question);

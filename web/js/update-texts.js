@@ -1,6 +1,8 @@
 // Settings > Updates: turns the answers of /api/update (SPEC 4.3) into what is shown. No DOM here, so
 // tests can run it under Node. Everything that comes from a release stays plain text.
 
+import { size } from './dom.js';
+
 // What the updater does, in its order.
 const STEPS = [
   ['preflight', 'Check this grid'],
@@ -162,6 +164,22 @@ export function launcherText(note) {
     text: `${what} An upgrade from the web does not change it. To renew it, run this ${where}, in an up-to-date Cybertron folder. It also installs the version in that folder on the grid:`,
     command: note.command,
   };
+}
+
+/** What a wait says when no program is working any more. */
+export function waitText(status) {
+  if (status.preparing === 'tidying') return 'Cybertron is still tidying its data file. Then the upgrade starts.';
+  if (status.preparing === 'space') {
+    return 'Cybertron is giving back empty space first, so the backup is smaller. This takes up to 3 minutes. Then the upgrade starts.';
+  }
+  return status.starts_in ? 'No program is working, so it starts within a minute.' : 'It starts now.';
+}
+
+/** About the empty space in the backup, for the question before an upgrade; '' when there is nothing to say. */
+export function spaceNote(storage) {
+  if (!storage) return '';
+  if (storage.first) return 'First Cybertron gives back empty space, so the backup is smaller (up to 3 minutes).';
+  return storage.empty_bytes ? `About ${size(storage.empty_bytes)} of the backup will be empty space. You can give it back first in Settings > Storage.` : '';
 }
 
 const DOING = {

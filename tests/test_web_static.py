@@ -161,7 +161,7 @@ class ModuleTests(unittest.TestCase):
                        "wizard.js", "login.js", "desktop.js", "views/sidebar.js", "views/chat.js",
                        "views/brain.js", "views/resources.js", "views/routines.js", "views/files.js",
                        "views/settings.js", "views/grid.js", "resource-model.js", "speech.js", "speech-model.js",
-                       "update-texts.js", "views/updates.js"):
+                       "update-texts.js", "views/updates.js", "info.js", "storage-texts.js", "views/storage.js"):
             self.assertIn(wanted, names)
 
     def test_static_imports_resolve(self):
@@ -289,6 +289,7 @@ API_ROUTES = [
     r"/api/teams/units/{}/(pause|resume)", r"/api/teams/messages(\?.*)?", r"/api/teams/chains/{}(/stop)?",
     r"/api/teams/escalations/{}/(answer|close)",
     r"/api/update", r"/api/update/(check|apply|cancel|status)",
+    r"/api/storage", r"/api/storage/(measure|preview|cleanup|limit|compact|stop|settings)",
 ]
 API_ROUTE_RES = [re.compile("^" + r.replace("{}", r"\{\}") + "$") for r in API_ROUTES]
 
@@ -335,7 +336,8 @@ class ApiContractTests(unittest.TestCase):
                        "/api/resources/shared/{}/mcp/test?program={}", "/api/resources/shared/{}/audience",
                        "/api/brain/shared/{}/audience", "/api/host", "/api/settings", "/api/transcribe",
                        "/api/update", "/api/update/check", "/api/update/apply", "/api/update/cancel",
-                       "/api/update/status"):
+                       "/api/update/status", "/api/storage", "/api/storage/measure", "/api/storage/preview", "/api/storage/cleanup",
+                       "/api/storage/limit", "/api/storage/compact", "/api/storage/stop", "/api/storage/settings"):
             self.assertIn(needed, used, f"the UI never calls {needed}")
 
     def test_request_bodies_use_contract_field_names(self):
@@ -363,7 +365,7 @@ class ApiContractTests(unittest.TestCase):
         store = strip_js_comments(read(WEB / "js" / "store.js"))
         for event in ("program.updated", "program.deleted", "message.created", "message.delta", "message.updated", "message.deleted",
                       "approval.created", "approval.resolved", "grid.updated", "providers.updated",
-                      "brain.updated", "resources.updated", "settings.updated"):
+                      "brain.updated", "resources.updated", "settings.updated", "storage.updated"):
             self.assertIn(f"case '{event}':", store, f"store.js does not handle {event}")
 
     def test_rfb_usage_matches_novnc_13(self):

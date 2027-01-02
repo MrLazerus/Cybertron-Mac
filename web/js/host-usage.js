@@ -1,6 +1,8 @@
 // Settings > About, "Grid resources": turns GET /api/host (SPEC 4.3) into meter rows and the
 // hint shown when the grid machine runs short. No DOM here, so tests can run it under Node.
 
+import { size } from './dom.js';
+
 // One hint line when the grid machine runs short, worded for where it runs.
 export const PRESSURE_HINTS = {
   lima: 'Give the grid more: run `cybertron resources` in Terminal on your Mac.',
@@ -36,7 +38,7 @@ export function hostRows(host) {
       label: d.label === 'data' ? 'Data disk' : 'Disk',
       pct: d.used_pct ?? null,
       hot: !!hot.disk,
-      text: d.total_gb == null ? '—' : `${d.free_gb} GB free of ${d.total_gb} GB`,
+      text: d.total_gb == null ? '—' : `${size(d.free_gb * 1e9)} free of ${size(d.total_gb * 1e9)}`,
     });
   }
   return rows;

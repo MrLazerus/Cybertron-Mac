@@ -231,10 +231,11 @@ export function loadOlder(programId) {
   const cache = timeline(key);
   if (!cache.loaded || !cache.hasMore || !cache.list.length) return Promise.resolve([]);
   if (cache.loadingOlder) return cache.loadingOlder;
-  cache.loadingOlder = (async () => {
+  const mine = (async () => {
     try {
       const before = cache.list[0].id;
       const res = await api.get(withQuery(`/api/programs/${key}/messages`, { before, limit: PAGE }));
+      if (cache.loadingOlder !== mine) return [];
       const fresh = (Array.isArray(res?.messages) ? res.messages : [])
         .filter((m) => !cache.byId.has(m.id))
         .sort((a, b) => a.id - b.id);
@@ -244,10 +245,11 @@ export function loadOlder(programId) {
       emit('timeline', { programId: key, type: 'prepend', messages: fresh });
       return fresh;
     } finally {
-      cache.loadingOlder = null;
+      if (cache.loadingOlder === mine) cache.loadingOlder = null;
     }
   })();
-  return cache.loadingOlder;
+  cache.loadingOlder = mine;
+  return mine;
 }
 
 /** Forget a program's timeline (after reset / delete). */
@@ -388,6 +390,19 @@ on('message.deleted', onDeleted);
 on('message.updated', onUpdated);
 on('message.delta', onDelta);
 on('program.deleted', (id) => dropTimeline(id));
+on('storage', ({ programs }) => {
+  // A clean-up has emptied pictures and shortened tool cards, anywhere in these conversations: load them again.
+  for (const programId of programs) {
+    const cache = caches.get(Number(programId));
+    if (!cache) continue;
+    cache.list = [];
+    cache.byId = new Map();
+    cache.loaded = false;
+    cache.loadingOlder = null; // a page that is still on its way does not fit what is loaded next
+    if (cache.loading) cache.again = true; // its page may have been read before
+    emit('timeline', { programId: Number(programId), type: 'stale' });
+  }
+});
 on('resync', () => {
   // The stream dropped: anything cached may have missed events. Mark everything stale; the
   // visible chat reloads itself, hidden ones reload when opened.

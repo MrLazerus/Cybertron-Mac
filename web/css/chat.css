@@ -98,6 +98,7 @@
 .ts-error { --ts: var(--red); }
 .ts-denied, .ts-cancelled { --ts: var(--line-dim); }
 .ts-denied .tool-args, .ts-cancelled .tool-args { text-decoration: line-through; opacity: 0.6; }
+.tool-card.is-trimmed > summary { opacity: 0.65; }
 .tool-body { padding: var(--s2) 10px 10px; border-top: 1px dashed color-mix(in srgb, var(--ts) 30%, transparent); display: grid; gap: 6px; }
 .tool-pre { margin: 0; padding: var(--s2) 10px; background: var(--inset); border-radius: 4px; font: 11.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; color: var(--text); }
 .tool-pre.is-error { color: #ff9fb0; }
@@ -194,6 +195,7 @@
 /* Pictures of a sent message. */
 .msg-images { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s2); max-width: 100%; }
 .msg-image-btn { margin-top: 0; width: 132px; height: 132px; max-width: 100%; }
+.msg-image-gone { display: inline-flex; align-items: center; gap: var(--s2); overflow-wrap: anywhere; }
 .msg-image { display: block; width: 100%; height: 100%; object-fit: cover; }
 /* Talk to text: the microphone button beside SEND and the listening line above the box. */
 .composer-box > .talk-btn { width: 38px; touch-action: none; user-select: none; -webkit-user-select: none; }

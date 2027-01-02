@@ -240,6 +240,9 @@ export function applyEvent(type, data) {
     case 'resources.updated':
       emit('resources', { program_id: data.program_id ?? null });
       break;
+    case 'storage.updated':
+      emit('storage', { programs: data.programs || [] });
+      break;
     case 'message.created':
     case 'message.delta':
     case 'message.updated':
