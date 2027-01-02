@@ -193,6 +193,24 @@ class JudgeTests(unittest.TestCase):
         for text in ("cat `echo .en`v", "a=.en; cat < ${a}v", "ls -a | xargs cat", "HOME=.env; cat $HOME"):
             self.assertEqual(command(text, [rule("read", "*.env", "deny")]).effect, "ask", text)
 
+    def test_lines_that_are_joined_first(self):
+        """bash takes a backslash and the line end behind it out before it reads anything."""
+        end = "\\\n"
+        for text in ("echo $%s(rm y)" % end, "echo \"$%s(rm y)\"" % end, "echo $(%s(1)) ; ls" % end, "echo \"$%s{x:-$(rm y)}\"" % end, "echo a >%s> b" % end, "ls &%s& rm y" % end,
+                     "$(%srm y)" % end, "cat <%s<E\n$(rm y)\nE" % end, "cat <<E\n$%s(rm y)\nE" % end, "cat <<E\na%sE\nrm y\nE" % end, "cat <<-E\n\t$%s(rm y)\n\tE" % end):
+            self.assertTrue(code_shell.read(text).doubt, text)
+            self.assertIn(command(text, [rule("shell", "*", "allow"), rule("shell", "rm *", "deny")]).effect, ("ask", "deny"), text)
+        for text in ("make %s  -j4 && %s ls" % (end, end), "echo a %s b" % end, "cat <<'E'\na%sE\nE" % end, "echo 'a%sb'" % end, "echo \"a%sb\"" % end):
+            self.assertFalse(code_shell.read(text).doubt, text)
+
+    def test_other_shells(self):
+        for shell in ("csh", "tcsh", "mksh", "lksh", "yash", "posh", "ksh93", "/bin/csh", "fish", "zsh5", "bash-5.2"):
+            for text in (shell + " -c 'rm x'", "echo 'rm x' | " + shell):
+                for rules in ([rule("shell", "rm *", "deny")], [rule("shell", "*", "allow"), rule("shell", "rm *", "ask")]):
+                    self.assertIn(command(text, rules).effect, ("ask", "deny"), text)
+        for shell in ("csh", "tcsh", "fish", "pwsh", "nu", "xonsh", "tclsh8.6"):
+            self.assertTrue(code_shell.read(shell + " -c 'ls'").doubt, shell)
+
     def test_texts_are_not_taken_for_commands(self):
         for text in ("cat > a.py <<'E'\nhost = 1\nmail = 2\nE", "grep -E 'http|https' a", "git commit -m 'Use ssh; mail is gone'", "echo \"a; curl b\"", "python3 - <<'E'\nat = 1\nE",
                      "printf 'a\\nhost x\\n'"):
@@ -200,11 +218,11 @@ class JudgeTests(unittest.TestCase):
         self.assertTrue(outside_reason("$'curl' x; curl y"))
 
     def test_places_no_command_can_write_to(self):
-        for text in ("make > /tmp/out.txt", "echo x >> /var/log/x", "cd /tmp && echo x > a"):
+        for text in ("make > /tmp/out.txt", "echo x >> /var/log/x", "cd /tmp && echo x > a", "make > /dev/shm/x", "cd /dev/shm && echo x > a"):
             got = command(text)
             self.assertEqual((got.effect, got.nowhere), ("deny", True), text)
             self.assertEqual(command(text, network=True).effect, "ask", text)
-        for text in ("make > $TMPDIR/out.txt", "make > /dev/shm/x", "make > /tmp/cybertron-code-abc/x", "make > /var/folders/a/T/cybertron-code-abc/x"):
+        for text in ("make > $TMPDIR/out.txt", "make > /dev/stderr", "make > /tmp/cybertron-code-abc/x", "make > /var/folders/a/T/cybertron-code-abc/x"):
             self.assertEqual(command(text).effect, "allow", text)
         self.assertEqual(command("make > ../out.txt").wide, True)
 

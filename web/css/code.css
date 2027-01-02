@@ -73,7 +73,6 @@ input.ce-find-input { flex: 1; min-width: 80px; max-width: 280px; padding: 4px 8
 /* --- the switch --- */
 .heavy-row { display: flex; align-items: flex-start; gap: var(--s2); }
 .heavy-row .toggle-row { min-width: 0; }
-.info-btn { flex: none; color: var(--cyan); }
 .info-text { display: grid; gap: var(--s2); padding-left: var(--s3); border-left: 2px solid var(--line); }
 .info-text[hidden] { display: none; }
 .code-off { flex: none; margin: var(--s2) var(--s4); }

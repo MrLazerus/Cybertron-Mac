@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import logging
 import posixpath
+import re
 import uuid
 from typing import Any
 
@@ -47,11 +49,14 @@ RESULT_WAIT_S = 3               # for what a stopped command has changed
 MAX_BAD_STEPS = 3
 TOOL_PREFIX = "code_"           # of approvals.tool; no tool of the chat is called like that
 MAX_LATER = 200                 # files that run later, kept for the next card
+MAX_CARDS = 5                   # for one command, when such files change each time before it runs
 
 DENIED = "The user said no to this. Do not try it another way; go on without it, or ask what to do instead."
 NOT_CHECKED = ("Not run: it could not be checked whether an earlier command left something in the home folder that would run with network, for "
                "example because there are too many files. Tell the user.")
-NOWHERE = ("A command without network can write only below the home folder, in $TMPDIR and in /dev/shm, also when the user approves it. "
+IN_THE_WAY = " This is in the way: %s."
+AGAIN = "You are asked again: files that other tools run or read later changed after you approved this, and before it was run. "
+NOWHERE = ("A command without network can write only below the home folder, and in $TMPDIR, also when the user approves it. "
            "Write to \"$TMPDIR/name\" or to the project folder.")
 RULED_OUT = "A rule of the user does not allow this. Do not try it another way."
 PLAN_ONLY = "Not possible in plan mode: nothing is changed there. Describe the change in your plan."
@@ -62,8 +67,8 @@ CONTEXT_CUT = ("The conversation filled the model's context window before this c
                "conversation is being condensed. Make the call again, in smaller steps if it writes a lot.")
 TOO_LONG = ("This file is run or read by other tools later, so the user has to see all of what is written, and this is too long for a card. "
             "Write it in smaller parts.")
-CHANGED_MEANWHILE = ("Not run: while the card was open, files changed that are run or read by other tools later (%s). Run the command again, so "
-                     "that the user is asked with that in view.")
+CHANGED_MEANWHILE = ("Not run: files that are run or read by other tools later changed again each time the user had approved this. Something is "
+                     "still changing them. Tell the user.")
 HEAVY_OFF = "Heavy coding is off for this program. Turn it on in the program's Settings tab to work with the coding agent."
 INTERRUPTED = "The server restarted while this was running."
 
@@ -717,42 +722,59 @@ class CodeService:
                 tool["unseen"] = hidden
             if verdict.effect == "allow" and code_store.unseen(path, args.get("path")):
                 verdict = code_rules.Verdict("ask", code_rules.UNSEEN_REASON)
-        later: list[str] = []
-        if verdict.effect == "ask":
-            tool.update(status="awaiting_approval", reason=verdict.reason, outside=verdict.outside, wide=verdict.wide, private=verdict.private)
-            if verdict.outside:
-                later, addresses, problem = await self._look_later(run, program)
-                if problem:
-                    return refuse(problem)
-                lost = code_store.watch(self.db, program["id"]) == code_store.LOST
-                tool.update(later=[_home_path(p) for p in later], addresses=addresses, lost=lost)
-            mid = self._say(run.session_id, "tool", "tool", tool=tool)
-            answer = await self._approve(run, program, row, name, args, path, verdict, mid, tool)
-            if answer != "approved":
-                text = DENIED if answer == "denied" else NOBODY
-                tool.update(status="denied", result=text)
-                self._show_tool(mid, tool)
-                return text
-            tool.update(status="running", approved=True)
-            self._show_tool(mid, tool)          # before the gate: the card has been answered, also while the program is paused
-            await self._gate(run)
-            if verdict.outside:
-                code_store.set_setting(self.db, program, later=[], watch="")         # these have been shown
-                more, _, problem = await self._look_later(run, program, later)
-                if more or problem:
-                    text = problem or CHANGED_MEANWHILE % ", ".join(_home_path(p) for p in more[:10])
-                    tool.update(status="error", result=text)
-                    self._show_tool(mid, tool)
-                    return text
+
+        def failed(text: str, status: str = "error") -> str:
+            if mid is None:
+                return refuse(text, status)
+            tool.update(status=status, result=text)
+            self._show_tool(mid, tool)
+            return text
+        card = verdict
+        for _ in range(MAX_CARDS):
+            if verdict.effect == "ask":
+                # It may be the second card of the same call: then the answer to the first one does not count any more.
+                tool.pop("approval_id", None)
+                tool.pop("approved", None)
+                tool.update(reason=card.reason, outside=verdict.outside, wide=verdict.wide, private=verdict.private)
+                shown: list[list[str]] = []
+                if verdict.outside:
+                    later, addresses, shown, problem = await self._look_later(run, program)
+                    if problem:
+                        return failed(problem)
+                    lost = code_store.watch(self.db, program["id"]) == code_store.LOST
+                    tool.update(later=[_home_path(p) for p in later], addresses=addresses, lost=lost)
+                tool["status"] = "awaiting_approval"
+                if mid is None:
+                    mid = self._say(run.session_id, "tool", "tool", tool=tool)
+                answer = await self._approve(run, program, row, name, args, path, card, mid, tool)
+                if answer != "approved":
+                    return failed(DENIED if answer == "denied" else NOBODY, "denied")
+                tool.update(status="running", approved=True)
+                self._show_tool(mid, tool)      # before the gate: the card has been answered, also while the program is paused
+                await self._gate(run)
+                if verdict.outside:
+                    code_store.set_setting(self.db, program, later=[], watch="")         # these have been shown
+                    more, _, _, problem = await self._look_later(run, program, shown)
+                    if problem:
+                        return failed(problem)
+                    if more:
+                        card = dataclasses.replace(verdict, reason=AGAIN + verdict.reason)
+                        continue
+            elif mid is None:
+                mid = self._say(run.session_id, "tool", "tool", tool=tool)
+            self._set(run.session_id, status="working", detail=("%s %s" % (name, code_tools.summary(name, args)))[:200])
+            if name not in code_rules.READ_TOOLS:
+                self.ctx.audit.log("program:" + program["slug"], "code." + name, {
+                    "session": run.session_id, "what": code_tools.summary(name, args), "network": verdict.outside})
+            result = await self._carry_out(run, program, row, name, args, path, verdict)
+            if name == code_rules.COMMAND:
+                self._note_later(run, program, result["meta"])
+            # programd looks once more, right before a command with network, and does not run it when there is something new.
+            if result["meta"].get("changed") is not True:
+                break
+            card = dataclasses.replace(verdict, reason=AGAIN + verdict.reason)
         else:
-            mid = self._say(run.session_id, "tool", "tool", tool=tool)
-        self._set(run.session_id, status="working", detail=("%s %s" % (name, code_tools.summary(name, args)))[:200])
-        if name not in code_rules.READ_TOOLS:
-            self.ctx.audit.log("program:" + program["slug"], "code." + name, {
-                "session": run.session_id, "what": code_tools.summary(name, args), "network": verdict.outside})
-        result = await self._carry_out(run, program, row, name, args, path, verdict)
-        if name == code_rules.COMMAND:
-            self._note_later(run, program, result["meta"])
+            return failed(CHANGED_MEANWHILE)
         if result["changes"]:
             self._note_changes(run, result["changes"])
             tool["files"] = [c["path"] for c in result["changes"]][:50]
@@ -791,7 +813,7 @@ class CodeService:
         state = code_store.watch(self.db, program["id"])
         if (now := code_store.watch_answered(state, meta.get("watch"))) != state:
             code_store.set_setting(self.db, program, watch=now)
-        found = [p for p in meta.get("later") or [] if isinstance(p, str)]
+        found = [_well_formed(p) for p in meta.get("later") or [] if isinstance(p, str)]         # a name need not be UTF-8
         known = code_store.later(self.db, program["id"])
         fresh = [p for p in found if p not in known]
         if fresh:
@@ -800,9 +822,10 @@ class CodeService:
             self._say(run.session_id, "system", "notice", "Changed, and run or read by other tools later: %s. You are reminded of this before the next "
                                                           "command gets network access." % names)
 
-    async def _look_later(self, run: _Run, program: dict, shown: list[str] | None = None) -> tuple[list[str], list[str], str]:
-        """(those that changed since the user last allowed the network, the addresses in those that are settings of git, why
-        the command must not run). ``shown``: they were on the card that the user has just approved."""
+    async def _look_later(self, run: _Run, program: dict, shown: list[list[str]] | None = None) -> tuple[list[str], list[str], list[list[str]], str]:
+        """(those that changed since the user last allowed the network, the addresses in those that are settings of git, what
+        to say once the user has seen these, why the command must not run). ``shown``: the third one of these, from the card
+        that the user has just approved: pairs of a path and its version, so that a later change of the same file counts."""
         send = {"known": shown or [], "about": code_store.later(self.db, program["id"]), "all": False}
         for _ in range(2):
             got = await self.ctx.programd.code(program["slug"], "code-%d-later" % run.session_id, "later", send, 90)
@@ -813,10 +836,18 @@ class CodeService:
                 break
             send["all"] = True
         if not got["ok"]:
-            return [], [], NOT_CHECKED + " " + got["text"]
-        addresses = [code_store.visible(team_tools.mask_whole(a, self._secrets(program["id"])))[:600] for a in got["meta"].get("addresses") or [] if isinstance(a, str)]
+            return [], [], [], NOT_CHECKED + " " + got["text"]
+        meta = got["meta"]
+        pairs = [[p, v] for p, v in zip(meta.get("later") or [], meta.get("later_versions") or []) if isinstance(p, str) and isinstance(v, str)]
+        addresses = [code_store.visible(team_tools.mask_whole(_well_formed(a), self._secrets(program["id"])))[:600] for a in got["meta"].get("addresses") or [] if isinstance(a, str)]
         # Only a clear yes counts: an answer that is missing does not mean that everything was looked at.
-        return code_store.later(self.db, program["id"]), addresses[:25], "" if got["meta"].get("later_partial") is False else NOT_CHECKED
+        why = ""
+        if meta.get("later_partial") is not False:
+            what = meta.get("later_problem")
+            why = NOT_CHECKED + (IN_THE_WAY % code_store.visible(_well_formed(what))[:300] if isinstance(what, str) and what else "")
+        listed = code_store.later(self.db, program["id"])
+        # The list is kept up to a limit. What is not on it is not on the card either, so nobody has seen it.
+        return listed, addresses[:25], [pair for pair in pairs if _well_formed(pair[0]) in listed], why
 
     @staticmethod
     def _shown_args(args: dict) -> dict:
@@ -867,7 +898,10 @@ class CodeService:
             seconds = max(1, min(args.get("timeout_s") or code_tools.TIMEOUT_DEFAULT, code_tools.TIMEOUT_MAX))
             send.update(timeout_s=seconds, network=verdict.outside, wide=verdict.wide)
             timeout = seconds + 150.0           # it looks through the home folder before and after
-            code_store.set_setting(self.db, program, watch=code_store.watch_sent(code_store.watch(self.db, program["id"])))
+            state = code_store.watch(self.db, program["id"])
+            if state != code_store.LOST and re.fullmatch(r"\w{1,64}", state):
+                send["watch"] = state           # a later start of the tools knows nothing of what changed before it
+            code_store.set_setting(self.db, program, watch=code_store.watch_sent(state))
         call_id = "code-%d-%s" % (run.session_id, uuid.uuid4().hex)
         asked = asyncio.ensure_future(self.ctx.programd.code(program["slug"], call_id, op, send, timeout))
         try:

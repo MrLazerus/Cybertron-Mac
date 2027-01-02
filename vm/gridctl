@@ -1321,8 +1321,26 @@ def stop_units(slug: str, check: bool = True) -> None:
     # sweep whatever the program started outside their cgroups.
     if kill_user_processes(slug):
         remove_file(sudo_mark(slug))
+        forget_offline_marks(slug)
     elif check:
         raise GridError("processes of %s are still running after the desktop was stopped" % program_user(slug))
+
+
+def forget_offline_marks(slug: str) -> None:
+    """programd keeps a file for each command of the Code tab of which something may be left (its code.py), and allows no
+    command the network while there is one. Only for when no process of the program is left."""
+    if not files_are_real():
+        return
+    try:
+        names = os.listdir(run_dir(slug))
+    except OSError:
+        return
+    for name in names:
+        if name.startswith("code-offline-"):
+            try:
+                os.unlink(os.path.join(run_dir(slug), name))
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------

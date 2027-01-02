@@ -83,6 +83,15 @@ class Grid:
         assert len(cards) == 1
         return cards[0]
 
+    async def next_card(self, old):
+        """The one that comes after the answer to another one."""
+        for _ in range(500):
+            cards = [c for c in (await self.call("GET", "/api/approvals"))["approvals"] if c["id"] > old["id"]]
+            if cards:
+                return cards[0]
+            await asyncio.sleep(0.02)
+        raise AssertionError("no new card")
+
     async def answer(self, card, decision="approve", always=False, expect=200):
         return await self.call("POST", "/api/approvals/%d" % card["id"], {"decision": decision, "always": always}, expect)
 
@@ -378,8 +387,8 @@ def test_changes_to_files_that_run_later_are_on_the_next_network_card(data_dir, 
 
         async def code(slug, call_id, op, args, timeout):
             if op == "later":
-                pending[:] = [p for p in pending if p not in args["known"]] + (during if args["known"] else [])
-                return {"ok": True, "text": "", "meta": {"later": list(pending), "later_partial": False, "addresses": ["url.a\u202e = b"]}, "changes": []}
+                pending[:] = [p for p in pending if [p, "v1"] not in args["known"]] + (during if args["known"] else [])
+                return {"ok": True, "text": "", "meta": {"later": list(pending), "later_versions": ["v1"] * len(pending), "later_partial": False, "addresses": ["url.a\u202e = b"]}, "changes": []}
             got = await real(slug, call_id, op, args, timeout)
             if op == "exec" and "hook" in args["command"]:
                 pending.append("code/.git/hooks/pre-push")
@@ -399,19 +408,99 @@ def test_changes_to_files_that_run_later_are_on_the_next_network_card(data_dir, 
         card = await g.card()
         assert card["code"]["later"] == ["~/code/.git/hooks/pre-push"]
         during.append(".profile")                               # and while this card is open, another one changes
+        before = len(tools_of(await g.call("GET", g.one)))
         await g.answer(card)
-        got = await g.until("idle")
-        assert tools_of(got)[-1]["status"] == "error" and "~/.profile" in tools_of(got)[-1]["result"]
+        again = await g.next_card(card)                         # so the first answer does not count, and there is a new card
+        assert again["code"]["later"] == ["~/.profile"] and again["code"]["reason"].startswith("You are asked again")
+        assert again["code"]["message_id"] == card["code"]["message_id"]
         assert [a for a in g.ran("exec") if a["network"]] == []
+        await g.answer(card, expect=409)
         during.clear()
-        await g.say(push, ("waiting_approval",))
-        card = await g.card()
-        assert card["code"]["later"] == ["~/.profile"]
-        await g.answer(card)
-        await g.until("idle")
+        await g.answer(again)
+        got = await g.until("idle")
+        assert len(tools_of(got)) == before and tools_of(got)[-1]["status"] == "ok"
         assert len([a for a in g.ran("exec") if a["network"]]) == 1
         await g.say(push, ("waiting_approval",))
         assert (await g.card())["code"]["later"] == []
+    run(data_dir, scenario)
+
+
+def test_what_programd_finds_right_before_it_runs_means_a_new_card(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        real, times = g.backend.code, [1]
+
+        async def code(slug, call_id, op, args, timeout):
+            if op == "later":
+                changed = [".profile"] if 0 < times[0] < 99 and not args["known"] and g.ran("exec") else []
+                return {"ok": True, "text": "", "meta": {"later": changed, "later_versions": ["v1"] * len(changed), "later_partial": False, "watch": "one"}, "changes": []}
+            got = await real(slug, call_id, op, args, timeout)
+            if op == "exec" and times[0]:
+                times[0] -= 1
+                return {"ok": False, "text": "Not run", "meta": {"changed": True, "later": [".profile"], "later_versions": ["v1"], "later_partial": False, "watch": "one"}, "changes": []}
+            return got
+        g.backend.code = code
+        push = tool("run_command", command="git push") + "!say ok"
+        await g.say(push, ("waiting_approval",))
+        first = await g.card()
+        assert first["code"]["later"] == []
+        await g.answer(first)
+        second = await g.next_card(first)
+        assert second["code"]["later"] == ["~/.profile"] and "asked again" in second["code"]["reason"]
+        await g.answer(second)
+        got = await g.until("idle")
+        assert [t["status"] for t in tools_of(got)] == ["ok"]
+        assert [a["watch"] for a in g.ran("exec")] == ["one", "one"]        # which start of the tools the look was from
+        # It does not go on for ever, and a no to the second card is a no.
+        times[0] = 1
+        await g.say(push, ("waiting_approval",))
+        card = await g.card()
+        await g.answer(card)
+        await g.answer(await g.next_card(card), "deny")
+        assert tools_of(await g.until("idle"))[-1]["status"] == "denied"
+        times[0] = 1000
+        await g.say(push, ("waiting_approval",))
+        card = await g.card()
+        for _ in range(code_agent.MAX_CARDS - 1):
+            await g.answer(card)
+            card = await g.next_card(card)
+        await g.answer(card)
+        last = tools_of(await g.until("idle"))[-1]
+        assert (last["status"], last["result"]) == ("error", code_agent.CHANGED_MEANWHILE)
+    run(data_dir, scenario)
+
+
+def test_only_what_was_on_the_card_counts_as_seen(data_dir, mock_llm, monkeypatch):
+    """With more changes than are kept, and with a name that is not UTF-8."""
+    monkeypatch.setattr(code_agent, "MAX_LATER", 2)
+
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        real, pending, seen = g.backend.code, ["y/.envrc", "z\udce9/.envrc"], []
+
+        async def code(slug, call_id, op, args, timeout):
+            if op == "later":
+                seen.extend(p for p, _ in args["known"])
+                pending[:] = [p for p in pending if [p, "v1"] not in args["known"]]
+                return {"ok": True, "text": "", "meta": {"later": sorted(pending), "later_versions": ["v1"] * len(pending), "later_partial": False,
+                                                         "addresses": ["a = \udce9"]}, "changes": []}
+            got = await real(slug, call_id, op, args, timeout)
+            if op == "exec":
+                got["meta"]["later"] = sorted(pending)
+            return got
+        g.backend.code = code
+        await g.say(tool("run_command", command="make") + "!say ok")
+        pending.append("a/.git/hooks/pre-push")                 # sorted before the others, and there is no room for it
+        await g.say(tool("run_command", command="git push") + "!say ok", ("waiting_approval",))
+        first = await g.card()
+        assert len(first["code"]["later"]) == 2 and not any("pre-push" in p for p in first["code"]["later"])
+        await g.answer(first)
+        second = await g.next_card(first)
+        assert second["code"]["later"] == ["~/a/.git/hooks/pre-push"] and sorted(seen) == ["y/.envrc", "z\udce9/.envrc"]
+        await g.answer(second)
+        assert tools_of(await g.until("idle"))[-1]["status"] == "ok"
     run(data_dir, scenario)
 
 
@@ -428,6 +517,9 @@ def test_no_network_when_it_could_not_be_checked(data_dir, mock_llm):
             answers[0] = answer
             got = await g.say(tool("run_command", command="git push") + "!say ok")       # no card for what cannot run anyway
             assert (tools_of(got)[-1]["status"], tools_of(got)[-1]["result"]) == ("error", code_agent.NOT_CHECKED)
+        answers[0] = {"later": [], "later_partial": True, "later_problem": "code/shut: Permission denied"}
+        got = await g.say(tool("run_command", command="git push") + "!say ok")
+        assert "code/shut: Permission denied" in tools_of(got)[-1]["result"]
         assert g.ran("exec") == []
         got = await g.say(tool("run_command", command="make > /tmp/out") + "!say ok")
         assert tools_of(got)[-1]["result"] == code_agent.NOWHERE

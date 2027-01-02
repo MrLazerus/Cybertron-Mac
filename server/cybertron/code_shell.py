@@ -13,7 +13,9 @@ from dataclasses import dataclass, field
 MAX_DEPTH = 8
 MAX_PARTS = 1500
 MAX_WRAPPERS = 30               # around one command
-SHELLS = ("bash", "sh", "zsh", "dash", "ksh", "ash", "fish", "rbash")
+_OTHER_SYNTAX = ("fish", "csh", "tcsh", "rc", "es")      # shells that read a text in another way than bash
+SHELLS = ("bash", "sh", "zsh", "dash", "ksh", "ash", "rbash", "bash-static", "zsh-static", "ksh93", "ksh2020", "rksh", "rksh93", "rzsh", "mksh",
+          "mksh-static", "lksh", "pdksh", "oksh", "loksh", "posh", "yash", "osh", "sash", *_OTHER_SYNTAX)
 
 _KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "coproc", "fi", "done", "esac"}
 WRAPPERS = {            # commands that run another one -> their options that take a value
@@ -29,7 +31,7 @@ _RUNNERS = frozenset((
     "firejail", "bwrap", "start-stop-daemon", "entr", "expect", "unbuffer", "rlwrap", "setarch", "linux32", "linux64", "prlimit", "capsh",
     "su", "pkexec", "sg", "newgrp", "at", "batch", "crontab", "screen", "tmux", "dtach", "catchsegv", "valgrind", "perf", "choom", "trickle",
     "alias", "trap", "enable", "hash", "complete", "bind", "shopt", "mapfile", "readarray", "fc", "softlimit", "chpst", "setuidgid", "gosu",
-    "tclsh", "emacs", "vim", "vi", "nvim", "ex", "ed", "m4", "let", "compgen"))
+    "pwsh", "powershell", "nu", "elvish", "xonsh", "ysh", "tclsh", "emacs", "vim", "vi", "nvim", "ex", "ed", "m4", "let", "compgen"))
 _INTERPRETERS = re.compile(r"(?:python|pypy|perl|ruby|node|nodejs|php|lua|luajit|deno|bun|Rscript)[\d.]*")
 _VALUE_OPTIONS = {"-W", "-X", "-I", "-r", "--require", "--import", "--loader", "--check-hash-based-pycs"}      # of interpreters
 _INLINE = re.compile(r"-[a-zA-Z]*[ceErRp]\w*|--eval(=.*)?|--print(=.*)?|--exec(=.*)?|eval", re.S)
@@ -200,6 +202,8 @@ class _Lexer:
 
     def dollar(self, quoted: bool) -> None:
         s, at = self.s, self.i
+        if s.startswith("\\\n", at + 1):
+            self.doubt = True                           # bash takes the line end out first: "(" may follow
         if s.startswith("$((", at):
             self.i += 2
             text = self.closing("(", ")")
@@ -290,7 +294,8 @@ class _Lexer:
                     break
                 lines.append(line)
             text = "\n".join(lines)
-            if end.plain and ("$(" in text or "`" in text or "${" in text):
+            # A backslash at the end of a line joins it with the next one, before bash looks for anything in it.
+            if end.plain and ("$(" in text or "`" in text or "${" in text or any(line.endswith("\\") for line in lines)):
                 self.doubt = True
         self.waiting = []
 
@@ -310,7 +315,9 @@ class _Lexer:
                 self.documents()
             elif c == "\\":
                 if s[self.i + 1:self.i + 2] == "\n":
-                    pass
+                    # bash takes it out first, so what stands on both sides can be one thing, such as "$(" or ">>".
+                    if s[self.i - 1:self.i] not in tuple(" \t\n") and s[self.i + 2:self.i + 3] not in ("", " ", "\t", "\n"):
+                        self.doubt = True
                 elif self.i + 1 >= n:
                     raise _Unreadable
                 else:
@@ -471,6 +478,7 @@ def _follow(simple: Simple, reading: Reading, depth: int, group: Group) -> None:
         rest = words[1:]
         texts = [w.text for w in rest]
         known = all(w.head is None for w in rest)
+        bare = re.sub(r"-?\d[\d.]*$", "", name)             # zsh5, tclsh8.6
         if name == "command" and texts[:1] in (["-v"], ["-V"]):
             group.forms.pop()                           # only asks where it is
             return
@@ -506,7 +514,8 @@ def _follow(simple: Simple, reading: Reading, depth: int, group: Group) -> None:
                 _read(" ".join(texts), reading, depth + 1, group)
             else:
                 reading.doubt = True
-        elif name in SHELLS:
+        elif name in SHELLS or bare in SHELLS:
+            reading.doubt |= name in _OTHER_SYNTAX or bare in _OTHER_SYNTAX
             _shell(rest, fed, reading, depth, group)
         elif name in (".", "source"):
             reading.doubt |= not rest or rest[0].head is not None or rest[0].text.startswith(("/dev/", "/proc/"))
@@ -518,7 +527,7 @@ def _follow(simple: Simple, reading: Reading, depth: int, group: Group) -> None:
             reading.doubt |= "-v" in texts or (name == "[[" and any(_SUMS.fullmatch(t) for t in texts))
         elif name in ("read", "unset") or (name == "printf" and any(t.startswith("-v") for t in texts)):
             reading.doubt |= not known
-        elif name in _RUNNERS:
+        elif name in _RUNNERS or bare in _RUNNERS:
             reading.doubt = True
         elif _INTERPRETERS.fullmatch(name):
             script = _options(rest, _VALUE_OPTIONS)

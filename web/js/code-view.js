@@ -96,7 +96,7 @@ function toolMessage(message, ctx) {
   const el = h('article', { class: 'msg msg-tool' }, card);
   if (waiting && tool.approval_id != null) {
     add(el, h('div', { class: 'approval-card' },
-      approvalAbout(ctx.approval(tool.approval_id) || { tool: `code_${tool.name}`, args, code: { ...tool, model: ctx.session.model } }, ctx.program),
+      approvalAbout(ctx.approval(tool.approval_id) || { tool: `code_${tool.name}`, args, code: { ...tool, model: ctx.session.model } }, ctx.program, { said: false }),
       approvalActions(tool.approval_id, `code_${tool.name}`, { always: Boolean(tool.always) })));
   }
   return el;

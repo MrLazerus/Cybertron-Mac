@@ -272,6 +272,7 @@ const card = (tool) => store.applyEvent('code.message', { program_id: 1, message
 card({ status: 'awaiting_approval', outside: true, always: false });
 const text = box.textContent;
 check('card_says_who_what_why', ['Tester wants to run this command, outside the sandbox', 'm (Large)', 'git push', 'sends commits to another server', 'To share it'].every((t) => text.includes(t)), text);
+check('says_the_reason_once', text.split('The agent says').length === 2, text);
 approval.code.later = ['~/.bashrc', '~/code/<i>x</i>'];
 approval.code.addresses = ['url.https://<b>.example/.insteadof = https://example.com/'];
 approval.code.cut = true;

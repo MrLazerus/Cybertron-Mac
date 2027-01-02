@@ -255,7 +255,6 @@ class ShellManager:
         self._running: dict[str, _Running] = {}
         self._jobs: dict[str, _Job] = {}
         self._drains: list[_Drain] = []
-        self.last_code: int | None = 0      # of the last shell_exec; None: it has not ended yet
         self.kill_at_close = True
 
     # ---- helpers ----------------------------------------------------------------------------
@@ -277,6 +276,9 @@ class ShellManager:
 
     async def _terminate(self, proc: asyncio.subprocess.Process, pgid: int) -> None:
         await terminate_group(proc, pgid)
+
+    def _began(self, proc: asyncio.subprocess.Process) -> None:
+        """A shell_exec command has been started; the Code tab keeps track of it (code.py)."""
 
     def _check_bash(self) -> None:
         if not os.access(self.bash, os.X_OK):
@@ -344,6 +346,7 @@ class ShellManager:
             raise
         running = _Running(proc=proc, pgid=proc.pid)
         self._running[call_id] = running
+        self._began(proc)
         try:
             transport, _ = await loop.connect_read_pipe(
                 lambda: asyncio.StreamReaderProtocol(stream, loop=loop), os.fdopen(read_fd, "rb", 0))
@@ -390,7 +393,6 @@ class ShellManager:
             # closed now, or handed to a detached drain that keeps reading it — never left
             # open and unread, which would freeze whichever child fills it next.
             detached = True
-            self.last_code = proc.returncode
             if reader.done():
                 transport.close()
                 if not reader.cancelled() and reader.exception() is not None:

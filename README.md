@@ -546,9 +546,9 @@ reads and searches the code, changes files, runs builds and tests, and shows eac
 
 Commands that you were not asked about run without any network, not even to the program itself. So tests that open a port need your approval. They can
 write only in the project folder, a temporary folder and a cache of their own, and cannot read saved keys and logins. If the project folder is the whole home folder,
-every command asks. Tools that talk to a helper process of their own, such as Gradle, may need your approval too. Commands never get the keys of the program's resources. An approved command runs once with network access, without the start files
+every command asks. Tools that talk to a helper process of their own, such as Gradle, or that use shared memory, such as Python's `multiprocessing`, may need your approval too. Commands never get the keys of the program's resources. An approved command runs once with network access, without the start files
 of the shell, without `~/bin`, and without the hooks, aliases and helpers of a git repository. If files that run later have changed, the next card for the network lists them,
-and the addresses that changed git settings name. Nothing that a command without network has started keeps running after it.
+and the addresses that changed git settings name. If more of them change before the command runs, you are asked again. Nothing that a command without network has started keeps running after it.
 
 **What this does not catch**
 
@@ -557,6 +557,8 @@ and the addresses that changed git settings name. Nothing that a command without
 - A program can open files without naming them. A rule about a file does not stop `make test` from reading it.
 - Keys of resources are blacked out in what the agent sees, but not when they are shorter than 8 characters or written in another form, such as base64.
 - With an extremely large home folder (about two million files) no command gets network access, because not everything can be checked.
+  The same goes for a folder in it that the program itself cannot read, and for a git settings file that git cannot read. The message names it.
+- If a command could not be ended completely, no command gets network access until you stop the program's desktop and start it again.
 - After a restart of the program's desktop, changes from before the restart to files that run later are not reported. If it restarted while a command
   was running, the next card for the network tells you that Cybertron lost track.
 

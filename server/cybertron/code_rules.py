@@ -486,7 +486,7 @@ def _names_private(named: list[str]) -> bool:
     return False
 
 
-_OWN_PLACES = re.compile(r"/dev/|(?:/[^/]+)*/cybertron-code-[^/]+/")      # $TMPDIR of a command without network (programd's code.py)
+_OWN_PLACES = re.compile(r"/dev/(?!shm(?:/|$))|(?:/[^/]+)*/cybertron-code-[^/]+/")      # $TMPDIR of a command without network (programd's code.py)
 
 
 @dataclass(frozen=True)

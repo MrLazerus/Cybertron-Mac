@@ -77,8 +77,8 @@ const ALWAYS_TITLE = {
 // It is about all files, not only the one on the card: that has to be on the button itself.
 const ALWAYS_LABEL = { code_edit_file: 'Always allow all file changes', code_write_file: 'Always allow all file changes' };
 
-/** A card of the coding agent in words: which program and model ask, for what, and why the user is asked. whole: with all the text of a file. */
-export function approvalAbout(approval, program, { whole = false } = {}) {
+/** A card of the coding agent in words: which program and model ask, for what, and why the user is asked. whole: with all the text of a file. said: with what the agent says about it. */
+export function approvalAbout(approval, program, { whole = false, said = true } = {}) {
   const code = approval.code || {};
   const args = approval.args || {};
   const command = approval.tool === 'code_run_command';
@@ -93,7 +93,7 @@ export function approvalAbout(approval, program, { whole = false } = {}) {
     code.cut ? warning('Only a part of this is shown', 'It is too long for a card, so the middle is left out. Deny it if you want to see all of it first, and ask the agent for smaller steps.') : null,
     code.unseen ? warning('Characters that cannot be seen, or that change the order of the text', `${code.unseen}. They are written out here as ⟨U+…⟩. Somebody may want to hide something.`) : null,
     code.reason ? h('p', { text: code.reason }) : null,
-    command && args.reason ? h('p', { class: 'hint', text: `The agent says: ${args.reason}` }) : null,
+    said && command && args.reason ? h('p', { class: 'hint', text: `The agent says: ${args.reason}` }) : null,
     code.private ? h('p', { text: 'If you approve, this command can read the program’s own keys and logins.' }) : null,
     code.wide ? h('p', { text: 'If you approve, this command can change files anywhere in the program’s home folder, not only in the project.' }) : null,
     code.later?.length ? warning('These files changed since you were last asked. Other tools run or read them later:', null,

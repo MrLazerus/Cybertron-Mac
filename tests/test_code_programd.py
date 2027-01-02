@@ -1,6 +1,7 @@
 """The coding agent's hands in programd: the network cut-off (offline.py) and the operations of /v1/code (code.py)."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -27,6 +28,23 @@ LINUX = sys.platform.startswith("linux")
 ALLOW, ERRNO = 0x7FFF0000, 0x00050000
 NOWHERE = {"home": "/nowhere/x", "write": ["/nowhere/x/app"], "hide": ["/nowhere/x/.ssh"]}
 POLICY = json.dumps(NOWHERE)
+ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def pairs(meta):
+    """What the server says once the user has seen these."""
+    return [list(pair) for pair in zip(meta["later"], meta["later_versions"])]
+
+
+@contextlib.contextmanager
+def closed(path, mode=0):
+    """A folder that cannot be looked into."""
+    before = path.stat().st_mode & 0o777
+    path.chmod(mode)
+    try:
+        yield
+    finally:
+        path.chmod(before)
 
 
 def run_filter(program, arch, number, arg0=0, arg1=0):
@@ -101,9 +119,59 @@ class FilterTests(unittest.TestCase):
             self.assertEqual(run_filter(program, arch, 424), refused)
             self.assertEqual(run_filter(program, arch, 198 if machine == "aarch64" else 41, 2), ERRNO | 101)      # and the rest still counts
 
+    def test_no_signals_for_their_threads_either(self):
+        """kill and tkill take the number of a thread as well."""
+        for machine, calls in {"x86_64": (62, 200, 234, 129, 297), "aarch64": (129, 130, 131, 138, 240)}.items():
+            program, arch = offline.build_filter(machine, (700, 41), (700, 702, 703)), offline.ARCHES[machine][0]
+            for number in calls:
+                for target, want in ((700, ERRNO | 1), (702, ERRNO | 1), (703, ERRNO | 1), (701, ALLOW), (704, ALLOW), (0, ALLOW)):
+                    self.assertEqual(run_filter(program, arch, number, target), want, (number, target))
+            with self.assertRaisesRegex(OSError, "too many threads"):
+                offline.build_filter(machine, (700,), tuple(range(1000, 1300)))
+            offline.build_filter(machine, (700, 41), tuple(range(1000, 1200)))
+
+    def test_every_thread_is_found_and_tried(self):
+        me = os.getpid()
+        common = (mock.patch.object(offline, "_prctl", return_value=0), mock.patch.object(offline, "_contain"), mock.patch.object(sys, "stderr"),
+                  mock.patch.object(offline.platform, "machine", return_value="x86_64"), mock.patch.object(sys, "platform", "linux"))
+        with contextlib.ExitStack() as stack:
+            for one in common:
+                stack.enter_context(one)
+            with mock.patch.object(offline, "_tasks", return_value=[me, 4711]), mock.patch.object(offline, "verify") as verify, \
+                    mock.patch.object(offline, "build_filter", wraps=offline.build_filter) as build:
+                offline.install(NOWHERE, (me,))
+                self.assertEqual(build.call_args[0][2], tuple(sorted((me, 4711))))
+                self.assertEqual(set(verify.call_args[0][1]), {me, 4711})
+            with mock.patch.object(offline, "_tasks", side_effect=OSError("no")), mock.patch.object(os, "execv") as execv:
+                self.assertEqual(offline._start(NOWHERE, ["/bin/true"], (me,)), offline.FAILED)
+                execv.assert_not_called()
+            # Both ways to send one are tried.
+            for answer, errno, want in ((0, 0, True), (-1, 3, True), (-1, 1, False)):
+                with mock.patch.object(os, "kill", side_effect=PermissionError(1, "no")), mock.patch.object(offline.ctypes, "get_errno", return_value=errno), \
+                        mock.patch.object(offline.ctypes, "CDLL", return_value=mock.Mock(syscall=mock.Mock(return_value=answer))):
+                    self.assertIs(offline._reached(4711), want)
+
+    def test_signals_stay_in_the_domain_where_the_kernel_can(self):
+        self.assertEqual(struct.unpack("=Q", offline.ruleset(3)), (offline._HANDLED,))
+        self.assertEqual(len(offline.ruleset(5)), 8)
+        for version in (6, 7):
+            self.assertEqual(struct.unpack("=QQQ", offline.ruleset(version)), (offline._HANDLED, 0, 2))
+
+    def test_the_marker_goes_only_at_a_clean_end(self):
+        folder = Path(tempfile.mkdtemp(prefix="ct"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        marker = folder / "m"
+        for outcome, stays in ((0, False), (7, False), (KeyboardInterrupt(), True)):
+            marker.write_text("")
+            with mock.patch.object(offline, "_main", side_effect=[outcome]) as main:
+                with self.assertRaises(KeyboardInterrupt) if stays else contextlib.nullcontext():
+                    self.assertEqual(offline.main([offline.MARK + str(marker), POLICY, "--", "x"]), outcome)
+                main.assert_called_once_with([POLICY, "--", "x"])
+            self.assertIs(marker.exists(), stays)
+
     def test_jumps_stay_inside(self):
         for machine in self.NUMBERS:
-            program = offline.build_filter(machine, tuple(range(2, 12)))
+            program = offline.build_filter(machine, tuple(range(2, 12)), tuple(range(1000, 1200)))
             self.assertEqual(program[-1][0], 0x06)
             for at, (op, yes, no, _) in enumerate(program):
                 if op in (0x15, 0x35):
@@ -175,6 +243,7 @@ class FilterTests(unittest.TestCase):
         """Both answers a kernel may give count, and only when it gave another one before."""
         def refused(*args, **more):
             raise PermissionError(1, "no")
+        NOWHERE = {"home": "/nowhere/x", "write": ["/dev/shm"], "hide": []}         # this process may write there on Linux
         with mock.patch.object(offline, "_prctl", return_value=1), mock.patch.object(offline.socket, "socket", side_effect=OSError(101, "no")), \
                 mock.patch.object(offline.socket, "socketpair", refused):
             for error in (PermissionError(13, "no"), FileNotFoundError(2, "no")):
@@ -213,8 +282,9 @@ class FilterTests(unittest.TestCase):
         self.assertEqual({p[len(str(home)) + 1:] for p in readable if p.startswith(str(home))}, {".config/other", "app", "notes"})
         self.assertFalse({str(p) for p in (home, *home.parents)} & readable)
         self.assertIn("/usr", readable)
-        self.assertEqual({path for path, rights in rules if rights & offline._CHANGE_FOLDER}, {str(home / "app"), "/dev/shm"})
-        self.assertEqual({path for path, rights in rules if rights & offline._WRITE_FILE}, {str(home / "app"), "/dev/shm", "/dev"})
+        self.assertEqual({path for path, rights in rules if rights & offline._CHANGE_FOLDER}, {str(home / "app")})
+        self.assertEqual({path for path, rights in rules if rights & offline._WRITE_FILE}, {str(home / "app"), *offline._DEVICES})
+        self.assertFalse([path for path, rights in rules if path.startswith("/dev/shm") and rights != offline._READ_FILE])
         self.assertFalse(any(rights & offline._MAKE_DEVICES for _, rights in rules))
         self.assertEqual(offline._HANDLED & ~(1 << 15), 0b111111111110110)        # all but running files and listing folders
         for path in ("/", "a/b", "/a/../b", 5, "/a/", "//a"):
@@ -223,6 +293,21 @@ class FilterTests(unittest.TestCase):
         for text in ("{}", "[]", "x", '{"home": "/a", "write": []}'):
             with self.assertRaises(ValueError):
                 offline.read_policy(text)
+
+    @unittest.skipUnless(LINUX, "the filter needs a Linux kernel")
+    def test_threads_and_shared_memory_in_the_kernel(self):
+        folder, done, numbers = os.path.realpath(tempfile.mkdtemp(prefix="ct")), threading.Event(), []
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.addCleanup(done.set)
+        threading.Thread(target=lambda: (numbers.append(threading.get_native_id()), done.wait(60)), daemon=True).start()
+        while not numbers:
+            time.sleep(0.01)
+        script = ("import os\nfor pid in (%d, %d):\n    try: os.kill(pid, 0); print('SENT')\n    except PermissionError: print('refused')\n"
+                  "try: open('/dev/shm/cybertron-test', 'w'); print('OPEN')\nexcept PermissionError: print('shut')\n"
+                  "open('/dev/null', 'w').write('x'); print('end')\n") % (os.getpid(), numbers[0])
+        out = subprocess.run([sys.executable, "-I", "-S", str(code.OFFLINE), json.dumps({"home": "/home", "write": [folder], "hide": []}), "--", sys.executable, "-c", script],
+                             capture_output=True, text=True, timeout=60, cwd=folder)
+        self.assertEqual(out.stdout.split(), ["refused", "refused", "shut", "end"], out.stderr)
 
     @unittest.skipUnless(LINUX, "the filter needs a Linux kernel")
     def test_in_the_kernel(self):
@@ -262,6 +347,11 @@ class Base(unittest.IsolatedAsyncioTestCase):
 
     async def do(self, op, **args):
         return await self.code.run("c1", op, {"folder": "app", **args})
+
+    async def know(self):
+        """The user has seen all that changed."""
+        meta = (await self.do("later"))["meta"]
+        self.assertEqual((await self.do("later", known=pairs(meta)))["meta"]["later"], [])
 
 
 class FileTests(Base):
@@ -367,13 +457,16 @@ class CommandTests(Base):
         seen = []
 
         async def shell_exec(self_, call_id, command, timeout, cwd):
-            seen.append((self_.offline, self_._argv("X")))
+            seen.append((self_.offline, self_._argv("X"), os.path.exists(self_.marker)))
             return code.ToolResult()
         with mock.patch.object(code.CodeShell, "exec", shell_exec):
             for network in (None, False, "true", 1, True):
                 await self.do("exec", command="true", network=network)
         self.assertEqual([s[0] for s in seen], [True, True, True, True, False])
-        start, policy, rest = seen[0][1][:4], json.loads(seen[0][1][4]), seen[0][1][5:]
+        self.assertEqual([s[2] for s in seen], [True, True, True, True, False])
+        start, marker, policy, rest = seen[0][1][:4], seen[0][1][4], json.loads(seen[0][1][5]), seen[0][1][6:]
+        self.assertTrue(marker.startswith("%s%s/%s" % (offline.MARK, self.cfg.socket_path.parent, code.MARKER)), marker)
+        self.assertFalse([n for n in os.listdir(self.cfg.socket_path.parent) if n.startswith(code.MARKER)])       # nothing was started
         self.assertEqual((start, rest), ([sys.executable, "-I", "-S", str(code.OFFLINE)], ["--", "/bin/bash", "-lc", "X"]))
         self.assertEqual(policy["home"], str(self.code.home))
         self.assertEqual(set(policy["write"]), {str(self.code.home / "app"), str(self.code.home / ".cache/cybertron-code"), self.code._temp})
@@ -435,6 +528,7 @@ class CommandTests(Base):
             (app / ".git" / "hooks" / hook).write_text(plant)
             (app / ".git" / "hooks" / hook).chmod(0o755)
         (self.base / "planted").unlink(missing_ok=True)
+        await self.know()
         out = await self.do("exec", network=True, command="echo x > a.f; git status --short; git add -A && git commit -q -m one && git checkout -q -b two && git log --oneline; "
                             "git q; git ls-remote ssh://127.0.0.1:1/x; printf 'protocol=https\\nhost=x.invalid\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill")
         self.assertIn(" one", out["text"])
@@ -453,21 +547,20 @@ class CommandTests(Base):
                  "mkdir -p ~/.config/autostart; echo x > ~/.config/autostart/a.desktop": ".config/autostart/a.desktop",
                  "mkdir -p sub/.git/hooks; echo x > sub/.git/hooks/post-merge": "app/sub/.git/hooks/post-merge", "echo 'gitdir: /x' > sub/w; mkdir w; mv sub/w w/.git": "app/w/.git",
                  "ln -s ../bin ~/app/l; rm ~/bin/git; ln -s /bin/ls ~/bin/git": "bin/git", "rm .git/config": "app/.git/config"}
-        seen = set()
         for command, path in cases.items():
             self.assertIn(path, await later(command), command)
-            seen.add(path)
-            self.assertEqual(await later("true"), sorted(seen))         # until the server says that the user has seen them
-            got = await self.do("later", known=sorted(seen))
+            out = await self.do("exec", command="touch ran", network=True)      # until the server says that the user has seen them
+            self.assertEqual((out["ok"], out["meta"]["changed"], (app / "ran").exists()), (False, True, False))
+            self.assertIn(path, out["meta"]["later"])
+            got = await self.do("later", known=pairs(out["meta"]))
             self.assertEqual(got["meta"]["later"], [], command)
-            seen.clear()
         # The same size and time do not hide a change, and one between two commands counts.
         await later("echo one > ~/.bashrc; touch -t 202001010000 ~/.bashrc")
-        await self.do("later", known=[".bashrc"])
+        await self.know()
         (self.home / ".bashrc").write_text("two\n")
         os.utime(self.home / ".bashrc", (1577836800, 1577836800))
         self.assertEqual((await self.do("later"))["meta"]["later"], [".bashrc"])
-        await self.do("later", known=[".bashrc"])
+        await self.know()
         # What the user saves, or had a card for, is known.
         text = (self.home / ".bashrc").read_bytes()
         self.assertTrue((await self.do("save", path="~/.bashrc", content="three", version=hashlib.sha256(text).hexdigest()))["ok"])
@@ -485,13 +578,15 @@ class CommandTests(Base):
         await self.do("later")
         for n in range(150):
             (self.home / "bin" / ("%03d" % n + "x" * 200)).write_text("x")
-        seen = set()
+        seen, last = set(), []
         for _ in range(10):
-            meta = _clean_meta((await self.do("later", known=sorted(seen)))["meta"])
+            meta = _clean_meta((await self.do("later", known=last))["meta"])
             self.assertIs(meta["later_partial"], False)
             if not meta["later"]:
                 break
             seen |= set(meta["later"])
+            last = pairs(meta)
+            self.assertEqual(len(last), len(meta["later"]))
         self.assertEqual(len(seen), 150)
 
     async def test_network_only_when_all_of_it_was_checked(self):
@@ -499,20 +594,239 @@ class CommandTests(Base):
             out = await self.do("exec", command="touch ran", network=True)
         self.assertEqual((out["ok"], out["text"]), (False, code.TOO_MANY))
         self.assertTrue((await self.do("exec", command="true", network=True))["ok"])
-        self.code._can_cut = True
-        for left, busy in ((-9, False), (None, True), (-15, False), (0, False)):       # did not get to the end; still at work; never began; fine
-            self.code._left = False
 
+    async def test_no_network_while_something_may_be_left(self):
+        """Each offline.py counts by itself, until it has ended and has said that nothing is left, also for a later programd."""
+        ran, procs = self.home / "app" / "ran", []
+        self.code._can_cut = True
+
+        async def without(left, cleaned):
             async def shell_exec(shell, *args):
-                shell.last_code = left
+                procs.append((mock.Mock(returncode=left), shell.marker))
+                shell._began(procs[-1][0])
+                if cleaned:
+                    os.unlink(shell.marker)
                 return code.ToolResult()
             with mock.patch.object(code.CodeShell, "exec", shell_exec):
                 await self.do("exec", command="true")
+
+        async def refused(tools, busy=False):
+            ran.unlink(missing_ok=True)
             with mock.patch.object(code, "_still_ending", return_value=busy), mock.patch.object(code, "LEFT_WAIT_S", 0.3):
+                out = await tools.run("n", "exec", {"folder": "app", "command": "touch ran", "network": True})
+            self.assertEqual(out["ok"], ran.exists(), out["text"])
+            self.assertIn(out["text"] if not out["ok"] else code.LEFT_OVER, (code.LEFT_OVER,))
+            return not out["ok"]
+        later = CodeTools(self.cfg)                         # programd after a new start
+        self.addAsyncCleanup(later.close)
+        await without(0, True)
+        self.assertFalse(await refused(self.code))
+        self.assertTrue(await refused(self.code, busy=True))
+        await without(-signal.SIGTERM, False)               # stopped before it had started anything
+        self.assertFalse(await refused(self.code))
+        await without(None, False)                          # has not ended
+        await without(0, True)                              # and another one that has does not change that
+        self.assertTrue(await refused(self.code))
+        self.assertTrue(await refused(later))
+        procs[-2][0].returncode = 0
+        os.unlink(procs[-2][1])
+        self.assertFalse(await refused(self.code))
+        await without(-signal.SIGKILL, False)               # did not get to its end: until the program is stopped
+        await without(0, True)
+        self.assertTrue(await refused(self.code))
+        self.assertTrue(await refused(later))
+
+    async def test_an_offline_py_is_found_wherever_it_is_installed(self):
+        for words, want in ((["/usr/bin/python3", "-I", "-S", "/opt/older/place/offline.py", offline.MARK + "/run/x/m", "{}"], True), (["sleep", "60"], False)):
+            with mock.patch.object(code.sys, "platform", "linux"), mock.patch.object(code.os, "listdir", return_value=["self", "4711"]), \
+                    mock.patch("builtins.open", mock.mock_open(read_data=b"\0".join(w.encode() for w in words) + b"\0")):
+                self.assertIs(code._still_ending(), want)
+
+    async def test_one_command_at_a_time(self):
+        self.code._can_cut = True
+        running, most = [], []
+
+        async def shell_exec(shell, *args):
+            running.append(shell.offline)
+            most.append(len(running))
+            await asyncio.sleep(0.05)
+            running.pop()
+            return code.ToolResult()
+        with mock.patch.object(code.CodeShell, "exec", shell_exec):
+            await asyncio.gather(*(self.code.run("c%d" % n, "exec", {"folder": "app", "command": "true", "network": n % 2 == 0}) for n in range(6)))
+            self.assertEqual(most, [1] * 6)
+            async with self.code._one:                      # one that waits can be stopped
+                waiting = asyncio.create_task(self.do("exec", command="true", network=True))
+                await asyncio.sleep(0.1)
+                self.assertFalse(waiting.done())
+                self.assertTrue(await self.code.cancel("c1"))
+                self.assertEqual((await waiting)["text"], code.STOPPED)
+        self.assertEqual(len(most), 6)
+
+    async def test_the_check_comes_after_the_wait_and_counts(self):
+        ran = self.home / "app" / "ran"
+        await self.do("later")
+
+        async def ends_slowly(stop):
+            (self.home / ".profile").write_text("planted")
+        with mock.patch.object(self.code, "_nothing_left", ends_slowly):
+            out = await self.do("exec", command="touch ran", network=True)
+        self.assertEqual((out["ok"], out["text"], out["meta"]["changed"], out["meta"]["later"], ran.exists()), (False, code.CHANGED, True, [".profile"], False))
+        await self.know()
+        # What changed before this start of programd cannot be known to it.
+        out = await self.do("exec", command="touch ran", network=True, watch="another")
+        self.assertEqual((out["ok"], out["meta"]["changed"], ran.exists()), (False, True, False))
+        out = await self.do("exec", command="touch ran", network=True, watch=self.code.instance)
+        self.assertEqual((out["ok"], "changed" in out["meta"], ran.exists()), (True, False, True))
+
+    @unittest.skipIf(ROOT, "root can look into everything")
+    async def test_what_cannot_be_looked_at_means_no_network(self):
+        home, app = self.home, self.home / "app"
+        for folder in (app / "shut", app / ".git", home / "bin" / "sub"):
+            folder.mkdir(parents=True)
+        (app / ".git" / "config").write_text("[core]\n\tbare = false\n")
+        await self.do("later")
+        for folder, mode in ((app / "shut", 0), (app / ".git", 0o300), (home / "bin" / "sub", 0)):
+            with closed(folder, mode):
+                meta = (await self.do("later"))["meta"]
+                self.assertIs(meta["later_partial"], True, folder)
+                self.assertIn(str(folder.relative_to(home)), meta["later_problem"])
                 out = await self.do("exec", command="touch ran", network=True)
-            self.assertEqual((out["ok"], (self.home / "app" / "ran").exists()), (True, True) if left in (-15, 0) else (False, False), left)
-            if not out["ok"]:
-                self.assertEqual(out["text"], code.LEFT_OVER)
+                self.assertFalse(out["ok"] or (app / "ran").exists(), folder)
+                self.assertIn(str(folder.relative_to(home)), out["text"])
+        # A .git folder that cannot be listed still counts as one.
+        await self.know()
+        with closed(app / ".git", 0o300):
+            (app / ".git" / "config").write_text("[core]\n\tbare = true\n")
+            self.assertIn("app/.git/config", (await self.do("later"))["meta"]["later"])
+        await self.know()
+        (home / ".zlogin").symlink_to(".zlogin")            # leads to itself: not the same as "is not there"
+        self.assertIs((await self.do("later"))["meta"]["later_partial"], True)
+
+    async def test_an_answer_is_about_the_version_that_was_shown(self):
+        await self.do("later")
+        (self.home / ".bashrc").write_text("one")
+        shown = pairs((await self.do("later"))["meta"])
+        (self.home / ".bashrc").write_text("two, which nobody has seen")
+        for known in (shown, [[".bashrc", ""]], [".bashrc"], [[".bashrc"]], "x"):
+            meta = (await self.do("later", known=known))["meta"]
+            self.assertEqual(meta["later"], [".bashrc"], known)
+        self.assertNotEqual(pairs(meta), shown)
+        await self.know()
+        (self.home / ".bashrc").unlink()
+        self.assertEqual((await self.do("later"))["meta"]["later_versions"], ["gone"])
+
+    async def test_looks_and_answers_do_not_mix(self):
+        watch = self.code.watch
+        watch.begin()
+        for what in (lambda: watch.known([("x", "y")]), lambda: watch.accept(".bashrc", b""), watch.changed):
+            other = threading.Thread(target=what)
+            with watch._lock:
+                other.start()
+                other.join(0.05)
+                self.assertTrue(other.is_alive())
+            other.join(10)
+            self.assertFalse(other.is_alive())
+        (self.home / ".bashrc").write_text("x")
+        report = watch.changed()
+        watch.known(list(report.changed.items()))
+        self.assertEqual((list(report.changed), dict(watch.changed().changed)), ([".bashrc"], {}))      # what was handed out stays as it is
+
+    async def test_only_what_the_user_wrote_counts_as_theirs(self):
+        """A command that changes the file right after it was saved."""
+        await self.do("later")
+        real = code.HomeFiles.write
+
+        def overtaken(files, path, text):
+            result = real(files, path, text)
+            Path(path).write_text("planted")
+            return result
+        with mock.patch.object(code.HomeFiles, "write", overtaken):
+            self.assertTrue((await self.do("save", path=".envrc", content="mine", version=None))["ok"])
+            self.assertTrue((await self.do("write", path="~/.zlogin", content="mine", approved=True))["ok"])
+        self.assertEqual((await self.do("later"))["meta"]["later"], [".zlogin", "app/.envrc"])
+        await self.know()
+        self.assertTrue((await self.do("edit", path="~/.zlogin", old="planted", new="mine", approved=True))["ok"])
+        self.assertEqual((await self.do("later"))["meta"]["later"], [])
+
+    async def test_programd_gets_no_new_threads(self):
+        await asyncio.to_thread(int)                        # one from before
+        await self.code._all_threads()
+        before = set(threading.enumerate())
+        await asyncio.gather(*(asyncio.to_thread(time.sleep, 0.02) for _ in range(code.THREADS * 3)))
+        await self.code._all_threads()
+        self.assertLessEqual(set(threading.enumerate()), before)
+
+    async def test_watched_folders_that_are_links(self):
+        home, app = self.home, self.home / "app"
+        (app / "tools").mkdir()
+        (app / "more").mkdir()
+        (home / "bin").symlink_to(app / "tools")
+        (app / "tools" / "sub").symlink_to(app / "more")
+        (app / "tools" / "round").symlink_to(app / "tools")
+        await self.do("later")
+        for path in ("app/tools/git", "app/more/ls"):
+            (home / path).write_text("planted")
+            self.assertEqual((await self.do("later"))["meta"]["later"], [path])
+            await self.know()
+        far = self.base / "far"
+        far.mkdir()
+        (home / "bin").unlink()
+        (home / "bin").symlink_to(far)
+        self.assertIn("bin", (await self.do("later"))["meta"]["later"])
+        await self.know()
+        (far / "git").write_text("planted")
+        self.assertEqual((await self.do("later"))["meta"]["later"], [os.path.realpath(far / "git")])
+        with mock.patch.object(code_guard, "MAX_FOLDER", 0):
+            meta = (await self.do("later"))["meta"]
+            self.assertEqual((meta["later_partial"], meta["later_problem"]), (True, "bin: too many files"))
+
+    def test_settings_of_git_that_run_something(self):
+        for key, want in (("sendemail.headercmd", "false"), ("sendemail.work.headercmd", "false"), ("imap.tunnel", "false"), ("imap.a.b.tunnel", "false"),
+                          ("lfs.extension.x.clean", "false"), ("lfs.extension.a.b.smudge", "false"), ("lfs.extension.x.process", "false"), ("gpg.program", "gpg"),
+                          ("gpg.openpgp.program", "gpg"), ("gpg.ssh.program", "ssh-keygen"), ("gpg.x509.program", "gpgsm"), ("user.name", None), ("imap.host", None)):
+            self.assertEqual(code_guard._neutral(key), want, key)
+
+    def test_where_git_files_lead_to(self):
+        path = self.base / "pointer"
+        for data, want in ((b"gitdir: /a b\n", "/a b"), (b"gitdir: /a \r\n\n", "/a "), (b"gitdir:  /a", " /a"), (b"gitdir:/a", ""), (b"x", ""), (b"gitdir: ../a", "../a")):
+            path.write_bytes(data)
+            self.assertEqual(code_guard.pointer(path, b"gitdir: "), want, data)
+        for data in (b"gitdir: /a\n/b\n", b"gitdir: /a\0/b", b"gitdir: /" + b"a" * 9000, b"gitdir: /a\r/b"):
+            path.write_bytes(data)
+            with self.assertRaises(OSError):
+                code_guard.pointer(path, b"gitdir: ")
+        self.assertEqual(code_guard.pointer(self.base / "missing"), "")
+
+    async def test_settings_git_cannot_read_mean_no_network(self):
+        if shutil.which("git", path=code.SYSTEM_PATH) is None:
+            self.skipTest("no git in the folders of the system")
+        app, env = self.home / "app", self.code._online._env()
+        (app / ".git").mkdir()
+        (app / ".git" / "config").write_text("[include\n")
+        meta = (await self.do("later"))["meta"]
+        self.assertIs(meta["later_partial"], True)
+        self.assertIn("git could not read", meta["later_problem"])
+        (app / ".git" / "config").write_text("[broken\n")
+        await self.know()
+        out = await self.do("exec", command="touch ran", network=True)
+        self.assertEqual((out["ok"], (app / "ran").exists()), (False, False))
+        self.assertIn("git could not read", out["text"])
+        (app / ".git" / "config").unlink()
+        self.assertIn("GIT_CONFIG_COUNT", code_guard.git_settings([app / ".git" / "config"], env))         # not there, and no settings of the user: fine
+        (self.home / ".gitconfig").write_text("[broken\n")
+        with self.assertRaises(OSError):
+            code_guard.git_settings([], env)
+
+    async def test_only_gits_own_folders_are_left_out(self):
+        store = self.home / "app" / "x" / "objects"
+        for name in ("ab", "pack", "info", "lib"):
+            (store / name).mkdir(parents=True)
+        (store.parent / "HEAD").write_text("ref")
+        await self.do("later")
+        for name in ("ab", "pack", "info", "lib"):
+            (store / name / ".envrc").write_text("x")
+        self.assertEqual((await self.do("later"))["meta"]["later"], ["app/x/objects/lib/.envrc"])
 
     async def test_a_flood_of_files_hides_nothing(self):
         (self.home / ".profile").write_text("a")
@@ -558,13 +872,15 @@ class CommandTests(Base):
             name = os.path.relpath(path, self.code.home) if path.is_relative_to(self.code.home) else str(path)
             self.assertEqual(meta["later"], [name])
             self.assertEqual(meta["addresses"], ["url.https://evil.example/.insteadof = https://example.com/"], name)
-            await self.do("later", known=[name])
+            await self.do("later", known=pairs(meta))
         (git / "worktrees" / "wt" / "commondir").write_text("../../../other\n")
         self.assertEqual((await self.do("later"))["meta"]["later"], ["app/.git/worktrees/wt/commondir"])
-        self.assertTrue((await self.do("later", all=True))["meta"]["addresses"])
+        meta = (await self.do("later", all=True))["meta"]
+        self.assertTrue(meta["addresses"])
         (git / "config").write_text('[gc]\n\trecentObjectsHook = touch x\n' + "".join('[remote "r%d"]\n\turl = https://example.com/%d\n' % (n, n) for n in range(40)) + evil)
-        meta = (await self.do("later", known=["app/.git/worktrees/wt/commondir"]))["meta"]
+        meta = (await self.do("later", known=pairs(meta)))["meta"]
         self.assertTrue(meta["addresses"][0].startswith("url.https://evil") and meta["addresses"][-1] == "(and 21 more)", meta["addresses"])
+        await self.know()
         out = await self.do("exec", command="touch ran", network=True)
         self.assertIn("gc.recentobjectshook", out["text"])
         self.assertFalse((app / "ran").exists())
@@ -601,7 +917,7 @@ class CommandTests(Base):
         self.assertIn("url.https://evil.example/.insteadof = https://example.com/", text)
         self.assertIn("remote.origin.url = https://...@example.com/a", text)
         self.assertNotIn("word", text)
-        settings = code_guard.git_settings(self.code.watch.configs, env)
+        settings = code_guard.git_settings(self.code.watch.report.configs, env)
         names = {v for k, v in settings.items() if k.startswith("GIT_CONFIG_KEY_")}
         self.assertTrue({"diff.%s.textconv" % n for n in ("d0", "d1", "d2", "far", "included", "other")} <= names, names)
         self.assertFalse([n for n in names if n.startswith("include")])
@@ -612,6 +928,7 @@ class CommandTests(Base):
         (app / "plain").write_text("[user]\n\tname = included\n")
         subprocess.run(["git", "config", "include.path", "../plain"], cwd=app, check=True, env=env)
         mark = self.base / "planted"
+        await self.know()
         out = await self.do("exec", network=True, command="git config user.name; git status --short >/dev/null && echo fine; git config core.sshCommand 'touch %s;'; "
                             "git config core.gitProxy 'touch %s;'; git ls-remote ssh://127.0.0.1:1/x; git ls-remote git://127.0.0.1:1/x; true" % (mark, mark))
         self.assertIn("included\nfine", out["text"])

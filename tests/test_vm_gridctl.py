@@ -204,7 +204,12 @@ class TestProgramLifecycle(GridctlCase):
         start = self.ok("desktop-start", "scout")["commands"]
         self.assertLess(start.index("systemctl start cybertron-desktop@scout.service"),
                         start.index("systemctl start cybertron-programd@scout.service"))
+        for name in ("code-offline-ab12", "other"):
+            (self.root / "run/cybertron/scout" / name).write_text("")
         stop = self.ok("desktop-stop", "scout")["commands"]
+        # Nothing of the program is left, so nothing of its commands without network is either.
+        self.assertFalse((self.root / "run/cybertron/scout/code-offline-ab12").exists())
+        self.assertTrue((self.root / "run/cybertron/scout/other").exists())
         self.assertLess(stop.index("systemctl stop cybertron-programd@scout.service"),
                         stop.index("systemctl stop cybertron-desktop@scout.service"))
         # stop is uid-wide: whatever the program started outside the two units dies too, but only
@@ -806,9 +811,12 @@ class TestStopIsUidWide(DryModuleCase):
     def test_desktop_stop_reports_survivors(self):
         module = self.module
         module.cmd_program_create("scout", 10)
+        mark = Path(module.run_dir("scout")) / "code-offline-ab12"
+        mark.write_text("")
         with mock.patch.object(module, "kill_user_processes", lambda slug: False):
             with self.assertRaisesRegex(module.GridError, "still running"):
                 module.cmd_desktop("stop", "scout")
+        self.assertTrue(mark.exists())          # something may be left: programd still has to know
 
 
 class TestDisplaySquatters(DryModuleCase):
