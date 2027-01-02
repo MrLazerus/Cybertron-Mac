@@ -986,7 +986,7 @@ class CodeService:
         tool.update(rule={"text": rule.text}, status="awaiting_approval")
         if mid is None:
             mid = self._say(run.session_id, "tool", "tool", tool=tool)
-        answer = await self._approve(run, program, row, tool["name"], args, "", code_rules.Verdict("ask"), mid, tool)
+        answer = await self._approve(run, program, row, tool["name"], args, "", code_rules.Verdict("ask"), mid, tool, True)
         if answer == "approved":
             tool.update(status="running", approved=True)
             self._show_tool(mid, tool)
@@ -1220,7 +1220,7 @@ class CodeService:
         shown = self._shown_args(args)
         if path:
             shown["path"] = "~/" + code_store.visible(path)     # where it really is, not what the model called it
-        always = verdict.always and not tool.get("rule")        # an admin rule asks each time
+        always = always and not tool.get("rule")        # an admin rule asks each time
         shown["_code"] = {"session_id": run.session_id, "message_id": mid, "title": row["title"] or "", "model": row["model"] or "",
                           "provider": provider.get("name") or "", "reason": verdict.reason, "outside": verdict.outside,
                           "always": always, "resource": args.get("command") or path, "wide": verdict.wide, "private": verdict.private,
