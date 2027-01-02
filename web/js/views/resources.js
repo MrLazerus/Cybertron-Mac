@@ -743,6 +743,14 @@ export function mountResources(container, programId, ctx = null) {
       h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: 'Sudo (root on the grid VM)' }),
         h('span', { class: 'hint', id: 'sudo-hint', text: 'On: the program can install packages and change the whole VM, including other programs. Leave off unless needed.' }))));
 
+  const sudoLocked = h('p', { class: 'hint', text: 'Sudo is locked on this computer.', hidden: true });
+  add(access, sudoLocked);
+  let locked = false; // whoever looks after this computer has locked it: it can be taken away, not given
+  api.get('/api/features').then((features) => {
+    locked = Boolean(features.locks && features.locks.sudo);
+    refreshAccess();
+  }).catch(() => {}); // the server refuses it in any case
+
   const editor = mountResourceEditor(container, {
     programId: id,
     listUrl: `/api/programs/${id}/resources`,
@@ -811,16 +819,21 @@ export function mountResources(container, programId, ctx = null) {
     if (!program) return;
     internet.checked = Boolean(program.allow_internet);
     sudo.checked = Boolean(program.allow_sudo);
+    sudoLocked.hidden = !locked;
+    if (locked) sudo.disabled = !program.allow_sudo;
     renderLan(program);
   }
 
+  let saving = false;
   async function setAccess(input, field, value) {
+    saving = true;
     input.disabled = true;
     try {
       await putProgram({ [field]: value });
     } catch (err) {
       toastError(err, 'Could not change access');
     } finally {
+      saving = false;
       input.disabled = false;
       refreshAccess();
     }
@@ -846,7 +859,7 @@ export function mountResources(container, programId, ctx = null) {
   });
 
   subs.on('program', (program) => {
-    if (program.id === id && !internet.disabled && !sudo.disabled) refreshAccess();
+    if (program.id === id && !saving) refreshAccess();
   });
   refreshAccess();
 

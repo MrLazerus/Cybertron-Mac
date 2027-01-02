@@ -82,15 +82,16 @@ check('manual_otherwise_as_it_is', said('manual', other) === other, said('manual
 check('no_check_yet', m.checkResult(null) === null && m.checkResult({ outcome: 'zzz' }) === null);
 
 // web upgrades off
-const off = { allowed: false, reason: 'They are switched off.', command: 'sudo bash /opt/x.sh --on' };
-check('policy_allowed', m.policyHelp({ allowed: true }, 'lima', 'none') === null);
-check('policy_mac', m.policyHelp(off, 'lima', 'password').command === '~/.cybertron/bin/cybertron shell sudo bash /opt/x.sh --on');
-check('policy_windows', m.policyHelp(off, 'wsl', 'password').command === 'wsl -d Cybertron -u root bash /opt/x.sh --on');
-check('policy_linux', m.policyHelp(off, 'linux', 'password').command === off.command);
-check('policy_no_login', m.policyHelp(off, 'linux', 'none').note.includes('no login') && m.policyHelp(off, 'linux', 'password').note === '');
-check('policy_says_where', m.policyHelp(off, 'lima', 'none').where === 'To switch them on, run this once in Terminal on the Mac. It restarts the server, so do it while no program is working:');
-c = m.policyHelp({ allowed: false, reason: 'Not on this computer.', command: '' }, 'linux', 'none');
-check('policy_without_command', c.command === '' && c.text === 'Not on this computer.', c);
+check('policy_allowed', m.policyHelp({ allowed: true, can_switch: true }) === null && m.policyHelp(null) === null);
+check('policy_off_has_a_switch', m.policyHelp({ allowed: false, reason: 'Off.', can_switch: true }) === null);
+c = m.policyHelp({ allowed: false, reason: 'Somebody has locked it.', locked: true, can_switch: false });
+check('policy_locked', c.title === 'Upgrades from this page are locked' && c.text === 'Somebody has locked it.', c);
+c = m.policyHelp({ allowed: false, reason: 'Not on this computer.', can_switch: false });
+check('policy_not_possible', c.title.includes('not possible here') && c.text === 'Not on this computer.', c);
+check('switch_question', m.webSwitchQuestion('none').detail.includes('no login') && m.webSwitchQuestion('password').detail === null
+  && m.webSwitchQuestion('none').careful === true && m.webSwitchQuestion('none').message.includes('Nothing is installed now.'));
+check('switch_info', ['does', 'changes', 'off'].every((k) => m.WEB_SWITCH.info[k]) && Object.values(m.WEB_SWITCH.info).join(' ').split(' ').length <= 70);
+check('no_command_for_the_switch', !/sudo|gridctl|provision|[/~]/.test(JSON.stringify([m.WEB_SWITCH, m.webSwitchQuestion('none')]).replaceAll('\\u', '')));
 
 // commands of the grid machine, seen from the computer that hosts it
 const log = 'sudo journalctl -u x';
@@ -157,7 +158,8 @@ class El {
   contains(node) { return node === this || this.childNodes.some((n) => n === node || (n instanceof El && n.contains(node))); }
   closest() { let n = this; while (n && !n.hidden) n = n.parentNode; return n; } // only asked for '[hidden]'
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-  fire(type) { for (const fn of this.listeners[type] || []) fn({ type, target: this, preventDefault() {} }); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  fire(type, more = {}) { for (const fn of this.listeners[type] || []) fn({ type, target: this, preventDefault() {}, stopPropagation() {}, ...more }); }
   focus() { focused = this; }
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -198,7 +200,7 @@ const tooLate = async (limit = limits.at(-1)) => { limit.end(); await flush(); }
 const idle = { state: 'none', active: false, frozen: false, interrupted: false, installed: '0.2.0', warnings: [], lines: [] };
 const grid = {
   installed: { version: '0.2.0', platform: 'linux', commit: '0123456789abcdef0123456789abcdef01234567', installed_at: '2027-01-01T08:00:00Z' },
-  policy: { allowed: true, reason: '', command: '' }, last_check: null, launcher: null, running: [], status: idle,
+  policy: { allowed: true, reason: '', locked: false, can_switch: true }, last_check: null, launcher: null, running: [], status: idle,
 };
 const evil = '<img src=x onerror=alert(1)>\n# Changes\n- one';
 const available = { at: '2027-01-01T10:00:00Z', outcome: 'available', message: '', tag: 'v0.3.0', version: '0.3.0', notes: evil, released_at: '2027-01-01T00:00:00Z', expires_at: '2027-04-01T00:00:00Z' };
@@ -217,11 +219,13 @@ globalThis.fetch = async (url, init = {}) => {
     case 'GET /api/update/status': return answer(grid.status);
     case 'POST /api/update/check': grid.last_check = available; return answer({ last_check: available });
     case 'POST /api/update/apply': await gate; grid.status = upgrade('starting'); return answer({ status: grid.status }, 202);
+    case 'POST /api/update/web': grid.policy = { ...grid.policy, allowed: data.on, reason: data.on ? '' : OFF }; return answer({ policy: grid.policy });
     case 'POST /api/update/cancel': grid.status = { ...idle, state: 'cancelled', tag: 'v0.3.0', message: '', finished_at: new Date().toISOString() }; return answer({ status: grid.status });
     default: return answer({ error: `no route ${method} ${url}` }, 404);
   }
 };
 
+const OFF = 'Upgrades from this page are switched off.';
 const results = {};
 const check = (name, cond, detail = '') => { results[name] = cond ? true : `FAILED ${JSON.stringify(detail)}`; };
 const store = await mod('store.js');
@@ -259,15 +263,40 @@ check('notes_have_a_name', notes.attrs['aria-label'] === 'Release notes', notes.
 check('offer', Boolean(offered('Upgrade to 0.3.0')));
 
 // --- web upgrades off ---------------------------------------------------------------------------
-grid.policy = { allowed: false, reason: 'They are switched off.', command: 'sudo bash /opt/x.sh --on' };
-await click(offered('Check for updates'));
-check('off_no_offer', !offered('Upgrade to') && text().includes('Upgrades from the web are off') && text().includes('sudo bash /opt/x.sh --on'), text());
+const toggle = page.all().find((n) => n.tagName === 'INPUT' && n.attrs.role === 'switch');
+const visible = (node) => { let n = node; while (n) { if (n.hidden) return false; n = n.parentNode; } return true; };
+check('the_switch_is_on', visible(toggle) && toggle.checked);
+toggle.focus();
+await click(toggle); // off: at once, without a question
+check('off_needs_no_question', !dialog() && JSON.stringify(posts().at(-1).data) === '{"on":false}' && !toggle.checked, posts().at(-1));
+check('off_no_offer', !offered('Upgrade to') && text().includes('To install it, switch on "Upgrades from this page" below.') && !text().includes('sudo'), text());
 check('off_still_shows_version', text().includes('Version 0.3.0 is available'));
-grid.policy = { allowed: true, reason: '', command: '' };
+await click(toggle);
+check('on_asks', shown(dialog()).includes('Allow upgrades from this page?') && shown(dialog()).includes('This grid has no login') && !toggle.checked, shown(dialog()));
+check('on_starts_at_cancel', document.activeElement === buttonOf(dialog(), 'Cancel'));
+await click(buttonOf(dialog(), 'Cancel'));
+check('a_no_changes_nothing', !toggle.checked && document.activeElement === toggle && posts().at(-1).data.on === false);
+await click(toggle);
+refuse = [409, 'An upgrade is running.'];
+await click(buttonOf(dialog(), 'Allow upgrades'));
+check('a_refusal_leaves_it_off', !toggle.checked && shown(body).includes('An upgrade is running.') && document.activeElement === toggle);
+await click(toggle);
+await click(buttonOf(dialog(), 'Allow upgrades'));
+check('on', toggle.checked && Boolean(offered('Upgrade to 0.3.0')) && JSON.stringify(posts().at(-1).data) === '{"on":true,"confirm":true}', posts().at(-1));
+grid.policy = { ...grid.policy, allowed: false, reason: OFF }; // in another browser
+grid.status = { ...idle, web_upgrades: false };
+await poll();
+check('seen_from_another_page', !toggle.checked && !offered('Upgrade to'), text());
+grid.policy = { allowed: false, reason: 'They are locked on this computer.', locked: true, can_switch: false };
+await click(offered('Check for updates'));
+check('locked_no_switch', !visible(toggle) && text().includes('Upgrades from this page are locked') && !offered('Upgrade to'), text());
+grid.status = idle;
+grid.policy = { allowed: true, reason: '', locked: false, can_switch: true };
 grid.launcher = { kind: 'mac', version: '0.1.0', wanted: '0.2.0', command: 'bash mac/cybertron upgrade' };
-store.emit('resync'); // the server was restarted, which switching upgrades on does
+store.emit('resync');
 await flush();
-check('on_after_a_restart', !text().includes('Upgrades from the web are off') && Boolean(offered('Upgrade to 0.3.0')), text());
+check('on_after_a_restart', toggle.checked && visible(toggle) && Boolean(offered('Upgrade to 0.3.0')), text());
+check('the_switch_is_never_built_again', page.all().filter((n) => n.attrs.role === 'switch').length === 1 && page.contains(toggle));
 check('launcher_note', text().includes('The Cybertron launcher on your Mac is version 0.1.0') && text().includes('bash mac/cybertron upgrade'), text());
 [broken, brokenUrl] = [503, '/api/update'];
 grid.launcher = { ...grid.launcher, version: '0.1.5' };
@@ -288,10 +317,10 @@ await click(offered('Upgrade to 0.3.0'));
 check('offer_is_gone', !dialog() && !offered('Upgrade to') && shown(body).includes('Something has changed since this page was loaded'), shown(body));
 check('focus_after_that', document.activeElement === offered('Check for updates'));
 await click(offered('Check for updates'));
-grid.policy = { allowed: false, reason: 'They are switched off.', command: '' };
+grid.policy = { allowed: false, reason: OFF, locked: false, can_switch: true };
 await click(offered('Upgrade to 0.3.0'));
-check('not_allowed_any_more', !dialog() && shown(body).includes('Nothing was started. They are switched off.'), shown(body));
-grid.policy = { allowed: true, reason: '', command: '' };
+check('not_allowed_any_more', !dialog() && shown(body).includes(`Nothing was started. ${OFF}`), shown(body));
+grid.policy = { allowed: true, reason: '', locked: false, can_switch: true };
 await click(offered('Check for updates'));
 grid.status = upgrade('preflight');
 await click(offered('Upgrade to 0.3.0'));
@@ -397,6 +426,7 @@ check('started', !dialog() && JSON.stringify(posts().at(-1).data) === JSON.strin
 // --- progress, also while the server is away --------------------------------------------------------
 check('progress', text().includes('Upgrading to 0.3.0') && text().includes('Start the updater'), text());
 check('nothing_else_offered', !offered('Check for updates') && !offered('Upgrade to'));
+check('it_can_still_be_switched_off', visible(toggle) && toggle.checked);
 check('fast_poll', polls().length === 1 && polls()[0].ms === 2000, polls());
 check('focus_after_the_start', page.contains(document.activeElement) && document.activeElement.className === 'update-part', document.activeElement.className);
 grid.status = upgrade('starting', { command: 'sudo journalctl -u y' });
@@ -587,14 +617,14 @@ class UpdateTextTests(_Harness):
     SOURCE = TEXTS
 
     def test_all(self):
-        self.check_all(58)
+        self.check_all(57)
 
 
 class UpdateViewTests(_Harness):
     SOURCE = VIEW
 
     def test_all(self):
-        self.check_all(97)
+        self.check_all(108)
 
 
 class UpdateTabStaticTests(unittest.TestCase):

@@ -254,6 +254,16 @@ progress::-moz-progress-bar { background: var(--cyan); }
 .toggle-row .switch { margin-top: 1px; }
 .toggle-text { display: grid; gap: 2px; }
 .toggle-title { color: var(--text); font-size: 12.5px; }
+/* A switch and its information button. The gap keeps a tap meant for the button off the switch. */
+.feature-toggle { display: grid; min-width: 0; }
+.toggle-line { display: flex; gap: var(--s3); align-items: flex-start; justify-content: space-between; min-height: 44px; }
+.toggle-line > .toggle-row { flex: 1 1 auto; min-width: 0; padding: 12px 0; }
+@media (forced-colors: active) {
+  .switch-track { border-color: ButtonText; }
+  .switch-track::after { background: ButtonText; forced-color-adjust: none; }
+  .switch input:checked + .switch-track { background: Highlight; forced-color-adjust: none; }
+  .switch input:checked + .switch-track::after { background: HighlightText; }
+}
 
 /* Segmented control. */
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; width: fit-content; }
@@ -428,7 +438,7 @@ dialog.is-danger { --tracer: var(--red); border-color: rgba(255, 42, 77, 0.6); }
 dialog.is-danger .modal-title { color: var(--red); text-shadow: 0 0 8px rgba(255, 42, 77, 0.6); }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: var(--s4) var(--s4) var(--s3) var(--s5); flex: none; }
 .modal-body { padding: 0 var(--s5) var(--s5); overflow: auto; min-height: 0; flex: 1 1 auto; display: grid; gap: var(--s3); align-content: start; }
-.modal-actions { display: flex; justify-content: flex-end; gap: var(--s2); padding: var(--s3) var(--s5) var(--s4); border-top: 1px solid var(--line-soft); flex: none; }
+.modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s2); padding: var(--s3) var(--s5) var(--s4); border-top: 1px solid var(--line-soft); flex: none; }
 .modal-text { line-height: 1.6; }
 .lightbox .modal-body { padding: 0 var(--s4) var(--s4); }
 .lightbox-img { display: block; max-width: 100%; max-height: 76vh; margin: 0 auto; border: 1px solid var(--line-soft); border-radius: 4px; }

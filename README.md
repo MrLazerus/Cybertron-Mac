@@ -829,9 +829,13 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   wanted, and at `expires_at`, which must not have passed: an old release is still correctly signed. If your
   folder is from before v0.2.0, it has no `vm/release-signers`; take that file from this repository and
   compare the fingerprint. GitHub's own "Source code" downloads are not signed.
-- **Upgrades from the web are off** until you switch them on, in the VM:
-  `sudo bash /opt/cybertron/vm/provision.sh --skip-packages --web-updates on` (`off` switches them off again).
-  Without a login, everybody who can open the UI can then start one, but only to the newest signed release.
+- **Upgrades from the page are off** until you switch them on in **Settings > Updates**, "Upgrades from this page".
+  Switching them off is one click. Without a login, everybody who can open the UI can switch them on and start one,
+  but only to the newest signed release. An installation from before this switch gets it with its next upgrade.
+  - To lock them, so that the page has no switch, run this in the VM: `sudo /opt/cybertron/vm/gridctl feature-lock
+    web-updates on` (`off` unlocks). Somebody who can use the page can still give a program sudo, and a program with
+    sudo can remove the lock; `sudo /opt/cybertron/vm/gridctl feature-lock sudo on` closes that too. A program that
+    had sudo before you locked it may have left something behind. Going back to an older version ignores the lock.
   They work on Ubuntu 24.04 only and need about 2.5 GB of free disk space.
 - **Settings > Updates** shows what is installed and looks for a new version when you press the button; Cybertron
   never looks by itself. You see the release notes, and once upgrades from the web are on, a button to install it.

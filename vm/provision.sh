@@ -58,8 +58,10 @@
 #                       appendWindowsPath=false and [automount] enabled=false.
 #   --web-updates on|off
 #                       may a newer release be installed from the web, by whoever can
-#                       use the UI? Off until it is switched on here. Kept on re-runs
-#                       (CYBERTRON_WEB_UPDATES). Only signed releases are accepted.
+#                       use the UI? Off until it is switched on, here or with the switch
+#                       in Settings > Updates. Kept on re-runs (CYBERTRON_WEB_UPDATES).
+#                       Only signed releases are accepted. Refused while it is locked
+#                       (gridctl feature-lock web-updates).
 #   --replace-release-key SHA256:...[,SHA256:...]
 #                       take over the updater and the release keys of this folder.
 #                       Without it, a run of this script never replaces installed keys,
@@ -220,6 +222,9 @@ if [ -n "$OPT_RELEASE_DATE" ]; then
         || die "--release-date must be a UTC time like 2027-01-01T00:00:00Z"
 fi
 case "$OPT_WEB_UPDATES" in ""|on|off) ;; *) die "--web-updates must be on or off" ;; esac
+if [ "$OPT_WEB_UPDATES" = on ] && [ -e "$ETC_DIR/lock-web-updates" ]; then
+    die "upgrades from the web are locked on this computer. Unlock them first: sudo $INSTALL_DIR/vm/gridctl feature-lock web-updates off"
+fi
 [ "$OPT_REMOVE_OLD" -eq 0 ] || [ "$OPT_UNINSTALL" -eq 1 ] || die "--remove-old-programs only works together with --uninstall"
 if [ -n "$OPT_REPLACE_KEY" ]; then
     [[ "$OPT_REPLACE_KEY" =~ ^SHA256:[A-Za-z0-9+/]{43}(,SHA256:[A-Za-z0-9+/]{43})*$ ]] \
@@ -1267,6 +1272,8 @@ if [ -n "${OPT_WEB_UPDATES:-}" ]; then
     set_env CYBERTRON_WEB_UPDATES "$OPT_WEB_UPDATES"
 fi
 # <<< ui_access_env
+# What was asked for here counts, so the word of the switch in Settings goes.
+[ -z "${OPT_WEB_UPDATES:-}" ] || rm -f "$ETC_DIR/web-updates"
 chown root:root "$ENV_FILE"; chmod 0644 "$ENV_FILE"
 PORT="$(sed -n 's/^CYBERTRON_PORT=\([0-9][0-9]*\)$/\1/p' "$ENV_FILE" | head -n 1)"
 PORT="${PORT:-7717}"
@@ -1646,9 +1653,9 @@ fi
 if [ -s "$ETC_DIR/browser" ]; then
     echo "  Program browser:  $(cat "$ETC_DIR/browser")"
 fi
-if [ "$(env_get CYBERTRON_WEB_UPDATES)" = on ]; then
+if "$INSTALL_DIR/vm/gridctl" update-policy 2>/dev/null | grep -q '"allowed": true'; then
     echo "  Web upgrades: on - whoever can use the UI may install a newer signed release"
-    echo "                Turn them off: sudo bash $INSTALL_DIR/vm/provision.sh --skip-packages --web-updates off"
+    echo "                Turn them off in Settings > Updates, or: sudo $INSTALL_DIR/vm/gridctl update-web off"
 fi
 if [ -n "$WSL_EXPOSURE" ]; then
     echo

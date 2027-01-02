@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -122,7 +123,79 @@ class GridctlTests(FolderCase):
                         self.refused("update-apply", TAG)
         self.assertEqual((self.file("status.json"), self.file("request.json"), self.commands), (None, None, []))
         self.setting()
-        self.assertIn("--web-updates on", self.ok("update-policy")["reason"])
+        self.assertIn("gridctl update-web on", self.ok("update-policy")["reason"])
+
+    def test_the_switch(self):
+        """Its own file decides, then the line in cybertron.env."""
+        switch = self.root / "etc/cybertron/web-updates"
+        settings = self.root / "etc/cybertron/cybertron.env"
+        for line in ("", "CYBERTRON_WEB_UPDATES=on", "CYBERTRON_WEB_UPDATES=off"):
+            self.setting(line)
+            before = settings.read_text()
+            self.ok("update-web", "on")
+            self.assertEqual((switch.read_text(), switch.stat().st_mode & 0o777), ("on\n", 0o644))
+            found = self.ok("update-policy")
+            self.assertEqual([found[name] for name in ("allowed", "reason", "locked", "can_switch")], [True, "", False, True])
+            self.ok("update-web", "off")
+            self.assertFalse(self.ok("update-policy")["allowed"])
+            self.refused("update-apply", TAG)
+            self.assertEqual(settings.read_text(), before)
+            switch.unlink()
+        self.setting("CYBERTRON_WEB_UPDATES=on")
+        for damaged in ("", "yes", "on off", "\u00e9"):
+            put(switch, damaged)
+            self.assertFalse(self.ok("update-policy")["allowed"], damaged)
+        for arguments in ((), ("maybe",), ("on", "off"), ("ON",)):
+            self.assertEqual(self.call("update-web", *arguments)[0], 2)
+
+    def test_the_switch_and_an_upgrade(self):
+        for state in STATES:
+            self.marker(state)
+            (self.ok if state in self.gridctl.UPDATE_EARLY else self.refused)("update-web", "on")
+            self.ok("update-web", "off")
+        # a running upgrade holds the lock for minutes, and off does not wait for it
+        with mock.patch.object(self.gridctl, "acquire_lock", side_effect=AssertionError("it waited")):
+            self.ok("update-web", "off")
+            self.ok("feature-lock")
+
+    def test_the_lock_comes_first(self):
+        self.ok("update-web", "on")
+        locked = self.ok("feature-lock", "web-updates", "on")
+        self.assertEqual(locked["locks"], {"web-updates": True, "gpu": False, "sudo": False})
+        self.assertIn("feature-lock sudo on", locked["note"])
+        found = self.ok("update-policy")
+        self.assertEqual((found["allowed"], found["locked"], found["can_switch"]), (False, True, False))
+        self.assertIn("locked", self.refused("update-web", "on"))
+        self.assertIn("locked", self.refused("update-apply", TAG))
+        self.ok("update-web", "off")
+        self.ok("feature-lock", "sudo", "on")
+        self.assertNotIn("note", self.ok("feature-lock", "gpu", "on"))
+        self.ok("feature-lock", "web-updates", "off")
+        self.assertEqual(self.ok("feature-lock")["locks"], {"web-updates": False, "gpu": True, "sudo": True})
+        for arguments in (("web-updates",), ("other", "on"), ("../x", "on"), ("gpu", "maybe"), ("gpu", "on", "x")):
+            self.assertEqual(self.call("feature-lock", *arguments)[0], 2, arguments)
+
+    def test_who_may_lock(self):
+        names = {1001: "cybertron", 1002: "program-scout", 1003: "somebody", 1004: "strange"}
+        found = lambda uid: types.SimpleNamespace(pw_name=names[uid])
+        with mock.patch.object(self.gridctl.pwd, "getpwuid", found), \
+                mock.patch.object(self.gridctl, "user_in_program_group", lambda name: name == "strange"):
+            for uid, allowed in (("1001", False), ("1002", False), ("1003", True), ("1004", False), ("77", False), ("x", False)):
+                with self.subTest(uid), mock.patch.dict(os.environ, SUDO_UID=uid):
+                    for state in ("on", "off"):
+                        (self.ok if allowed else self.refused)("feature-lock", "gpu", state)
+                    self.ok("feature-lock")         # everybody may look
+
+    def test_the_sudo_lock(self):
+        put(self.root / "etc/cybertron/programs/scout.conf", "DISPLAY_NUM=10\nCDP_PORT=9310\nGEOMETRY=1440x900\nINTERNET=on\n")
+        with mock.patch.object(self.gridctl, "user_entry", return_value=types.SimpleNamespace(pw_uid=1, pw_gid=1)):
+            sudoers = put(self.root / "etc/sudoers.d/cybertron-program-scout", "x")
+            self.assertIn("scout", self.refused("feature-lock", "sudo", "on"))
+            sudoers.unlink()
+            self.ok("feature-lock", "sudo", "on")
+            self.assertIn("sudo is locked", self.refused("program-sudo", "scout", "on"))
+            self.assertFalse(sudoers.exists())
+            self.ok("program-sudo", "scout", "off")     # taking it away is always possible
 
     def test_policy_without_an_updater(self):
         os.unlink(self.root / TRUST / "current")
@@ -223,7 +296,7 @@ class GridctlTests(FolderCase):
     def test_the_lock(self):
         """A cancel never comes between the request and the start. The updater asks for the policy before it takes the
         lock itself, and that question must not wait for it."""
-        self.assertTrue({"update-wait", "update-cancel", "update-apply"} <= self.gridctl.MUTATING)
+        self.assertTrue({"update-wait", "update-cancel", "update-apply", "update-web", "feature-lock"} <= self.gridctl.MUTATING)
         self.assertNotIn("update-policy", self.gridctl.MUTATING)
         lock = mock.Mock()
         lock.close.side_effect = lambda: self.commands.append("unlocked")
@@ -292,7 +365,8 @@ class GridctlTests(FolderCase):
     def test_help(self):
         number, data = self.call("--help")
         self.assertEqual(number, 2)
-        for command in ("update-policy", "update-wait <tag>", "update-cancel", "update-apply <tag>"):
+        for command in ("update-policy", "update-wait <tag>", "update-cancel", "update-apply <tag>", "update-web on|off",
+                        "feature-lock web-updates|gpu|sudo on|off"):
             self.assertIn("\n  " + command, data["error"])
 
 
@@ -823,6 +897,8 @@ class TableTests(FolderCase):
             "/etc/systemd/system/user@", "/etc/cron.deny", "/etc/at.deny", "/etc/dbus-1/system.d/", "/var/lib/cybertron-tmp",
             "/var/lib/systemd/linger", "/var/spool/cron/crontabs"),
         "no settings in it": ("/etc/cybertron/.lock", "/etc/cybertron/.gridctl.lock", "/etc/cybertron/.storage-usage.lock"),
+        "switched off or locked during an upgrade, that has to stay so after a rollback": (
+            "/etc/cybertron/web-updates", "/etc/cybertron/lock-"),
         "the data of the grid, and the updater itself": ("/var/lib/cybertron", "/usr/local/lib/cybertron-update"),
     }
 

@@ -129,19 +129,36 @@ export function onHost(command, platform) {
   return { where: host.where, command: host.run(command) };
 }
 
-/** Why there is no Upgrade button although a release could be there: {title, text, where, command}, or null. */
-export function policyHelp(policy, platform, auth) {
-  if (!policy || policy.allowed) return null;
-  if (!policy.command) return { title: 'Upgrades from the web are not possible here', text: policy.reason, where: '', command: '', note: '' };
-  const { where, command } = onHost(policy.command, platform);
+/** The switch that allows the Upgrade button. */
+export const WEB_SWITCH = {
+  title: 'Upgrades from this page',
+  hint: 'Lets this page install a newer version of Cybertron.',
+  info: {
+    does: 'With this on, the Updates page can install the newest official version of Cybertron: it downloads it, checks that it really comes from Cybertron\'s makers, and restarts Cybertron.',
+    changes: 'Switching it on installs nothing. It only allows the Upgrade button.',
+    off: 'Switch it off here with one click.',
+  },
+};
+
+/** The question before it goes on. */
+export function webSwitchQuestion(auth) {
   return {
-    title: 'Upgrades from the web are off',
-    text: 'You can look for a new version here, but not install it. Only somebody who administers the grid machine can change that.',
-    where: `To switch them on, run this once ${where}. It restarts the server, so do it while no program is working:`,
-    command,
-    note: auth === 'none'
+    title: 'Allow upgrades from this page?',
+    message: 'Anybody who can use this page can then install the newest official version of Cybertron. Cybertron first checks that the new version really comes from its makers. During an upgrade Cybertron restarts and programs pause for a few minutes. Nothing is installed now.',
+    detail: auth === 'none'
       ? 'This grid has no login, so everybody who can open this page could then start an upgrade, but only to the newest signed release.'
-      : '',
+      : null,
+    confirmLabel: 'Allow upgrades',
+    careful: true,
+  };
+}
+
+/** Why there is no Upgrade button, and no switch for it either: {title, text}, or null. */
+export function policyHelp(policy) {
+  if (!policy || policy.allowed || policy.can_switch) return null;
+  return {
+    title: policy.locked ? 'Upgrades from this page are locked' : 'Upgrades from this page are not possible here',
+    text: policy.reason,
   };
 }
 

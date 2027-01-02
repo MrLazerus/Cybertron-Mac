@@ -37,16 +37,19 @@ _TAG_RE = re.compile(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")
 _TAG_COMMANDS = frozenset({"update-wait", "update-apply"})
 
 # Read-only commands may run concurrently; everything else is serialized.
-_READ_COMMANDS = frozenset({"program-status", "list", "update-policy", "storage-usage"})
+_READ_COMMANDS = frozenset({"program-status", "list", "update-policy", "storage-usage", "feature-lock"})
 _TIMEOUTS = {"program-create": 300.0, "program-delete": 180.0, "program-status": 20.0, "list": 30.0, "update-policy": 20.0,
-             "storage-usage": 150.0}      # it stops by itself after 120
+             "storage-usage": 150.0,      # it stops by itself after 120
+             "feature-lock": 20.0}
 _DEFAULT_TIMEOUT = 120.0
 
 COMMANDS = frozenset({
     "program-create", "program-delete", "desktop-start", "desktop-stop", "desktop-restart", "program-status",
     "program-env", "program-sudo", "program-internet", "program-localnet", "firewall-sync", "list", "storage-usage",
-    "update-policy", "update-wait", "update-cancel", "update-apply",
+    "update-policy", "update-wait", "update-cancel", "update-apply", "update-web", "feature-lock",
 })
+# Of these the server uses only some forms: it may look at the locks, and has no way to set or remove one.
+_ONLY_FORMS = {"feature-lock": frozenset({()}), "update-web": frozenset({("on",), ("off",)})}
 # gridctl refuses these itself while an upgrade runs; here they get a clearer answer (SPEC section 12).
 NOT_DURING_UPDATE = frozenset({
     "program-create", "program-delete", "program-env", "program-sudo", "program-internet", "program-localnet"})
@@ -147,6 +150,8 @@ class FakeBackend:
         self.calls: list[tuple] = []      # (cmd, *args) in order, for tests
         self.fail: dict[str, str] = {}    # cmd -> error message to raise, for tests
         self.firewall_syncs = 0
+        self.web_updates = False          # as on a grid where nobody has switched it on
+        self.locks = {"web-updates": False, "gpu": False, "sudo": False}
 
     def _program(self, slug: str, create: bool = False) -> dict:
         program = self.programs.get(slug)
@@ -175,10 +180,20 @@ class FakeBackend:
         if cmd == "firewall-sync":
             self.firewall_syncs += 1
             return {"ok": True}
-        if cmd == "update-policy":      # as on a grid where nobody has switched it on
-            return {"allowed": False, "reason": (
-                "upgrades from the web are not switched on; to allow them, run: "
-                "sudo bash /opt/cybertron/vm/provision.sh --skip-packages --web-updates on")}
+        if cmd == "update-policy":
+            locked = self.locks["web-updates"]
+            allowed = self.web_updates and not locked
+            return {"allowed": allowed, "locked": locked, "can_switch": not locked, "reason": (
+                "" if allowed else "upgrades from the web are locked on this computer" if locked else
+                "upgrades from the web are switched off; switch them on in Settings > Updates, or run: "
+                "sudo /opt/cybertron/vm/gridctl update-web on")}
+        if cmd == "update-web":
+            if self.locks["web-updates"] and args == ("on",):
+                raise GridctlError("gridctl update-web failed: upgrades from the web are locked on this computer")
+            self.web_updates = args == ("on",)
+            return {"ok": True, "web_updates": args[0]}
+        if cmd == "feature-lock":
+            return {"ok": True, "locks": dict(self.locks)}
         if cmd.startswith("update-"):
             raise GridctlError(f"gridctl {cmd} failed: this grid is a simulation and is not upgraded")
         if not args or not _SLUG_RE.match(args[0]):
@@ -225,6 +240,8 @@ class FakeBackend:
         elif cmd in ("program-sudo", "program-internet"):
             if len(args) != 2 or args[1] not in ("on", "off"):
                 raise GridctlError(f"gridctl {cmd} failed: expected on|off")
+            if cmd == "program-sudo" and args[1] == "on" and self.locks["sudo"]:
+                raise GridctlError("gridctl program-sudo failed: sudo is locked on this computer")
             program["sudo" if cmd == "program-sudo" else "internet"] = args[1] == "on"
         return {"ok": True}
 
@@ -245,6 +262,8 @@ class Gridctl:
         for arg in str_args:
             if not pattern.fullmatch(arg):      # before sudo sees it
                 raise GridctlError(f"invalid gridctl argument: {arg!r}")
+        if cmd in _ONLY_FORMS and str_args not in _ONLY_FORMS[cmd]:
+            raise GridctlError(f"invalid gridctl arguments for {cmd}")
         if cmd in _READ_COMMANDS:
             return await self.backend.run(cmd, str_args, stdin)
         async with self._lock:

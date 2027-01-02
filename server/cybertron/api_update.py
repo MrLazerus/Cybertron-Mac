@@ -30,7 +30,7 @@ from aiohttp import web
 from cybertron_common import paths, release
 
 from . import __version__, hostinfo
-from .api_util import ApiError, get_ctx, json_response, maintenance, read_json
+from .api_util import ApiError, as_bool, get_ctx, json_response, maintenance, read_json, refuse_while_frozen
 from .gridctl import UPGRADE_RUNNING, GridctlError
 from .storage import STILL_TIDYING
 
@@ -54,7 +54,8 @@ SYSTEMCTL_SECONDS = 20.0
 UNITS = ("cybertron-update.service", "cybertron-update-boot.service", "cybertron-update-recover.service")
 RECOVER_COMMAND = "sudo systemctl start cybertron-update-recover.service"
 LOG_COMMAND = "sudo journalctl --no-pager -n 50 -u cybertron-update"
-SWITCH_ON_COMMAND = "sudo bash /opt/cybertron/vm/provision.sh --skip-packages --web-updates on"
+SWITCHED_OFF = "Upgrades from this page are switched off."
+LOCKED = "Upgrades from this page are locked on this computer. The person who looks after it can unlock them."
 
 UPGRADE_WAITING = "An upgrade is about to start, so no new work starts. It can be cancelled in Settings > Updates."
 NOT_OFFERED = "This is not the release that was checked last. Check for updates again."
@@ -298,14 +299,50 @@ class Updates:
             reply = await self.ctx.gridctl.run("update-policy")
         except GridctlError as exc:
             return {"allowed": False, "reason": "The settings of this grid could not be read. " + _reason(exc),
-                    "command": ""}
-        if reply.get("allowed") is True:
-            return {"allowed": True, "reason": "", "command": ""}
-        reason = str(reply.get("reason") or "upgrades from the web are not allowed on this grid")
-        reason, _, command = reason.partition("; to allow them, run: ")
-        if not command and "switched off" in reason:
-            command = SWITCH_ON_COMMAND
-        return {"allowed": False, "reason": _sentence(reason), "command": command}
+                    "locked": False, "can_switch": False}
+        allowed, locked = reply.get("allowed") is True, reply.get("locked") is True
+        can_switch = reply.get("can_switch") is True and not locked
+        self._note_policy("on" if allowed else "off", locked)
+        reason = "" if allowed else LOCKED if locked else SWITCHED_OFF if can_switch else _sentence(
+            str(reply.get("reason") or "upgrades from the web are not allowed on this grid"))
+        return {"allowed": allowed, "reason": reason, "locked": locked, "can_switch": can_switch}
+
+    def _note_policy(self, switch: str, locked: bool, own: bool = False) -> None:
+        """gridctl cannot write the audit log of the server. So a change that somebody made on the command line
+        gets its entry when the server sees it. ``own``: this server has just made it, and logged it."""
+        if self.frozen() or (maintenance(self.ctx) and not own):
+            return                              # the database may be put back, or is copied; the next look sees it again
+        now = {"switch": switch, "locked": locked}
+        try:
+            before = json.loads(self.ctx.db.get_setting("update_web_seen") or "null")
+        except ValueError:
+            before = None
+        if before == now:
+            return
+        self.ctx.db.set_setting("update_web_seen", json.dumps(now))
+        if own or not isinstance(before, dict):
+            return
+        if before.get("locked") != locked:      # under a lock the switch says nothing about itself
+            self.ctx.audit.log("system", "update.lock_seen", {"value": "on" if locked else "off"})
+        elif not locked:
+            self.ctx.audit.log("system", "update.web_seen", {"value": switch})
+
+    async def switch_web(self, on: bool) -> dict:
+        """The switch "Upgrades from this page"."""
+        async with self._policy_lock:
+            policy = await self._read_policy()
+            if on and policy["locked"]:
+                raise ApiError(403, LOCKED)
+            if on and not policy["can_switch"]:
+                raise ApiError(409, policy["reason"] or "Upgrades from this page cannot be switched on here.")
+            try:
+                await self.ctx.gridctl.run("update-web", "on" if on else "off")
+            except GridctlError as exc:
+                raise ApiError(exc.status, "Upgrades from this page could not be switched %s. %s"
+                               % ("on" if on else "off", _reason(exc)))
+            self.ctx.audit.log("user", "update.web_on" if on else "update.web_off", "")
+            self._note_policy("on" if on else "off", policy["locked"], own=True)
+            return await self._ask_policy()
 
     # -- looking for a release -------------------------------------------------------------------
     def _seen_record(self) -> dict | None:
@@ -773,6 +810,8 @@ class Updates:
         if command:
             out["command"] = command
         out["installed"] = self.version()
+        if self._policy is not None:            # so that another page sees that somebody used the switch
+            out["web_upgrades"] = self._policy[1]["allowed"]
         return out
 
 
@@ -816,6 +855,39 @@ async def post_cancel(request: web.Request) -> web.Response:
     return json_response({"status": updates.status()})
 
 
+async def post_web(request: web.Request) -> web.Response:
+    """Switch upgrades from this page on or off. On has to be confirmed; off is always possible."""
+    ctx = get_ctx(request)
+    data = await read_json(request)
+    if "on" not in data:
+        raise ApiError(400, "on is required")
+    on = as_bool(data, "on")
+    if on:
+        require_switch_host(request)
+        if data.get("confirm") is not True:
+            raise ApiError(400, "Switching this on has to be confirmed.")
+        refuse_while_frozen(ctx)        # on and off differ only in the body, so auth.py lets both through
+    return json_response({"policy": await ctx.updates.switch_web(on)})
+
+
+def require_switch_host(request: web.Request) -> None:
+    """See HostPolicy.allows_switch. Where the grid is its own machine, its name is how people reach it."""
+    ctx = get_ctx(request)
+    if ctx.updates.platform() in ("lima", "wsl") and not ctx.host_policy.allows_switch(request.headers.get("Host")):
+        port = (request.headers.get("Host") or "").rpartition(":")[2]
+        raise ApiError(403, "Open this page with the address Cybertron showed you, for example http://localhost:%s, and "
+                            "try again." % (port if port.isdigit() else 7717))
+
+
+async def get_features(request: web.Request) -> web.Response:
+    """Which features somebody has locked on this computer; null when that cannot be read."""
+    try:
+        locks = (await get_ctx(request).gridctl.run("feature-lock")).get("locks")
+    except GridctlError:
+        locks = None
+    return json_response({"locks": locks if isinstance(locks, dict) else None})
+
+
 async def get_status(request: web.Request) -> web.Response:
     return json_response(get_ctx(request).updates.status())
 
@@ -825,4 +897,6 @@ def setup_routes(app: web.Application) -> None:
     app.router.add_post("/api/update/check", post_check)
     app.router.add_post("/api/update/apply", post_apply)
     app.router.add_post("/api/update/cancel", post_cancel)
+    app.router.add_post("/api/update/web", post_web)
     app.router.add_get("/api/update/status", get_status)
+    app.router.add_get("/api/features", get_features)

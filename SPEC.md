@@ -82,7 +82,10 @@ print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
 | `firewall-sync` | rebuild nft table `inet cybertron` from all `.conf` files: (a) each `CDP_PORT` on loopback reachable only by that program's uid; (b) programs with `INTERNET=off` may only reach loopback; (c) program uids may not connect to the server port 7717 (programs do not need it: blocked for `cybertron-programs`), nor to port 11434 or the VNC/X11 TCP range. Any other port that one program opens on loopback **can** be reached by the others, also with `INTERNET=off` (which closes only the ports of name services on top of these): nft cannot match the owner of a listening socket; (d) the UI port restriction of §4.1 (chain `input`), from `cybertron.env`. |
 | `access` | read-only: `{"auth","bind","port","restricted":bool,"allow_from":[..],"invalid":[..],"summary":str}` — who may reach the UI port (§4.1) |
 | `allow-from-check <list>` | read-only: validate a `CYBERTRON_ALLOW_FROM` value strictly → `{"allow_from":"a,b","entries":[..]}`, exit 2 on an invalid entry |
-| `update-policy` | read-only: `{"allowed":bool,"reason":str}`, may this grid be upgraded from the web (§12) |
+| `update-policy` | read-only: `{"allowed":bool,"reason":str,"locked":bool,"can_switch":bool}`, may this grid be upgraded from the web (§12) |
+| `update-web on\|off` | the switch "Upgrades from this page" (§12): writes `/etc/cybertron/web-updates`. `on` is refused while it is locked and while an upgrade works; `off` always works and waits for nothing |
+| `feature-lock` | read-only: `{"locks":{"web-updates":bool,"gpu":bool,"sudo":bool}}` |
+| `feature-lock <name> on\|off` | sets or removes a lock (`/etc/cybertron/lock-<name>`). Refused for the control server and for programs (`SUDO_UID`), which is a guard against mistakes and not a wall. `sudo on` is refused while a program has sudo, and makes `program-sudo … on` refuse |
 | `update-wait <tag>` | writes `waiting` into `status.json`, with a deadline two hours from now that the caller cannot choose or extend → `{"state","tag","deadline"}` |
 | `update-cancel` | ends that wait. Refused once the upgrade has started |
 | `update-apply <tag>` | writes the tag for the updater and starts `cybertron-update.service`; returns at once |
@@ -402,15 +405,15 @@ GET  /api/host                          → {"platform":"lima|wsl|linux","cpus":
 
 GET  /api/update                        → {"installed":{"version","platform":"lima|wsl|linux","launcher":{"kind","version"}|null,
                                            "commit","source","installed_at","released_at" (each null when not recorded)},
-                                           "policy":{"allowed":bool,"reason":str,"command":str},"last_check":Check|null,
+                                           "policy":{"allowed":bool,"reason":str,"locked":bool,"can_switch":bool},"last_check":Check|null,
                                            "launcher":{"kind","version":str|null,"wanted":str|null,"command"}|null,
                                            "running":[{"id","name","status","queued":int}],
                                            "storage":{"empty_bytes":int,"first":bool},"status":UpdateStatus}
                                         storage: empty space that would be in the backup (0 when it is little), and whether it
                                         is given back first.
                                         Settings > Updates (server/cybertron/api_update.py, §12). Sends nothing to the
-                                        internet. policy.command = what root runs to allow upgrades ("" = something else is
-                                        in the way); gridctl is asked for the policy at most every 5 s. launcher = the one on
+                                        internet. policy.can_switch = the page shows the switch (POST /api/update/web);
+                                        false when locked, or when there is no updater. gridctl is asked for the policy at most every 5 s. launcher = the one on
                                         the Mac or PC when it is older than the newest release wants, or unknown.
                                         running = the programs with a run.
 POST /api/update/check {}               asks GitHub for the newest release and checks its signature → {"last_check":Check}
@@ -429,6 +432,9 @@ POST /api/update/apply {"tag","confirm":true,"running":"refuse|wait|stop"}  → 
                                         400 no confirmation, a malformed tag or another value of running, 403 upgrades are
                                           switched off, 409 another tag, or an upgrade waits or runs already, 502 gridctl
                                           could not start it.
+POST /api/update/web {"on":bool,"confirm":true}  the switch "Upgrades from this page" (§12) → {"policy":Policy}. confirm only for on;
+                                        400 without it, 403 when locked, 409 while an upgrade works. Off always works
+GET  /api/features                      → {"locks":{"web-updates","gpu","sudo": bool}|null}: what somebody has locked on this computer
 POST /api/update/cancel {}              ends a wait → {"status":UpdateStatus}; 409 when none waits or the upgrade has started,
                                           502 gridctl could not cancel it
 GET  /api/update/status                 → UpdateStatus = {"state","active":bool,"frozen":bool,"interrupted":bool,
@@ -437,7 +443,8 @@ GET  /api/update/status                 → UpdateStatus = {"state","active":boo
                                            "deadline","heartbeat"; while waiting "resumed":bool,"starts_in":seconds,"running",
                                            "preparing":"space|tidying|" (§4.6, Storage);
                                            "command" for root when interrupted (starts the recovery), or never begun or "starting"
-                                           for more than a minute (shows the updater's log).
+                                           for more than a minute (shows the updater's log); "web_upgrades":bool = policy.allowed
+                                           when it was last asked for, so that another open page follows the switch.
                                            details: what message and warnings leave out, §12. The page folds it away.
                                            state: "none", "waiting", "cancelled", "starting", one of §12, or "unknown" = an
                                            upgrade is going on, but status.json cannot be read.
@@ -1329,9 +1336,20 @@ and otherwise puts the old version back, **together with the database from befor
 copy that cannot be used, is below). It is started in Settings > Updates, where the server only passes on a tag, or by root
 with `gridctl update-apply`.
 
-**Off by default.** `gridctl update-policy` allows upgrades only when `cybertron.env` has `CYBERTRON_WEB_UPDATES=on`,
-whatever the address and the login are. Only root can write that line: `provision.sh --web-updates on|off`. The updater
-asks again before it starts.
+**Off by default.** `gridctl update-policy` decides, in this order: a lock means no; then the switch, which is the file
+`/etc/cybertron/web-updates`; then the line `CYBERTRON_WEB_UPDATES=on` in `cybertron.env`. The switch is in Settings >
+Updates, "Upgrades from this page". Switching it on is confirmed once, without a password; switching it off is one click
+and works at any time, also while an upgrade runs (it then holds from the next one on). At the command line the same is
+`gridctl update-web on|off`. `provision.sh --web-updates on|off` writes the line and removes the file, so its word stands.
+The updater asks again before it starts.
+- **The lock**, `/etc/cybertron/lock-web-updates`, is what only root can set: `gridctl feature-lock web-updates on`. Then
+  the page has no switch. `provision.sh` never writes or removes a lock, and a rollback leaves locks and the switch alone.
+  It holds against the page and against a faulty server. It does not hold against root, and somebody who can use the page
+  can give a program sudo; `gridctl feature-lock sudo on` closes that way.
+- **Who can use the switch:** whoever can use the page. A credential that is not the browser session (a ticket, a later API
+  token) may not call the switch routes. Under Lima and WSL the route also wants an address as Host: an IP address,
+  `localhost` or a configured name, and not the machine's own name, for which somebody on the same network could answer.
+- After a rollback to a version from before the switch, the line in `cybertron.env` alone decides, as it did there.
 
 **Empty space first.** An upgrade that is started on the page gives empty space in the database back before the updater
 starts, so that the backup is smaller: only in small steps (never the one-time `VACUUM`), only when the automatic switch is on
@@ -1495,7 +1513,8 @@ then; the page says that while it waits. `gridctl update-wait` on the command li
 takes that wait over within 10 seconds, and it can be cancelled on the page.
 
 *Audit*: `update.check`, `update.apply`, `update.cancel`, `update.wait_resumed`, `update.wait_cancelled`, and once for
-each upgrade `update.result`, also when it ended while the server was off. `update.apply` by `system` is a wait that was
+each upgrade `update.result`, also when it ended while the server was off. The switch: `update.web_on` and `update.web_off`
+by `user`; `update.web_seen` and `update.lock_seen` by `system` when it was changed at the command line. `update.apply` by `system` is a wait that was
 asked for on the command line; an upgrade that was started there has only its result.
 
 **The page** (`web/js/views/updates.js`, its texts in `web/js/update-texts.js`). Before an upgrade starts it asks once more,
@@ -1503,7 +1522,7 @@ with the running programs and the choice to wait for them or to stop them, and s
 and that a failed upgrade goes back by itself, with the data from just before. There is no button to go back: after a failed
 upgrade that is automatic, and after a good one nothing goes back from the web. While the server restarts the page says so,
 and goes on by itself. Afterwards it offers to reload itself, because its own files are still the old ones. When upgrades
-are switched off it shows the command for this host, and no button. Commands are shown as they are typed on the computer
+are switched off it shows the switch and no button, and when they are locked it says so. Commands are shown as they are typed on the computer
 that hosts the grid (Terminal on the Mac, PowerShell, or the grid machine itself). Each of its requests has a time limit,
 because a port forward can take a connection although no server is there. When the start of an upgrade gets no answer, the
 page looks whether it has begun. An upgrade that could not be started, or whose updater gives no sign of life for a minute,

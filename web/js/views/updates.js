@@ -5,11 +5,12 @@
 import { api, errorText } from '../api.js';
 import { h, button, icon, replace, busy, fullTime, clockTime, parseTime } from '../dom.js';
 import { on, state } from '../store.js';
-import { openModal, toast, toastError } from '../modal.js';
+import { confirmDialog, openModal, toast, toastError } from '../modal.js';
+import { featureToggle } from '../feature-toggle.js';
 import { segmented, commandLine, nextId } from '../forms.js';
 import {
   checkResult, doing, installerLine, launcherText, onHost, plainVersion, platformName, policyHelp, progressRows,
-  resultOf, runningHelp, shellHint, shortCommit, spaceNote, waitText,
+  resultOf, runningHelp, shellHint, shortCommit, spaceNote, waitText, WEB_SWITCH, webSwitchQuestion,
 } from '../update-texts.js';
 
 const ACTIVE_MS = 2000;
@@ -138,6 +139,18 @@ export function mountUpdates(container) {
   const releases = h('div', { class: 'update-part' }, h('div', { class: 'card stack' },
     h('h2', { text: 'New versions' }), h('div', { class: 'update-check' }, checkBtn, checkHint), findings));
   const earlier = h('div', { class: 'update-part' });
+  // Built once: a switch that is made again while somebody uses it loses the focus and its open text.
+  const webSwitch = featureToggle({
+    ...WEB_SWITCH,
+    ask: () => confirmDialog(webSwitchQuestion(state.auth)),
+    apply: async (on) => {
+      const { policy } = await api.post('/api/update/web', on ? { on, confirm: true } : { on }, within(ACT_MS));
+      if (info) info.policy = policy;
+      render();
+      return policy.allowed;
+    },
+  });
+  const allow = h('div', { class: 'update-part', hidden: true }, h('div', { class: 'card stack' }, webSwitch.node));
   const root = h('div', { class: 'account scroll-view' }, h('div', { class: 'state-block' }, h('span', { class: 'spinner' }), h('p', { text: 'Loading' })));
   const problem = h('p'); // why nothing could be loaded
   const trouble = h('div', { class: 'state-block is-error' }, icon('warn', 'big'), problem,
@@ -323,7 +336,8 @@ export function mountUpdates(container) {
 
   function foundParts() {
     const found = checkResult(info.last_check);
-    const policy = policyHelp(info.policy, info.installed.platform, state.auth);
+    const policy = policyHelp(info.policy);
+    const off = !policy && !info.policy.allowed;
     checkBtn.classList.toggle('primary', !found);
     checkHint.textContent = found ? `Last check: ${fullTime(info.last_check.at)}`
       : 'Asks GitHub for the newest release and checks its signature. GitHub is not contacted before you press the button.';
@@ -334,9 +348,9 @@ export function mountUpdates(container) {
       found && found.notes ? [h('h3', { class: 'label', text: 'Release notes' }),
         h('pre', { class: 'update-notes', tabIndex: 0, role: 'region', 'aria-label': 'Release notes', text: found.notes })] : null,
       policy ? h('div', { class: 'callout' }, icon('shield'), h('div', null,
-        h('p', { class: 'test-title', text: policy.title }), h('p', { text: policy.text }),
-        paragraph(policy.where), policy.command ? commandLine(policy.command) : shellFor(policy.text), paragraph(policy.note, 'hint'))) : null,
-      found && found.tag && !policy ? h('div', { class: 'form-actions' }, upgradeButton(info.last_check)) : null,
+        h('p', { class: 'test-title', text: policy.title }), h('p', { text: policy.text }), shellFor(policy.text))) : null,
+      found && found.tag && off ? paragraph(`To install it, switch on "${WEB_SWITCH.title}" below.`) : null,
+      found && found.tag && info.policy.allowed ? h('div', { class: 'form-actions' }, upgradeButton(info.last_check)) : null,
     ];
   }
 
@@ -354,7 +368,7 @@ export function mountUpdates(container) {
 
   function render() {
     if (dead || !info) return;
-    if (root.firstChild !== spoken) replace(root, spoken, now, installed, releases, earlier);
+    if (root.firstChild !== spoken) replace(root, spoken, now, installed, releases, allow, earlier);
     const focused = root.contains(document.activeElement) ? document.activeElement : null;
     const finished = parseTime(status.finished_at);
     const live = sawIt || Boolean(finished && Math.abs(Date.now() - finished.getTime()) < RECENT_MS);
@@ -365,6 +379,8 @@ export function mountUpdates(container) {
     });
     draw(earlier, [status.active || live ? null : { ...status, heartbeat: '' }], () => (status.active || live ? null : result(false)));
     draw(installed, [info.installed, info.launcher], installedCard);
+    allow.hidden = !info.policy.can_switch; // also during an upgrade: it can always be switched off
+    if (webSwitch.input.getAttribute('aria-busy') !== 'true') webSwitch.set(info.policy.allowed);
     releases.hidden = status.active;
     if (!status.active) {
       draw(findings, [info.last_check, info.policy, info.installed.platform, state.auth], foundParts);
@@ -406,7 +422,8 @@ export function mountUpdates(container) {
       if (dead) return;
       lostSince = 0;
       // another version may be installed now, also by an upgrade that this page did not see
-      const old = due || status.active || next.installed !== info.installed.version;
+      const old = due || status.active || next.installed !== info.installed.version
+        || (next.web_upgrades !== undefined && next.web_upgrades !== info.policy.allowed); // somebody used the switch
       if (old && !next.active) { // during an upgrade that can wait for the end, and the progress must not wait for it
         await refresh().catch(() => { // still due, so the next poll tries again
           if (!dead) take(next);

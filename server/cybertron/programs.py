@@ -667,6 +667,9 @@ class ProgramService:
                 await ctx.gridctl.run(cmd, slug, *args, **options)
             except GridctlError as exc:
                 self.require_same(row)          # gridctl does not know a program that was deleted
+                if key == "allow_sudo" and "sudo is locked on this computer" in str(exc):
+                    self._unsure.discard((slug, key))       # refused before anything was done
+                    raise ApiError(403, "Sudo is locked on this computer.")
                 raise ApiError(exc.status, f"Could not change {what} access: {exc}")
             self._unsure.discard((slug, key))
 

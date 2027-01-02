@@ -178,7 +178,8 @@ class ModuleTests(unittest.TestCase):
                        "views/settings.js", "views/grid.js", "resource-model.js", "speech.js", "speech-model.js",
                        "update-texts.js", "views/updates.js", "info.js", "storage-texts.js", "views/storage.js",
                        "teams-model.js", "views/teams.js", "views/teams-org.js",
-                       "views/teams-links.js", "views/teams-messages.js", "views/teams-needs.js"):
+                       "views/teams-links.js", "views/teams-messages.js", "views/teams-needs.js",
+                       "feature-toggle.js"):
             self.assertIn(wanted, names)
 
     def test_static_imports_resolve(self):
@@ -305,7 +306,7 @@ API_ROUTES = [
     r"/api/teams", r"/api/teams/links(\?from={}&to={})?", r"/api/teams/(changes|settings|reach|release)",
     r"/api/teams/units/{}/(pause|resume)", r"/api/teams/messages(\?.*)?", r"/api/teams/chains/{}(/stop)?",
     r"/api/teams/escalations/{}/(answer|close)",
-    r"/api/update", r"/api/update/(check|apply|cancel|status)",
+    r"/api/update", r"/api/update/(check|apply|cancel|status|web)", r"/api/features",
     r"/api/storage", r"/api/storage/(measure|preview|cleanup|limit|compact|stop|settings)",
 ]
 API_ROUTE_RES = [re.compile("^" + r.replace("{}", r"\{\}") + "$") for r in API_ROUTES]

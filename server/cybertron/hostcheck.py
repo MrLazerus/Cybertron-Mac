@@ -138,6 +138,16 @@ class HostPolicy:
             return True
         return any(host.endswith(suffix) for suffix in self.suffixes)
 
+    def allows_switch(self, header: str | None) -> bool:
+        """For the routes that switch a feature on which installs something (api_update.post_web, and those of Use
+        GPU). Somebody on the same network may be able to answer for this machine's own host name, so that name
+        does not count here: an IP address, localhost, or a name the owner has configured."""
+        host = split_host(header)
+        if host is None or not self.allows(header):
+            return False
+        return (is_ip_literal(host) or host == "localhost" or host.endswith(".localhost") or host in self.exact
+                or any(host.endswith(suffix) for suffix in self.suffixes))
+
     def describe(self) -> str:
         extra = sorted(self.exact) + ["*" + s for s in self.suffixes]
         return "IP literals, localhost, " + ", ".join(sorted(self.names) + extra)

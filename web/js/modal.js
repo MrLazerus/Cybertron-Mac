@@ -86,8 +86,8 @@ export function openModal({ title = '', cls = '', body = null, actions = null, o
   };
 }
 
-/** Promise<boolean>. danger styles the confirm button red. */
-export function confirmDialog({ title, message, confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = false, detail = null }) {
+/** Promise<boolean>. danger styles the confirm button red. careful: the first focus is on Cancel, as with danger. */
+export function confirmDialog({ title, message, confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = false, careful = danger, detail = null }) {
   return new Promise((resolve) => {
     let answer = false;
     const ok = button(confirmLabel, { cls: danger ? 'danger solid' : 'primary' });
@@ -107,7 +107,7 @@ export function confirmDialog({ title, message, confirmLabel = 'Confirm', cancel
       modal.close();
     });
     cancel.addEventListener('click', () => modal.close());
-    (danger ? cancel : ok).focus();
+    (careful ? cancel : ok).focus();
   });
 }
 

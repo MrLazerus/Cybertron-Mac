@@ -224,7 +224,7 @@ class Case(unittest.IsolatedAsyncioTestCase):
 
     def audit(self, prefix="update."):
         entries = [(entry["action"], entry["detail"]) for entry in reversed(self.ctx.audit.entries())]
-        return [(action, json.loads(detail)) for action, detail in entries if action.startswith(prefix)]
+        return [(action, json.loads(detail or "null")) for action, detail in entries if action.startswith(prefix)]
 
     def actions(self):
         return [action for action, _ in self.audit()]
@@ -240,7 +240,7 @@ class InfoTests(Case):
         self.assertEqual(data["installed"], {
             "version": "0.2.0", "commit": "a" * 40, "source": "source", "installed_at": "2027-01-10T08:00:00Z",
             "released_at": None, "platform": "lima", "launcher": {"kind": "mac", "version": "0.2.0"}})
-        self.assertEqual(data["policy"], {"allowed": True, "reason": "", "command": ""})
+        self.assertEqual(data["policy"], {"allowed": True, "reason": "", "locked": False, "can_switch": True})
         self.assertIsNone(data["last_check"])
         self.assertIsNone(data["launcher"])
         self.assertEqual(data["running"], [])
@@ -258,17 +258,15 @@ class InfoTests(Case):
         self.world.policy("")
         await self.boot()
         policy = (await self.call("GET", "/api/update"))["policy"]
-        self.assertEqual(policy, {"allowed": False, "reason": "Upgrades from the web are not switched on.",
-                                  "command": api_update.SWITCH_ON_COMMAND})
+        off = {"allowed": False, "reason": api_update.SWITCHED_OFF, "locked": False, "can_switch": True}
+        self.assertEqual(policy, off)
         self.world.policy("off")
         self.world.ticks += 5
-        policy = (await self.call("GET", "/api/update"))["policy"]
-        self.assertEqual(policy, {"allowed": False, "reason": "Upgrades from the web are switched off on this grid.",
-                                  "command": api_update.SWITCH_ON_COMMAND})
+        self.assertEqual((await self.call("GET", "/api/update"))["policy"], off)
         os.unlink(self.world.root / "usr/local/lib/cybertron-update/current")
         self.world.ticks += 5
         policy = (await self.call("GET", "/api/update"))["policy"]
-        self.assertEqual((policy["allowed"], policy["command"]), (False, ""))
+        self.assertEqual((policy["allowed"], policy["can_switch"]), (False, False))
         self.assertIn("The updater is not installed", policy["reason"])
 
     async def test_root_is_not_asked_for_every_page(self):
@@ -283,7 +281,7 @@ class InfoTests(Case):
         await self.check()
         await self.call("GET", "/api/update")           # "allowed" is remembered now
         self.world.policy("off")
-        self.assertEqual(await self.apply(expect=403), "Upgrades from the web are switched off on this grid.")
+        self.assertEqual(await self.apply(expect=403), api_update.SWITCHED_OFF)
         self.assertEqual(self.world.commands(), [])
         self.assertFalse((await self.call("GET", "/api/update"))["policy"]["allowed"])     # and the page knows it too
 
@@ -301,9 +299,69 @@ class InfoTests(Case):
         await self.call("GET", "/api/update")
         self.assertEqual(self.world.calls, [("update-policy",)])
 
-    async def test_the_command_is_the_one_gridctl_names(self):
+    def switch_file(self):
+        path = self.world.root / "etc/cybertron/web-updates"
+        return path.read_text() if path.exists() else None
+
+    async def test_the_switch(self):
         self.world.policy("")
-        self.assertTrue(self.world.gridctl.update_policy()[1].endswith(api_update.SWITCH_ON_COMMAND))
+        await self.boot()
+        self.assertFalse((await self.call("GET", "/api/update"))["policy"]["allowed"])
+        for body in ({}, {"on": "yes", "confirm": True}, {"on": True}, {"on": True, "confirm": "yes"}):
+            await self.call("POST", "/api/update/web", body, expect=400)
+        self.assertIsNone(self.switch_file())
+        policy = (await self.call("POST", "/api/update/web", {"on": True, "confirm": True}))["policy"]
+        self.assertEqual(policy, {"allowed": True, "reason": "", "locked": False, "can_switch": True})
+        self.assertEqual(self.switch_file(), "on\n")
+        self.assertIs((await self.status())["web_upgrades"], True)      # without waiting for the 5 seconds
+        policy = (await self.call("POST", "/api/update/web", {"on": False}))["policy"]
+        self.assertEqual((policy["allowed"], self.switch_file()), (False, "off\n"))
+        self.assertIs((await self.status())["web_upgrades"], False)
+        self.assertEqual(self.actions(), ["update.web_on", "update.web_off"])
+
+    async def test_the_switch_and_an_upgrade(self):
+        await self.boot()
+        self.world.at("installing")
+        self.assertEqual((await self.call("POST", "/api/update/web", {"on": True, "confirm": True}, expect=409))["error"], RUNNING)
+        self.assertFalse((await self.call("POST", "/api/update/web", {"on": False}))["policy"]["allowed"])
+        self.assertEqual(self.switch_file(), "off\n")
+
+    async def test_the_lock(self):
+        await self.boot()
+        self.assertEqual((await self.call("GET", "/api/features"))["locks"], {"web-updates": False, "gpu": False, "sudo": False})
+        await self.call("GET", "/api/update")
+        self.world.gridctl.dispatch("feature-lock", ["web-updates", "on"])
+        self.world.ticks += 5
+        policy = (await self.call("GET", "/api/update"))["policy"]
+        self.assertEqual(policy, {"allowed": False, "reason": api_update.LOCKED, "locked": True, "can_switch": False})
+        answer = await self.call("POST", "/api/update/web", {"on": True, "confirm": True}, expect=403)
+        self.assertEqual(answer["error"], api_update.LOCKED)
+        self.world.gridctl.dispatch("feature-lock", ["web-updates", "off"])
+        self.world.ticks += 5
+        self.assertTrue((await self.call("GET", "/api/update"))["policy"]["allowed"])
+        self.assertEqual(self.audit(), [("update.lock_seen", {"value": "on"}), ("update.lock_seen", {"value": "off"})])
+
+    async def test_a_change_on_the_command_line_is_logged_once(self):
+        await self.boot()
+        await self.call("GET", "/api/update")       # the first look is no change
+        self.world.gridctl.dispatch("update-web", ["off"])
+        for _ in range(2):
+            self.world.ticks += 5
+            await self.call("GET", "/api/update")
+        self.assertEqual(self.audit(), [("update.web_seen", {"value": "off"})])
+
+    async def test_the_name_of_the_machine_does_not_open_the_switch(self):
+        await self.boot()
+        self.ctx.host_policy.names.add("gridbox.local")
+        self.ctx.host_policy.exact.add("grid.example.com")
+        on = {"on": True, "confirm": True}
+        await self.call("GET", "/api/update", headers={**H, "Host": "gridbox.local:7717"})      # as before
+        await self.call("POST", "/api/update/web", on, expect=403, headers={**H, "Host": "gridbox.local:7717"})
+        await self.call("POST", "/api/update/web", {"on": False}, headers={**H, "Host": "gridbox.local:7717"})
+        for host in ("localhost:7717", "127.0.0.1:7717", "[::1]:7717", "grid.example.com"):
+            await self.call("POST", "/api/update/web", on, headers={**H, "Host": host})
+        self.updates.platform = lambda: "linux"     # the grid is its own machine, and people reach it by its name
+        await self.call("POST", "/api/update/web", on, headers={**H, "Host": "gridbox.local:7717"})
 
     async def test_a_gridctl_that_does_not_answer(self):
         self.world.refuse["update-policy"] = "sudo: a password is required"
@@ -575,9 +633,9 @@ class GateTests(Case):
         self.untouched()
 
     async def test_policy(self):
-        for value, words in (("", "are not switched on"), ("off", "are switched off"), ("ON please", "are not switched on")):
+        for value in ("", "off", "ON please"):
             self.world.policy(value)
-            self.assertIn(words, await self.apply(expect=403))
+            self.assertEqual(await self.apply(expect=403), api_update.SWITCHED_OFF)
         self.untouched()
 
     async def test_other_sites(self):
@@ -929,7 +987,7 @@ class WaitTests(Case):
         await self.tick()
         await self.tick()
         status = await self.status()
-        self.assertEqual((status["state"], status["message"]), ("cancelled", "Upgrades from the web are switched off on this grid."))
+        self.assertEqual((status["state"], status["message"]), ("cancelled", "Upgrades from the web are switched off."))
         await self.no_hold()
 
     async def test_another_version_was_installed_in_the_meantime(self):
@@ -1287,7 +1345,7 @@ class FreezeTests(Case):
     async def test_every_route(self):
         """Also one that is added later: what may pass is listed here, and nothing else does."""
         self.world.at("installing")
-        allowed = {"/api/login", "/api/logout", "/api/setup", "/api/ticket", "/api/kill"}
+        allowed = {"/api/login", "/api/logout", "/api/setup", "/api/ticket", "/api/kill", "/api/update/web"}
         seen = set()
         for route in self.app.router.routes():
             path = route.resource.canonical if route.resource else ""
@@ -1605,6 +1663,10 @@ class AgreementTests(unittest.TestCase):
             refused("update-wait", tag)
         refused("program-create", "v1.2.3", "10")       # a tag passes only where one belongs
         refused("update-everything")
+        for arguments in (("web-updates", "on"), ("web-updates", "off"), ("sudo", "off"), ("gpu",)):
+            refused("feature-lock", *arguments)         # the server can look at the locks, and nothing else
+        refused("update-web")
+        refused("update-web", "maybe")
         self.assertEqual(client.backend.calls, [])
         with self.assertRaisesRegex(GridctlError, "simulation"):
             asyncio.run(client.run("update-apply", "v1.2.3"))

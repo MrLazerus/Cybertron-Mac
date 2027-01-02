@@ -53,6 +53,7 @@ DEFAULT_GEOMETRY = "1440x900"
 DEFAULT_SERVER_PORT = 7717
 PROGRAM_GROUP = "cybertron-programs"
 SERVICE_GROUP = "cybertron"
+SERVICE_USER = "cybertron"
 INSTALL_DIR = "/opt/cybertron"
 MAX_ENV_BYTES = 256 * 1024
 
@@ -102,7 +103,7 @@ ROOT = os.environ.get("GRIDCTL_ROOT", "").rstrip("/") if DRY else ""
 MUTATING = frozenset(
     "program-create program-delete desktop-start desktop-stop desktop-restart program-env "
     "program-sudo program-internet program-localnet firewall-sync firewall-check "
-    "update-wait update-cancel update-apply".split()
+    "update-wait update-cancel update-apply update-web feature-lock".split()
 )
 
 USAGE = """usage: gridctl <command> [args]
@@ -124,6 +125,11 @@ USAGE = """usage: gridctl <command> [args]
   update-wait <tag>         note that an upgrade to this release waits for the programs to finish
   update-cancel             end that wait
   update-apply <tag>        start the upgrade to this release, which must be the newest one
+  update-web on|off         may the grid be upgraded from the web (the switch in Settings > Updates)
+  feature-lock              which features are locked (read-only)
+  feature-lock web-updates|gpu|sudo on|off
+                            lock a feature, so that nobody can switch it on from the web; only for
+                            somebody who administers this machine
   list
   storage-usage             how much the home folders of the programs take up (read-only, numbers only)
   session-prep <slug>       (internal: ExecStartPre of the desktop unit)
@@ -1938,6 +1944,8 @@ def cmd_program_sudo(slug: str, state: str) -> dict:
     if state == "off":
         remove_file(path)
         return {"ok": True, "slug": slug, "sudo": "off"}
+    if feature_locked("sudo"):
+        raise GridError("sudo is locked on this computer")
     if not DRY and not user_entry(program_user(slug)):
         raise GridError("user %s does not exist" % program_user(slug))
     content = "# Cybertron: passwordless sudo for this program (toggled from the UI)\n%s ALL=(ALL:ALL) NOPASSWD: ALL\n" % program_user(slug)
@@ -2133,23 +2141,65 @@ def refuse_during_update(command: str) -> None:
         raise GridError("an upgrade of Cybertron is running; try again when it has finished")
 
 
+# A lock is a file that only root can make. Neither provision.sh nor a rollback touches it.
+FEATURE_LOCKS = {
+    "web-updates": "/etc/cybertron/lock-web-updates",
+    "gpu": "/etc/cybertron/lock-gpu",
+    "sudo": "/etc/cybertron/lock-sudo",
+}
+# The switch in Settings > Updates: the one word "on" or "off". A file of its own, because provision.sh edits
+# cybertron.env without the lock of gridctl, and a rollback puts that file back, which would undo an "off".
+WEB_UPDATES_FILE = "/etc/cybertron/web-updates"
+WEB_UPDATES_LOCKED = "upgrades from the web are locked on this computer"
+
+
+def feature_locked(name: str) -> bool:
+    return os.path.lexists(P(FEATURE_LOCKS[name]))
+
+
+def require_administrator(what: str) -> None:
+    """sudo says who called. The control server and the programs may use other commands, but not these. This is a
+    guard against mistakes, not a wall: whoever is root another way can do all of it without gridctl."""
+    caller = os.environ.get("SUDO_UID", "")
+    if not caller:
+        return
+    try:
+        name = pwd.getpwuid(int(caller)).pw_name
+    except (ValueError, KeyError, OverflowError):
+        raise GridError("%s is only for somebody who administers this machine" % what)
+    if name == SERVICE_USER or name.startswith("program-") or user_in_program_group(name):
+        raise GridError("%s is only for somebody who administers this machine" % what)
+
+
+def web_updates_choice() -> str:
+    """"on", "off" or "" (nobody has chosen). The file of the switch decides, then the line in cybertron.env."""
+    try:
+        with open(P(WEB_UPDATES_FILE), "r", encoding="ascii") as handle:
+            value = handle.read(16).strip()
+    except FileNotFoundError:
+        value = server_env().get("CYBERTRON_WEB_UPDATES", "").strip().lower()
+        return value if value in ("on", "off") else ""
+    except (OSError, ValueError):
+        return "off"
+    return "on" if value == "on" else "off"     # a damaged file allows nothing
+
+
 def update_policy() -> tuple:
-    """(allowed, reason). Off unless root has switched it on (provision.sh --web-updates on)."""
+    """(allowed, reason). A lock comes first; without a lock the switch decides, and it is off by default."""
     if not os.path.isfile(P(UPDATE_TRUST + "/release-signers")):
         return False, "the updater is not installed (run vm/provision.sh from an up-to-date folder)"
-    value = server_env().get("CYBERTRON_WEB_UPDATES", "").strip().lower()
-    if value == "on":
+    if feature_locked("web-updates"):
+        return False, WEB_UPDATES_LOCKED
+    if web_updates_choice() == "on":
         return True, ""
-    if value == "off":
-        return False, "upgrades from the web are switched off on this grid"
-    return False, ("upgrades from the web are not switched on; to allow them, run: "
-                   "sudo bash /opt/cybertron/vm/provision.sh --skip-packages --web-updates on")
+    return False, ("upgrades from the web are switched off; switch them on in Settings > Updates, or run: "
+                   "sudo /opt/cybertron/vm/gridctl update-web on")
 
 
 def require_update_allowed() -> None:
     allowed, reason = update_policy()
     if not allowed:
-        raise GridError(reason)
+        raise GridError(reason.partition(";")[0])       # the page shows this one, so without the command
     if update_state() or update_running():
         raise GridError("an upgrade is already running, or was interrupted and is not finished yet")
     if read_json_file(UPDATE_DIR + "/status.json").get("database"):
@@ -2177,7 +2227,61 @@ def write_update_file(name: str, data: dict, mode: int) -> None:
 
 def cmd_update_policy() -> dict:
     allowed, reason = update_policy()
-    return {"allowed": allowed, "reason": reason}
+    locked = feature_locked("web-updates")
+    installed = os.path.isfile(P(UPDATE_TRUST + "/release-signers"))
+    return {"allowed": allowed, "reason": reason, "locked": locked, "can_switch": installed and not locked}
+
+
+def cmd_update_web(state: str) -> dict:
+    """The switch. "off" works at any time, also while an upgrade runs: it holds from the next one on."""
+    if state == "on":
+        if feature_locked("web-updates"):
+            raise GridError(WEB_UPDATES_LOCKED)
+        if update_state() not in UPDATE_EARLY | {""}:
+            raise GridError("an upgrade of Cybertron is running; try again when it has finished")
+    write_file(P(WEB_UPDATES_FILE), state + "\n", 0o644)
+    return {"ok": True, "web_updates": state}
+
+
+def programs_with_sudo() -> list:
+    """From the sudoers files themselves: a program whose own settings are damaged counts too."""
+    folder, prefix = os.path.split(sudoers_path(""))
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    return sorted(name[len(prefix):] for name in names if name.startswith(prefix))
+
+
+def cmd_feature_lock(name: str = "", state: str = "") -> dict:
+    if name:
+        require_administrator("locking a feature")
+        if state == "off":
+            remove_file(P(FEATURE_LOCKS[name]))
+        else:
+            holders = programs_with_sudo() if name == "sudo" else []
+            if holders:
+                raise GridError("these programs have sudo now: %s; take it away from them first" % ", ".join(holders))
+            write_file(P(FEATURE_LOCKS[name]), "locked with gridctl feature-lock\n", 0o644)
+    result = {"ok": True, "locks": {key: feature_locked(key) for key in FEATURE_LOCKS}}
+    if name in ("web-updates", "gpu") and state == "on" and not feature_locked("sudo"):
+        result["note"] = ("whoever can use the web page can still give a program sudo, and a program with sudo can "
+                          "remove this lock; to close that too, run: sudo /opt/cybertron/vm/gridctl feature-lock sudo on")
+    return result
+
+
+def check_feature(value: str) -> str:
+    if value not in FEATURE_LOCKS:
+        raise UsageError("expected one of: %s" % ", ".join(FEATURE_LOCKS))
+    return value
+
+
+def needs_lock(command: str, args: list) -> bool:
+    """Listing the locks changes nothing. And switching upgrades off must not wait: a running upgrade holds the
+    lock for minutes. It is one rename, so there is nothing to put in order."""
+    if command == "feature-lock":
+        return bool(args)
+    return command in MUTATING and (command, args) != ("update-web", ["off"])
 
 
 def cmd_update_wait(tag: str) -> dict:
@@ -2487,6 +2591,14 @@ def dispatch(command: str, args: list) -> dict:
     if command == "update-apply":
         need(args, 1)
         return cmd_update_apply(check_tag(args[0]))
+    if command == "update-web":
+        need(args, 1)
+        return cmd_update_web(check_onoff(args[0]))
+    if command == "feature-lock":
+        if not args:
+            return cmd_feature_lock()
+        need(args, 2)
+        return cmd_feature_lock(check_feature(args[0]), check_onoff(args[1]))
     if command == "list":
         need(args, 0)
         return cmd_list()
@@ -2525,7 +2637,7 @@ def main(argv: list) -> int:
         if not DRY and os.geteuid() != 0:
             raise GridError("gridctl must run as root (sudo -n /opt/cybertron/vm/gridctl ...)")
         command = argv[1]
-        lock = acquire_lock() if command in MUTATING else None
+        lock = acquire_lock() if needs_lock(command, argv[2:]) else None
         try:
             result = dispatch(command, argv[2:])
         finally:

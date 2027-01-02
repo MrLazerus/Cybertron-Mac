@@ -6,9 +6,9 @@ import { nextId } from './forms.js';
 
 const PARTS = [['does', 'What it does'], ['changes', 'What it changes'], ['undo', 'How to undo it']];
 
-/** info: {name, does, changes, undo}. Returns {button, panel, update(info)}. */
-export function infoButton(info) {
-  const values = PARTS.map(([key, term]) => [key, term, h('dd')]);
+/** info: {name, does, changes, undo}; parts: [key, label] of each, if others fit better. Returns {button, panel, update(info)}. */
+export function infoButton(info, parts = PARTS) {
+  const values = parts.map(([key, term]) => [key, term, h('dd')]);
   const panel = h('dl', { class: 'info-panel', id: nextId('info'), hidden: true }, values.map(([, term, dd]) => [h('dt', { text: term }), dd]));
   const btn = h('button', { type: 'button', class: 'info-btn', 'aria-expanded': 'false', 'aria-controls': panel.id }, icon('info'));
   btn.addEventListener('click', () => {

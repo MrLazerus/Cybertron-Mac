@@ -246,6 +246,8 @@ class BrowserSideProtectionTests(NoLoginCase):
                                    ("DELETE", f"/api/programs/{program['id']}", None),
                                    ("POST", f"/api/programs/{program['id']}/messages", {"text": "hi"}),
                                    ("POST", "/api/ticket", {"path": "/api/state"}),
+                                   ("POST", "/api/update/web", {"on": True, "confirm": True}),
+                                   ("POST", "/api/update/web", {"on": False}),
                                    ("POST", "/api/logout", {}), ("POST", "/api/password", {})):
             for headers in ({}, {"X-Cybertron": "0"}, {"Origin": self.origin}):
                 self.assertEqual(await self.status(method, path, json=body, headers=headers), 403, (method, path))
