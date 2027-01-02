@@ -203,6 +203,8 @@ class TidyingTests(UpgradeCase):
         self.addCleanup(patch.stop)
         self.db.autocheckpoint(0)
         self.db.one("PRAGMA journal_size_limit=%d" % (MB // 2))
+        # The Code tab's tables make the write-ahead file bigger at start-up; start these tests from a small one.
+        self.db.one("PRAGMA wal_checkpoint(TRUNCATE)")
 
     async def test_no_upgrade_is_asked_for(self):
         self.fill.empty_space(3)

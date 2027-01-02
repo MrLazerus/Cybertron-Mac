@@ -614,7 +614,7 @@ class CodeTabSourceTests(unittest.TestCase):
 
     def test_outside_actions_offer_no_always_allow(self):
         approvals = source("approvals.js")
-        self.assertIn("mayKeep && alwaysOffered(origin) ? button(ALWAYS_LABEL[toolName] || 'Always allow'", approvals)
+        self.assertIn("mayKeep && alwaysOffered(origin) && !isGpuTool(toolName) ? button(ALWAYS_LABEL[toolName] || 'Always allow'", approvals)
         self.assertIn("{ always: !approval.code || Boolean(approval.code.always) }", approvals)
         self.assertIn("approvalActions(tool.approval_id, `code_${tool.name}`, null, { always: Boolean(tool.always) })", source("code-view.js"))
 
