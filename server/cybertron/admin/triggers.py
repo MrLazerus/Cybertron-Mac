@@ -347,13 +347,13 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
 
     # -- the page --------------------------------------------------------------------------------------
     def routes(self, router: Any) -> None:
-        router.add_get("/api/admin/triggers", self._get)
+        router.add_get("/api/admin/triggers", self.get_triggers)
         router.add_post("/api/admin/triggers", self._create)
         router.add_put(r"/api/admin/triggers/{id:\d+}", self._update)
         router.add_delete(r"/api/admin/triggers/{id:\d+}", self._delete)
         router.add_post(r"/api/admin/triggers/{id:\d+}/test", self._test)
         router.add_post(r"/api/admin/triggers/{id:\d+}/address", self._address)
-        router.add_get(r"/api/admin/triggers/{id:\d+}/runs", self._runs)
+        router.add_get(r"/api/admin/triggers/{id:\d+}/runs", self.get_runs)
 
     def public(self, trigger: dict) -> dict:
         program_id, problem = self._target(trigger)
@@ -368,7 +368,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
             raise ApiError(404, "This trigger no longer exists.")
         return row
 
-    async def _get(self, request: web.Request) -> web.Response:
+    async def get_triggers(self, request: web.Request) -> web.Response:
         units = self.db.q("SELECT id, name, manager_id FROM team_units ORDER BY name, id")
         return json_response({"triggers": [self.public(t) for t in self.db.q("SELECT * FROM admin_triggers ORDER BY id")], "units": units,
                               "link": self.admin.devices.status(), "limits": {"per_hour": MAX_PER_HOUR, "per_day": MAX_PER_DAY}})
@@ -476,7 +476,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
         self.admin.log("user", "triggers.new_address", {"trigger": row["id"], "name": row["name"]})
         return json_response({"address": self._url(token), "path": "/hook/" + token})
 
-    async def _runs(self, request: web.Request) -> web.Response:
+    async def get_runs(self, request: web.Request) -> web.Response:
         rows = self.db.q("SELECT id, at, what, status, started_at, ended_at, run_id, program_id, error FROM admin_trigger_runs WHERE trigger_id=? ORDER BY id DESC LIMIT 50",
                          (self._row(request)["id"],))
         return json_response({"runs": rows})

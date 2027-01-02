@@ -382,13 +382,13 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
 
     # -- the page ------------------------------------------------------------------------------------
     def routes(self, router: Any) -> None:
-        router.add_get("/api/admin/machines", self._get)
+        router.add_get("/api/admin/machines", self.get_machines)
         router.add_post("/api/admin/machines/jobs", self._create)
-        router.add_get(r"/api/admin/machines/jobs/{id:\d+}", self._get_job)
+        router.add_get(r"/api/admin/machines/jobs/{id:\d+}", self.get_job)
         router.add_post(r"/api/admin/machines/jobs/{id:\d+}/cancel", self._cancel)
         self.worker.routes(router)
 
-    async def _get(self, request: web.Request) -> web.Response:
+    async def get_machines(self, request: web.Request) -> web.Response:
         machines = [{**self.admin.devices.public(d), "ready": self.admin.devices.online(d["id"]) and bool(self._ready.get(d["id"]))} for d in self.machines()]
         jobs = [self.public(j) for j in self.db.q("SELECT * FROM admin_jobs ORDER BY id DESC LIMIT 50")]
         return json_response({"machines": machines, "jobs": jobs, "worker": self.worker.public(), "platform": self.ctx.hostinfo.get().get("platform")})
@@ -405,7 +405,7 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
         self.admin.log("user", "machines.job", {"job": job["id"], "title": job["title"], "machine": machine, "program_id": program})
         return json_response({"job": self.public(job, True)}, status=201)
 
-    async def _get_job(self, request: web.Request) -> web.Response:
+    async def get_job(self, request: web.Request) -> web.Response:
         return json_response({"job": self.public(self._job(path_int(request, "id")), True)})
 
     async def _cancel(self, request: web.Request) -> web.Response:

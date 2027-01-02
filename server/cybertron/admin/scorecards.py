@@ -362,8 +362,8 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
 
     # -- the page --------------------------------------------------------------------------------------
     def routes(self, router: Any) -> None:
-        router.add_get("/api/admin/scorecards", self._get)
-        router.add_get("/api/admin/scorecards/model", self._model)
+        router.add_get("/api/admin/scorecards", self.get_scorecards)
+        router.add_get("/api/admin/scorecards/model", self.get_model)
         router.add_post("/api/admin/scorecards/run", self._start)
         router.add_post("/api/admin/scorecards/stop", self._halt)
         router.add_put("/api/admin/scorecards/settings", self._settings)
@@ -426,7 +426,7 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
             out["results"] = [{key: r.get(key) for key in ("kind", "title", "ok", "said", "ms", "own")} for r in results]
         return out
 
-    async def _get(self, request: web.Request) -> web.Response:
+    async def get_scorecards(self, request: web.Request) -> web.Response:
         active = self.db.q("SELECT * FROM admin_scores WHERE status IN ('queued','running') ORDER BY id")
         models = []
         for one in self._models():
@@ -451,7 +451,7 @@ CREATE TABLE IF NOT EXISTS admin_score_tasks(id INTEGER PRIMARY KEY AUTOINCREMEN
             raise ApiError(404, "There is no such provider.")
         return provider, model
 
-    async def _model(self, request: web.Request) -> web.Response:
+    async def get_model(self, request: web.Request) -> web.Response:
         provider, model = self._named(request.query)
         rows = [r for r in self.db.q("SELECT * FROM admin_scores WHERE provider_id=? AND model=? AND status NOT IN ('queued','running') ORDER BY id DESC", (provider["id"], model))
                 if self._provider(r) is not None]

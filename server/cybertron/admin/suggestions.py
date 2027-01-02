@@ -225,7 +225,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
 
     # -- the page --------------------------------------------------------------------------------------
     def routes(self, router: Any) -> None:
-        router.add_get("/api/admin/suggestions", self._get)
+        router.add_get("/api/admin/suggestions", self.get_suggestions)
         router.add_put("/api/admin/suggestions/settings", self._settings)
         router.add_post("/api/admin/suggestions/review", self._start_review)
         router.add_post(r"/api/admin/suggestions/{id:\d+}/accept", self._accept)
@@ -243,7 +243,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_suggestions ON admin_suggestions(program_id
             out["diff"] = [{"kind": kind, "text": line} for kind, part in (("out", row["find"]), ("in", row["replacement"])) for line in part.splitlines()]
         return out
 
-    async def _get(self, request: web.Request) -> web.Response:
+    async def get_suggestions(self, request: web.Request) -> web.Response:
         programs = []
         for p in self.db.q("SELECT id, name, role FROM programs ORDER BY position, id"):
             last = self.db.one("SELECT at, status, summary FROM admin_reviews WHERE program_id=? ORDER BY id DESC LIMIT 1", (p["id"],))

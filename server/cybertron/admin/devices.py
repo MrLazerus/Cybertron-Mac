@@ -298,13 +298,13 @@ CREATE TABLE IF NOT EXISTS admin_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, k
         self.ctx.events.publish("admin.devices", {})
 
     def routes(self, router: Any) -> None:
-        router.add_get("/api/admin/devices", self._get)
+        router.add_get("/api/admin/devices", self.get_devices)
         router.add_put("/api/admin/devices/settings", self._settings)
         router.add_post("/api/admin/devices/code", self._code)
         router.add_post(r"/api/admin/devices/{id:\d+}/confirm", self._confirm)
         router.add_delete(r"/api/admin/devices/{id:\d+}", self._delete)
 
-    async def _get(self, request: web.Request) -> web.Response:
+    async def get_devices(self, request: web.Request) -> web.Response:
         return json_response({"link": self.status(), "devices": [self.public(row) for kind in KINDS for row in self.list(kind)]})
 
     async def _settings(self, request: web.Request) -> web.Response:

@@ -398,7 +398,7 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
 
     # -- routes ----------------------------------------------------------------------------------
     def routes(self, router: Any) -> None:
-        router.add_get("/api/admin/syslog", self._get)
+        router.add_get("/api/admin/syslog", self.get_syslog)
         router.add_put("/api/admin/syslog", self._put_settings)
         router.add_post("/api/admin/syslog/test", self._test)
         router.add_post("/api/admin/syslog/clear", self._clear)
@@ -440,7 +440,7 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
             raise ApiError(400, str(exc)) from None
         return new
 
-    async def _get(self, request: Any) -> Any:
+    async def get_syslog(self, request: Any) -> Any:
         return json_response(self.public())
 
     async def _put_settings(self, request: Any) -> Any:

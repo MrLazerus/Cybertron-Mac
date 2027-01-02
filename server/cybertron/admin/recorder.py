@@ -321,23 +321,23 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
     # -- routes ----------------------------------------------------------------------------------
     def routes(self, router: Any) -> None:
         base = "/api/admin/recorder"
-        router.add_get(base + "/runs", self._get_runs)
-        router.add_get(base + r"/runs/{id:\d+}", self._get_run)
-        router.add_get(base + r"/chains/{id:\d+}", self._get_chain)
-        router.add_get(base + "/changes", self._get_changes)
-        router.add_get(base + "/settings", self._get_settings)
+        router.add_get(base + "/runs", self.get_runs)
+        router.add_get(base + r"/runs/{id:\d+}", self.get_run)
+        router.add_get(base + r"/chains/{id:\d+}", self.get_chain)
+        router.add_get(base + "/changes", self.get_changes)
+        router.add_get(base + "/settings", self.get_settings)
         router.add_put(base + "/settings", self._put_settings)
-        router.add_get(base + "/prices", self._get_prices)
+        router.add_get(base + "/prices", self.get_prices)
         router.add_put(base + "/prices", self._put_prices)
         router.add_post(base + "/clear", self._clear)
 
-    async def _get_runs(self, request: Any) -> Any:
+    async def get_runs(self, request: Any) -> Any:
         limit = query_int(request, "limit", 50, 1, 200)
         rows = self.runs(query_int(request, "program", None, 1, 2**62), query_text(request, "outcome", 20),
                          query_int(request, "before", None, 1, 2**62), query_text(request, "text", 100), limit + 1)
         return json_response({"runs": rows[:limit], "more": len(rows) > limit, "on": self.settings()["on"]})
 
-    async def _get_run(self, request: Any) -> Any:
+    async def get_run(self, request: Any) -> Any:
         run_id = path_int(request, "id")
         row = self.db.one("SELECT * FROM runs WHERE id=?", (run_id,))
         after = query_int(request, "after", 0, 0, 2**62)
@@ -346,7 +346,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
             raise ApiError(404, "Nothing was recorded for this run, or it is no longer kept.")
         return json_response({"run": self._run(row), "events": [self.event(r) for r in rows[:PAGE_EVENTS]], "more": len(rows) > PAGE_EVENTS})
 
-    async def _get_chain(self, request: Any) -> Any:
+    async def get_chain(self, request: Any) -> Any:
         """The runs of several programs that one request between programs has caused, as one timeline."""
         chain = path_int(request, "id")
         runs = self.db.q("SELECT r.* FROM runs r WHERE r.id IN (SELECT run_id FROM team_runs WHERE chain_id=?) ORDER BY r.id LIMIT 100", (chain,))
@@ -357,13 +357,13 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
         return json_response({"runs": [self._run(r) for r in runs], "events": [self.event(r) for r in rows[:CHAIN_EVENTS]],
                               "more": len(rows) > CHAIN_EVENTS})
 
-    async def _get_changes(self, request: Any) -> Any:
+    async def get_changes(self, request: Any) -> Any:
         """Changes of settings and everything else that does not belong to a run."""
         before = query_int(request, "before", 2**62, 1, 2**62)
         rows = self.db.q("SELECT * FROM admin_events WHERE run_id IS NULL AND id<? ORDER BY id DESC LIMIT 101", (before,))
         return json_response({"events": [self.event(r) for r in rows[:100]], "more": len(rows) > 100})
 
-    async def _get_settings(self, request: Any) -> Any:
+    async def get_settings(self, request: Any) -> Any:
         return json_response({"settings": self.settings(), "limits": LIMITS, "usage": self.usage()})
 
     async def _put_settings(self, request: Any) -> Any:
@@ -377,7 +377,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
         if new["on"]:
             self.admin.log("user", "recorder.settings", new)
         self.prune()
-        return await self._get_settings(request)
+        return await self.get_settings(request)
 
     def _models(self) -> list[dict]:
         names = {row["id"]: row["name"] for row in self.db.q("SELECT id, name FROM providers")}
@@ -397,7 +397,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
             add(int(number) if number.isdigit() else None, model)
         return list(found.values())
 
-    async def _get_prices(self, request: Any) -> Any:
+    async def get_prices(self, request: Any) -> Any:
         known = prices.read(self.db)
         return json_response({"prices": [{**m, "price": known.get(prices.key_of(m["provider_id"], m["model"]))} for m in self._models()]})
 
@@ -419,7 +419,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_events_at ON admin_events(at)"""
             out[prices.key_of(number, model.strip())] = price
         prices.write(self.db, out)
         self.admin.log("user", "recorder.prices", {"models": len(out)})
-        return await self._get_prices(request)
+        return await self.get_prices(request)
 
     async def _clear(self, request: Any) -> Any:
         get_ctx(request)

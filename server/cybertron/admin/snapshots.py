@@ -166,11 +166,11 @@ class Snapshots(Feature):
 
     # -- routes ------------------------------------------------------------------------------------
     def routes(self, router: Any) -> None:
-        router.add_get("/api/admin/snapshots", self._overview)
+        router.add_get("/api/admin/snapshots", self.get_overview)
         router.add_put("/api/admin/snapshots/settings", self._settings)
-        router.add_get(r"/api/admin/snapshots/{id:\d+}", self._get)
+        router.add_get(r"/api/admin/snapshots/{id:\d+}", self.get_snapshots)
         router.add_post(r"/api/admin/snapshots/{id:\d+}", self._create)
-        router.add_get(r"/api/admin/snapshots/{id:\d+}/{snapshot:[0-9a-f-]{20}}/changes", self._changes)
+        router.add_get(r"/api/admin/snapshots/{id:\d+}/{snapshot:[0-9a-f-]{20}}/changes", self.get_changes)
         router.add_post(r"/api/admin/snapshots/{id:\d+}/{snapshot:[0-9a-f-]{20}}/restore", self._ask_restore)
         router.add_delete(r"/api/admin/snapshots/{id:\d+}/{snapshot:[0-9a-f-]{20}}", self._delete)
 
@@ -183,7 +183,7 @@ class Snapshots(Feature):
     def _program(self, request: Any) -> dict:
         return require_program(request)
 
-    async def _overview(self, request: Any) -> Any:
+    async def get_overview(self, request: Any) -> Any:
         gate = asyncio.Semaphore(AT_ONCE)
 
         async def look(program: dict) -> dict:
@@ -206,7 +206,7 @@ class Snapshots(Feature):
             self.ctx.events.publish("admin.snapshots", {"program_id": None})
         return json_response({"settings": new})
 
-    async def _get(self, request: Any) -> Any:
+    async def get_snapshots(self, request: Any) -> Any:
         program = self._program(request)
         pid = program["id"]
         about = {"settings": self.settings(), "restoring": pid in self._restoring, "result": self._results.get(pid), "working": self._working(pid)}
@@ -230,7 +230,7 @@ class Snapshots(Feature):
         self.admin.log("user", "snapshots.made", {"program_id": program["id"], "snapshot": made["id"]})
         return json_response({"snapshot": made}, status=201)
 
-    async def _changes(self, request: Any) -> Any:
+    async def get_changes(self, request: Any) -> Any:
         program = self._program(request)
         self._free(program)
         return json_response({**await self._run("snapshot-compare", program["slug"], request.match_info["snapshot"]),

@@ -284,7 +284,7 @@ CREATE TABLE IF NOT EXISTS admin_spend(day TEXT, program_id INTEGER, cost REAL, 
 
     # -- routes --------------------------------------------------------------------------------------
     def routes(self, router: Any) -> None:
-        router.add_get("/api/admin/rules", self._get)
+        router.add_get("/api/admin/rules", self.get_rules)
         router.add_post("/api/admin/rules", self._create)
         router.add_post("/api/admin/rules/preview", self._preview)
         router.add_post("/api/admin/rules/test", self._test)
@@ -292,7 +292,7 @@ CREATE TABLE IF NOT EXISTS admin_spend(day TEXT, program_id INTEGER, cost REAL, 
         router.add_put(r"/api/admin/rules/{id:\d+}", self._update)
         router.add_delete(r"/api/admin/rules/{id:\d+}", self._delete)
 
-    async def _get(self, request: Any) -> Any:
+    async def get_rules(self, request: Any) -> Any:
         return json_response({"rules": [self.public(r) for r in self.rules()], "ai": self.ai_on(), "clock": self.now().strftime("%H:%M"),
                               "built_in": [{"id": i, "title": title, "text": text} for i, title, text in BUILT_IN]})
 
