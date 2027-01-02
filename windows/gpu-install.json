@@ -1,7 +1,7 @@
 {
   "format": 1,
   "released": false,
-  "about": "What 'Use GPU' installs on Windows, in a WSL distribution of its own, and nothing else. See 'The two lists of Use GPU' in windows/README.md. released stays false until every version, size and SHA-256 was taken from the files themselves and the whole way was run on Windows with an NVIDIA card.",
+  "about": "What 'Use GPU' installs on Windows, in a WSL distribution of its own, and nothing else. See 'The two lists of Use GPU' in windows/README.md. released stays false until every version, size and SHA-256 was taken from the files themselves and the whole way was run on Windows with an NVIDIA card. min_wsl is empty because Microsoft does not publish a minimum WSL version for GPU compute; Microsoft names only Windows 11 or Windows 10 version 21H2 or later, and a WSL kernel of 5.10.43.3 or later. Until this is tested on Windows with an NVIDIA card, Use GPU on Windows stays a Preview.",
   "min_driver": "572.61",
   "min_wsl": "",
   "install": [

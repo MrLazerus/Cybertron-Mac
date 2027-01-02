@@ -428,7 +428,7 @@ checked by size and SHA-256 on Windows, and again inside the distribution. For w
 | Field | Meaning |
 |---|---|
 | `released` | `true` only when every value was taken from the files themselves and the whole way was run on Windows with an NVIDIA card |
-| `min_driver`, `min_wsl` | The oldest NVIDIA driver and WSL version that were tried. While one is empty, nothing can be turned on. `min_driver` is `572.61`, the Windows driver that the CUDA 12.8 Update 1 release notes name for CUDA 12.8 (the pinned `nvidia-cuda-runtime-cu12` is 12.8.90) |
+| `min_driver`, `min_wsl` | The oldest NVIDIA driver and WSL version that were tried. While one is empty, nothing can be turned on. `min_driver` is `572.61`, the Windows driver that the CUDA 12.8 Update 1 release notes name for CUDA 12.8 (the pinned `nvidia-cuda-runtime-cu12` is 12.8.90). `min_wsl` is empty: Microsoft does not publish a minimum WSL version for GPU compute. It names Windows 11 or Windows 10 version 21H2 or later, and for CUDA in WSL a kernel of 5.10.43.3 or later, which is a kernel version and not the WSL version that `min_wsl` compares. Use GPU on Windows remains a Preview until it is tested on NVIDIA hardware |
 | `install`, `converter` | Entries with `name`, `title`, `version`, `size_mb` and `files` |
 | `models` | Entries with `name`, `title`, `billions`, `bits`, `size_mb`, `license` and `files` |
 | `files` | `name`, `url` (https), `size` in bytes, `sha256`. In `gpu-install.json` also `kind`, and for a wheel `package` and `version` |
