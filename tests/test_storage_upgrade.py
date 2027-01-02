@@ -198,6 +198,7 @@ class TidyingTests(UpgradeCase):
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        self.db.one("PRAGMA wal_checkpoint(TRUNCATE)")          # making all the tables has written more than the limit below
         patch = mock.patch.object(dbmod, "WAL_LARGE", MB)
         patch.start()
         self.addCleanup(patch.stop)

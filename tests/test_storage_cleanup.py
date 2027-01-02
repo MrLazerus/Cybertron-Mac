@@ -150,7 +150,9 @@ class RuleTests(CleanupCase):
                 self.fill.card(program, day, image=PNG)
                 self.fill.attached(program, day)
             self.fill.history(program, role="user", content="what it remembers")
-        rest = [row["name"] for row in self.db.q("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('audit','sqlite_sequence')")]
+        # The audit log and the flight recorder get an entry of the clean-up itself.
+        rest = [row["name"] for row in self.db.q(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('audit','admin_events','sqlite_sequence')")]
 
         def everything():
             out = {name: self.db.q("SELECT * FROM %s ORDER BY 1" % name) for name in rest}
