@@ -1365,6 +1365,7 @@ class FreezeTests(Case):
     async def slow_request(self, method, path, body, content_type="application/json"):
         """The first half of the body arrives, then the copy of the database begins, then the second half."""
         self.world.finish("failed")             # nothing is frozen when the request begins
+        await self.ctx.secrets.close()          # it looks too, now and then, and only the request is counted here
         half = len(body) // 2
         arrived = asyncio.Event()
 

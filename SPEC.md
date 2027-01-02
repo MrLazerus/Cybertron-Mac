@@ -945,6 +945,8 @@ schema is the same as before, so an older version can use the database, and a ro
 - *`owed`*: after `full` the write-ahead file is as large as the database, and a rollback would read all of it. While it is
   larger than 64 MiB no upgrade starts, neither from the page nor through `gridctl`. If the server stops then, it does not copy the
   file back while closing (`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`); the next start goes on with it in the background.
+- *Stored secrets*: `full` waits for an env file that is being written, and for what looks after the key (§13), because a write follows
+  both and would end it.
 - *Limit for tool details* (off by default): after a tool step that takes a program over its limit, the oldest cards are shortened
   until it is below 90 % of it, at most 20 cards after each step, never the newest 50.
 
@@ -2012,8 +2014,8 @@ what cannot be read. Names of what has to be entered again are then in `lost`.
 **Migration.** At the start and whenever a key arrives; in one transaction, so an interruption leaves all or nothing; again and
 again without an effect. Afterwards the database is compacted and its WAL emptied (`secure_delete` is on), when no program is working or after an
 hour. When the disk is too full for that or the file is larger than 1 GiB, it is tried again every hour, and `compacted` in `GET /api/secrets` stays
-false: unused parts of the file can then still hold older values. The same goes for a copy. All of this also waits while the storage
-management (§4.6) works on the database or has a large write-ahead file left to copy back; while it copies the whole database, nothing is encrypted either. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
+false: unused parts of the file can then still hold older values. The same goes for a copy. All of this also waits while an upgrade waits, and while the storage
+management (§4.6) works on the database or has a large write-ahead file left to copy back; its `full` counts as compacting too; while it copies the whole database, nothing is encrypted either. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
 API keys have to be entered again. The rollback of an upgrade does not need that, because it restores the database of that version.
 
 **Copies.** A database that is copied has tokens in it. The copy that the updater makes before an upgrade (§12) is never changed while the

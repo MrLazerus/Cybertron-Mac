@@ -200,8 +200,12 @@ def _json_cell(red: Redactor, text: str) -> str:
 def card_cleaner(guard: Guard | None, program_id: int) -> Callable[[str], str]:
     """For storage.py, before it shortens a stored tool card: of a secret that is cut in two, ``Scrubber`` would not
     recognise the half that stays."""
+    red: Redactor | None = None
+
     def clean(text: str) -> str:
-        red = guard.of(program_id) if guard is not None else NOTHING
+        nonlocal red
+        if red is None:                 # once for each batch: it asks the database
+            red = guard.of(program_id) if guard is not None else NOTHING
         return _json_cell(red, text) if red.found_in(text) else text
     return clean
 
@@ -247,6 +251,8 @@ def scrub_rows(db: Any, red_of: Callable[[int | None], Redactor], table: str, af
             changes.append((row[key], new))
     if changes:
         with db.tx():
+            if isinstance(db, vault.Copy):
+                db.texts_changed()
             for rid, new in changes:
                 db.x("UPDATE %s SET %s WHERE %s=?" % (table, ", ".join(name + "=?" for name in new), key), (*new.values(), rid))
     return rows[-1][key] if len(rows) == SCRUB_ROWS else None
@@ -264,7 +270,7 @@ class Scrubber:
         return at.get("of") == self.guard.stamp() and at.get("table") is None
 
     async def run(self, stop: Callable[[], bool]) -> bool:
-        """Until it is finished, or ``stop`` says that an upgrade has begun. True when nothing is left."""
+        """Until it is finished, or ``stop`` says that somebody else needs the database. True when nothing is left."""
         tables = list(TABLES)
         while not stop():
             at, stamp = self._where(), self.guard.stamp()
@@ -278,9 +284,10 @@ class Scrubber:
                 at = {"of": stamp, "table": rest[0] if rest else None, "id": 0}
             else:
                 at = {**at, "id": following}
+            if at["table"] is None and not self.db.checkpoint():
+                return False                    # the old texts are still in the log: the last step is done again
             self.db.set_setting(SCRUBBED, json.dumps(at))
             if at["table"] is None:
-                self.db.checkpoint()
                 log.info("stored conversations and logs were checked for the values of secrets")
                 return True
             await asyncio.sleep(SCRUB_PAUSE_S)

@@ -439,14 +439,18 @@ class Database:
         """Everything from the log into the database, and the log emptied. True when that is done, and then it is on
         the disk: with ``synchronous=NORMAL`` a commit alone can still be lost when the power fails."""
         with self._lock:
-            return self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+            self._conn.execute("PRAGMA busy_timeout=2000")      # everything waits meanwhile, and it can be tried again
+            try:
+                return self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+            finally:
+                self._conn.execute("PRAGMA busy_timeout=30000")
 
-    def vacuum(self) -> None:
-        """Write the file anew, without what is left over in it."""
+    def vacuum(self) -> bool:
+        """Write the file anew, without what is left over in it. True when it is out of the log too."""
         self._announce_write()
         with self._lock:
             self._conn.execute("VACUUM")
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return self.checkpoint()
 
     def close(self) -> None:
         with self._lock:

@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from cybertron import storage as storagemod
+from cybertron import api_resources, storage as storagemod, vault
 from cybertron.runtime import Runtime
 from storage_support import MB, StorageCase
 from test_foundation_support import H, PASSWORD
@@ -72,6 +72,54 @@ class FullRunTests(StorageCase):
         await self.call("PUT", "/api/storage/settings", {"auto": False})
         self.assertEqual(self.db.one("PRAGMA wal_autocheckpoint")["wal_autocheckpoint"], 1000)
         self.assertIn(("start_queued",), self.ctx.runtime.calls)
+
+    async def test_it_waits_for_an_env_file_because_a_write_follows(self):
+        """Also for the one that looks after the key of the stored secrets, which does the same after a start."""
+        program = self.db.one("SELECT id, slug FROM programs WHERE id=?", (self.fill.program("Ada"),))
+        self.fill.empty_space(4)
+        await self.ctx.secrets.close()
+        written, real = asyncio.Event(), self.ctx.gridctl.run
+
+        async def run(cmd, *args, **more):
+            if cmd == "program-env":
+                await written.wait()
+            return await real(cmd, *args, **more)
+        for by_keeper in (False, True):
+            written.clear()
+            with mock.patch.object(self.ctx.gridctl, "run", run):
+                if by_keeper:
+                    self.ctx.env_dirty.add(program["id"])
+                    self.ctx.secrets._env_due = True
+                    writing = asyncio.ensure_future(self.ctx.secrets.tick())
+                else:
+                    writing = asyncio.ensure_future(api_resources.sync_program_env(self.ctx, program))
+                await self.until(lambda: self.ctx.env_writing, "the env file is being written")
+                self.storage.env_wait = 0.1
+                answer = await self.call("POST", "/api/storage/compact", expect=409)
+                self.assertEqual(answer["error"], storagemod.WRITING_ENV)
+                self.assertEqual((await self.call("GET", "/api/storage"))["cannot"]["compact"], "")
+                if by_keeper:
+                    self.storage.env_wait = 10.0
+                    asked = asyncio.ensure_future(self.call("POST", "/api/storage/compact", expect=202))
+                    await asyncio.sleep(0.15)
+                    self.assertIsNone(self.storage.job)
+                written.set()
+                await writing
+        await asked
+        self.assertEqual((await self.job_done())["outcome"], "done")
+
+    async def test_it_counts_as_cleaning_after_the_secrets_were_encrypted(self):
+        """It also works with a file that is too large for what the server does by itself."""
+        await self.ctx.secrets.close()
+        self.assertEqual(self.db.vault.state, "ready")
+        self.fill.empty_space(4)
+        for state, cleaned in (("locked", None), ("ready", "1")):
+            self.db.set_setting(vault.CLEANED, None)
+            self.storage._begin_compact("full")
+            with mock.patch.object(self.db.vault, "state", state):
+                await asyncio.sleep(0)
+                await self.until(lambda: self.storage.job is None, "it has ended")
+            self.assertEqual(self.db.get_setting(vault.CLEANED), cleaned)
 
     async def test_the_gate_is_closed_before_the_helper_exists(self):
         seen = []

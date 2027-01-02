@@ -11,7 +11,8 @@ what makes the secrets unreadable everywhere else:
     5. take the values of secrets out of the conversations and logs from before (secret_guard.py)
 
 Nothing but the first half of 1 is done while an upgrade works: until it has ended, the copy from before it must stay
-what it is, and root's key must stay where it is. While storage.py works on the database, 3 to 5 wait: both would need it
+what it is, and root's key must stay where it is. 3 to 5 also wait while an upgrade waits for a quiet moment, which is the
+same one that they look for, and while storage.py works on the database: both would need it
 for themselves. While it copies all of it (``maintenance``) nothing is done at all, because any write would end that.
 """
 
@@ -84,6 +85,10 @@ class Keeper:
             self._told = text
             log.warning("%s", text)
 
+    def working(self) -> bool:
+        """It may write at any moment, so storage.py does not begin to copy the database now."""
+        return self._turn.locked()
+
     async def tick(self) -> bool:
         """True when nothing is left to do for now."""
         async with self._turn:
@@ -116,9 +121,9 @@ class Keeper:
         return done and copies and box.store != "local"
 
     def _held(self) -> bool:
-        """An upgrade works, or storage.py does, or a large write-ahead file is still to be copied back."""
+        """An upgrade works or waits, or storage.py works, or a large write-ahead file is still to be copied back."""
         storage = getattr(self.ctx, "storage", None)
-        return self.ctx.updates.frozen() or (storage is not None and (storage.job is not None or storage.owed()))
+        return bool(self.ctx.updates.hold()) or (storage is not None and (storage.job is not None or storage.owed()))
 
     async def _drop_old_note(self) -> None:
         """Root has noted a key that was handed over and then never used here. If that key is lost, no other one would be
@@ -178,10 +183,9 @@ class Keeper:
     async def scrub(self) -> bool:
         """Take the values of secrets out of the conversations and logs that are stored already, here and in the copies
         that the updater keeps. True when that is done. Stops as soon as an upgrade or storage.py begins."""
-        ctx, held = self.ctx, self._held
+        ctx, held, good = self.ctx, self._held, True
         if not held() and not secret_guard.Scrubber(ctx.db, ctx.guard).done():
-            await secret_guard.Scrubber(ctx.db, ctx.guard).run(held)
-        good = True
+            good = await secret_guard.Scrubber(ctx.db, ctx.guard).run(held)
         for path in [Path(path) for path in self._copies]:
             if held():
                 return False
@@ -205,7 +209,10 @@ class Keeper:
                 return True
             if not self._quiet() or not await work.run(self._held):
                 return False
-            ctx.db.vault.compact_copy(copy)
+            if not copy.cleaned():
+                if not self._quiet():           # a program has begun to work: the copy is found again as one that has changed
+                    return False
+                ctx.db.vault.compact_copy(copy)
         self._copies[str(path)] = self._stamp(path)
         return True
 

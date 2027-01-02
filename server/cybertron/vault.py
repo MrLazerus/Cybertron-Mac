@@ -169,8 +169,16 @@ class Copy:
     def set_setting(self, key: str, value: str) -> None:
         self.x("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
-    def checkpoint(self) -> None:
+    def checkpoint(self) -> bool:
         """For ``Scrubber``; ``finish`` does more."""
+        return True
+
+    def texts_changed(self) -> None:
+        """From ``Scrubber``, in its transaction: the file has to be written anew once more."""
+        self.x("DELETE FROM settings WHERE key=?", (CLEANED,))
+
+    def cleaned(self) -> bool:
+        return self.get_setting(CLEANED) == "1"
 
     def finish(self) -> bool:
         """Without leftovers, and in one file. False when it is too large to be written anew."""
@@ -532,7 +540,7 @@ class Vault:
 
     def clean(self) -> bool:
         """After encrypting: what SQLite has only marked as free can still hold the old values, and so can its log.
-        True when that is done. ``secure_delete`` is on for every connection, so this is about older leftovers.
+        True when that is done. ``secure_delete`` is on for every connection of the server, so this is about older leftovers.
         Nothing else gets at the database until it has ended, so ``Keeper`` chooses a quiet moment."""
         if self.cleaned():
             return True
@@ -543,12 +551,18 @@ class Vault:
                     log.warning("the database is not compacted after encrypting: it is too large, or the disk is too full")
                     self.db.checkpoint()
                     return False
-            self.db.vacuum()
+            if not self.db.vacuum():            # somebody reads what is in the log
+                return False
             self.db.set_setting(CLEANED, "1")
             return True
         except (sqlite3.Error, OSError) as exc:
             log.warning("compacting the database after encrypting failed: %s", type(exc).__name__)
             return False
+
+    def written_anew(self) -> None:
+        """storage.py has done what ``clean`` does, since the secrets were encrypted. It can also do it with a large file."""
+        if not self.cleaned() and self.db.checkpoint():
+            self.db.set_setting(CLEANED, "1")
 
     def seal_copy(self, path: str | os.PathLike) -> bool:
         """A copy of the database that the updater keeps (``update/previous.db``, ``update/replaced``): the same for
@@ -563,7 +577,7 @@ class Vault:
                 old = _object(next((row["value"] for row in q("SELECT value FROM settings WHERE key=?", (RING,))), None))
                 if old is not None and old.get("dek_id") != key_id(key):
                     return not self._plain_left(q)      # of other keys: nothing here can open or improve it
-                if old == _object(ring) and not self._plain_left(q) and copy.get_setting(CLEANED) == "1":
+                if old == _object(ring) and not self._plain_left(q) and copy.cleaned():
                     self.loose_copies.discard(str(path))
                     return True
                 with copy.tx():

@@ -42,6 +42,7 @@ COPYING = "Cybertron is tidying its data file. This takes a few minutes. You can
 STILL_TIDYING = "Cybertron is still tidying its data file. Try again later; Settings > Storage shows how far it is."
 JOB_RUNNING = "Cybertron is still working on its data. Try again when that has finished."
 COUNTING = "Cybertron is still measuring. Try again in a moment."
+WRITING_ENV = "Cybertron is writing the settings of a program. Try again in a moment."
 SECRETS_LOCKED = ("The stored API keys and passwords cannot be read at the moment, so the details of tool steps cannot be checked "
                   "for them before they are shortened. Look at Settings > Stored secrets, or leave the details out.")
 PLAN_GONE = "The numbers have changed in the meantime. Look at them again."
@@ -160,6 +161,7 @@ class Storage:
         self.spare = 256 * MIB
         self.finish_pauses = (60.0, 120.0, 300.0, 600.0)        # between the attempts to finish; then the server does it
         self.look_seconds = 1.0
+        self.env_wait = 10.0
         self.python = sys.executable
         self.disk: Callable[[], dict] = lambda: data.disk(self.data_dir)
 
@@ -230,6 +232,8 @@ class Storage:
             return STILL_TIDYING
         if self._readers and not for_page:
             return COUNTING
+        if mode == "full" and not for_page and self._writes_follow():
+            return WRITING_ENV
         review = getattr(self.ctx, "review", None)
         if review is not None and review.imports_running():
             return "Brain files are being imported. Try again when that has finished."
@@ -247,6 +251,12 @@ class Storage:
         if missing:
             return "%s more free disk space is needed for this. Cleaning up first makes the need smaller." % size_text(missing)
         return ""
+
+    def _writes_follow(self) -> bool:
+        """Root is writing an env file, or doing something with the key of the stored secrets, and the result is stored in
+        the database afterwards. That would end the copying."""
+        keeper = getattr(self.ctx, "secrets", None)
+        return bool(getattr(self.ctx, "env_writing", None)) or (keeper is not None and keeper.working())
 
     def status_of_database(self) -> dict:
         space = self.db.space()
@@ -450,6 +460,9 @@ class Storage:
                 reader.stop()
             await asyncio.wait({self._measuring}, timeout=10)
         mode = "steps" if self.db.space()["converted"] else "full"
+        until = time.monotonic() + self.env_wait
+        while mode == "full" and self._writes_follow() and time.monotonic() < until:
+            await asyncio.sleep(0.05)
         reason = self.why_not(mode)
         if reason:
             raise ApiError(409, reason)
@@ -575,7 +588,7 @@ class Storage:
         return result
 
     async def _run_full(self, job: Job) -> dict:
-        before = self.db.space()
+        before, encrypted = self.db.space(), self.db.vault.state == "ready"
         try:
             answer = await self._help(job, "full", self.seconds["full"])
         finally:
@@ -586,6 +599,8 @@ class Storage:
         job.phase = "finishing"
         result = self._report(job, outcome, before)
         await self._finish(job)             # always: a copy that was ended can have left a large file too
+        if outcome == "done" and encrypted and not self.owed():
+            self.db.vault.written_anew()
         result["bytes_after"] = self.db.space()["bytes"]
         result["seconds"] = round(time.monotonic() - job.started, 1)
         return result

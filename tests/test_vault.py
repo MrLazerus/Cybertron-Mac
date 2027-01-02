@@ -381,9 +381,13 @@ class Grid:
         self.recorded: str | None = None                        # what root has written down
         self.at_status = lambda: None
         self.teams = None
+        self.waits = ""                                         # an upgrade waits for the programs
 
     def frozen(self):
         return self.is_frozen
+
+    def hold(self):
+        return "running" if self.is_frozen else self.waits
 
     def busy_programs(self):
         return self.busy
@@ -669,6 +673,67 @@ class KeeperTests(VaultCase):
             self.assertEqual(self.grid.ran("secrets-adopt"), [])
         self.grid.storage.owed = lambda: False
         self.assertTrue(self.tick())
+        self.assertTrue(asyncio.run(self.keeper.scrub()))
+        self.assert_nothing_plain()
+
+    def test_while_an_upgrade_waits_the_database_is_not_written_anew(self):
+        """Both look for a moment in which no program works."""
+        self.grid.guard = secret_guard.Guard(self.grid.db)
+        self.grid.waits = "waiting"
+        self.put_key("host")
+        with mock.patch.object(self.grid.db, "vacuum") as vacuum:
+            self.assertFalse(self.tick())
+        self.assertFalse(vacuum.called)
+        self.assertIn("old", self.grid.env)                     # but programs get what they need
+        self.grid.waits = ""
+        self.assertTrue(self.tick())
+        self.assert_nothing_plain()
+
+    def test_a_log_that_cannot_be_emptied_is_not_clean(self):
+        self.grid.guard = secret_guard.Guard(self.grid.db)
+        self.grid.db.x("INSERT INTO messages(program_id, role, kind, content, created_at) VALUES(1, 'user', 'text', ?, 'x')", (self.values["key"],))
+        self.put_key("host")
+        scrubber = secret_guard.Scrubber(self.grid.db, self.grid.guard)
+        with mock.patch.object(self.grid.db, "checkpoint", return_value=False):
+            self.tick()
+            self.assertFalse(self.grid.db.vault.cleaned())
+            self.assertFalse(asyncio.run(self.keeper.scrub()))
+            self.assertFalse(scrubber.done())
+        self.keeper._clean_at = 0.0
+        self.assertTrue(self.tick())
+        self.assertTrue(asyncio.run(self.keeper.scrub()))
+        self.assertTrue(self.grid.db.vault.cleaned() and scrubber.done())
+        self.assert_nothing_plain()
+
+    def test_a_copy_is_only_written_anew_when_a_text_in_it_has_changed(self):
+        self.scrubbing("grid.db")
+        with mock.patch.object(vault.Copy, "finish", autospec=True, side_effect=vault.Copy.finish) as finish:
+            self.assertTrue(asyncio.run(self.keeper.scrub()))
+            self.assertEqual(finish.call_count, 1)
+            self.grid.db.x("INSERT INTO resources(program_id, name, kind, env) VALUES(1, 'more', 'api', ?)",
+                           (self.grid.db.vault.seal_env({"MORE": secrets.token_hex(16)}),))
+            self.assertTrue(asyncio.run(self.keeper.scrub()))   # looks through it again
+            self.assertTrue(self.tick())
+            self.assertEqual(finish.call_count, 1)
+        self.assert_nothing_plain()
+
+    def test_a_program_that_begins_while_a_copy_is_looked_through_is_not_held_up(self):
+        self.scrubbing("grid.db")
+        real = secret_guard.Scrubber.run
+
+        async def run(scrubber, stop):
+            done = await real(scrubber, stop)
+            if isinstance(scrubber.db, vault.Copy):
+                self.grid.busy = [{"id": 1}]
+            return done
+        with mock.patch.object(vault.Copy, "finish", autospec=True, side_effect=vault.Copy.finish) as finish:
+            with mock.patch.object(secret_guard.Scrubber, "run", run):
+                self.assertFalse(asyncio.run(self.keeper.scrub()))
+            self.assertEqual(finish.call_count, 0)
+            self.grid.busy = []
+            self.keeper = secrets_keeper.Keeper(self.grid)      # also after a restart it is known that this is due
+            self.assertTrue(self.tick())
+            self.assertEqual(finish.call_count, 1)
         self.assertTrue(asyncio.run(self.keeper.scrub()))
         self.assert_nothing_plain()
 
