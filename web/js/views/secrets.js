@@ -6,6 +6,7 @@ import { add, h, button, icon, replace, busy } from '../dom.js';
 import { state, scope, on, setSecrets } from '../store.js';
 import { confirmDialog, toast, toastError } from '../modal.js';
 import { nextId } from '../forms.js';
+import { infoButton } from '../info.js';
 import { KEEP_HINT, KEEP_INFO, KEEP_TITLE, keepQuestion, secretPlace, secretsAlert, secretsSummary, webOrigin } from '../secrets-model.js';
 
 export async function refreshSecrets() {
@@ -26,33 +27,6 @@ export function initSecretsIndicator(btn, { openSettings }) {
 }
 
 /**
- * A small ⓘ and the text it opens. A real button, so that it works with a keyboard, a screen reader and touch; the text
- * is in the page, not in a tooltip. rows: [[heading, text]]. Returns {btn, panel}: the panel goes after the control.
- */
-export function infoButton(about, rows) {
-  const panel = h('div', { class: 'info-panel', id: nextId('info'), role: 'region', 'aria-label': `About: ${about}`, hidden: true },
-    h('dl', null, rows.map(([name, text]) => h('div', null, h('dt', { text: name }), h('dd', { text })))));
-  const btn = h('button', {
-    type: 'button', class: 'info-btn', text: 'ⓘ', 'aria-label': `About: ${about}`, 'aria-expanded': 'false', 'aria-controls': panel.id,
-  });
-  const show = (open) => {
-    panel.hidden = !open;
-    btn.setAttribute('aria-expanded', String(open));
-  };
-  btn.addEventListener('click', () => show(panel.hidden));
-  for (const node of [btn, panel]) {
-    node.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape' || panel.hidden) return;
-      e.preventDefault(); // not the dialog around it
-      e.stopPropagation();
-      show(false);
-      btn.focus();
-    });
-  }
-  return { btn, panel };
-}
-
-/**
  * "Keep the secrets from the program" of one resource. draft: {location, keep}. onChange runs after a confirmed change.
  * hold(work) runs the question so that the list is not loaded anew meanwhile; current() says if the draft is still the
  * one on the page. Returns {node, refresh()}; refresh after the location changed.
@@ -61,7 +35,7 @@ export function keepSwitch(draft, onChange, { hold = (work) => work(), current =
   const input = h('input', { type: 'checkbox', checked: draft.keep, id: nextId('keep') });
   const hint = h('span', { class: 'hint', id: `${input.id}-hint` });
   input.setAttribute('aria-describedby', hint.id);
-  const info = infoButton(KEEP_TITLE, KEEP_INFO);
+  const info = infoButton({ name: KEEP_TITLE, ...KEEP_INFO });
   function refresh() {
     const possible = Boolean(webOrigin(draft.location));
     input.disabled = !possible && !draft.keep;
@@ -90,7 +64,7 @@ export function keepSwitch(draft, onChange, { hold = (work) => work(), current =
       h('label', { class: 'toggle-row' },
         h('span', { class: 'switch' }, input, h('span', { class: 'switch-track' })),
         h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: KEEP_TITLE }), hint)),
-      info.btn),
+      info.button),
     info.panel);
   return { node, refresh };
 }

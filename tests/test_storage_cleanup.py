@@ -450,5 +450,52 @@ class ShownTests(CleanupCase):
         self.assertEqual([what for kind, what in seen if kind == "storage.updated"], [{"programs": [self.ada]}])
 
 
+class SecretTests(CleanupCase):
+    """A card from before the upgrade, which the scrubber has not got to yet, with a secret where it is cut."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.ctx.secrets.close()
+        self.secret = "".join("%02x" % (n * 37 % 256) for n in range(20))
+        self.db.x("INSERT INTO resources(program_id, name, kind, env) VALUES(?, 'shop', 'api', ?)",
+                  (self.ada, self.db.vault.seal_env({"SHOP_KEY": self.secret})))
+        before = "x" * (data.KEEP_CHARS - 21) + " "
+        self.card_id = self.fill.card(self.ada, 100, result=before + self.secret + "y" * 3000)
+        self.fill.message(self.ada, 95)
+
+    def assert_gone(self):
+        text = self.db.one("SELECT tool FROM messages WHERE id=?", (self.card_id,))["tool"]
+        self.assertTrue(self.short(self.card_id))
+        self.assertNotIn(self.secret[:8], text)
+        self.assertIn("[secret", text)
+
+    async def test_a_secret_is_not_cut_in_two(self):
+        self.assertIn(self.secret, self.tool(self.card_id)["result"])
+        _, result = await self.cleanup({"details": 90})
+        self.assertEqual((result["outcome"], result["removed"]["details"]["count"]), ("done", 1))
+        self.assert_gone()
+
+    async def test_nor_by_the_limit(self):
+        for _ in range(60):
+            self.fill.card(self.ada, 1, 3000)
+        self.storage.limit.unit = 1000
+        plan = await self.call("POST", "/api/storage/preview", {"limit_mb": 50})
+        self.assertGreater(plan["totals"]["details"]["count"], 0)
+        await self.call("POST", "/api/storage/limit", {"plan": plan["plan"]}, expect=202)
+        await self.job_done()
+        self.assert_gone()
+
+    async def test_while_the_secrets_are_locked_only_pictures_go(self):
+        plan = await self.preview({"details": 90})
+        with mock.patch.object(self.db.vault, "state", "locked"):
+            for days in ({"details": 90}, ALL):
+                answer = await self.call("POST", "/api/storage/preview", {"days": days}, expect=409)
+                self.assertEqual(answer["error"], storagemod.SECRETS_LOCKED)
+            await self.call("POST", "/api/storage/cleanup", {"plan": plan["plan"], "compact": False}, expect=409)
+            await self.call("POST", "/api/storage/preview", {"limit_mb": 50}, expect=409)
+            await self.preview({"pictures": 90})
+        self.assertFalse(self.short(self.card_id))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -276,12 +276,5 @@ th.file-size, th.file-time { text-align: right; }
 .secrets-view { padding: var(--s4); }
 .keep-block { margin-top: var(--s3); }
 .keep-row { display: flex; align-items: flex-start; gap: var(--s2); }
-.info-btn { flex: none; min-width: 32px; min-height: 32px; padding: 0; border: 0; background: none; color: var(--cyan); font-size: 17px; line-height: 1; }
-.info-panel { margin-top: var(--s2); padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: rgba(0, 229, 255, 0.05); font-size: 12px; }
-.info-panel dl { display: grid; gap: var(--s2); margin: 0; }
-.info-panel dt { color: var(--cyan); }
-.info-panel dd { margin: 0; line-height: 1.5; }
+.keep-block .info-panel { margin-top: var(--s2); }
 .secret-places, .secret-notes { display: grid; gap: var(--s2); margin: 0; padding-left: 18px; list-style: disc; overflow-wrap: anywhere; }
-@media (pointer: coarse) {
-  .info-btn { min-width: 44px; min-height: 44px; }
-}

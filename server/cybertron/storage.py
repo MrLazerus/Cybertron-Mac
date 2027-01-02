@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import storage_data as data
+from . import secret_guard, storage_data as data
 from .api_util import ApiError
 from .gridctl import UPGRADE_RUNNING, GridctlError
 from .storage_limit import ToolLimit
@@ -42,6 +42,8 @@ COPYING = "Cybertron is tidying its data file. This takes a few minutes. You can
 STILL_TIDYING = "Cybertron is still tidying its data file. Try again later; Settings > Storage shows how far it is."
 JOB_RUNNING = "Cybertron is still working on its data. Try again when that has finished."
 COUNTING = "Cybertron is still measuring. Try again in a moment."
+SECRETS_LOCKED = ("The stored API keys and passwords cannot be read at the moment, so the details of tool steps cannot be checked "
+                  "for them before they are shortened. Look at Settings > Stored secrets, or leave the details out.")
 PLAN_GONE = "The numbers have changed in the meantime. Look at them again."
 
 IDLE_SECONDS = 60.0                 # between two looks at whether there is something to give back
@@ -662,8 +664,11 @@ class Storage:
             return [part for program_id in ids if (part := self.limit.plan(reader, program_id, megabytes)) is not None]
         return await self._preview(Plan("limit", [], {"limit_mb": megabytes}, None), count)
 
+    def cannot_shorten(self) -> str:
+        return SECRETS_LOCKED if self.db.vault.state == "locked" else ""
+
     async def _preview(self, plan: Plan, count: Callable[[data.Reader, list[int]], list[data.Part]]) -> dict:
-        reason = self.status()["cannot"]["cleanup"]
+        reason = self.status()["cannot"]["cleanup"] or (self.cannot_shorten() if plan.kind == "limit" or "details" in plan.choice else "")
         if reason:
             raise ApiError(409, reason)
         names = {row["id"]: row["name"] or row["slug"] for row in self.db.q("SELECT id, name, slug FROM programs ORDER BY COALESCE(position, id), id")}
@@ -691,10 +696,11 @@ class Storage:
                 for what in data.WHAT}
 
     def _take_plan(self, plan_id: str, kind: str) -> Plan:
-        reason = self.status()["cannot"]["cleanup"]
+        plan = self._plans.get(plan_id)
+        details = plan is not None and any(part.what == "details" for part in plan.parts)
+        reason = self.status()["cannot"]["cleanup"] or (self.cannot_shorten() if details else "")
         if reason:
             raise ApiError(409, reason)
-        plan = self._plans.get(plan_id)
         if (plan is None or plan.kind != kind or time.monotonic() - plan.made >= PLAN_SECONDS
                 or not all(data.witness_ok(self.db.q, part) for part in plan.parts)):
             self._plans.pop(plan_id, None)
@@ -756,7 +762,8 @@ class Storage:
                 return None
             keep = data.protected(db.q, part.program_id)
             for message_id, row_id, saved, old, new in data.candidates(
-                    db.q, part.what, part.program_id, after, last, part.top_image, keep, why):
+                    db.q, part.what, part.program_id, after, last, part.top_image, keep, why,
+                    secret_guard.card_cleaner(getattr(self.ctx, "guard", None), part.program_id)):
                 if row_id not in part.rows:     # a program has worked since the preview, and no longer needs it
                     continue
                 if size and size + saved > BATCH_BYTES:

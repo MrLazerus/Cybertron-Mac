@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from cybertron import api_resources, secret_guard, secretbox, secrets_keeper, vault
@@ -648,6 +649,49 @@ class KeeperTests(VaultCase):
         self.tick()
         self.assertNotEqual(copy.read_bytes(), before)
         self.assert_nothing_plain()
+
+    def test_while_storage_works_on_the_database_it_waits(self):
+        """Also with a large write-ahead file that is left. What programs need is there at once all the same."""
+        self.grid.guard = secret_guard.Guard(self.grid.db)
+        copy = self.root / "data" / "update" / "previous.db"
+        copy.parent.mkdir(parents=True)
+        self.fill_plain(copy)
+        before = copy.read_bytes()
+        self.put_key("host")
+        for job, owed in ((object(), False), (None, True)):
+            self.grid.storage = SimpleNamespace(job=job, owed=lambda owed=owed: owed, maintenance=lambda: "")
+            with mock.patch.object(self.grid.db, "vacuum") as vacuum, mock.patch.object(self.grid.db, "checkpoint") as checkpoint:
+                self.assertFalse(self.tick())
+                self.assertFalse(asyncio.run(self.keeper.scrub()))
+            self.assertEqual((vacuum.called, checkpoint.called, copy.read_bytes() == before), (False, False, True))
+            self.assertEqual(self.grid.db.vault.state, "ready")
+            self.assertIn("old", self.grid.env)
+            self.assertEqual(self.grid.ran("secrets-adopt"), [])
+        self.grid.storage.owed = lambda: False
+        self.assertTrue(self.tick())
+        self.assertTrue(asyncio.run(self.keeper.scrub()))
+        self.assert_nothing_plain()
+
+    def test_while_the_whole_database_is_copied_nothing_is_written(self):
+        """A write would end the copying, which the user has asked for."""
+        self.put_key("host")
+        self.grid.storage = SimpleNamespace(job=object(), owed=lambda: False, maintenance=lambda: "copying")
+        self.grid.db.before_write = lambda: self.fail("something was written")
+        self.assertFalse(self.tick())
+        self.assertFalse(asyncio.run(self.keeper.scrub()))
+        self.assertEqual(self.grid.calls, [])
+        self.grid.db.before_write = None
+        # It can also begin while root records the key.
+        self.grid.storage = SimpleNamespace(job=None, owed=lambda: False, maintenance=lambda: "")
+
+        def begins():
+            self.grid.storage = SimpleNamespace(job=object(), owed=lambda: False, maintenance=lambda: "copying")
+            self.grid.db.before_write = lambda: self.fail("something was written")
+        self.grid.at_adoption = begins
+        self.assertFalse(self.tick())
+        self.assertEqual(len(self.grid.ran("secrets-adopt")), 1)
+        self.grid.at_adoption, self.grid.storage, self.grid.db.before_write = (lambda: None), None, None
+        self.assertTrue(self.tick())
 
     def test_a_copy_that_appears_later_is_found(self):
         self.put_key("host")

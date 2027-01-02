@@ -41,7 +41,7 @@ check('place', s.secretPlace({ kind: 'provider', id: 1, name: 'P', fields: ['API
   && s.secretPlace({ kind: 'resource', id: 4 }) === 'Resource 4');
 check('origin', s.webOrigin(' https://Shop.example/v1 ') === 'https://shop.example' && s.webOrigin('http://a:8080/') === 'http://a:8080'
   && ['', 'db:5432', 'ssh://a', 'https://u:p@a/', 'nonsense', null].every((x) => s.webOrigin(x) === ''));
-check('info', s.KEEP_INFO.length === 3 && /does/.test(s.KEEP_INFO[0][0]) && /changes/.test(s.KEEP_INFO[1][0]) && /undo/.test(s.KEEP_INFO[2][0]));
+check('info', ['does', 'changes', 'undo'].every((key) => s.KEEP_INFO[key].length > 20));
 check('question', s.keepQuestion(true, 'https://shop.example/x').message.includes('https://shop.example ') && /again/.test(s.keepQuestion(false, '').detail));
 check('grant', s.grantResource('secret_http_request@12-abcdef012345') === 12 && s.grantResource('secret_http_request') === null
   && s.grantResource('shell_exec') === null);
@@ -101,8 +101,8 @@ class WiringTests(unittest.TestCase):
 
     def test_the_explanation_is_a_button_outside_of_the_label_of_the_switch(self):
         text = self.read("js/views/secrets.js")
-        for part in ("'aria-expanded'", "'aria-controls': panel.id", "type: 'button', class: 'info-btn'", "'Escape'"):
-            self.assertIn(part, text)
+        self.assertIn("import { infoButton } from '../info.js';", text)       # the one that every switch has
+        self.assertIn("infoButton({ name: KEEP_TITLE, ...KEEP_INFO })", text)
         label = re.search(r"h\('label', \{ class: 'toggle-row' \},.*?hint\)\),", text, re.S).group()
         self.assertNotIn("info", label)
         self.assertIn("confirmDialog(keepQuestion(wanted", text)

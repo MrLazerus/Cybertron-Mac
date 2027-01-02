@@ -930,7 +930,8 @@ schema is the same as before, so an older version can use the database, and a ro
   says `"removed":true` for it. `history`, which the model is sent, is not touched, and neither are the newest 3 pictures
   from tools, nor an attached picture that `history` still refers to. A program with a run, also a waiting or paused one, is
   skipped and named. What a preview has counted is the most that is removed: a row that has changed, or a conversation that
-  was reset in between, ends it (`changed`).
+  was reset in between, ends it (`changed`). The values of stored secrets are taken out of a card before it is shortened: of one
+  that is cut in two, nothing could find the rest later. So while the secrets are `locked` (§13) no card is shortened.
 - *Giving space back*: `storage_shrink.py`, a child process, has three modes. `steps` is `incremental_vacuum` in small pieces.
   `full` is one `VACUUM`, which also converts a file from before this feature; only the user starts it, never an upgrade and never
   the server by itself. `finish` copies the write-ahead file back afterwards. New files are made with
@@ -2011,7 +2012,8 @@ what cannot be read. Names of what has to be entered again are then in `lost`.
 **Migration.** At the start and whenever a key arrives; in one transaction, so an interruption leaves all or nothing; again and
 again without an effect. Afterwards the database is compacted and its WAL emptied (`secure_delete` is on), when no program is working or after an
 hour. When the disk is too full for that or the file is larger than 1 GiB, it is tried again every hour, and `compacted` in `GET /api/secrets` stays
-false: unused parts of the file can then still hold older values. The same goes for a copy. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
+false: unused parts of the file can then still hold older values. The same goes for a copy. All of this also waits while the storage
+management (§4.6) works on the database or has a large write-ahead file left to copy back; while it copies the whole database, nothing is encrypted either. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
 API keys have to be entered again. The rollback of an upgrade does not need that, because it restores the database of that version.
 
 **Copies.** A database that is copied has tokens in it. The copy that the updater makes before an upgrade (§12) is never changed while the

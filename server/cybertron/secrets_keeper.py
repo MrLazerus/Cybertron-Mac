@@ -11,7 +11,8 @@ what makes the secrets unreadable everywhere else:
     5. take the values of secrets out of the conversations and logs from before (secret_guard.py)
 
 Nothing but the first half of 1 is done while an upgrade works: until it has ended, the copy from before it must stay
-what it is, and root's key must stay where it is.
+what it is, and root's key must stay where it is. While storage.py works on the database, 3 to 5 wait: both would need it
+for themselves. While it copies all of it (``maintenance``) nothing is done at all, because any write would end that.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from typing import Any
 from aiohttp import web
 
 from . import api_resources, secret_guard, teams, vault
-from .api_util import ApiError, get_ctx, json_response, read_json
+from .api_util import ApiError, get_ctx, json_response, maintenance, read_json
 from .gridctl import GridctlError
 
 log = logging.getLogger("cybertron.secrets")
@@ -90,6 +91,8 @@ class Keeper:
 
     async def _tick(self) -> bool:
         ctx, box = self.ctx, self.ctx.db.vault
+        if maintenance(ctx):
+            return False
         frozen = ctx.updates.frozen()
         if box.unlock(may_change_store=not frozen):
             self.changed()
@@ -98,7 +101,7 @@ class Keeper:
                 await self._drop_old_note()
             return False
         done = await self._env_files() if self._env_due else True
-        if ctx.updates.frozen():                # an upgrade has begun meanwhile: its copy and the database stay as they are
+        if self._held():                        # also when it has begun meanwhile: the database and its copies stay as they are
             return False
         if not box.cleaned() and time.monotonic() >= self._clean_at and self._quiet() and not box.clean():
             self._clean_at = time.monotonic() + CLEAN_AGAIN_SECONDS
@@ -111,6 +114,11 @@ class Keeper:
             return False
         await self._drop_old_note()
         return done and copies and box.store != "local"
+
+    def _held(self) -> bool:
+        """An upgrade works, or storage.py does, or a large write-ahead file is still to be copied back."""
+        storage = getattr(self.ctx, "storage", None)
+        return self.ctx.updates.frozen() or (storage is not None and (storage.job is not None or storage.owed()))
 
     async def _drop_old_note(self) -> None:
         """Root has noted a key that was handed over and then never used here. If that key is lost, no other one would be
@@ -145,12 +153,14 @@ class Keeper:
             if own and not copies:
                 return False
             # That the data key is encrypted with this key has to be on the disk before root deletes the other one.
-            if ctx.updates.frozen() or not ctx.db.checkpoint():
+            if self._held() or not ctx.db.checkpoint():
                 return False
             await ctx.gridctl.run("secrets-adopt", key_id)
         except GridctlError as exc:
             self._note("the key for the stored secrets could not be recorded yet: %s" % exc)
             return not own
+        if maintenance(ctx):                    # root has done it; that is noted here the next time
+            return False
         self._adopted = key_id
         box.root_is_done()
         return True
@@ -167,13 +177,13 @@ class Keeper:
 
     async def scrub(self) -> bool:
         """Take the values of secrets out of the conversations and logs that are stored already, here and in the copies
-        that the updater keeps. True when that is done. Stops as soon as an upgrade begins."""
-        ctx, frozen = self.ctx, self.ctx.updates.frozen
-        if not frozen() and not secret_guard.Scrubber(ctx.db, ctx.guard).done():
-            await secret_guard.Scrubber(ctx.db, ctx.guard).run(frozen)
+        that the updater keeps. True when that is done. Stops as soon as an upgrade or storage.py begins."""
+        ctx, held = self.ctx, self._held
+        if not held() and not secret_guard.Scrubber(ctx.db, ctx.guard).done():
+            await secret_guard.Scrubber(ctx.db, ctx.guard).run(held)
         good = True
         for path in [Path(path) for path in self._copies]:
-            if frozen():
+            if held():
                 return False
             try:
                 good = await self._scrub_copy(path) and good
@@ -183,17 +193,17 @@ class Keeper:
                     good = False
                 else:
                     self._copies.pop(str(path), None)       # the updater has deleted it, also while this was at work
-        return good and not frozen()
+        return good and not held()
 
     async def _scrub_copy(self, path: Path) -> bool:
-        ctx, frozen = self.ctx, self.ctx.updates.frozen
+        ctx = self.ctx
         if self._copies.get(str(path)) != self._stamp(path):
             return False
         with contextlib.closing(vault.Copy(path)) as copy:
             work = secret_guard.Scrubber(copy, ctx.guard)
             if work.done():
                 return True
-            if not self._quiet() or not await work.run(frozen):
+            if not self._quiet() or not await work.run(self._held):
                 return False
             ctx.db.vault.compact_copy(copy)
         self._copies[str(path)] = self._stamp(path)
@@ -224,6 +234,8 @@ class Keeper:
             return False
         done = True
         for program in programs:
+            if maintenance(ctx):
+                return False
             text = api_resources.program_env_text(ctx, program["id"])
             if not behind and program["id"] not in ctx.env_dirty and (where.get(program["slug"]) == "run" or
                                                                       (not text and where.get(program["slug"]) != "etc")):

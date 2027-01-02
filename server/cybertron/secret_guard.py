@@ -197,6 +197,15 @@ def _json_cell(red: Redactor, text: str) -> str:
         return red.text(text)
 
 
+def card_cleaner(guard: Guard | None, program_id: int) -> Callable[[str], str]:
+    """For storage.py, before it shortens a stored tool card: of a secret that is cut in two, ``Scrubber`` would not
+    recognise the half that stays."""
+    def clean(text: str) -> str:
+        red = guard.of(program_id) if guard is not None else NOTHING
+        return _json_cell(red, text) if red.found_in(text) else text
+    return clean
+
+
 def _history_cell(red: Redactor, text: str) -> str:
     try:
         msg = json.loads(text)

@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from . import storage_data as data
+from . import secret_guard, storage_data as data
 
 log = logging.getLogger("cybertron.storage")
 
@@ -97,7 +97,7 @@ class ToolLimit:
         if total.rest:
             total.rest -= 1
             return
-        if self.storage.maintenance() or self.storage._upgrade() or self.storage.job is not None:
+        if self.storage.maintenance() or self.storage._upgrade() or self.storage.job is not None or self.storage.cannot_shorten():
             return
         if not total.fresh:
             total.bytes, total.added = None, 0
@@ -141,7 +141,8 @@ class ToolLimit:
                 return
             keep = data.protected(db.q, program_id)
             for message_id, row_id, saved, old, new in data.candidates(
-                    db.q, "details", program_id, total.upto, last, 0, keep, "limit"):
+                    db.q, "details", program_id, total.upto, last, 0, keep, "limit",
+                    secret_guard.card_cleaner(getattr(self.storage.ctx, "guard", None), program_id)):
                 if done >= STEP_CARDS or time.monotonic() > until or total.bytes <= self.bytes * TARGET:
                     break
                 if data.change(db, "details", row_id, old, new):

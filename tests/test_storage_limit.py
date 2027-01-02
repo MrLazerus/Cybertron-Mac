@@ -122,6 +122,25 @@ class StepTests(LimitCase):
         self.assertEqual(self.short()[3:10], [True] * 7)            # the next run may, until it is below 90 %
         self.assertLess(self.total(), 90_000)
 
+    async def test_a_stored_secret_is_not_cut_in_two(self):
+        """In a card that the scrubber has not got to yet. While the secrets are locked nobody can tell where one is."""
+        await self.ctx.secrets.close()
+        secret = "".join("%02x" % (n * 37 % 256) for n in range(20))
+        self.db.x("INSERT INTO resources(program_id, name, kind, env) VALUES(?, 'shop', 'api', ?)",
+                  (self.ada, self.db.vault.seal_env({"SHOP_KEY": secret})))
+        await self.switch_on()
+        first = self.fill.card(self.ada, 1, run=1, result="x" * 180 + " " + secret + "y" * 3000)
+        with mock.patch.object(self.db.vault, "state", "locked"):
+            for _ in range(60):
+                await self.step(run=2)
+            self.assertNotIn(True, self.short())
+        for _ in range(5):
+            await self.step(run=3)
+        text = self.db.one("SELECT tool FROM messages WHERE id=?", (first,))["tool"]
+        self.assertIn("trimmed", json.loads(text))
+        self.assertNotIn(secret[:8], text)
+        self.assertIn("[secret", text)
+
     async def test_the_sum_survives_a_step_while_it_is_made(self):
         await self.switch_on()
         first = self.fill.card(self.ada, 0, 10_000)

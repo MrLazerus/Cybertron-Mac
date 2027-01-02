@@ -271,9 +271,10 @@ def window(q: Query, program_id: int, after: int, upto: int) -> int | None:
 
 
 def candidates(q: Query, what: str, program_id: int, after: int, last: int, top_image: int, keep: Protected,
-               why: str = "cleanup") -> Iterator[tuple[int, int, int, str, str]]:
+               why: str = "cleanup", clean: Callable[[str], str] = str) -> Iterator[tuple[int, int, int, str, str]]:
     """(message, row to change, bytes that go, old text, new text) for the messages after ``after`` up to
-    ``last``, oldest first. The texts are only there for a tool card."""
+    ``last``, oldest first. The texts are only there for a tool card. ``clean`` takes the values of secrets out of
+    one before it is shortened; a preview, which only counts, does without."""
     if what == "pictures":
         for row in q("SELECT id, LENGTH(image) AS n FROM messages WHERE program_id=? AND id>? AND id<=? AND image IS NOT NULL "
                      "ORDER BY id", (program_id, after, last)):
@@ -289,7 +290,7 @@ def candidates(q: Query, what: str, program_id: int, after: int, last: int, top_
                      "LENGTH(CAST(tool AS BLOB))>? ORDER BY id", (program_id, after, last, WORTH_BYTES)):
             if row["id"] in keep.cards:
                 continue
-            short = shorten_card(row["tool"], why)
+            short = shorten_card(clean(row["tool"]), why)
             if short is not None:
                 saved = len(row["tool"].encode("utf-8", "replace")) - len(short.encode("utf-8", "replace"))
                 yield row["id"], row["id"], saved, row["tool"], short

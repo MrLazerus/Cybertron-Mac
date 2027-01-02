@@ -443,6 +443,7 @@ class Database:
 
     def vacuum(self) -> None:
         """Write the file anew, without what is left over in it."""
+        self._announce_write()
         with self._lock:
             self._conn.execute("VACUUM")
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

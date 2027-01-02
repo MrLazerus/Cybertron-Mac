@@ -107,6 +107,7 @@ class CompatTests(unittest.TestCase):
                                  [(m["id"], m["content"], (m["tool"] or {}).get("result")) for m in chat])
                 short = next(m["tool"] for m in seen if (m["tool"] or {}).get("name") == "file_write")
                 self.assertIn("more characters removed to save space", short["args"]["content"])
+                check_compat.enter_key_again(port, self.old)
                 run_program(port, program, "old-two")
                 second = new_program(port, "Ben", made.get("provider", made)["id"])
                 run_program(port, second, "old-ben")
