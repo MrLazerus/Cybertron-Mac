@@ -296,9 +296,7 @@ away, leave the Mac logged in and the grid running.
 
 ## Use GPU
 
-Programs can ask to train a model on this Mac's GPU. **It is not in this version yet**: the two lists
-below are empty, so Settings says so and nothing can be installed. This section describes the part on
-the Mac.
+Programs can ask to train a model on this Mac's GPU. This section describes the part on the Mac.
 
 It is turned on in the UI (Settings > Use GPU), with no terminal and no password. Every job still
 asks first. It needs an Apple chip and 16 GB of memory.
@@ -357,7 +355,7 @@ the witness lines.
 
 Both are part of a release and of its signature. Nothing outside them is ever downloaded. Every
 `size` (bytes) and `sha256` has to be taken from the file itself, never from a web page. `released`
-is `true` once that was done for every file. Then Settings offers Use GPU.
+stays `false` until that was done for every file and a real Mac passed `gpu test`. Then Settings offers Use GPU.
 
 `gpu-install.json` has two lists, `install` and `converter`, of
 
