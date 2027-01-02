@@ -354,7 +354,8 @@ def test_a_key_of_a_provider_never_goes_out(data_dir, mock_llm):
             want = (await chat(g, said, {**args, "path": "~/code/k.txt"} if name == "write_file" else {"command": args["command"]})).action
             got = await g.say(tool(name, **args) + "!say ok")
             shown = tools_of(got)[-1]
-            assert want == "block" and shown["status"] == "denied", (name, want, shown)
+            assert want == "block" and shown["status"] in ("denied", "error"), (name, want, shown)
+            # Since stored secrets, the Code tab takes the key out before it judges, and refuses the marker it left.
             assert KEY not in shown["result"]
         assert did(g) == []
     run(data_dir, scenario)
