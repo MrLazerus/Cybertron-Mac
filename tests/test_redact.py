@@ -221,6 +221,11 @@ class WhichTests(unittest.TestCase):
         for one in ("${SHOP_API_KEY}", "$SHOP_API_KEY", "{your_api_key}", "{{ shop_api_key }}", "<your-api-key>", "%SHOP_API_KEY%"):
             self.assertEqual(self.names(FEED_URL="https://x.example.com/?api_key=" + quote(one)), {}, one)
         self.assertEqual(self.names(FEED_URL="https://x.example.com/?compass=northwest&bypass=sometimes"), {})
+        word = fake_key()
+        for name in ("authorization", "authorizationToken", "auth_mode_key", "author_token"):
+            self.assertEqual(list(self.names(FEED_URL="https://x.example.com/?%s=%s" % (name, word))), [word], name)
+        word = "$uper" + secrets.token_hex(6)
+        self.assertIn(word, self.names(FEED_URL="https://x.example.com/?password=" + quote(word)))
         for name in ("pass", "db_pass", "dbPass", "PASS"):
             self.assertEqual(len(self.names(FEED_URL="https://x.example.com/?%s=northwest" % name)), 1, name)
 

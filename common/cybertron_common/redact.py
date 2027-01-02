@@ -40,12 +40,12 @@ _EVERYDAY = frozenset((
     "x-oauth-basic", "x-access-token", "x-token-auth"))         # what stands next to a token in a URL
 _TOKEN = re.compile(r"[\w.~+/=:-]{16,}", re.ASCII)
 _WORD_PART = re.compile(r"[a-z]+\d{0,4}|[A-Z][a-z]+\d{0,4}|[A-Z]{1,8}\d{0,4}|\d{1,4}")
-_PLACEHOLDER = re.compile(r"\$?\{+[^{}]*\}+|\$\(?\w+\)?|<[^<>]*>|%\w+%")     # in the text of a program or a manual
+_PLACEHOLDER = re.compile(r"\$?\{+[^{}]*\}+|\$\(?[A-Z_][A-Z0-9_]*\)?|<[^<>]*>|%\w+%")     # in the text of a program or a manual
 # Parameters of a URL, in small letters and digits only: what is always a secret, and what only sounds like one.
 _SECRET_PARAMETER = re.compile(
     r"(?:password|passwd|passphrase|pwd|secret|token|credentials?|signature|jwt|bearer)$|^sig$|"
     r"(?:api|app|access|secret|private|auth|account|client|master|service|subscription|license|signing|encryption|shared|webhook)key$")
-_NO_SECRET_PARAMETER = re.compile(r"^auth(?:source|mechanism|type|method|mode|or)|^(?:token|key)type$|(?:page|continuation|sync)token$|"
+_NO_SECRET_PARAMETER = re.compile(r"^auth(?:source|mechanism|type|method|mode)$|^authors?(?:id|name)?$|^(?:token|key)type$|(?:page|continuation|sync)token$|"
                                   r"(?:sort|order|primary|partition|group|cache)key$|keywords?$|algorithm$|signedheaders$")
 _PATH = re.compile(r"(?:~|/(?:home|root|etc|opt|var|usr|run|tmp|srv|mnt|media|data))(?:/[^/\s]+)+/?")
 # What the server and programd write where they have cut a text (the same marks as in team_tools.py).
