@@ -1279,6 +1279,17 @@ anything from a download. How a release is made: `docs/RELEASING.md`.
 | `manifest.json.sig` | its signature: `ssh-keygen -Y sign -n cybertron-release`, at most 4 KB |
 | `manifest.json.sig2` | optional, by a second key, to change keys. One valid signature is enough |
 
+**The files for the computer.** What runs outside the VM (the launcher, `hostgpu/`, the two lists of Use GPU) is in the tarball twice:
+as source, and as `hostgpu/host-bundle.tar` with `hostgpu/host-bundle.tar.sig`, which an upgrade puts into `/opt/cybertron/hostgpu/`.
+To the updater they are ordinary files, covered by the signed manifest like all others. The computer does not trust the VM, so
+it checks the bundle's own signature: the same key and identity, but the namespace `cybertron-host-bundle`, so that neither
+signature can stand in for the other. The `.sig` holds one signature, or two, one after the other, during a change of keys. One valid one is enough.
+
+`make_release.py` makes the bundle from the tagged commit. The same release gives the same bytes: USTAR, sorted names, no times, no owners,
+ordinary files only. `VERSION` in it is the version of the release. Which files go in is a closed list for each edition
+(`host_name`); a file in `hostgpu/` or in the folder of the edition that no rule knows stops the release until somebody has
+decided about it. A release without a `hostgpu/` folder has no bundle and is made in one round as before.
+
 ```json
 {"schema": 1, "repo": "MrLazerus/Cybertron-Mac", "edition": "mac", "tag": "v0.2.0", "version": "0.2.0",
  "commit": "<40 hex>", "released_at": "2027-01-10T12:00:00Z", "expires_at": "2027-07-09T12:00:00Z",
@@ -1670,8 +1681,27 @@ An Off that comes while Use GPU is being turned on, by the owner or by itself af
 **After a restart or an upgrade.** `gpu_was_on` is the owner's wish and ends only with their own Off or Stop. Once per start of the
 server, after the computer was heard, it leaves `on` by itself when nothing is in the way and all that the list names is installed
 already; something new to install is a new question. The audit log says so. If the installed version brought newer files for the
-computer (`/opt/cybertron/hostgpu/host-bundle.tar` and `.sig`), it asks with `host-update` first. The computer fetches them with
-`gpu-host-bundle` and checks the signature against its own list of keys.
+computer (`/opt/cybertron/hostgpu/host-bundle.tar` and `.sig`), it asks with `host-update` first. That also happens when Use GPU stayed on,
+but not while a job runs or waits, and never with older files than the computer has.
+The computer fetches them with `gpu-host-bundle`: a tar of exactly two files. The Mac uses them only when the signature is by a
+key it has, the SHA-256 is the one in the request, every name is on its own list, nothing is missing, no entry is a link or a
+folder, and the version is not older than its own. Everything is unpacked and checked in a folder beside the installed files first.
+An interruption before that folder is complete changes nothing; after it, the next start of the helper finishes the upgrade.
+
+- **Turning on again.** The launcher keeps the wish itself as well, so this also works after `cybertron upgrade` in the terminal. It
+  turns Use GPU on only when its own test passes, and tries at most three times, again only when the connection was the
+  problem. Jobs that were approved go on; no other job starts. If the list of what is installed changed, it installs nothing and
+  stays off with the reason `changed`, and the page asks.
+- **Keys on the computer** follow the rule of the updater (§12). A signed bundle may bring a new `release-signers`, but that list must
+  accept this very bundle. An upgrade by hand keeps the installed keys unless `--replace-release-key SHA256:...` names exactly
+  those in the folder.
+- **Locked and off:** no request reaches the computer, `host-update` included. The files then come with the installer or `cybertron
+  upgrade`, or with the next start of Cybertron after `gpu unlock`.
+- **What a job had saved** stays for 7 days after it failed or was cancelled, counts towards the limit of the workspace, and is then
+  removed, with an entry in the log (`job.saves_removed`). This happens while the service runs. Processes that a crash of the service
+  left behind are ended when it starts.
+- **Windows:** the release has a signed bundle too, but the Windows helper does not offer `host-update` yet. There the files come with
+  `Install-Cybertron.ps1`.
 
 **Programs never get a GPU device.** Jobs run outside the programs' machine; no GPU is ever passed into the grid, on any platform. This
 holds for a container too, should there be one, and a later Windows or Linux backend has to run its jobs in an environment of its own.

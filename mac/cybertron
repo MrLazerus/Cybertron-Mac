@@ -25,10 +25,13 @@
 #              state, sizes, UI health, memory use.
 #   open       [--print]               Open the UI in a browser window.
 #   upgrade    [--fast] [--restart-programs] [--allow-downgrade] [--verbose] [--yes]
+#              [--replace-release-key SHA256:...]
 #              Copy this checkout into the VM again and re-provision.
 #              --fast skips apt. Programs, data and settings are kept. Do not change
 #              the grid by hand while it runs. A checkout older than the installed
 #              version is refused; --allow-downgrade (also for install) installs it.
+#              The keys that upgrades in the web UI are checked with stay as they are, unless
+#              --replace-release-key names those of this checkout (README: Updating).
 #   resources  [--cpus N] [--memory GB] [--disk GB] [--suggest [--programs N]]
 #              [--force] [--yes]
 #              Show or change the VM's size (restarts the grid; the disk only grows).
@@ -451,7 +454,12 @@ hw_read() {
     HW_RAM_GB="$(( $(sysctl -n hw.memsize 2>/dev/null || echo 8589934592) / 1073741824 ))"
 }
 
-free_gb() { df -k "$HOME" 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1048576 }'; }
+# free_gb [FOLDER]: on the disk of that folder, or of Cybertron's own (which may not be there yet).
+free_gb() {
+    local at="${1:-$CT_HOME}"
+    while [ ! -e "$at" ]; do at="$(dirname "$at")"; done
+    df -k "$at" 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1048576 }'
+}
 
 preflight() {
     local major hv free
@@ -861,6 +869,21 @@ provision() {
 # ---------------------------------------------------------------------------
 xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
 
+# install_release_keys: the same rule as in the VM (trust_install in vm/cybertron-update). An upgrade by
+# hand keeps the keys that are installed; they change with a signed upgrade, or when the owner names them.
+REPLACE_KEY=""
+install_release_keys() {
+    local old new
+    [ -f "$REPO/vm/release-signers" ] || return 0
+    new="$(gpu_keys "$REPO/vm/release-signers")" || new=""
+    old="$(gpu_keys "$SHARE_DIR/release-signers")" || old=""
+    if [ -z "$REPLACE_KEY" ] && [ -n "$old" ] && [ "$old" != "$new" ]; then
+        warn "this folder has other release keys than this Mac. The installed ones stay. To take over the new ones, compare their fingerprints with the published ones first, then run: $(cli_hint) upgrade --replace-release-key SHA256:..."
+        return 0
+    fi
+    cp -f "$REPO/vm/release-signers" "$SHARE_DIR/release-signers.new" && mv -f "$SHARE_DIR/release-signers.new" "$SHARE_DIR/release-signers"
+}
+
 install_cli() {
     mkdir -p "$BIN_DIR" "$SHARE_DIR" "$LOG_DIR" || die 1 "cannot create $CT_HOME"
     if [ "$REPO/mac/cybertron" != "$BIN_DIR/cybertron" ]; then
@@ -873,7 +896,7 @@ install_cli() {
     done
     # An upgrade from the page that was not finished is older than what is installed here.
     rm -rf "$GPU_STAGE"
-    [ -f "$REPO/vm/release-signers" ] && cp -f "$REPO/vm/release-signers" "$SHARE_DIR/release-signers"
+    install_release_keys
     if [ -d "$REPO/hostgpu/cybertron_hostgpu" ]; then
         local code="$SHARE_DIR/.hostgpu.$$"
         rm -rf "$code"
@@ -1427,6 +1450,7 @@ GPU_BACKEND="mac-mlx"
 # A test hook: it lets the downloads come from a local server. Sizes and SHA-256 count all the same.
 GPU_PROTO="${CYBERTRON_GPU_PROTO:-=https}"
 GPU_BUNDLE="host-bundle.tar"
+GPU_BUNDLE_BYTES=67108864
 GPU_BUNDLE_NAMESPACE="cybertron-host-bundle"        # a signature made for anything else does not count
 GPU_SIGNER="release@cybertron"
 GPU_MIN_MEMORY_GB=16
@@ -1437,7 +1461,7 @@ GPU_SHOW=0              # 1: progress is shown in this terminal
 GPU_SAID=""             # the last answer of the VM, already looked at
 GPU_FAILED=""           # why the last piece of work failed (a word of hostgpu.FAILURES)
 GPU_WORKER=""
-GPU_CALL=""
+GPU_CALL=""; GPU_GUARD=""; GPU_NAP=""; GPU_CURL=""      # what runs beside this shell: see gpu_stop_calls
 
 gpu_dirs() { mkdir -p "$GPU_RUN" "$GPU_DIR/counts" "$LOG_DIR" && chmod 700 "$GPU_DIR" "$GPU_RUN"; }
 # The pid of the shell that asks, also in a subshell ($$ is the pid of the script there).
@@ -1445,7 +1469,14 @@ gpu_self() { exec sh -c 'printf "%s" "$PPID"'; }
 gpu_sha() { shasum -a 256 "$1" 2>/dev/null | awk '{ print $1 }'; }
 gpu_size() { wc -c < "$1" 2>/dev/null | tr -d ' '; }
 # A sleep that a signal ends at once.
-gpu_nap() { sleep "$1" & wait "$!" 2>/dev/null; }
+gpu_nap() { sleep "$1" & GPU_NAP=$!; wait "$GPU_NAP" 2>/dev/null; GPU_NAP=""; }
+# gpu_stop_calls: when this shell is ended: nothing it started beside itself stays.
+gpu_stop_calls() {
+    local pid
+    for pid in "$GPU_CALL" "$GPU_GUARD"; do [ -z "$pid" ] || kill -TERM -- "-$pid" 2>/dev/null; done
+    for pid in "$GPU_NAP" "$GPU_CURL"; do [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null; done
+    return 0
+}
 
 # is_hex COUNT TEXT. The digits are written out: a range such as a-f follows the language settings.
 is_hex() {
@@ -1501,18 +1532,18 @@ gpu_count() {
 # gpu_raw SECONDS BYTES FILE WORD...: one gridctl word; standard input is passed on. At most BYTES
 # and one more go into FILE, and after SECONDS the call and all it started is ended.
 gpu_raw() {
-    local seconds="$1" bytes="$2" file="$3" guard rc
+    local seconds="$1" bytes="$2" file="$3" rc
     shift 3
     set -m          # a process group for each of the two
     ( trap - EXIT TERM INT; guest sudo "$GPU_GRIDCTL" "$@" 2>/dev/null | head -c "$((bytes + 1))" > "$file"
       exit "${PIPESTATUS[0]}" ) <&0 &
     GPU_CALL=$!
     ( trap - EXIT TERM INT; sleep "$seconds"; kill -TERM -- "-$GPU_CALL"; sleep 2; kill -KILL -- "-$GPU_CALL" ) >/dev/null 2>&1 </dev/null &
-    guard=$!
+    GPU_GUARD=$!
     set +m
     { wait "$GPU_CALL"; } 2>/dev/null; rc=$?
-    { kill -TERM -- "-$guard"; wait "$guard"; } 2>/dev/null
-    GPU_CALL=""
+    { kill -TERM -- "-$GPU_GUARD"; wait "$GPU_GUARD"; } 2>/dev/null
+    GPU_CALL=""; GPU_GUARD=""
     return "$rc"
 }
 
@@ -1562,6 +1593,23 @@ gpu_ask_link() {
     case "$(gpu_said on)" in true) GPU_LINKED=true ;; false) GPU_LINKED=false ;; *) return 1 ;; esac
 }
 
+# gpu_lock_inside on|off: the lock of this Mac, for the page. A lock that an administrator set inside stays:
+# only one of our own (then there is the file locked-inside) is taken away again.
+gpu_lock_inside() {
+    local mark="$GPU_DIR/locked-inside"
+    if [ "$1" = off ]; then
+        [ -e "$mark" ] || return 0
+        gpu_call 30 4096 feature-lock gpu off </dev/null && rm -f "$mark"
+        return
+    fi
+    if [ ! -e "$mark" ]; then
+        gpu_call 30 4096 feature-lock </dev/null || return 1
+        [ "$(gpu_said locks.gpu)" = false ] || return 0
+        touch "$mark" || return 1
+    fi
+    gpu_call 30 4096 feature-lock gpu on </dev/null
+}
+
 # --- what this Mac says ------------------------------------------------------
 
 gpu_table() { share_file gpu-install.json; }
@@ -1575,11 +1623,11 @@ gpu_number() { case "$1" in ''|*[!0-9.]*|.*|*.|*.*.*) printf '0' ;; *) printf '%
 gpu_released() { [ "$(gpu_tbl "$(gpu_table)" released)" = true ] && [ "$(gpu_tbl "$(gpu_table)" format)" = 1 ]; }
 
 # gpu_closed WHO: prints locked or halted when that keeps WHO from turning it on. The owner's own
-# lock does not bind the terminal; the administrator's does. A lock comes first: it also keeps the
+# lock does not bind the terminal, nor what was on before an upgrade there; the administrator's does. A lock comes first: it also keeps the
 # page from ending a halt.
 gpu_closed() {
     if [ -e "$GPU_ADMIN_LOCK" ]; then printf 'locked'
-    elif [ -e "$GPU_DIR/LOCK" ] && [ "$1" != terminal ]; then printf 'locked'
+    elif [ -e "$GPU_DIR/LOCK" ] && [ "$1" != terminal ] && [ "$1" != upgrade ]; then printf 'locked'
     elif [ -e "$GPU_DIR/HALT" ]; then printf 'halted'
     fi
 }
@@ -1676,14 +1724,31 @@ gpu_make_offer() {
 
 gpu_new_nonce() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$GPU_RUN/nonce"; }
 
+# gpu_ended WHO: why it is off, for the server, until it is turned on again: "owner" when somebody ended it at
+# this Mac (then the server does not turn it on again by itself), "failed" when it went away by itself. What
+# the page asked for the server knows, and a program with sudo or an upgrade has a message of its own.
+gpu_ended() {
+    case "$1" in
+        page) rm -f "$GPU_DIR/ended" ;;
+        terminal|lock|stop|stop-all|uninstall) printf 'owner' > "$GPU_DIR/ended" ;;
+        sudo|upgrade|test) ;;
+        *) [ -e "$GPU_DIR/COMEBACK" ] || [ "$(cat "$GPU_DIR/ended" 2>/dev/null)" = owner ] || printf 'failed' > "$GPU_DIR/ended" ;;
+    esac
+    return 0
+}
+
 # gpu_tell_beside: the nonce a request has to carry, and a sign of life.
 gpu_tell_beside() {
-    local free vm
+    local free vm file ended rc
     free="$(free_gb)"; is_uint "$free" || free=0
     vm="$(vm_sizes | awk '{ print $2 }')"; is_uint "$vm" || vm=0
-    printf '{"nonce": "%s", "free_gb": %s, "memory_in_use_gb": %s, "helper": true}' "$(cat "$GPU_RUN/nonce")" "$free" \
-        "$((vm + $(llm_reserve_gb)))" > "$GPU_RUN/beside.json"
-    gpu_tell beside "$GPU_RUN/beside.json"
+    ended="$(cat "$GPU_DIR/ended" 2>/dev/null)"; case "$ended" in owner|failed) ;; *) ended="" ;; esac
+    file="$(mktemp "$GPU_RUN/.beside.XXXXXX")" || return 1          # the helper and its worker may both be at it
+    printf '{"nonce": "%s", "free_gb": %s, "memory_in_use_gb": %s, "helper": true, "ended": "%s"}' "$(cat "$GPU_RUN/nonce")" \
+        "$free" "$((vm + $(llm_reserve_gb)))" "$ended" > "$file"
+    gpu_tell beside "$file"; rc=$?
+    rm -f "$file"
+    return "$rc"
 }
 
 # gpu_progress PHASE DONE TOTAL [FAILURE [DETAIL]]: for the page, and for the terminal with GPU_SHOW.
@@ -1720,6 +1785,7 @@ gpu_failure_text() {
         halted) printf 'Use GPU was stopped for safety. Allow it again first: %s gpu clear' "$(cli_hint)" ;;
         limit) printf 'this was tried too often. Try again later.' ;;
         connection) printf 'Cybertron could not connect the GPU part with the programs.' ;;
+        changed) printf 'what would be installed has changed. Look at the list again: %s gpu on' "$(cli_hint)" ;;
         signature) printf 'the files of this upgrade could not be confirmed, so they were not used.' ;;
         *) printf 'something went wrong. See: %s gpu log' "$(cli_hint)" ;;
     esac
@@ -1791,10 +1857,10 @@ gpu_kill_service() {
     return 0
 }
 
-# gpu_say_off STATE REASON: what the service would have written, when it cannot any more.
+# gpu_say_off STATE REASON [WHO]: what the service would have written, when it cannot any more.
 gpu_say_off() {
-    printf '{"state": "%s", "reason": %s, "since": "%s", "session": "", "job": "", "program": "", "paused_by": "", "paused_why": ""}' \
-        "$1" "$(json_str "$2")" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$GPU_DIR/state.json.new" &&
+    printf '{"state": "%s", "reason": %s, "since": "%s", "session": "", "by": "%s", "job": "", "program": "", "paused_by": "", "paused_why": ""}' \
+        "$1" "$(json_str "$2")" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${3:-}" > "$GPU_DIR/state.json.new" &&
         mv -f "$GPU_DIR/state.json.new" "$GPU_DIR/state.json"
 }
 
@@ -1807,7 +1873,7 @@ gpu_service_end() {
     while [ -n "$(gpu_service_pid)" ] && [ "$waited" -lt 10 ]; do sleep 0.5; waited=$((waited + 1)); done
     if [ -n "$(gpu_service_pid)" ]; then
         gpu_kill_service
-        gpu_say_off "$( [ "$1" = stop-all ] && printf halted || printf off)" "The GPU part did not answer, so it was ended."
+        gpu_say_off "$( [ "$1" = stop-all ] && printf halted || printf off)" "The GPU part did not answer, so it was ended." "$1"
         gpu_note service.killed "The GPU part did not answer, so it was ended." "$1"
     fi
     return 0
@@ -1852,19 +1918,31 @@ gpu_disconnect() {
 
 # --- one thing at a time, and Off wins -------------------------------------------
 
-# gpu_claim FILE: this shell holds FILE from now on. One whose holder is gone is taken over.
+# gpu_claim FILE: this shell holds FILE from now on. One whose holder is gone is taken over. A link is made
+# in one step and only when there is none yet, so FILE is never there without its number.
 gpu_claim() {
-    local me holder try=0
+    local me holder mine rc=1 try=0
     me="$(gpu_self)"
-    while [ "$try" -lt 3 ]; do
-        ( set -C; printf '%s\n' "$me" > "$1" ) 2>/dev/null && return 0
+    mine="$(mktemp "$1.XXXXXX")" && printf '%s\n' "$me" > "$mine" || return 1
+    while [ "$try" -lt 10 ]; do
+        ln "$mine" "$1" 2>/dev/null && { rc=0; break; }
         holder="$(cat "$1" 2>/dev/null)"
-        [ "$holder" = "$me" ] && return 0
+        [ "$holder" = "$me" ] && { rc=0; break; }
         if is_uint "$holder" && kill -0 "$holder" 2>/dev/null &&
-            case "$(ps -ww -o command= -p "$holder" 2>/dev/null)" in *cybertron*) true ;; *) false ;; esac; then return 1; fi
-        rm -f "$1"; try=$((try + 1))
+            case "$(ps -ww -o command= -p "$holder" 2>/dev/null)" in *cybertron*) true ;; *) false ;; esac; then break; fi
+        # One at a time takes over, and only from the holder it looked at: another may have been faster.
+        if ln "$mine" "$1.over" 2>/dev/null; then
+            [ "$(cat "$1" 2>/dev/null)" = "$holder" ] && mv -f "$mine" "$1" && rc=0
+            rm -f "$1.over"
+            [ "$rc" -ne 0 ] || break
+        else
+            find "$1.over" -mmin +1 -delete 2>/dev/null         # of one that was ended in the middle of it
+            sleep 0.1
+        fi
+        try=$((try + 1))
     done
-    return 1
+    rm -f "$mine"
+    return "$rc"
 }
 gpu_release() { [ "$(cat "$1" 2>/dev/null)" = "$(gpu_self)" ] && rm -f "$1"; return 0; }
 
@@ -1872,6 +1950,13 @@ gpu_release() { [ "$(cat "$1" 2>/dev/null)" = "$(gpu_self)" ] && rm -f "$1"; ret
 gpu_off_count() { local n; n="$(cat "$GPU_DIR/off-mark" 2>/dev/null)"; is_uint "$n" && printf '%s' "$n" || printf '0'; }
 # gpu_still: may the work go on?
 gpu_still() { [ "$(gpu_off_count)" = "$GPU_MARK" ] && [ -z "$(gpu_closed "$GPU_WHO")" ]; }
+
+# gpu_sweep: what an install or a download that was ended had begun. Only for who holds busy.
+gpu_sweep() {
+    [ "$(cat "$GPU_RUN/busy" 2>/dev/null)" = "$(gpu_self)" ] || return 0
+    rm -rf "$GPU_DIR"/.model.* "$GPU_DIR"/.unpack.* "$GPU_DOWNLOADS"/.wheels.* "$GPU_DOWNLOADS"/.new.*
+    return 0
+}
 
 # gpu_end_work: ends an install, a download, a test or a turning-on that is under way, and all it started.
 gpu_end_work() {
@@ -1892,8 +1977,9 @@ gpu_end_work() {
     if [ "$waited" -ge 20 ]; then
         if [ "$(ps -o pgid= -p "$holder" 2>/dev/null | tr -d ' ')" = "$holder" ]; then kill -KILL -- "-$holder" 2>/dev/null
         else kill -KILL "$holder" 2>/dev/null; fi
+        sleep 0.25
     fi
-    rm -f "$GPU_RUN/busy"
+    if gpu_claim "$GPU_RUN/busy"; then gpu_sweep; gpu_release "$GPU_RUN/busy"; fi
     return 0
 }
 
@@ -1902,8 +1988,11 @@ gpu_turn_off() {
     local was=0
     gpu_dirs || return 1
     printf '%s\n' "$(($(gpu_off_count) + 1))" > "$GPU_DIR/off-mark.new" && mv -f "$GPU_DIR/off-mark.new" "$GPU_DIR/off-mark"
-    [ "${2:-}" = --keep-jobs ] || rm -f "$GPU_DIR/COMEBACK"
+    case "${2:-} $1" in "--keep-jobs "*|*" ended") ;; *) rm -f "$GPU_DIR/COMEBACK" ;; esac
+    # Jobs kept over an upgrade end too, also when no service runs to do it now (ENDS_JOBS in service.py).
+    case "${2:-} $1" in " page"|" terminal"|" lock"|" stop"|" stop-all"|" sudo"|" uninstall") touch "$GPU_RUN/end-jobs" ;; esac
     gpu_end_work
+    gpu_ended "$1"
     gpu_is_on && was=1
     gpu_service_end "$@"
     if [ "$was" -eq 1 ] || [ -e "$GPU_RUN/linked" ]; then gpu_disconnect; fi
@@ -1915,29 +2004,38 @@ gpu_stop_all() {
     gpu_dirs || return 1
     touch "$GPU_DIR/HALT" || return 1
     gpu_turn_off stop-all
-    [ "$(gpu_state)" = halted ] || gpu_say_off halted "Use GPU was stopped for safety. Allow it again first."
+    [ "$(gpu_state)" = halted ] || gpu_say_off halted "Use GPU was stopped for safety. Allow it again first." stop-all
     gpu_note halted "Everything was stopped." terminal
 }
 
 # gpu_turn_on: for a request and for the terminal (GPU_WHO). Installs what is missing of the fixed
 # list, tests this Mac, and only then connects.
 gpu_turn_on() {
-    local closed
+    local closed ended
     closed="$(gpu_closed "$GPU_WHO")"
     [ -z "$closed" ] || { gpu_fail "$closed"; return 1; }
-    [ "$(gpu_situation)" = ready ] || [ "$GPU_WHO" = terminal ] || { gpu_fail other "Use GPU is not available on this Mac."; return 1; }
+    [ "$(gpu_situation)" = ready ] || [ "$GPU_WHO" = terminal ] || [ "$GPU_WHO" = upgrade ] || { gpu_fail other "Use GPU is not available on this Mac."; return 1; }
     gpu_is_on && [ -e "$GPU_RUN/linked" ] && { gpu_progress done 1 1; return 0; }
     gpu_ask_link || { gpu_fail connection "The programs' side is older than this Mac's part. Upgrade Cybertron first."; return 1; }
     [ -z "$GPU_SUDO" ] || { gpu_fail sudo "$GPU_SUDO"; return 1; }
     gpu_count on 10 3600 || { gpu_fail limit; return 1; }
-    if ! gpu_has install; then gpu_install install || return 1; fi
+    if ! gpu_has install; then
+        # The list changed with the upgrade. Nothing new is installed without a new yes: the page asks.
+        [ "$GPU_WHO" != upgrade ] || { gpu_fail changed "What Use GPU installs has changed with the upgrade."; return 1; }
+        gpu_install install || return 1
+    fi
     gpu_progress starting 0 0
     if ! gpu_service_start; then gpu_fail other "The GPU part did not start."; gpu_service_end test; return 1; fi
     if ! gpu_run_test ready; then gpu_service_end test; return 1; fi
     if ! gpu_still; then gpu_service_end test; gpu_progress stopped 0 0; return 1; fi
     gpu_progress starting 1 2
-    if ! gpu_connect 15 || ! gpu_still; then
+    # Said before the server hears that it is on: an old "owner" would end its wish again.
+    ended="$(cat "$GPU_DIR/ended" 2>/dev/null)"
+    if [ -n "$ended" ]; then rm -f "$GPU_DIR/ended"; [ -z "$(gpu_helper_pid)" ] || gpu_tell_beside; fi
+    # After an upgrade the server may still be starting (the service waits as long: see accept).
+    if ! gpu_connect "$([ "$GPU_WHO" = upgrade ] && printf 120 || printf 15)" || ! gpu_still; then
         gpu_service_end no-hello; gpu_disconnect
+        [ -z "$ended" ] || printf '%s' "$ended" > "$GPU_DIR/ended"
         [ -n "$GPU_FAILED" ] || gpu_progress stopped 0 0
         return 1
     fi
@@ -1991,7 +2089,7 @@ gpu_fetch() {
     work="$(mktemp -d "$GPU_DOWNLOADS/.new.XXXXXX")" || { gpu_fail disk; return 1; }
     curl -q -fL --proto "$GPU_PROTO" --retry 2 --connect-timeout 30 --speed-limit 1000 --speed-time 60 \
         --max-filesize "$size" -sS -o "$work/file" "$url" </dev/null 2>/dev/null &
-    pid=$!
+    pid=$!; GPU_CURL=$pid
     while kill -0 "$pid" 2>/dev/null; do
         sleep 0.5
         now="$SECONDS"
@@ -2001,7 +2099,7 @@ gpu_fetch() {
         fi
         gpu_still || kill -TERM "$pid" 2>/dev/null
     done
-    wait "$pid" 2>/dev/null; rc=$?
+    wait "$pid" 2>/dev/null; rc=$?; GPU_CURL=""
     gpu_still || { rm -rf "$work"; gpu_progress stopped 0 0; return 1; }
     if [ "$rc" -ne 0 ]; then
         rm -rf "$work"
@@ -2185,8 +2283,32 @@ gpu_clear_halt() {
 
 # --- an upgrade of these files from the page --------------------------------------------
 
-# The release's public keys: of the folder this launcher is in, else the installed copy.
-gpu_signers() { if [ -f "$SCRIPT_DIR/../vm/release-signers" ]; then printf '%s' "$SCRIPT_DIR/../vm/release-signers"; else printf '%s' "$SHARE_DIR/release-signers"; fi; }
+# gpu_keys FILE: the release keys in it, one sorted line each, and nothing else. Fails when there is none
+# or when a line is anything but a key or a comment, as parse_signers does in common/cybertron_common/release.py:
+# ssh-keygen also knows wildcards, authorities and options, and none of them may slip in.
+gpu_keys() {
+    local keys
+    [ -f "$1" ] && [ "$(LC_ALL=C tr -d '\t\r\n -~' < "$1" | wc -c | tr -d ' ')" = 0 ] || return 1
+    keys="$(LC_ALL=C awk -v who="$GPU_SIGNER" '
+        { sub(/\r$/, "") }
+        /\r/ { bad = 1 }
+        /^[ \t]*(#|$)/ { next }
+        $1 == who && $2 == "ssh-ed25519" && length($3) == 68 && $3 ~ /^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+\/]+$/ { print $1, $2, $3; next }
+        { bad = 1 }
+        END { exit bad }' "$1")" || return 1
+    [ -n "$keys" ] && [ -z "$(printf '%s\n' "$keys" | LC_ALL=C sort | uniq -d)" ] || return 1
+    printf '%s\n' "$keys" | LC_ALL=C sort
+}
+
+# gpu_signed DIR KEYS: one of the signatures DIR/sig.1 and DIR/sig.2 of DIR/bundle is by one of these keys.
+gpu_signed() {
+    local sig
+    for sig in "$1/sig.1" "$1/sig.2"; do
+        [ -f "$sig" ] && /usr/bin/ssh-keygen -Y verify -f "$2" -I "$GPU_SIGNER" -n "$GPU_BUNDLE_NAMESPACE" -s "$sig" \
+            < "$1/bundle" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
 
 # gpu_bundle_name NAME: is this a file an upgrade may bring?
 gpu_bundle_name() {
@@ -2202,15 +2324,25 @@ gpu_bundle_name() {
     return 1
 }
 
+# gpu_ustar FILE: a plain tar. tar itself would also unpack a compressed file, however large that gets.
+gpu_ustar() { [ "$(tail -c +258 "$1" 2>/dev/null | head -c 8 | od -An -tx1 | tr -d ' \n')" = 7573746172003030 ]; }
+
 # gpu_open_bundle DIR DIGEST: DIR/raw is what the grid gave. Leaves the confirmed files in DIR/files;
 # 1 when anything is not exactly as it has to be. Until the signature was checked nothing is unpacked.
 gpu_open_bundle() {
     local dir="$1" name version
-    [ "$(tar -tf "$dir/raw" 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')" = "$GPU_BUNDLE $GPU_BUNDLE.sig " ] || return 1
-    tar -xOf "$dir/raw" "$GPU_BUNDLE" > "$dir/bundle" 2>/dev/null && tar -xOf "$dir/raw" "$GPU_BUNDLE.sig" > "$dir/sig" 2>/dev/null || return 1
+    [ "$(gpu_size "$dir/raw")" -le "$GPU_BUNDLE_BYTES" ] && gpu_ustar "$dir/raw" || return 1
+    # It begins with one of the two names, so it cannot begin with the mark of a compressed file.
+    case "$(head -c 100 "$dir/raw" | LC_ALL=C tr -d '\000')" in "$GPU_BUNDLE"|"$GPU_BUNDLE.sig") ;; *) return 1 ;; esac
+    [ "$(tar -tf "$dir/raw" 2>/dev/null | head -c 4096 | LC_ALL=C sort | tr '\n' ' ')" = "$GPU_BUNDLE $GPU_BUNDLE.sig " ] || return 1
+    tar -xOf "$dir/raw" "$GPU_BUNDLE" 2>/dev/null | head -c "$((GPU_BUNDLE_BYTES + 1))" > "$dir/bundle" || return 1
+    tar -xOf "$dir/raw" "$GPU_BUNDLE.sig" 2>/dev/null | head -c 8193 > "$dir/sig" || return 1
+    [ "$(gpu_size "$dir/bundle")" -le "$GPU_BUNDLE_BYTES" ] && gpu_ustar "$dir/bundle" || return 1
     [ "$(gpu_sha "$dir/bundle")" = "$2" ] || return 1
-    /usr/bin/ssh-keygen -Y verify -f "$(gpu_signers)" -I "$GPU_SIGNER" -n "$GPU_BUNDLE_NAMESPACE" -s "$dir/sig" \
-        < "$dir/bundle" >/dev/null 2>&1 || return 1
+    # Two signatures, one after the other, during a change of keys.
+    [ "$(gpu_size "$dir/sig")" -le 8192 ] && awk -v to="$dir/sig." '/^-----BEGIN SSH SIGNATURE-----$/ { n++ }
+        n < 1 || n > 2 { exit 1 } { print > (to n) }' "$dir/sig" || return 1
+    gpu_keys "$SHARE_DIR/release-signers" > "$dir/keys" && gpu_signed "$dir" "$dir/keys" || return 1
     tar -tf "$dir/bundle" > "$dir/names" 2>/dev/null && [ -s "$dir/names" ] || return 1
     [ -z "$(LC_ALL=C sort "$dir/names" | uniq -d)" ] || return 1
     while IFS= read -r name; do gpu_bundle_name "$name" || return 1; done < "$dir/names"
@@ -2224,6 +2356,11 @@ gpu_open_bundle() {
     version="$(cat "$dir/files/VERSION")"
     [[ "$version" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || return 1
     version_older "$version" "$(cfg_get VERSION)" && return 1           # a real release, but an older one
+    # New keys come with a signed release, as in the VM, and have to accept this very release (self_check in
+    # vm/cybertron-update): with a wrong list this Mac could check nothing that comes later.
+    if [ -f "$dir/files/release-signers" ]; then
+        gpu_keys "$dir/files/release-signers" > "$dir/new-keys" && gpu_signed "$dir" "$dir/new-keys" || return 1
+    fi
     /bin/bash -n "$dir/files/cybertron" 2>/dev/null || return 1
     for name in gpu-install.json gpu-models.json; do
         [ "$(gpu_tbl "$dir/files/$name" format)" = 1 ] || return 1
@@ -2235,12 +2372,14 @@ gpu_host_update() {
     local dir
     gpu_progress updating 0 0
     dir="$(mktemp -d "$CT_HOME/.host-update-new.XXXXXX")" || { gpu_fail disk; return 1; }
-    gpu_raw 300 67108864 "$dir/raw" gpu-host-bundle </dev/null || { rm -rf "$dir"; gpu_fail connection "The files of the upgrade could not be read."; return 1; }
+    gpu_raw 300 "$GPU_BUNDLE_BYTES" "$dir/raw" gpu-host-bundle </dev/null || { rm -rf "$dir"; gpu_fail connection "The files of the upgrade could not be read."; return 1; }
     if ! gpu_open_bundle "$dir" "$1"; then rm -rf "$dir"; gpu_fail signature; return 1; fi
     gpu_note update "The files of this Mac's part are upgraded to version $(cat "$dir/files/VERSION")." "$GPU_WHO"
     gpu_notify update
-    if gpu_is_on; then touch "$GPU_DIR/COMEBACK"; gpu_turn_off upgrade --keep-jobs; fi
-    # Renamed in one step: from now on the upgrade is decided, and a helper that starts finishes it.
+    if gpu_is_on; then : > "$GPU_DIR/COMEBACK"; gpu_turn_off upgrade --keep-jobs; fi
+    # Renamed in one step: until here nothing has changed, and from now on the upgrade is decided and a
+    # helper that starts finishes it. sync: what a power cut leaves must be whole files.
+    sync
     rm -rf "$GPU_STAGE" && mv "$dir/files" "$GPU_STAGE" && rm -rf "$dir" || { rm -rf "$dir"; gpu_fail disk; return 1; }
     gpu_apply_stage || { gpu_fail disk; return 1; }
     gpu_progress done 1 1
@@ -2261,6 +2400,7 @@ gpu_apply_stage() {
     cp -f "$GPU_STAGE/cybertron" "$BIN_DIR/cybertron.new" && chmod 755 "$BIN_DIR/cybertron.new" &&
         mv -f "$BIN_DIR/cybertron.new" "$BIN_DIR/cybertron" || return 1
     cfg_set VERSION "$version"
+    sync
     rm -rf "$GPU_STAGE"
 }
 
@@ -2320,7 +2460,7 @@ gpu_before_upgrade() {
     gpu_end_for upgrade --keep-jobs
     # Only now: a helper that ends while the connection is being taken back turns it off once more,
     # and a plain Off removes the mark.
-    [ "$on" -eq 0 ] || touch "$GPU_DIR/COMEBACK"
+    [ "$on" -eq 0 ] || : > "$GPU_DIR/COMEBACK"
 }
 
 # gpu_ask_job WHAT RERUN-HINT: a job would end.
@@ -2337,11 +2477,13 @@ cmd_gpu_helper() {
     find_usable_lima || return 0
     gpu_claim "$GPU_RUN/helper.pid" || return 0
     trap '' HUP
-    trap 'exit 0' TERM INT
+    # Not only at EXIT: bash 3.2 can skip that one when a signal comes in the middle of a $( ).
+    trap 'gpu_helper_end; exit 0' TERM INT
     trap gpu_helper_end EXIT
     GPU_MARK_FILE="$(gpu_launcher_mark)"
     GPU_TOLD=""; GPU_AWAY=""; GPU_ABSENT=0; GPU_FAILS=0
     gpu_apply_stage
+    rm -rf "$CT_HOME"/.host-update-new.*            # of an upgrade that ended before it was decided
     gpu_new_nonce
     while gpu_round; do :; done
     return 0
@@ -2350,9 +2492,12 @@ cmd_gpu_helper() {
 # Whatever ends the helper: without it nobody watches, so nothing stays on.
 gpu_helper_end() {
     trap - EXIT TERM INT
-    [ -n "$GPU_CALL" ] && kill -TERM -- "-$GPU_CALL" 2>/dev/null
+    gpu_stop_calls
     gpu_end_work
-    if [ -n "$(gpu_service_pid)" ] || [ -e "$GPU_RUN/linked" ]; then gpu_turn_off ended; fi
+    if [ -n "$(gpu_service_pid)" ] || [ -e "$GPU_RUN/linked" ]; then
+        # In the middle of coming back after an upgrade: the next helper tries again, with the approved jobs.
+        if [ -e "$GPU_DIR/COMEBACK" ]; then gpu_turn_off ended --keep-jobs; else gpu_turn_off ended; fi
+    fi
     gpu_release "$GPU_RUN/helper.pid"
 }
 
@@ -2386,7 +2531,7 @@ gpu_round() {
         # an older grid does not know these words; then the page knows nothing of Use GPU either
         if ! gpu_tell offer "$GPU_RUN/offer.json"; then gpu_lost; return $?; fi
         case "$closed" in locked*) lock=on ;; *) lock=off ;; esac    # bash 3.2 cannot read a case inside $( )
-        gpu_call 30 4096 feature-lock gpu "$lock" </dev/null
+        gpu_lock_inside "$lock"
         [ "$closed" = halted ] && gpu_progress stopped 0 0 halted
         GPU_TOLD="told $closed"
         gpu_come_back
@@ -2441,13 +2586,26 @@ gpu_reap() {
     GPU_WORKER=""; GPU_TOLD=""          # what is installed may have changed: a new offer and nonce
 }
 
-# gpu_come_back: it was on when an upgrade turned it off. The test decides, as always.
+# gpu_come_back: it was on when an upgrade turned it off. The test decides, as always. The wish stays in
+# COMEBACK, with the number of tries, until it is on, somebody turns it off, or something other than the
+# connection is in the way (gpu_came_back).
 gpu_come_back() {
+    local tries
     [ -e "$GPU_DIR/COMEBACK" ] && [ -z "$GPU_WORKER" ] || return 0
     [ "$(gpu_launcher_mark)" = "$GPU_MARK_FILE" ] || return 0      # first the new launcher, then this
-    rm -f "$GPU_DIR/COMEBACK"
-    [ "$(gpu_situation)" = ready ] && ! gpu_is_on || return 0
+    tries="$(cat "$GPU_DIR/COMEBACK")"; is_uint "$tries" || tries=0
+    if gpu_is_on || [ "$tries" -ge 3 ] || [ -n "$(gpu_closed upgrade)" ] ||
+        case "$(gpu_situation)" in ready|locked) false ;; *) true ;; esac; then
+        rm -f "$GPU_DIR/COMEBACK"
+        return 0
+    fi
+    printf '%s\n' "$((tries + 1))" > "$GPU_DIR/COMEBACK"
+    gpu_progress starting 0 0           # said before the sign of life, so that the server does not ask for the same
     gpu_start_work "" upgrade on ""
+}
+gpu_came_back() {
+    [ "$GPU_WHO" = upgrade ] || return 0
+    case "$1 $GPU_FAILED" in "1 connection"|"1 ") ;; *) rm -f "$GPU_DIR/COMEBACK" ;; esac
 }
 
 # gpu_watch: while it is on: the service, the forward, and the rule about sudo.
@@ -2462,6 +2620,7 @@ gpu_watch() {
             off|halted) ;;
             *) gpu_say_off off "The GPU part ended unexpectedly."; gpu_note service.gone "The GPU part ended unexpectedly." ;;
         esac
+        case "$why" in halted) gpu_ended stop-all ;; off) gpu_ended "$(gpu_tbl "$GPU_DIR/state.json" by)" ;; *) gpu_ended gone ;; esac
         gpu_disconnect
         gpu_progress stopped 0 0
         return 0
@@ -2528,7 +2687,7 @@ gpu_take() {
 # group of its own, so that Off ends it with all it started.
 gpu_start_work() {
     set -m
-    ( trap - EXIT TERM INT; set +m; GPU_REQUEST="$1"; GPU_WHO="$2"; gpu_work "$3" "$4" ) </dev/null &
+    ( trap - EXIT INT; trap 'gpu_stop_calls; exit 143' TERM; set +m; GPU_REQUEST="$1"; GPU_WHO="$2"; gpu_work "$3" "$4" ) </dev/null &
     GPU_WORKER=$!
     set +m
 }
@@ -2538,9 +2697,10 @@ gpu_work() {
     local rc=0
     GPU_FAILED=""
     gpu_claim "$GPU_RUN/busy" || { GPU_FAILED=busy; gpu_progress failed 0 0 other "Something else is still being done on this Mac. Try again in a minute."; return 1; }
+    gpu_sweep
     GPU_MARK="$(gpu_off_count)"
     case "$1" in
-        on) gpu_turn_on || rc=1 ;;
+        on) gpu_turn_on || rc=1; gpu_came_back "$rc" ;;
         test) gpu_test || rc=1 ;;
         model-add) gpu_model_add "$2" || rc=1 ;;
         model-remove) gpu_model_remove "$2" || rc=1 ;;
@@ -2552,10 +2712,14 @@ gpu_work() {
         clear-halt) gpu_clear_halt || rc=1 ;;
         host-update) gpu_host_update "$2" || rc=1 ;;
         relink)
+            gpu_progress starting 0 0
             gpu_ask_link
             if [ -n "$GPU_SUDO" ]; then gpu_service_end sudo; gpu_disconnect; gpu_progress stopped 0 0 sudo "$GPU_SUDO"; rc=1
-            elif ! gpu_connect 120 || ! gpu_still; then gpu_service_end link; gpu_disconnect; rc=1
-            else gpu_note relink "The connection to the programs was made again."; fi ;;
+            elif ! gpu_connect 120 || ! gpu_still; then
+                gpu_still && gpu_ended link
+                gpu_service_end link; gpu_disconnect; rc=1
+                [ -n "$GPU_FAILED" ] || gpu_progress stopped 0 0
+            else gpu_note relink "The connection to the programs was made again."; gpu_progress done 1 1; fi ;;
         *) rc=1 ;;
     esac
     gpu_release "$GPU_RUN/busy"
@@ -2571,7 +2735,7 @@ gpu_terminal() {
     local rc
     GPU_WHO=terminal; GPU_SHOW=1; GPU_REQUEST=""
     # Stopped here: a turning-on that is half done is taken back.
-    trap 'trap - INT TERM; gpu_release "$GPU_RUN/busy"; gpu_turn_off terminal; exit 130' INT TERM
+    trap 'trap - INT TERM; gpu_stop_calls; gpu_sweep; gpu_release "$GPU_RUN/busy"; gpu_turn_off terminal; gpu_progress stopped 0 0; exit 130' INT TERM
     gpu_work "$@"; rc=$?
     trap - INT TERM
     [ "$rc" -eq 0 ] && return 0
@@ -2668,14 +2832,14 @@ cmd_gpu() {
             touch "$GPU_DIR/LOCK" || die 1 "could not lock it."
             gpu_note lock "Use GPU was locked." terminal
             gpu_turn_off lock
-            [ "$(vm_state)" = Running ] && gpu_call 30 4096 feature-lock gpu on </dev/null
+            if [ "$(vm_state)" = Running ]; then gpu_lock_inside on; gpu_progress stopped 0 0 locked; fi
             gpu_make_offer; gpu_tell offer "$GPU_RUN/offer.json"
             ok "Locked. Settings shows no switch, and this Mac takes no request to turn it on." ;;
         unlock)
             [ ! -e "$GPU_ADMIN_LOCK" ] || die 8 "an administrator of this Mac locked it and has to remove $GPU_ADMIN_LOCK."
             rm -f "$GPU_DIR/LOCK" || die 1 "could not unlock it."
             gpu_note unlock "Use GPU was unlocked." terminal
-            [ "$(vm_state)" = Running ] && gpu_call 30 4096 feature-lock gpu off </dev/null
+            [ "$(vm_state)" = Running ] && gpu_lock_inside off
             ok "Unlocked." ;;
         log)
             if [ -x "$GPU_VENV_RUN" ]; then
@@ -3174,6 +3338,10 @@ cmd_upgrade() {
             --fast) fast=1; shift ;;
             --restart-programs) restart_programs=1; shift ;;
             --allow-downgrade) older=1; shift ;;
+            --replace-release-key)
+                [[ "${2:-}" =~ ^SHA256:[A-Za-z0-9+/]{43}(,SHA256:[A-Za-z0-9+/]{43})*$ ]] ||
+                    die 2 "--replace-release-key needs the fingerprint of the key (SHA256:...), or several with commas"
+                REPLACE_KEY="$2"; shift 2 ;;
             --verbose) OPT_VERBOSE=1; shift ;;
             --yes|-y) OPT_YES=1; shift ;;
             *) die 2 "unknown option for upgrade: $1" ;;
@@ -3181,6 +3349,7 @@ cmd_upgrade() {
     done
     require_finished
     find_repo upgrade
+    [ -z "$REPLACE_KEY" ] || provision_knows --replace-release-key || die 2 "this folder is too old for --replace-release-key"
     resolve_lima_installed
     if [ "$restart_programs" -eq 1 ]; then
         confirm "--restart-programs restarts every program's desktop and closes their browsers. Continue?" "$(cli_hint) upgrade --restart-programs --yes"
@@ -3199,6 +3368,8 @@ cmd_upgrade() {
     local pargs=()
     [ "$fast" -eq 1 ] && pargs+=(--skip-packages)
     [ "$restart_programs" -eq 1 ] && pargs+=(--restart-programs)
+    # It refuses when these are not exactly the keys of this folder; then this Mac keeps its own too.
+    [ -n "$REPLACE_KEY" ] && pargs+=(--replace-release-key "$REPLACE_KEY")
     [ "$(cfg_get WITH_NODE)" = "1" ] && pargs+=(--with-node)
     version_args "$older"
     provision ${pargs[@]+"${pargs[@]}"} ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}
@@ -3337,7 +3508,7 @@ cmd_local_llm() {
         return 0
     fi
     local vm_mem="$LLM_VM_MEM" usable="$LLM_USABLE" tier="$LLM_TIER" version=""
-    info "Apple silicon, $HW_RAM_GB GB memory shared by macOS, the grid VM ($vm_mem GB ceiling) and a model; $(free_gb) GB free disk"
+    info "Apple silicon, $HW_RAM_GB GB memory shared by macOS, the grid VM ($vm_mem GB ceiling) and a model; $(free_gb "$HOME") GB free disk"
     info "usable for a model: about $usable GB (the smaller of $(num "$LLM_FRACTION") x $HW_RAM_GB GB and $HW_RAM_GB - $vm_mem - $(num "$LLM_RESERVE") GB for macOS)"
 
     # What is downloaded already decides the recommendation. A dry run starts nothing.
@@ -3462,7 +3633,7 @@ cmd_local_llm() {
 
     # Download.
     if [ "$have" = no ]; then
-        local free; free="$(free_gb)"
+        local free; free="$(free_gb "$HOME")"         # Ollama keeps its models there
         if num_ge "$M_DL" 0.01 && is_uint "$free" && ! num_ge "$free" "$(awk -v d="$M_DL" 'BEGIN { print d + 2 }')"; then
             die 8 "not enough disk space: $M_TAG is $(num "$M_DL") GB and $free GB is free."
         fi
@@ -3941,7 +4112,7 @@ cmd_uninstall() {
                     "$GPU_DIR")     # a later install must not come up unlocked, and programs still know their results
                         for entry in "$GPU_DIR"/* "$GPU_DIR"/.[!.]*; do
                             case "$entry" in
-                                "$GPU_DIR/workspace"|"$GPU_DIR/audit.jsonl"|"$GPU_DIR/audit-waiting.jsonl"|"$GPU_DIR/LOCK"|"$GPU_DIR/HALT") ;;
+                                "$GPU_DIR/workspace"|"$GPU_DIR/audit.jsonl"|"$GPU_DIR/audit-waiting.jsonl"|"$GPU_DIR/LOCK"|"$GPU_DIR/HALT"|"$GPU_DIR/locked-inside"|"$GPU_DIR/ended") ;;
                                 *) [ -e "$entry" ] || [ -h "$entry" ] || continue; rm -rf "$entry" ;;
                             esac
                         done

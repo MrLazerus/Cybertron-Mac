@@ -54,10 +54,10 @@ class TestStates(unittest.TestCase):
         client = self.rig.connect()
         shake = hostgpu.check_handshake(client.ask("state")["handshake"])
         self.assertEqual((shake["state"], shake["reason"], shake["backend"]), ("on", "", "mac-mlx"))
-        self.assertEqual(shake["device"], {"name": "Apple M1 Max", "memory_gb": 64, "gpu_cores": 32})
+        self.assertEqual(shake["device"], {"name": "Apple M2 Pro", "memory_gb": 32, "gpu_cores": 19})
         self.assertFalse(shake["capabilities"]["gguf"])
         self.assertNotIn("gpu_convert_gguf", shake["tools"])
-        self.assertEqual(shake["limits"]["memory_gb"], 24)
+        self.assertEqual(shake["limits"]["memory_gb"], 19)
         self.assertTrue(shake["checked"]["passed"])
 
     def test_a_passed_test_counts_for_the_same_versions_only(self):
@@ -122,7 +122,30 @@ class TestStates(unittest.TestCase):
         self.assertEqual(client.ask("off"), {"ok": True})
         self.assertTrue(self.rig.service.closed.wait(10))
         saved = json.loads((self.rig.places.home / state.STATE).read_text())
-        self.assertEqual((saved["state"], saved["reason"]), ("off", "Turned off in Settings."))
+        self.assertEqual((saved["state"], saved["reason"], saved["by"]), ("off", "Turned off in Settings.", "page"))
+
+    def test_a_service_that_nobody_opens_ends_itself(self):
+        service = self.rig.service
+        for _ in range(4):                  # while the launcher is at it, it stays
+            self.rig.clock.ahead += 40
+            service.ask("status", {}, nothing)
+            service.tick()
+        self.rig.clock.ahead += 8 * 3600    # sleep
+        service.tick()
+        self.rig.clock.ahead += 40
+        service.tick()
+        self.assertFalse(service.closed.is_set())
+        self.rig.clock.ahead += 40
+        service.tick()
+        self.assertTrue(service.closed.is_set())
+
+    def test_a_long_test_is_not_idle(self):
+        service = self.rig.service
+        service._testing = True
+        for _ in range(4):
+            self.rig.clock.ahead += 40
+            service.tick()
+        self.assertFalse(service.closed.is_set())
 
     def test_nothing_over_the_link_turns_it_on(self):
         for word in ("on", "accept", "ready", "clear-halt", "install", "limits"):
@@ -165,6 +188,14 @@ class TestSilence(unittest.TestCase):
         self.assertTrue(self.rig.service.closed.is_set())
         self.assertIn("10 minutes", self.rig.service.reason)
 
+    def test_without_the_helper_the_server_does_not_keep_it_on(self):
+        for number in range(13):
+            self.assertFalse(number < 12 and self.rig.service.closed.is_set())
+            self.rig.clock.ahead += 50
+            self.rig.service._on_heard()
+            self.rig.service.tick()
+        self.assertTrue(self.rig.service.closed.is_set())
+
     def test_with_a_helper_the_job_is_paused(self):
         job = self.rig.submit()["job"]["id"]
         self.rig.until(job, "running")
@@ -201,7 +232,7 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(self.rig.notified, ["job"])
         usage = self.client.ask("state")["usage"]
         self.assertEqual(usage["jobs_today"], 1)
-        workspace = self.client.ask("workspace", program=PROGRAM)
+        workspace = self.client.ask("workspace", program=PROGRAM, created=CREATED)
         self.assertEqual(workspace["results"][0]["files"], [{"name": "adapters.safetensors", "bytes": 3000}])
         self.assertEqual(set(workspace["models"][0]), {"id", "title", "billions", "bits", "fused"})
 
@@ -212,6 +243,18 @@ class TestJobs(unittest.TestCase):
         self.assertEqual(places, [1, 2, 3])
         answer = self.rig.submit()
         self.assertEqual((answer["ok"], answer["code"]), (False, "full"))
+
+    def test_two_jobs_cannot_make_the_same_result(self):
+        first = self.rig.submit("same")["job"]["id"]
+        answer = self.rig.submit("same")
+        self.assertEqual((answer["ok"], answer["code"]), (False, "name"))
+        arguments = dict(LORA, name="same")
+        other = self.client.ask("submit", tool="gpu_lora_train", arguments=arguments,
+                                **approved(self.rig.service, "gpu_lora_train", arguments, program="other"))
+        self.assertTrue(other["ok"], other)
+        self.client.ask("cancel", program=PROGRAM, job=first)
+        self.rig.until(first, "cancelled")
+        self.assertTrue(self.rig.submit("same")["ok"])
 
     def test_what_was_approved_is_computed_again(self):
         good = approved(self.rig.service, "gpu_lora_train", LORA)
@@ -398,6 +441,78 @@ class TestHanging(unittest.TestCase):
         self.assertIn("job.leftover", second.events())
 
 
+class TestLeftovers(unittest.TestCase):
+    def test_processes_the_backend_finds_are_ended_at_the_start(self):
+        """The list in run/ is gone too; the backend knows its own by their command line."""
+        rig = Rig(self)
+        rig.service.off("test")
+        ours, other = (subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", name], start_new_session=True)
+                       for name in ("cybertron_hostgpu.runner", "something-else"))
+        for process in (ours, other):
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+        with mock.patch.object(rig.make, "leftover", return_value=[ours.pid, other.pid]):
+            rig.start()
+        self.assertEqual(ours.wait(5), -9)
+        self.assertIsNone(other.poll(), "not one of ours, whatever the backend says")
+        self.assertEqual(rig.events().count("job.leftover"), 1)
+        self.assertEqual(rig.service.state, "off")
+
+
+class TestSaves(unittest.TestCase):
+    """What a job had saved when it failed or was cancelled."""
+
+    DAY = 24 * 3600
+
+    def setUp(self):
+        self.rig = Rig(self)
+        self.rig.connect()
+        self.job = self.rig.submit()["job"]["id"]
+        self.rig.until(self.job, "running")
+        self.folder = self.rig.places.jobs / owner_key(PROGRAM, CREATED) / self.job
+        (self.folder / "saves").mkdir(parents=True)
+        (self.folder / "saves" / "adapter").write_bytes(b"w" * 5000)
+
+    def later(self, days: float) -> None:
+        """Pushes the clock, as if the server had been heard all the time."""
+        self.rig.clock.ahead += days * self.DAY
+        self.rig.service._tidy()
+
+    def test_seven_days_and_they_count_until_then(self):
+        self.rig.client.ask("cancel", program=PROGRAM, job=self.job)
+        self.rig.until(self.job, "cancelled")
+        self.rig.service.tick()
+        self.assertEqual(self.rig.service.usage()["workspace_bytes"], 5000)
+        self.later(6.9)
+        self.assertTrue(self.folder.exists())
+        self.later(0.2)
+        self.assertFalse(self.folder.exists())
+        self.assertEqual(self.rig.service.usage()["workspace_bytes"], 0)
+        entry = [entry for entry in self.rig.service.audit.entries() if entry["event"] == "job.saves_removed"]
+        self.assertEqual([one["data"]["job"] for one in entry], [self.job])
+        self.later(10)
+        self.assertEqual(self.rig.events().count("job.saves_removed"), 1)
+
+    def test_a_paused_job_keeps_them(self):
+        self.rig.client.ask("pause")
+        self.rig.until(self.job, "paused")
+        self.later(30)
+        self.assertTrue(self.folder.exists())
+
+    def test_at_the_start_and_for_jobs_nobody_knows(self):
+        self.rig.service.off("terminal")
+        places = self.rig.places
+        unknown, outside = places.jobs / "gone~1" / "job-old", places.home / "outside"
+        for folder in (unknown, outside):
+            folder.mkdir(parents=True)
+            (folder / "x").write_bytes(b"x")
+        (places.jobs / "gone~1" / "job-link").symlink_to(outside)
+        self.rig.clock.ahead += 8 * self.DAY
+        self.rig.start()
+        self.assertFalse(self.folder.exists() or unknown.exists())
+        self.assertTrue((outside / "x").exists())
+
+
 class TestUpgrade(unittest.TestCase):
     def setUp(self):
         self.rig = Rig(self)
@@ -414,6 +529,50 @@ class TestUpgrade(unittest.TestCase):
         again = self.rig.until(self.running, "running")
         self.assertIsNotNone(again["resumed_from"])
         self.assertEqual(self.rig.service.book.find(self.waiting)["state"], "queued")
+
+    def first_try_fails(self) -> None:
+        self.rig.service.off("upgrade", keep_jobs=True)
+        service = self.rig.start()
+        service.ready(nothing)
+        service.accept("upgrade", 20)
+        self.rig.clock.ahead += 30
+        service.tick()
+        self.assertTrue(service.closed.is_set())
+
+    def test_a_first_try_that_fails_keeps_them(self):
+        self.first_try_fails()
+        self.assertEqual({job["state"] for job in self.rig.service.book.jobs}, {"paused"})
+        self.rig.start()
+        self.rig.connect()
+        self.rig.until(self.running, "running")
+        self.rig.service.off("no-hello")            # from the hello on they are jobs like all others
+        self.assertEqual({job["state"] for job in self.rig.service.book.jobs}, {"cancelled"})
+
+    def test_off_after_such_a_try_ends_them(self):
+        self.first_try_fails()
+        self.rig.start().off("page")
+        self.assertEqual({job["state"] for job in self.rig.service.book.jobs}, {"cancelled"})
+
+    def test_off_while_no_service_ran_ends_them(self):
+        self.first_try_fails()
+        (self.rig.places.home / state.END_JOBS).touch()
+        self.rig.start()
+        self.assertEqual({job["state"] for job in self.rig.service.book.jobs}, {"cancelled"})
+        self.assertFalse((self.rig.places.home / state.END_JOBS).exists())
+
+    def test_the_server_gets_two_minutes_after_an_upgrade(self):
+        for who, seconds in (("page", 15), ("upgrade", 120)):
+            self.rig.service.off("test")
+            service = self.rig.start()
+            service.ready(nothing)
+            service.ask("accept", {"who": who}, nothing)
+            for _ in range(seconds // 5 - 1):           # in small steps: one large one would look like sleep
+                self.rig.clock.ahead += 5
+                service.tick()
+            self.assertFalse(service.closed.is_set(), who)
+            self.rig.clock.ahead += 10
+            service.tick()
+            self.assertTrue(service.closed.is_set(), who)
 
     def test_not_when_they_are_not_what_was_approved(self):
         self.rig.service.off("upgrade", keep_jobs=True)
@@ -453,8 +612,8 @@ class TestFiles(unittest.TestCase):
         last = self.put(self.data, hostgpu.CHUNK)
         self.assertEqual(last["dataset"], {"id": "data", "lines": 100_000, "bytes": len(self.data)})
         self.assertEqual(self.put(self.data, hostgpu.CHUNK)["dataset"]["id"], "data")       # the answer was lost
-        self.assertEqual(self.client.ask("workspace", program=PROGRAM)["datasets"][0]["lines"], 100_000)
-        self.assertEqual(self.client.ask("workspace", program="other")["datasets"], [])
+        self.assertEqual(self.client.ask("workspace", program=PROGRAM, created=CREATED)["datasets"][0]["lines"], 100_000)
+        self.assertEqual(self.client.ask("workspace", program="other", created=CREATED)["datasets"], [])
         self.assertEqual(list(self.rig.places.incoming.iterdir()), [])
 
     def test_what_arrives_has_to_be_what_was_approved(self):
@@ -493,10 +652,12 @@ class TestFiles(unittest.TestCase):
 
     def test_a_program_made_again_sees_nothing_of_the_old_one(self):
         self.put(b'{"text": "a"}\n')
+        again = "2027-02-02T00:00:00Z"
+        self.assertEqual(self.client.ask("workspace", program=PROGRAM, created=again)["datasets"], [])    # before its first own
         arguments = {"name": "new", "size": 14, "sha256": hostgpu.sha256(b'{"text": "b"}\n')}
         self.client.ask("put_dataset", b'{"text": "b"}\n', offset=0, **arguments,
-                        **approved(self.rig.service, "gpu_dataset_upload", arguments, created="2027-02-02T00:00:00Z"))
-        rows = self.client.ask("workspace", program=PROGRAM)["datasets"]
+                        **approved(self.rig.service, "gpu_dataset_upload", arguments, created=again))
+        rows = self.client.ask("workspace", program=PROGRAM, created=again)["datasets"]
         self.assertEqual([row["id"] for row in rows], ["new"])
 
     def test_answers_stay_below_the_limit_of_a_message(self):
@@ -504,7 +665,7 @@ class TestFiles(unittest.TestCase):
                 for number in range(2000)]
         self.put(b'{"text": "a"}\n')
         with mock.patch.object(self.rig.backend, "results", return_value=rows):
-            answer = self.client.ask("workspace", program=PROGRAM)
+            answer = self.client.ask("workspace", program=PROGRAM, created=CREATED)
         self.assertEqual(answer["results"][-1]["id"], "r1999")
 
 

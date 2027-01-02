@@ -4,6 +4,10 @@ A release on GitHub consists of ``cybertron-<edition>-vX.Y.Z.tar.gz``, ``manifes
 ``manifest.json.sig`` (``ssh-keygen -Y sign``), sometimes also ``manifest.json.sig2`` from a second key.
 The signature covers the manifest, and the manifest names the size and SHA-256 of the tarball.
 
+Inside the tarball may be ``hostgpu/host-bundle.tar`` and its ``.sig``: the files for the computer outside the
+programs' machine. That side does not see the manifest, so they have a signature of their own, by the same keys and
+with another namespace. For an installation they are two ordinary files of the release.
+
 The caller works through these steps in order and stops at the first ReleaseError:
 
   1. ``fetch_latest``      download the manifest, check its signature over the raw bytes, and only then parse
@@ -54,6 +58,7 @@ from urllib.parse import urljoin, urlsplit
 SCHEMA = 1
 SIGNER_IDENTITY = "release@cybertron"       # first word of every line in the signers file
 SIGNATURE_NAMESPACE = "cybertron-release"   # a signature made for anything else does not count
+HOST_NAMESPACE = "cybertron-host-bundle"    # the files for the computer, signed on their own
 SSH_KEYGEN = "/usr/bin/ssh-keygen"          # a fixed path, not a search through PATH
 
 MANIFEST = "manifest.json"
@@ -221,7 +226,7 @@ def signature_fingerprint(signature: bytes) -> str:
     return fingerprint(key)
 
 
-def _signature_is_valid(raw: bytes, signature: bytes, signer: Signer) -> bool:
+def _signature_is_valid(raw: bytes, signature: bytes, signer: Signer, namespace: str) -> bool:
     """ssh-keygen decides. It is given one key only, and files that nobody else can write."""
     if not os.path.exists(SSH_KEYGEN):
         raise ReleaseError("no_tool", "%s is missing, so the signature of a release cannot be checked "
@@ -232,7 +237,7 @@ def _signature_is_valid(raw: bytes, signature: bytes, signer: Signer) -> bool:
             Path(signers_path).write_text("%s %s %s\n" % (SIGNER_IDENTITY, _KEY_TYPE.decode(), signer.key), "ascii")
             Path(signature_path).write_bytes(signature)
             done = subprocess.run(
-                [SSH_KEYGEN, "-Y", "verify", "-f", signers_path, "-I", SIGNER_IDENTITY, "-n", SIGNATURE_NAMESPACE,
+                [SSH_KEYGEN, "-Y", "verify", "-f", signers_path, "-I", SIGNER_IDENTITY, "-n", namespace,
                  "-s", signature_path],
                 input=raw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
                 env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
@@ -243,7 +248,8 @@ def _signature_is_valid(raw: bytes, signature: bytes, signer: Signer) -> bool:
     return done.returncode == 0
 
 
-def verify_signature(raw: bytes, signatures: list[bytes], signers: tuple[Signer, ...]) -> Signer:
+def verify_signature(raw: bytes, signatures: list[bytes], signers: tuple[Signer, ...],
+                     namespace: str = SIGNATURE_NAMESPACE) -> Signer:
     """The key that signed these exact bytes. One valid signature by one of the keys is enough."""
     if not signers:
         raise ReleaseError("no_key", "No release key is installed, so releases cannot be checked.")
@@ -257,7 +263,7 @@ def verify_signature(raw: bytes, signatures: list[bytes], signers: tuple[Signer,
         signer = next((s for s in signers if s.fingerprint == claimed), None)
         if signer is None:
             unknown.append(claimed)
-        elif _signature_is_valid(raw, signature, signer):
+        elif _signature_is_valid(raw, signature, signer, namespace):
             return signer
         else:
             invalid = True

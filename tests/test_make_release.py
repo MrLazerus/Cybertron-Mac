@@ -65,12 +65,12 @@ class MakeReleaseTestCase(unittest.TestCase):
         git(self.repo, "tag", *(["-a", "-m", version] if annotated else []), "v" + version)
         return git(self.repo, "rev-parse", "HEAD")
 
-    def build(self, tag: str, **options) -> release.Manifest:
-        """Small repositories have no server to run: the compatibility check is replaced, and its arguments kept."""
+    def build(self, tag: str, **options) -> release.Manifest | None:
+        """None when the files for the computer have to be signed first. Small repositories have no server to run: the compatibility check is replaced, and its arguments kept."""
         problems = options.pop("problems", [])
         with mock.patch.object(check_compat, "check", return_value=problems) as self.compat:
             path = make_release.build(self.repo, tag, self.dist, clock=lambda: self.clock, say=self.said.append, **options)
-        return release.parse_manifest(path.read_bytes())
+        return None if path.name == make_release.HOST_BUNDLE else release.parse_manifest(path.read_bytes())
 
     def sign(self, key: Key | None = None, name: str = "manifest.json.sig") -> None:
         (self.dist / name).write_bytes((key or self.key).sign((self.dist / "manifest.json").read_bytes()))
@@ -541,7 +541,11 @@ class ThisRepositoryTests(MakeReleaseTestCase):
             git(self.repo, "commit", "-q", "-m", version)
             git(self.repo, "tag", "-a", "-m", version, "v" + version)
             shutil.rmtree(self.dist, True)
-            make_release.build(self.repo, "v" + version, self.dist, clock=lambda: NOW, say=self.said.append)
+            made = make_release.build(self.repo, "v" + version, self.dist, clock=lambda: NOW, say=self.said.append)
+            self.assertEqual(made.name, make_release.HOST_BUNDLE)
+            (self.dist / make_release.HOST_SIGNATURES[0]).write_bytes(self.key.sign(made.read_bytes(), release.HOST_NAMESPACE))
+            made = make_release.build(self.repo, "v" + version, self.dist, clock=lambda: NOW, say=self.said.append)
+            self.assertEqual(made.name, "manifest.json")
             self.sign()
             self.verify_keeping_what_was_said()
         self.assertIn("  v0.2.0 works with the data of the new version", self.said)

@@ -70,6 +70,18 @@ highest version it has accepted and refuses a lower one later.
    release from `min_from` on is not in the history of this one, or when an earlier version does not work with the
    new data. Such a release cannot be installed from the web. If that is intended, add
    `--manual "why, and what to do instead"`: these three are then not a reason to stop.
+
+   The first time it leaves only `dist/host-bundle.tar`: the files for the computer outside the VM, which checks their signature
+   itself. Look at what is in it (`tar -tvf dist/host-bundle.tar`), sign it, and run the same command again:
+
+   ```bash
+   ssh-keygen -Y sign -f <key> -n cybertron-host-bundle dist/host-bundle.tar
+   .venv/bin/python scripts/make_release.py vX.Y.Z
+   ```
+
+   The second run checks that signature, puts both files into the tarball, and writes the manifest. Use the same options both times
+   (`--manual`). Two rounds are necessary because the manifest covers the tarball, and the tarball contains this signature. If the
+   tag has changed in between, it stops: empty `dist/` and start again.
 4. **Sign.** ssh-keygen asks for the passphrase and writes `dist/manifest.json.sig`.
 
    ```bash
@@ -170,6 +182,8 @@ latest release, and offer no upgrade; everything else goes on working. If there 
    them are there, installations say that there is no release, or that it is not signed or not signed correctly.
    If the upload stops halfway, run it again.
 
+`--refresh` does not change the tarball, so the files for the computer are not signed again.
+
 If GitHub refuses to replace them, the repository has "immutable releases" switched on. Then publish a patch
 release instead.
 
@@ -186,6 +200,15 @@ To sign with a second key as well, write its signature to `manifest.json.sig2`:
 ```bash
 ssh-keygen -Y sign -f <second key> -n cybertron-release < dist/manifest.json > dist/manifest.json.sig2
 ```
+
+The files for the computer need the second signature as well, between the two runs of step 3:
+
+```bash
+ssh-keygen -Y sign -f <second key> -n cybertron-host-bundle < dist/host-bundle.tar > dist/host-bundle.tar.sig2
+```
+
+A Mac keeps its own copy of the list, with the same rules. `cybertron upgrade --replace-release-key SHA256:...` changes
+it in the VM and on the Mac together.
 
 | Situation | What to do |
 |---|---|

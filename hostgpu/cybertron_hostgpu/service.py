@@ -15,6 +15,7 @@ hang; that is also why off and stop-all work from the process groups a job was s
 """
 from __future__ import annotations
 
+import calendar
 import getpass
 import hashlib
 import os
@@ -39,13 +40,15 @@ from .backends.base import Backend, Handle, Places, owner_key
 from .jobqueue import JobBook, time_limit
 from .link import LinkServer
 
-SILENCE = 600                   # seconds without the control server (and the helper)
+SILENCE = 600                   # seconds without the control server (the job pauses) or the helper (off)
+IDLE = 60                       # a service that nobody opens or tests ends itself
 HELLO = 15                      # seconds for the first hello after Use GPU was turned on
 RELINK_HELLO = 120              # after a restart of the programs' machine the server is still starting
 STOP_SECONDS = 12               # a backend has 10 s to end a job; then its process group is killed
 STUCK_SECONDS = 20              # then the service goes on without the backend's answer
 PRESSURE_SECONDS = 30
 FREE_GB = 5                     # a job is stopped before the disk runs out
+KEEP_SAVES = 7 * 24 * 3600      # what a failed or cancelled job had saved; until then it counts towards the workspace
 JOB_MINUTE = 60                 # on top of a job's time limit, in case the backend's own guard fails
 
 NOTIFY = {"job": "A GPU job has started on this Mac."}
@@ -54,11 +57,13 @@ OFF_TEXT = {
     "sudo": "Turned off, because a program with sudo is running.", "lock": "Turned off, because Use GPU was locked.",
     "stop": "Turned off, because Cybertron was stopped.", "upgrade": "Turned off for an upgrade.",
     "no-hello": "Turned off, because Cybertron did not connect.",
-    "silence": "Turned off, because Cybertron was not heard for 10 minutes.",
+    "silence": "Turned off, because Cybertron was not heard on this computer for 10 minutes.",
     "link": "Turned off, because the connection to Cybertron was lost.",
     "uninstall": "Turned off, because Cybertron was removed.", "ended": "The GPU service ended.",
     "test": "The test is over.",
 }
+# Somebody's decision, or a rule: these also end the jobs that wait for the first hello after an upgrade.
+ENDS_JOBS = ("page", "terminal", "lock", "stop", "stop-all", "sudo", "uninstall")
 OFF_REASON = "Use GPU is off."
 
 
@@ -159,14 +164,14 @@ class Service:
         self._wake = threading.Condition(self._lock)
         self.book = JobBook(places.home)
         self.closed = threading.Event()
-        self.state, self.reason, self.session = "off", OFF_REASON, ""
+        self.state, self.reason, self.session, self.by = "off", OFF_REASON, "", ""
         self.paused: dict | None = None
         self._off_started = False
         self._testing = False
         self._run: _Run | None = None
         self._hello_by = 0.0
         self._hello = threading.Event()
-        self._heard = self._base = self._last_tick = now()
+        self._heard = self._base = self._last_tick = self._used = now()
         self._pressed_since = self._pressure_at = self._disk_at = 0.0
         self._full = ""
         self._bytes = folder_bytes(places.workspace)
@@ -175,6 +180,7 @@ class Service:
         self.device = clean_text(self._found.get("name") or "", 80, self.user)
         self._end_leftovers()
         self._take_back_jobs()
+        self._tidy()
         self.link = LinkServer(places.run / "link.sock", self._answer, on_hello=self._on_hello, on_heard=self._on_heard,
                                on_refused=lambda text: self.audit.add("link.refused", text))
         # The self-test of the sandbox needs a real key file to fail on. This one opens nothing.
@@ -219,16 +225,50 @@ class Service:
         self._groups_file().unlink(missing_ok=True)
 
     def _take_back_jobs(self) -> None:
-        """After an upgrade the approved jobs go on. After a crash or a restart of the Mac they do not."""
+        """After an upgrade the approved jobs go on. After a crash or a restart of the Mac they do not.
+
+        They stay marked until the first hello, so that they outlive a first try that fails."""
+        mark = self.places.home / state.END_JOBS
+        turned_off = mark.exists()
         for job in self.book.jobs:
             if job["state"] in hostgpu.JOB_ENDED:
                 continue
-            if job.pop("keep", False) and self._approved(job):
+            if job.get("keep") and turned_off:
+                self._end_job(job, "cancelled", "Use GPU was turned off." + self._saved_note(job))
+            elif job.get("keep") and self._approved(job):
                 job.update(state="queued", paused_reason="")
             else:
                 self._end_job(job, "failed", "The job ended, because this computer or Cybertron stopped while it waited "
                                              "or ran." + self._saved_note(job))
         self.book.save()
+        mark.unlink(missing_ok=True)
+
+    def _tidy(self) -> None:
+        """Remove the folders of jobs that ended more than seven days ago, and of jobs the book has forgotten."""
+        now = self._now()
+        with self._lock:
+            jobs = {(job["owner"], job["id"]): (job["state"] in hostgpu.JOB_ENDED, job["finished_at"]) for job in self.book.jobs}
+        for folder in sorted(self.places.jobs.glob("*/*")):
+            try:
+                if folder.is_symlink() or folder.parent.is_symlink() or not folder.is_dir():
+                    continue
+                ended, at = jobs.get((folder.parent.name, folder.name), (True, ""))
+                try:
+                    since = calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
+                except ValueError:
+                    since = folder.stat().st_mtime
+                if not ended or now - since <= KEEP_SAVES:
+                    continue
+                size = folder_bytes(folder)
+                shutil.rmtree(folder)
+            except OSError as error:
+                self._trouble("tidy", error)
+                continue
+            with self._lock:
+                self._bytes = max(0, self._bytes - size)
+            if size:                        # a job that is done leaves an empty folder: its result was moved away
+                self.audit.add("job.saves_removed", "What an unfinished job had saved was removed after 7 days.",
+                               program=folder.parent.name.partition("~")[0], job=folder.name, bytes=size)
 
     @staticmethod
     def _saved_note(job: dict) -> str:
@@ -253,7 +293,7 @@ class Service:
         run = self._run
         state.write_json(self.places.home / state.STATE, {
             "state": self.state, "reason": self.reason, "since": state.stamp(self._now()), "session": self.session,
-            "job": run.job["id"] if run else "", "program": run.job["program"] if run else "",
+            "by": self.by, "job": run.job["id"] if run else "", "program": run.job["program"] if run else "",
             "paused_by": self.paused["by"] if self.paused else "", "paused_why": self.paused["why"] if self.paused else ""})
 
     def checked(self) -> dict | None:
@@ -339,6 +379,9 @@ class Service:
             if self.state == "starting":
                 self.state, self.reason = ("paused", self.paused["why"]) if self.paused else ("on", "")
                 self._save_state()
+                for job in self.book.jobs:
+                    job.pop("keep", None)
+                self.book.save()
             self._hello.set()
             self._wake.notify_all()
 
@@ -351,7 +394,7 @@ class Service:
         with self._wake:
             first, self._off_started = not self._off_started, True
             if first:
-                was, self.state = self.state, "halted" if halted else "off"
+                was, self.state, self.by = self.state, "halted" if halted else "off", who
                 self.reason = hostgpu.FAILURES["halted"] if halted else OFF_TEXT.get(who, OFF_REASON)
                 self.link.forget()
                 self._write_key(None)
@@ -361,7 +404,7 @@ class Service:
                                   if keep_jobs else "Use GPU was turned off.")
                 for job in self.book.jobs:
                     if job["state"] in ("queued", "paused"):
-                        if keep_jobs:
+                        if keep_jobs or job.get("keep") and who not in ENDS_JOBS and not halted:
                             # one the owner paused stays approved, and goes on with the others
                             job.update(state="paused", paused_reason="Use GPU was turned off for an upgrade.", keep=True)
                         else:
@@ -473,7 +516,7 @@ class Service:
             state.write_json(self.places.checked, out)
         finally:
             with self._wake:
-                self._testing = False
+                self._testing, self._used = False, self._now()
                 self._wake.notify_all()
         with self._lock:
             self.book.spend(spent, self._now())
@@ -528,7 +571,7 @@ class Service:
         if arguments != fields["arguments"]:
             raise Refused("The arguments of the job are not complete.", "arguments")
         self._check_approval(tool, arguments, fields)
-        owner = self._remember_owner(fields["program"], fields["created"])
+        owner = owner_key(fields["program"], fields["created"])
         with self._lock:
             self._check_open()
             known = self.book.by_approval(fields["approval"])
@@ -539,12 +582,14 @@ class Service:
             if fields["approval"] in self.book.used:
                 raise Refused("This approval was used already.", "used")
             self._check_room()
+            self._check_name(tool, owner, arguments)
         # The backend looks at files, so not under the lock.
         self._backend_call("check", self.backend.check, self._job_for_backend({
             "id": "", "owner": owner, "tool": tool, "arguments": arguments, "seconds": 0, "finished_steps": 0}))
         with self._wake:
             self._check_open()
             self._check_room()
+            self._check_name(tool, owner, arguments)
             if self.book.by_approval(fields["approval"]):
                 raise Refused("This approval was used already.", "used")
             job = self.book.add(program=fields["program"], created=fields["created"], owner=owner, tool=tool,
@@ -555,6 +600,14 @@ class Service:
         self.audit.add("job.queued", "A job was handed in.", "program", program=job["program"], job=job["id"], tool=tool,
                        approval=job["approval"], digest=job["digest"])
         return job
+
+    def _check_name(self, tool: str, owner: str, arguments: dict) -> None:
+        """The backend knows the results there are; this is about those that are still to come."""
+        name, ollama = arguments.get("name"), tool == "gpu_ollama_add"     # names there are for all programs
+        if name and any(job["name"] == name and (job["tool"] == "gpu_ollama_add") == ollama and
+                        (ollama or job["owner"] == owner) and job["state"] not in hostgpu.JOB_ENDED
+                        for job in self.book.jobs):
+            raise Refused("Another job that has not ended yet makes \"%s\". Choose another name." % name, "name")
 
     def _check_room(self) -> None:
         now = self._now()
@@ -775,7 +828,7 @@ class Service:
             run, word = self._run, self.state
             if jump > max(60.0, 6 * self._ticks) or jump < 0:
                 # The Mac slept (or its clock was set): that time was nobody's silence.
-                self._base = now
+                self._base = self._used = now
                 if self._hello_by:
                     self._hello_by = now + HELLO
                 if run:                     # nor did the job work, so it does not count towards its limit
@@ -786,8 +839,12 @@ class Service:
             late = bool(self._hello_by) and now > self._hello_by
             server = now - max(self._heard, self._base)
             helper = now - max(state.helper_heard(self.places.home), self._base)
+            idle = word == "off" and not (self._testing or self._off_started) and now - self._used > IDLE
         if state.halted(self.places.home) and not self._off_started:
             self.off("terminal", halted=True)
+            return
+        if idle:                            # turned off in the moment it was starting: nobody will open it
+            self.off("idle")
             return
         if word not in ("starting", "on", "paused"):
             return
@@ -797,13 +854,14 @@ class Service:
         if late:
             self.off("no-hello")
             return
-        if server > SILENCE and helper > SILENCE:
+        if helper > SILENCE:                # without it nobody watches, whatever the server says
             self.off("silence")
             return
         if run:
             self._watch(run, now, slept, server)
         if now - self._disk_at >= 60:
             self._disk_at = now
+            self._tidy()
             size = folder_bytes(self.places.workspace)
             with self._lock:
                 self._bytes = size
@@ -932,28 +990,11 @@ class Service:
         self.audit.take_waiting()
         return self._fit({"entries": self.audit.tail(100)}, "entries"), b""
 
-    def _owner_of(self, program: str) -> str:
-        """The question names the program only. A program that was deleted and made again has another owner key, and
-        the newest one that handed something in is the one that exists now."""
-        with self._lock:
-            newest = [job for job in self.book.jobs if job["program"] == program]
-            owner = newest[-1]["owner"] if newest else ""
-            return state.read_json(self.places.home / "owners.json", {}).get(program, owner)
-
-    def _remember_owner(self, program: str, created: str) -> str:
-        owner = owner_key(program, created)
-        with self._lock:
-            owners = state.read_json(self.places.home / "owners.json", {})
-            if owners.get(program) != owner:
-                owners[program] = owner
-                state.write_json(self.places.home / "owners.json", owners)
-        return owner
-
     def _say_workspace(self, fields: dict, body: bytes) -> tuple[dict, bytes]:
-        owner = self._owner_of(fields["program"])
+        owner = owner_key(fields["program"], fields["created"])
         content = {"models": self._rows("models", owner, ("id", "title", "billions", "bits", "fused")),
-                   "datasets": self._rows("datasets", owner, ("id", "lines", "bytes")) if owner else [],
-                   "results": self._rows("results", owner, ("id", "kind", "model", "files")) if owner else []}
+                   "datasets": self._rows("datasets", owner, ("id", "lines", "bytes")),
+                   "results": self._rows("results", owner, ("id", "kind", "model", "files"))}
         return self._fit(content, "results", "datasets", "models"), b""
 
     def _rows(self, what: str, owner: str, keys: tuple) -> list[dict]:
@@ -977,7 +1018,7 @@ class Service:
         size, offset, approval = fields["size"], fields["offset"], fields["approval"]
         if not 0 < size <= LIMITS["dataset_mb"] * hostgpu.MB:
             raise Refused("A dataset can have at most %d MB." % LIMITS["dataset_mb"], "limit")
-        owner = self._remember_owner(fields["program"], fields["created"])
+        owner = owner_key(fields["program"], fields["created"])
         with self._lock:
             self._check_open()
             self._check_disk(size)
@@ -1059,6 +1100,7 @@ class Service:
         def progress(done: int, total: int, text: str) -> None:
             say({"done": int(done), "total": int(total), "text": clean_text(text, 200, self.user)})
 
+        self._used = self._now()
         if question == "status":
             with self._lock:
                 run = self._run
@@ -1070,7 +1112,8 @@ class Service:
             return {"result": self.test(progress) if question == "test" else self.ready(progress)}
         if question == "accept":
             again = self.state in ("on", "paused")
-            return {"key": self.accept(who, RELINK_HELLO if again else HELLO).hex()}
+            # After an upgrade the server may still be starting, as after a restart of the programs' machine.
+            return {"key": self.accept(who, RELINK_HELLO if again or who == "upgrade" else HELLO).hex()}
         if question == "hello":
             seconds = fields.get("seconds")
             return {"hello": self.wait_hello(min(300.0, float(seconds)) if isinstance(seconds, (int, float)) else HELLO)}

@@ -7,12 +7,14 @@ venv and the offline pip are real, and in TestWhole, where the real service runs
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tarfile
@@ -21,6 +23,7 @@ import textwrap
 import time
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 
 from cybertron_common import hostgpu
@@ -56,6 +59,7 @@ STUB_LIMACTL = """\
     case "$1 ${2:-}" in
         "gpu-request wait")
             [ -e "$VM/next" ] || sleep 0.2
+            [ ! -e "$VM/slow" ] || sleep 20
             if [ -e "$VM/raw" ]; then cat "$VM/raw"; rm "$VM/raw"
             elif [ -e "$VM/next" ]; then printf '{"request": "%s"}\\n' "$(cat "$VM/next")"; rm "$VM/next"
             else echo '{"request": ""}'; fi ;;
@@ -67,6 +71,7 @@ STUB_LIMACTL = """\
             printf '{"on": %s, "sudo_programs": [%s]}\\n' "$([ -e "$VM/on" ] && echo true || echo false)" "$(cat "$VM/sudo")" ;;
         "gpu-link on")
             key="$(cat)"
+            rm -f "$VM/was-on"
             if [ -n "${LINK_CLIENT:-}" ]; then
                 printf '%s' "$key" > "$VM/key"
                 "$STUB_PYTHON" "$LINK_CLIENT" "$VM" >/dev/null 2>&1 </dev/null &
@@ -74,6 +79,9 @@ STUB_LIMACTL = """\
             touch "$VM/on"; echo '{"ok": true, "on": true}' ;;
         "gpu-link off") rm -f "$VM/on"; echo '{"ok": true, "on": false}' ;;
         "gpu-host-bundle "*) cat "$VM/bundle.tar" ;;
+        "feature-lock "*)
+            case "${3:-}" in on) touch "$VM/locked-inside" ;; off) rm -f "$VM/locked-inside" ;; esac
+            printf '{"ok": true, "locks": {"gpu": %s}}\\n' "$([ -e "$VM/locked-inside" ] && echo true || echo false)" ;;
         *) echo '{"ok": true}' ;;
     esac
 """
@@ -160,12 +168,12 @@ class MacRig(unittest.TestCase):
         write_exe(self.bin / "limactl", STUB_LIMACTL)
         write_exe(self.bin / "ssh", '#!/bin/bash\necho "ssh $*" >> "$VM/calls"\n[ ! -e "$VM/no-ssh" ]\n')
         write_exe(self.bin / "uname", "#!/bin/bash\necho arm64\n")
-        write_exe(self.bin / "ioreg", '#!/bin/bash\necho \'  "gpu-core-count" = 32\'\n')
+        write_exe(self.bin / "ioreg", '#!/bin/bash\necho \'  "gpu-core-count" = 19\'\n')
         write_exe(self.bin / "sysctl", '#!/bin/bash\ncase "$2" in hw.ncpu) echo 10 ;; hw.memsize) cat "$VM/ram" ;;'
-                                       ' *) echo "Apple M1 Max" ;; esac\n')
+                                       ' *) echo "Apple M2 Pro" ;; esac\n')
         write_exe(self.bin / "osascript", '#!/bin/bash\nprintf "%s|" "$@" >> "$VM/notified"; echo >> "$VM/notified"\n'
                                           '[ ! -e "$VM/no-notify" ]\n')
-        (self.vm / "ram").write_text("68719476736\n")
+        (self.vm / "ram").write_text("34359738368\n")
 
     # -- running -------------------------------------------------------------------------------
 
@@ -357,7 +365,7 @@ class TestOffer(MacRig):
         self.release()
         offer = self.offer()
         self.assertEqual((offer["situation"], offer["backend"], offer["host_version"]), ("ready", "mac-mlx", "0.3.0"))
-        self.assertEqual(offer["device"], {"name": "Apple M1 Max", "memory_gb": 64, "gpu_cores": 32})
+        self.assertEqual(offer["device"], {"name": "Apple M2 Pro", "memory_gb": 32, "gpu_cores": 19})
         self.assertEqual([item["title"] for item in offer["install"]], ["A private Python", "Made up (for a test)"])
         self.assertEqual((offer["models"][0]["name"], offer["models"][0]["billions"], offer["models"][0]["installed"]),
                          ("tiny-4bit", 0.5, False))
@@ -368,7 +376,7 @@ class TestOffer(MacRig):
         self.release()
         (self.vm / "ram").write_text("8589934592\n")
         self.assertEqual(self.offer()["situation"], "too-little-memory")
-        (self.vm / "ram").write_text("68719476736\n")
+        (self.vm / "ram").write_text("34359738368\n")
         write_exe(self.bin / "uname", "#!/bin/bash\necho x86_64\n")
         self.assertEqual(self.offer()["situation"], "no-gpu")
         (self.gpu / "HALT").touch()
@@ -479,6 +487,35 @@ class TestHelper(MacRig):
         self.assertTrue((self.vm / "next").exists(), "a locked Mac does not even ask")
         self.assertEqual(self.work(), [])
 
+    def test_a_lock_that_was_set_inside_stays(self):
+        (self.vm / "locked-inside").touch()
+        self.ready()
+        self.assertEqual(self.run_cli("gpu", "lock").returncode, 0)
+        self.assertEqual(self.run_cli("gpu", "unlock").returncode, 0)
+        self.until(lambda: self.said("offer")["situation"] == "ready", what="the open offer")
+        self.assertTrue((self.vm / "locked-inside").exists())
+        self.assertNotIn("feature-lock gpu off", self.calls())
+
+    def test_its_own_lock_goes_with_the_next_offer(self):
+        """Unlocked while the grid was stopped."""
+        self.run_cli("gpu", "lock")
+        self.assertEqual(self.last(), ("stopped", "locked"))
+        self.assertTrue((self.vm / "locked-inside").exists())
+        (self.gpu / "LOCK").unlink()
+        self.ready()
+        self.assertFalse((self.vm / "locked-inside").exists())
+
+    def test_locked_also_for_the_files_of_an_upgrade(self):
+        """They would be signed. But with the lock nothing the grid asks reaches this Mac while Use GPU is off."""
+        (self.gpu / "run").mkdir(parents=True)
+        (self.gpu / "LOCK").touch()
+        self.ready()
+        self.assertEqual(self.said("offer")["verbs"], ["off"])
+        self.request("host-update", "ab" * 32)
+        time.sleep(1.5)
+        self.assertTrue((self.vm / "next").exists())
+        self.assertEqual(self.work(), [])
+
     def test_halted(self):
         (self.gpu / "run").mkdir(parents=True)
         (self.gpu / "HALT").touch()
@@ -506,7 +543,27 @@ class TestHelper(MacRig):
         self.assertIn('"helper": true', self.run_cli("gpu", "status", "--json").stdout)
         first.terminate()
         first.wait(20)
-        self.assertFalse((self.gpu / "run" / "helper.pid").exists())
+        mark = self.gpu / "run" / "helper.pid"
+        self.assertFalse(mark.exists(), (first.pid, first.returncode, mark.exists() and mark.read_text(), sorted(p.name for p in mark.parent.iterdir())))
+
+    def test_its_end_leaves_no_timer(self):
+        (self.vm / "slow").touch()
+        process = self.ready()
+
+        def groups() -> set:
+            """The process groups of the helper: its own, and while it asks those of the call and of the timer."""
+            lines = subprocess.run(["/bin/ps", "-axww", "-o", "pgid=,command="], capture_output=True, text=True).stdout.splitlines()
+            return {line.split()[0] for line in lines if str(self.cli) in line}
+
+        before = self.until(lambda: len(groups()) >= 3 and groups(), what="the call")
+        process.terminate()
+        process.wait(20)
+
+        def left() -> list:
+            lines = subprocess.run(["/bin/ps", "-axo", "pgid=,stat=,command="], capture_output=True, text=True).stdout.splitlines()
+            return [line for line in lines if line.split()[0] in before and not line.split()[1].startswith("Z")]
+
+        self.until(lambda: not left(), 5, "the end of the timer")
 
     def test_a_pid_of_something_else_does_not_count(self):
         (self.gpu / "run").mkdir(parents=True)
@@ -603,7 +660,7 @@ class TestInstall(MacRig):
         table["install"][0]["files"] = [dict(bad, kind="runtime")]
         self.write_table(table)
         self.assertEqual(self.install().returncode, 1)
-        self.assertEqual(self.last(), ("failed", "other"))
+        self.assertEqual(self.last(), ("failed", "install"))
         self.assertFalse((self.gpu / "python").exists())
 
     def test_a_damaged_list(self):
@@ -613,7 +670,7 @@ class TestInstall(MacRig):
             self.write_table(table)
             shutil.rmtree(self.gpu, True)
             self.assertEqual(self.install().returncode, 1, change)
-            self.assertEqual(self.last(), ("failed", "other"), change)
+            self.assertEqual(self.last(), ("failed", "damaged"), change)
             self.assertFalse((self.gpu / "python").exists())
 
     def test_three_a_day(self):
@@ -636,8 +693,59 @@ class TestInstall(MacRig):
         self.until(lambda: self.last()[0] == "stopped", what="off")
         self.assertFalse((self.gpu / "run" / "busy").exists())
         self.assertFalse((self.gpu / "installed-install").exists())
+        self.assertEqual(self.begun(), [])
         sleeper = int((self.vm / "sleeper").read_text())
         self.until(lambda: subprocess.run(["/bin/ps", "-p", str(sleeper)], capture_output=True).returncode, what="its end")
+
+    def begun(self) -> list:
+        """Folders of something that did not come to its end."""
+        return [path.name for folder in (self.gpu, self.gpu / "downloads") for path in folder.glob(".*")]
+
+    def test_what_was_begun_before_is_removed_by_who_holds_the_lock(self):
+        self.release()
+        for name in (".model.a", ".unpack.b", "downloads/.wheels.c", "downloads/.new.d"):
+            (self.gpu / name / "x").mkdir(parents=True)
+        self.source("gpu_sweep")
+        self.assertEqual(len(self.begun()), 4, "somebody else may be at it")
+        self.source("gpu_work model-remove no-such")
+        self.assertEqual(self.begun(), [])
+
+    def test_ctrl_c_ends_the_download(self):
+        self.release()
+        write_exe(self.bin / "curl", "#!/bin/bash\necho $$ > \"$VM/sleeper.new\"; mv \"$VM/sleeper.new\" \"$VM/sleeper\"\nexec sleep 60\n")
+        process = subprocess.Popen(["/bin/bash", str(self.cli), "gpu", "on", "--yes"], env=self.env(), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(self.end, process)
+        self.until(lambda: (self.vm / "sleeper").exists(), what="the download")
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(30), 130)
+        sleeper = (self.vm / "sleeper").read_text().strip()
+        self.until(lambda: subprocess.run(["/bin/ps", "-p", sleeper], capture_output=True).returncode, 5, "the end of curl")
+        self.assertEqual(self.begun(), [])
+        self.assertFalse((self.gpu / "run" / "busy").exists())
+        self.assertEqual(self.last(), ("stopped", ""))
+
+    def test_free_space_is_that_of_its_own_disk(self):
+        write_exe(self.bin / "df", '#!/bin/bash\necho head\n[ "$2" = "$HOME" ] && echo "x 0 0 1048576" || echo "x 0 0 104857600"\n')
+        self.assertEqual(self.source("free_gb").stdout, "100")
+        self.assertEqual(self.source('free_gb "$HOME"').stdout, "1")
+        self.assertEqual(self.source('CT_HOME="$CT_HOME/not/there"; free_gb').stdout, "100")
+
+    def test_only_one_takes_over_from_a_holder_that_is_gone(self):
+        """Everybody finds the dead one; who is slow must not remove the lock of who was fast."""
+        lock = self.gpu / "run" / "busy"
+        lock.parent.mkdir(parents=True)
+        gone = subprocess.Popen(["/usr/bin/true"])
+        gone.wait()
+        lock.write_text("%d\n" % gone.pid)
+        script = ('source "$1"; rm() { sleep "0.$((RANDOM % 9))"; command rm "$@"; }; touch "$2.$3"; '
+                  'while [ ! -e "$VM/go" ]; do sleep 0.02; done; gpu_claim "$2" && echo won; sleep 4')
+        several = [subprocess.Popen(["/bin/bash", "-c", script, "test", str(self.cli), str(lock), str(number)], env=self.env(),
+                                    stdout=subprocess.PIPE, text=True) for number in range(6)]
+        self.until(lambda: len(list(lock.parent.glob("busy.[0-9]"))) == 6, what="all of them")
+        (self.vm / "go").touch()
+        self.assertEqual("".join(process.communicate(timeout=60)[0] for process in several), "won\n")
+        self.assertFalse((self.gpu / "run" / "busy.over").exists())
 
     def test_models(self):
         self.release()
@@ -682,6 +790,92 @@ class TestInstall(MacRig):
         self.assertEqual(self.run_cli("gpu", "remove", "--yes").returncode, 0)
 
 
+class TestComeBack(MacRig):
+    """It was on before an upgrade."""
+
+    def setUp(self):
+        super().setUp()
+        self.table = self.release()
+        self.assertEqual(self.install().returncode, 0)
+        self.mark = self.gpu / "COMEBACK"
+        self.mark.touch()
+
+    def come_back(self, before: str = ""):
+        return self.source('GPU_MARK_FILE="$(gpu_launcher_mark)"; GPU_WORKER=""; %s gpu_come_back; '
+                           '[ -z "$GPU_WORKER" ] || wait "$GPU_WORKER"' % before)
+
+    def test_nothing_new_is_installed_without_a_yes(self):
+        self.table["install"][1]["files"][0].update(version="2.0", sha256="1" * 64)
+        self.write_table(self.table)
+        before = self.python_log()
+        self.come_back()
+        self.assertEqual(self.last(), ("failed", "changed"))
+        self.assertEqual(self.python_log(), before)             # nothing was installed, and nothing started
+        self.assertNotIn("downloading", [entry["phase"] for entry in self.progress()[-3:]])
+        self.assertFalse(self.mark.exists())
+        self.assertEqual(self.notes().count("install"), 1)
+        self.source("gpu_make_offer")                           # so the page shows the list and asks
+        self.assertFalse(json.loads((self.gpu / "run" / "offer.json").read_text())["installed"])
+
+    def test_it_tries_again_only_when_the_connection_was_the_reason(self):
+        steps = "gpu_service_start() { :; }; gpu_run_test() { :; }; gpu_service_end() { :; }; "
+        failed = steps + "gpu_connect() { gpu_fail connection; };"
+        for number in ("1", "2", "3"):
+            self.come_back(failed)
+            self.assertEqual((self.last(), self.mark.read_text().strip()), (("failed", "connection"), number))
+        self.come_back(failed)
+        self.assertFalse(self.mark.exists())
+        self.mark.touch()
+        self.come_back(steps + "gpu_run_test() { gpu_fail sandbox; };")
+        self.assertEqual((self.last(), self.mark.exists()), (("failed", "sandbox"), False))
+        self.mark.touch()
+        self.come_back(steps + "gpu_connect() { :; };")
+        self.assertEqual((self.last(), self.mark.exists()), (("done", ""), False))
+
+    def test_who_ends_the_wish(self):
+        for who, stays in (("page", False), ("terminal", False), ("lock", False), ("stop", False), ("sudo", False),
+                           ("ended", True), ("upgrade --keep-jobs", True)):
+            self.mark.touch()
+            self.source("gpu_turn_off " + who)
+            self.assertEqual(self.mark.exists(), stays, who)
+
+    def test_what_the_server_is_told_about_the_end(self):
+        told = self.gpu / "ended"
+        self.mark.unlink()
+        for who, word in (("ended", "failed"), ("upgrade --keep-jobs", "failed"), ("page", ""), ("link", "failed"), ("sudo", "failed"),
+                          ("terminal", "owner"), ("link", "owner"), ("page", ""), ("lock", "owner"), ("page", ""), ("stop", "owner"),
+                          ("page", ""), ("stop-all", "owner")):
+            self.source("gpu_turn_off %s; gpu_new_nonce; gpu_tell_beside" % who)
+            self.assertEqual((told.read_text() if told.exists() else "", self.said("beside")["ended"]), (word, word), who)
+
+    def test_turning_on_ends_that_and_a_failure_brings_it_back(self):
+        steps = "gpu_service_start() { :; }; gpu_run_test() { :; }; gpu_service_end() { :; }; "
+        (self.gpu / "ended").write_text("failed")
+        self.come_back(steps + "gpu_connect() { gpu_fail connection; };")
+        self.assertEqual((self.gpu / "ended").read_text(), "failed")
+        (self.gpu / "ended").write_text("owner")
+        # the server knows it before it hears that it is on
+        self.come_back(steps + 'gpu_helper_pid() { echo 1; }; gpu_new_nonce; gpu_connect() { cp "$VM/beside.json" "$VM/then.json"; };')
+        self.assertEqual(self.said("then")["ended"], "")
+        self.assertFalse((self.gpu / "ended").exists())
+
+    def test_jobs_that_were_kept_end_with_an_off_by_somebody(self):
+        mark = self.gpu / "run" / "end-jobs"
+        for who, there in (("upgrade --keep-jobs", False), ("ended", False), ("link", False), ("page", True)):
+            self.source("gpu_turn_off " + who)
+            self.assertEqual(mark.exists(), there, who)
+
+    def test_locks(self):
+        note = 'gpu_work() { echo "$GPU_WHO $*" >> "$VM/work"; };'
+        (self.gpu / "LOCK").touch()         # on was the terminal's word, and so was the upgrade
+        self.come_back(note)
+        self.assertEqual((self.vm / "work").read_text().split(), ["upgrade", "on"])
+        (self.vm / "work").unlink()
+        (self.gpu / "HALT").touch()
+        self.come_back(note)
+        self.assertFalse((self.vm / "work").exists() or self.mark.exists())
+
+
 class TestRealInstall(MacRig):
     def test_a_real_venv_and_an_offline_pip_that_checks_hashes(self):
         """The runtime is a door to the Python of this test; the venv, pip and the package are real."""
@@ -702,7 +896,7 @@ class TestRealInstall(MacRig):
         table["install"][1]["files"][0]["version"] = "2.0"
         self.write_table(table)
         self.assertEqual(self.install().returncode, 1)
-        self.assertEqual(self.last(), ("failed", "other"))
+        self.assertEqual(self.last(), ("failed", "install"))
         self.assertFalse((self.gpu / "installed-install").exists())
 
 
@@ -786,6 +980,21 @@ class TestHostUpdate(MacRig):
         with self.subTest("garbage"):
             (self.vm / "bundle.tar").write_bytes(os.urandom(2000))
             self.assertEqual(self.update("0" * 64).returncode, 1)
+        digest = self.bundle()
+        raw = (self.vm / "bundle.tar").read_bytes()
+        # a compressed file may have any text where a tar has its mark
+        packer = zlib.compressobj(9, zlib.DEFLATED, -15)
+        extra = b"\0" * 245 + b"ustar\x0000" + b"\0" * 20
+        disguised = (b"\x1f\x8b\x08\x04" + b"\0" * 6 + struct.pack("<H", len(extra)) + extra + packer.compress(raw) +
+                     packer.flush() + struct.pack("<II", zlib.crc32(raw), len(raw)))
+        self.assertEqual((gzip.decompress(disguised), disguised[257:265]), (raw, b"ustar\x0000"))
+        for name, data in (("compressed", gzip.compress(raw)), ("compressed and disguised", disguised)):
+            with self.subTest(name):
+                (self.vm / "bundle.tar").write_bytes(data)
+                self.assertEqual(self.update(digest).returncode, 1)
+        with self.subTest("too large"):
+            (self.vm / "bundle.tar").write_bytes(raw)
+            self.assertEqual(self.source("GPU_BUNDLE_BYTES=%d; GPU_WHO=page; gpu_work host-update %s" % (len(raw) - 1, digest)).returncode, 1)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse((self.tmp / "evil").exists())
 
@@ -876,7 +1085,7 @@ class TestCommands(MacRig):
         proc = self.run_cli("uninstall", "--keep-vm", "--yes")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(sorted(path.name for path in self.gpu.iterdir() if not path.name.startswith("audit")),
-                         ["LOCK", "workspace"])
+                         ["LOCK", "ended", "workspace"])
         self.cli.parent.mkdir(exist_ok=True)
         shutil.copy(CLI, self.cli)              # it had removed itself
         proc = self.run_cli("uninstall", "--yes")
@@ -995,6 +1204,22 @@ class TestWhole(MacRig):
         self.assertEqual((self.state(), self.service_pid()), ("off", 0))
         self.assertIn("gpu-link off", self.calls())
         self.assertFalse((self.vm / "on").exists())
+        self.until(lambda: self.said("beside")["ended"] == "", what="the reason")
+
+    def test_the_connection_is_made_again(self):
+        """The machine of the programs was restarted."""
+        self.click_on()
+        before = len(self.progress())
+        (self.vm / "on").unlink()
+        self.until(lambda: len(self.progress()) > before and self.last()[0] in ("done", "failed"), 60, "the new connection")
+        self.assertEqual([entry["phase"] for entry in self.progress()[before:]], ["starting", "done"])
+        self.assertEqual(self.state(), "on")
+
+    def test_off_in_the_terminal_is_told(self):
+        self.click_on()
+        self.until(lambda: self.said("beside")["ended"] == "", what="the first word")
+        self.assertEqual(self.run_cli("gpu", "off").returncode, 0)
+        self.until(lambda: self.said("beside")["ended"] == "owner", what="the reason")
 
     def test_the_helper_is_gone(self):
         helper = self.click_on()
@@ -1015,6 +1240,7 @@ class TestWhole(MacRig):
         self.until(lambda: self.last()[0] == "stopped", what="off")
         self.assertEqual(self.state(), "off")
         self.assertFalse((self.vm / "on").exists())
+        self.until(lambda: self.said("beside")["ended"] == "failed", what="the reason")
 
     def test_the_server_never_says_hello(self):
         self.extra = {}
@@ -1050,8 +1276,39 @@ class TestWhole(MacRig):
         self.helper(**self.extra)
         self.until(lambda: self.progress()[before:] and self.last()[0] in ("done", "failed"), 60, "turning on again")
         self.assertEqual(self.last(), ("done", ""))
-        self.assertFalse((self.gpu / "COMEBACK").exists())
+        self.until(lambda: not (self.gpu / "COMEBACK").exists(), what="the end of the wish")
         self.until(lambda: self.source("gpu_job").stdout, what="the job that goes on")
+
+    @needs_ssh_keygen
+    def test_an_upgrade_in_settings_turns_it_off_and_on_again(self):
+        """The signed files arrive while a job runs: they are put in place, and the approved job goes on."""
+        folder = self.tmp / "keys"
+        folder.mkdir()
+        key = Key(folder)
+        share = self.home / "share"
+        (share / "release-signers").write_text(key.line)
+        files = {"VERSION": b"0.4.0\n", "cybertron": self.cli.read_bytes() + b"# the new one\n", "release-signers": key.line.encode()}
+        for path in (*share.glob("gpu-*.json"), *(share / "hostgpu").rglob("*")):
+            if path.is_file() and (path.parent.name != "cybertron_common" or path.name in ("__init__.py", "hostgpu.py")):
+                files[str(path.relative_to(share))] = path.read_bytes()
+        bundle = tar_of(sorted(files.items()))
+        (self.vm / "bundle.tar").write_bytes(tar_of([("host-bundle.tar", bundle), ("host-bundle.tar.sig", key.sign(bundle, NAMESPACE))]))
+        helper = self.click_on()
+        self.job()
+        # after the work the helper tells a new offer and a new nonce
+        self.until(lambda: self.said("offer")["installed"] and
+                   self.said("beside")["nonce"] == (self.gpu / "run" / "nonce").read_text(), what="the new offer")
+        before, session = len(self.progress()), json.loads((self.gpu / "state.json").read_text())["session"]
+        self.request("host-update", sha(bundle))
+        self.until(lambda: [entry for entry in self.progress()[before:] if entry["phase"] in ("done", "failed")][1:], 60,
+                   "the upgrade and turning on again")
+        self.assertEqual([entry["phase"] for entry in self.progress()[before:] if entry["phase"] in ("done", "failed")], ["done"] * 2)
+        self.assertIsNone(helper.poll())
+        self.assertTrue(self.cli.read_bytes().endswith(b"# the new one\n"))
+        self.assertNotEqual(json.loads((self.gpu / "state.json").read_text())["session"], session)
+        self.until(lambda: self.source("gpu_job").stdout, what="the job that goes on")
+        self.assertEqual([(job["approval"], job["state"]) for job in json.loads((self.gpu / "jobs.json").read_text())["jobs"]],
+                         [("ap-1", "running")])
 
 
 if __name__ == "__main__":

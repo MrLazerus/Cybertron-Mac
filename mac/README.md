@@ -300,13 +300,20 @@ asks first. It needs an Apple chip and 16 GB of memory.
 request. No port is opened for it. A request is one of nine fixed words with an id, a one-time
 number and at most a model name or a SHA-256. It cannot name a package, an address, a path or a
 command; what does not fit is dropped and noted. "Off" works always; without the helper nothing
-stays on.
+stays on: the service turns itself off when it has not heard the helper for 10 minutes (sleep does
+not count).
 
 **What runs.** A Python service of its own, in a private Python below `~/.cybertron/gpu`. It talks to
 the grid through one Unix socket (again over Lima's ssh connection) with a key made anew each time,
 checks every approval again, runs one job at a time in a sandbox and keeps a record in which each
 line carries the hash of the one before. It is turned off when a program with `allow sudo` runs,
-when the grid stops, and when the grid does not answer for 10 minutes.
+when the grid stops, and when the VM is gone for 10 minutes. When only the server does not answer for
+10 minutes, a running job is paused.
+
+**Off ends the jobs**: the running one stops, waiting ones are cancelled, and the last save of a job
+is kept (see below). Only the restart after an upgrade keeps the jobs you had approved. Turned off,
+locked or stopped at this Mac (`gpu off`, `gpu lock`, `gpu stop-all`, `stop`, `restart`), it stays off
+until somebody turns it on again; when it went away by itself, the server turns it on again.
 
 | Command | |
 |---|---|
@@ -315,20 +322,25 @@ when the grid stops, and when the grid does not answer for 10 minutes.
 | `gpu pause`, `gpu resume` | A running job ends at its last save and goes on from there |
 | `gpu test [--conformance]` | Tests this Mac; `--conformance` checks the rules of the service one by one, in a temporary folder of its own (best while no job runs) |
 | `gpu stop-all`, `gpu clear` | Ends everything at once, also when something hangs; nothing starts again before `gpu clear` (or the same in Settings) |
-| `gpu lock`, `gpu unlock` | Locked: Settings shows no switch, and the Mac takes no request but off |
+| `gpu lock`, `gpu unlock` | Locked: Settings shows no switch, and the Mac takes no request but off, also none to upgrade its files |
 | `gpu log [--last N] [--verify]` | The record; `--verify` checks its chain, and against the macOS log as far back as that goes |
 | `gpu models [add\|remove NAME]` | The models of the list |
 | `gpu remove` | Off, and removes the Python, the packages and the converter; models, results and the record stay |
 
 An administrator of the Mac can lock it for every user: `sudo mkdir -p /Library/Cybertron && sudo touch
-/Library/Cybertron/lock-gpu`. Only an administrator can undo that.
+/Library/Cybertron/lock-gpu`. Only an administrator can undo that. A lock that was set in the VM
+(`gridctl feature-lock gpu on`) is not touched by the Mac.
 
-`stop` and `restart` ask first when a job runs (`--yes` answers). An `upgrade` pauses the job, and it
-goes on afterwards. `uninstall --keep-vm` keeps models, results, the record and a lock; `uninstall`
+`stop` and `restart` ask first when a job runs (`--yes` answers). An upgrade, here or in the web UI, turns Use
+GPU off while the files change and on again by itself, when the test of this Mac passes; the jobs you had
+approved go on. If the list of what is installed changed, it stays off and Settings asks first.
+What a failed or cancelled job had saved stays in `workspace/jobs` for 7 days, counts towards the 100 GB of
+the workspace, and is then removed (while Use GPU is on, or the next time it is turned on). `uninstall --keep-vm` keeps models, results, the record and a lock; `uninstall`
 deletes them.
 
-**Limits to know.** While it is locked, an upgrade in the web UI does not reach the files on the Mac;
-run `cybertron upgrade` from the folder instead. The sandbox uses `sandbox-exec`, which Apple calls
+**Limits to know.** While it is locked and off, nothing the web UI asks reaches this Mac, and that
+includes the files of an upgrade. They then come with the installer or with `cybertron upgrade` from a current
+folder, or with the next start of Cybertron after `gpu unlock`. The sandbox uses `sandbox-exec`, which Apple calls
 deprecated; the test before every start shows whether it still works. Whoever is logged in to this
 Mac as you can change the record; `--verify` then notices it only as far as the macOS log still has
 the witness lines.
@@ -365,11 +377,19 @@ and `().,+_-`, at most 80.
 
 The helper takes them from the VM (`gridctl gpu-host-bundle`) as a tar of exactly two files:
 `host-bundle.tar` and `host-bundle.tar.sig`, a signature of the release key (`ssh-keygen -Y sign -n
-cybertron-host-bundle`). It is used only if the signature, the SHA-256 that was confirmed in
+cybertron-host-bundle`), or two, one after the other, during a change of keys. `scripts/make_release.py` makes them. It is used only if the signature, the SHA-256 that was confirmed in
 Settings, every file name and the version (not older) are right. In `host-bundle.tar` are ordinary
 files only, without folder entries: `VERSION`, `cybertron`, `gpu-install.json`, `gpu-models.json`,
 `hostgpu/cybertron_common/{__init__,hostgpu}.py`, `hostgpu/cybertron_hostgpu/...`, and if wanted
 `release-signers`, `lima.yaml.in`, `cybertron.icns`, `local-llm-models.json`, `register-provider.py`.
+
+The keys on the Mac (`~/.cybertron/share/release-signers`) follow the rule of the keys in the VM. A signed
+upgrade brings its own list, which has to accept that upgrade itself. An upgrade from a folder keeps the
+installed keys and says so when the folder has others; `upgrade --replace-release-key SHA256:...` takes over the
+folder's, in the VM and on the Mac.
+
+Until the checked files are complete in one folder (`~/.cybertron/.host-update`), nothing has changed. An upgrade
+that is interrupted after that is finished by the next helper.
 
 ## Uninstall
 

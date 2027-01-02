@@ -781,6 +781,8 @@ programs may ask. What to know:
   other device, so tools that need one (FUSE mounts, VPN tunnels, KVM) do not work in a program. The installer's last lines say
   under "GPU and devices" whether this could be confirmed on your computer. Desktops that were running during the upgrade that
   brought this keep their old `/dev` until you restart them. A program with `allow sudo` can undo it.
+- **After an upgrade it comes back on by itself,** if it was on before and the test of your computer passes. Jobs you had approved
+  go on. If the upgrade would install something new for it, it stays off, and Settings asks you first.
 - **What is in a dataset can end up in the model.** Cybertron refuses a dataset that contains a secret of the program word for
   word. It does not recognize other private things. A model that you add to Ollama can be used by everybody who uses that Ollama.
 
@@ -801,6 +803,9 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
 - **Every local process and every user account on the Mac** can open `http://127.0.0.1:7717/`
   and so has full control of the grid while there is no login. On a Mac with more than one user
   account the installer says so; `bash mac/cybertron install --auth password` turns the login on.
+- **The part of Cybertron outside the VM** is upgraded as well when you upgrade a Mac from Settings. Your Mac checks the signature
+  itself before it uses the new files. While you have locked Use GPU and it is off, this does not happen; run `bash mac/cybertron
+  upgrade` from a current folder instead. On Windows, run the installer again.
 - **Port squatting.** The UI forward and the local-model link exist only while the server and the
   link hold their ports inside the VM. If the server is down, a program could listen on its port
   and be shown on the Mac as a fake UI; WSL has the same exposure for the UI. The local-model
