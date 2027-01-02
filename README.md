@@ -330,6 +330,7 @@ running the message still goes through and a notice says the files were not save
 - **Vision on**: the model sees the pictures. To save context only the most recent ones are sent
   with each request (up to 8, and never more than a quarter of the context size); older ones
   stay in the chat and in the inbox, and the program can look again with its `image_view` tool.
+  (Settings > Storage can remove old pictures from the chat. The copies in the inbox stay.)
 - **Vision off**: the chat shows a warning before you send. The model is told how many pictures
   there are, where they are saved, and that it cannot see them.
 
@@ -826,6 +827,8 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   - Before it starts you are asked once more. If programs are working, choose whether to wait for them (at most two
     hours; you can cancel) or to stop them. From then on no new work starts, and routines are skipped. The kill
     switch ends the work of all programs, so an upgrade that waits for them starts then.
+  - If Cybertron's data file holds much empty space, that is given back first, so the backup is smaller. This takes
+    up to 3 minutes, and the upgrade starts afterwards in any case. It can be switched off in Settings > Storage.
   - While the upgrade works, nothing can be changed in the UI; only the kill switch can be switched on. The page
     loses its connection when the server restarts, and then goes on by itself. Afterwards, reload it.
   - In the VM the same is `sudo /opt/cybertron/vm/gridctl update-apply vX.Y.Z`, and `journalctl -u cybertron-update -f`
@@ -853,6 +856,22 @@ What the Mac launcher adds (details in [`mac/README.md`](mac/README.md#security-
   once when a grid has only been upgraded by hand for a long time and says that a release needs a newer updater.
 
 ## Operating it
+
+**Settings > Storage** shows how much space each program uses: history and tool details, pictures, and its home
+folder. Everything there is done on the page:
+
+- **Clean up…** removes the details of old tool steps, old pictures from tools, and old pictures you attached. You
+  choose how old, see what would go, and are asked before anything is removed. Conversations and brain files are never
+  removed. What was removed cannot be brought back, except that an upgrade that fails puts back the data from just
+  before it.
+- **Give back empty space now** makes Cybertron's data file smaller after something was deleted. On a grid from before
+  this page existed, press it once: the first time takes a few minutes, and nothing can be changed meanwhile. It needs
+  free disk space of about twice the data that stays, and says so if there is too little. After that, Cybertron does it
+  by itself in small steps while no program is working. There is a switch for that.
+- **Limit stored tool details** keeps the details of tool steps of each program below a size you choose. It is off until you
+  switch it on.
+
+This makes room inside the grid. It does not by itself make the grid's disk file on your computer smaller.
 
 | Task | Command (inside the VM) |
 |---|---|
