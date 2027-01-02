@@ -6,6 +6,7 @@ import { avatar } from './avatars.js';
 import { state, on, emit, getProgram, pendingApprovals } from './store.js';
 import { toast, toastError } from './modal.js';
 import { alwaysOffered, originLine } from './teams-model.js';
+import { approvalView, isGpuTool } from './gpu-texts.js';
 import { toolIcon, toolLabel, toolSummary, prettyArgs } from './tools.js';
 
 /** decision: 'approve' | 'deny'. always adds the tool to the program's allow-list. */
@@ -33,7 +34,10 @@ export function originNote(origin) {
   return text ? h('p', { class: 'origin-line', text }) : null;
 }
 
-/** APPROVE / DENY / ALWAYS ALLOW buttons for one approval id. origin: of the approval or its message. */
+/**
+ * APPROVE / DENY / ALWAYS ALLOW buttons for one approval id. origin: of the approval or its message.
+ * A GPU job is asked about every single time.
+ */
 export function approvalActions(approvalId, toolName, origin = null) {
   const row = h('div', { class: 'approval-actions' });
   const decide = async (decision, always) => {
@@ -44,7 +48,7 @@ export function approvalActions(approvalId, toolName, origin = null) {
   add(row,
     button('Approve', { icon: 'check', cls: 'approve', onClick: () => decide('approve', false) }),
     button('Deny', { icon: 'close', cls: 'danger', onClick: () => decide('deny', false) }),
-    alwaysOffered(origin) ? button('Always allow', {
+    alwaysOffered(origin) && !isGpuTool(toolName) ? button('Always allow', {
       icon: 'shield',
       cls: 'ghost',
       title: `Approve and stop asking for ${toolName || 'this tool'} on this program`,
@@ -52,6 +56,18 @@ export function approvalActions(approvalId, toolName, origin = null) {
     }) : null,
   );
   return row;
+}
+
+/** What a GPU job would do, in plain words; the rest is one tap away. gpu: the facts from the server. */
+export function gpuApproval(gpu, args, programName, open = false) {
+  const view = approvalView(gpu, args, programName);
+  const details = h('details', { class: 'approval-detail' }, h('summary', { text: 'All details' }), h('pre', { text: prettyArgs(view.details) }));
+  details.open = open;
+  return h('div', { class: 'gpu-approval' },
+    h('p', { class: 'gpu-approval-title' }, icon('chip'), h('span', { text: view.title })),
+    view.facts.length ? h('dl', { class: 'facts' }, view.facts.map(([label, value]) => h('div', null, h('dt', { text: label }), h('dd', { text: value })))) : null,
+    view.warnings.length ? h('ul', { class: 'gpu-warnings' }, view.warnings.map((text) => h('li', null, icon('warn'), h('span', { text })))) : null,
+    details);
 }
 
 /**
@@ -94,12 +110,13 @@ export function initApprovalsIndicator(btn, { openProgram }) {
               },
             }),
             h('span', { class: 'muted small', text: relTime(approval.created_at) })),
-          h('div', { class: 'approval-tool' }, icon(toolIcon(approval.tool)),
-            h('span', { class: 'label', text: toolLabel(approval.tool) }),
-            h('span', { class: 'approval-args', text: toolSummary(approval.tool, approval.args) })),
+          isGpuTool(approval.tool) ? gpuApproval(approval.gpu, approval.args, program?.name) : [
+            h('div', { class: 'approval-tool' }, icon(toolIcon(approval.tool)),
+              h('span', { class: 'label', text: toolLabel(approval.tool) }),
+              h('span', { class: 'approval-args', text: toolSummary(approval.tool, approval.args) })),
+            h('details', { class: 'approval-detail' }, h('summary', { text: 'Arguments' }),
+              h('pre', { text: prettyArgs(approval.args) }))],
           originNote(approval.origin),
-          h('details', { class: 'approval-detail' }, h('summary', { text: 'Arguments' }),
-            h('pre', { text: prettyArgs(approval.args) })),
           approvalActions(approval.id, approval.tool, approval.origin));
       })));
   }

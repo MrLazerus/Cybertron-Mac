@@ -2,6 +2,7 @@
 
 import { truncate } from './dom.js';
 import { kindLabel } from './teams-model.js';
+import { gpuToolLabel, isGpuTool } from './gpu-texts.js';
 
 const str = (value) => (value == null ? '' : String(value));
 
@@ -24,6 +25,7 @@ export function toolIcon(name) {
   if (tool.startsWith('browser_')) return 'globe';
   if (tool.startsWith('desktop_')) return 'cursor';
   if (tool.startsWith('brain_') || tool === 'memory_write') return 'brain';
+  if (isGpuTool(tool)) return 'chip';
   if (tool === 'ask_user') return 'question';
   if (tool === 'request_human') return 'hand';
   return 'bolt';
@@ -33,6 +35,7 @@ export function toolLabel(name) {
   const mcp = mcpTool(name);
   // The server reads like the other tool names; the tool keeps the spelling its server gave it.
   if (mcp) return `MCP ${mcp.server.replace(/_/g, ' ').toUpperCase()} · ${mcp.tool}`;
+  if (isGpuTool(name)) return gpuToolLabel(name).toUpperCase();
   return str(name).replace(/_/g, ' ').toUpperCase() || 'TOOL';
 }
 

@@ -1,6 +1,6 @@
 // Global settings modal (SPEC §5 "Global settings"): LLM providers, shared brain, shared
-// resources (the same editor as a program's Resources tab), speech to text, storage (storage.js), audit log,
-// updates (updates.js), account (change password, logout; with CYBERTRON_AUTH=none neither exists and the tab only says
+// resources (the same editor as a program's Resources tab), speech to text, storage (storage.js), Use GPU (gpu.js), audit
+// log, updates (updates.js), account (change password, logout; with CYBERTRON_AUTH=none neither exists and the tab only says
 // how the grid is reached).
 
 import { api, listOf, unwrap, withQuery, errorText, setSessionKey, clearSessionKey, fetchHost, authMode } from '../api.js';
@@ -14,6 +14,7 @@ import { mountBrain } from './brain.js';
 import { mountSharedResources } from './resources.js';
 import { mountStorage } from './storage.js';
 import { mountUpdates } from './updates.js';
+import { mountGpu } from './gpu.js';
 import { hostRows, pressureHint } from '../host-usage.js';
 import { withInfo } from '../feature-toggle.js';
 import { SWITCH_INFO } from '../switch-texts.js';
@@ -474,7 +475,7 @@ function speechTab(container) {
 
 const AUDIT_ACTIONS = [
   ['', 'Everything'], ['team', 'Teams and messages'], ['tool', 'Tool calls'], ['approval', 'Approvals'], ['program', 'Programs'], ['routine', 'Routines'],
-  ['grid', 'Kill switch'], ['brain', 'Brain'], ['resources', 'Resources'], ['provider', 'Providers'], ['settings', 'Settings'], ['storage', 'Storage'], ['update', 'Updates'], ['auth', 'Login'],
+  ['grid', 'Kill switch'], ['brain', 'Brain'], ['resources', 'Resources'], ['provider', 'Providers'], ['settings', 'Settings'], ['storage', 'Storage'], ['gpu', 'Use GPU'], ['update', 'Updates'], ['auth', 'Login'],
 ];
 const AUDIT_PAGE = 200;
 
@@ -730,6 +731,7 @@ const TABS = [
   { id: 'shared-resources', label: 'Shared resources', mount: mountSharedResources },
   { id: 'speech', label: 'Speech to text', mount: speechTab },
   { id: 'storage', label: 'Storage', mount: mountStorage },
+  { id: 'gpu', label: 'Use GPU', mount: mountGpu },
   { id: 'audit', label: 'Audit log', mount: auditTab },
   { id: 'updates', label: 'Updates', mount: mountUpdates },
   { id: 'account', label: () => (state.auth === 'none' ? 'About' : 'Account'), mount: accountTab },

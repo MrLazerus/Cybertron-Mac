@@ -5,7 +5,7 @@
 // 'speech' (the grid's speech-to-text choice, state.speech),
 // 'teams' (state.teams, or anything GET /api/teams shows), the events 'team.chain' and 'team.message',
 // 'approvals', 'kill', 'conn', 'route', 'resync', 'brain' ({program_id}), 'resources' ({program_id};
-// null: the shared list),
+// null: the shared list), 'gpu' (something about Use GPU has changed; GET /api/gpu says what),
 // and the raw message events 'message.created' | 'message.delta' | 'message.updated'.
 
 import { normalizeSpeech } from './speech-model.js';
@@ -250,6 +250,9 @@ export function applyEvent(type, data) {
       break;
     case 'storage.updated':
       emit('storage', { programs: data.programs || [] });
+      break;
+    case 'gpu.updated':
+      emit('gpu');
       break;
     case 'teams.updated':
       setTeams(data);

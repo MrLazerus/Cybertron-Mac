@@ -5,13 +5,14 @@
 // edited locally and saved as a whole. Secret values (env, MCP headers, MCP env) are
 // write-only: the server returns "" plus the names; "" on save keeps the stored value.
 
-import { api, listOf, errorText } from '../api.js';
+import { api, listOf, unwrap, errorText } from '../api.js';
 import { add, h, button, icon, clear, replace, busy, ago, debounce } from '../dom.js';
 import { getProgram, programList, scope } from '../store.js';
 import { confirmDialog, toast, toastError } from '../modal.js';
 import { segmented } from '../forms.js';
-import { withInfo } from '../feature-toggle.js';
+import { featureToggle, withInfo } from '../feature-toggle.js';
 import { SWITCH_INFO } from '../switch-texts.js';
+import { isOn } from '../gpu-texts.js';
 import { audienceChip, editAudience, LATER_HINT, normalizeAudience } from '../audience.js';
 import {
   KINDS, kindLabel, toDraft, toPayload, validateDrafts, mcpState, mcpFacts, MCP_STATUS_LABEL,
@@ -768,6 +769,34 @@ export function mountResources(container, programId, ctx = null) {
   /** The one PUT of the program's own settings from this view (access switches and the list). */
   const putProgram = (body) => api.put(`/api/programs/${id}`, body);
 
+  // Use GPU: only where this computer can, and never under a lock that keeps it off.
+  const gpuSwitch = featureToggle({
+    title: 'Use GPU', hint: 'On: the program can ask to train models. Every job asks you first.', info: SWITCH_INFO.gpuTools,
+    apply: async (on) => Boolean(unwrap(await putProgram({ host_gpu_tools: on }), 'program')?.host_gpu_tools),
+  });
+  gpuSwitch.node.hidden = true;
+  const gpuNote = h('p', { class: 'hint', hidden: true });
+  add(access, gpuSwitch.node, gpuNote);
+  let gpu = null; // GET /api/gpu; null: not known, or a server without it
+  async function loadGpu() {
+    try {
+      gpu = await api.get('/api/gpu');
+    } catch {
+      return; // what is shown stays; the server checks every change in any case
+    }
+    refreshAccess();
+  }
+  function renderGpu(program) {
+    const possible = Boolean(gpu) && gpu.state !== 'unavailable' && !(gpu.locked && !isOn(gpu));
+    gpuSwitch.node.hidden = !possible;
+    if (gpuSwitch.input.getAttribute('aria-busy') !== 'true') gpuSwitch.set(program.host_gpu_tools);
+    gpuNote.hidden = !gpu || (possible && isOn(gpu));
+    gpuNote.textContent = !gpu ? '' : possible ? 'Use GPU is off in Settings, so this has no effect yet.'
+      : `Use GPU: ${gpu.reason || (gpu.locked ? 'It is locked on this computer.' : 'Not available on this device.')}`;
+  }
+  subs.on('gpu', debounce(loadGpu, 300));
+  loadGpu();
+
   let lanBusy = false;
   function renderLan(program) {
     const entries = Array.isArray(program.local_network) ? program.local_network : [];
@@ -824,6 +853,7 @@ export function mountResources(container, programId, ctx = null) {
     sudoLocked.hidden = !locked;
     if (locked) sudo.disabled = !program.allow_sudo;
     renderLan(program);
+    renderGpu(program);
   }
 
   let saving = false;
@@ -848,7 +878,8 @@ export function mountResources(container, programId, ctx = null) {
       const yes = await confirmDialog({
         title: 'Grant sudo',
         message: `Give ${program?.name || 'this program'} root on the grid VM?`,
-        detail: 'With sudo a program can read and change everything in the VM, including other programs\' files and the firewall. Only grant it for tasks that need to install or administer software.',
+        detail: 'With sudo a program can read and change everything in the VM, including other programs\' files and the firewall. Only grant it for tasks that need to install or administer software.'
+          + (gpu && isOn(gpu) ? ' Use GPU is turned off while a program has sudo, and a running training job stops.' : ''),
         confirmLabel: 'Grant sudo',
         danger: true,
       });

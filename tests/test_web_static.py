@@ -179,7 +179,7 @@ class ModuleTests(unittest.TestCase):
                        "update-texts.js", "views/updates.js", "info.js", "storage-texts.js", "views/storage.js",
                        "teams-model.js", "views/teams.js", "views/teams-org.js",
                        "views/teams-links.js", "views/teams-messages.js", "views/teams-needs.js",
-                       "feature-toggle.js", "switch-texts.js"):
+                       "feature-toggle.js", "switch-texts.js", "gpu-texts.js", "views/gpu.js"):
             self.assertIn(wanted, names)
 
     def test_static_imports_resolve(self):
@@ -308,6 +308,8 @@ API_ROUTES = [
     r"/api/teams/escalations/{}/(answer|close)",
     r"/api/update", r"/api/update/(check|apply|cancel|status|web)", r"/api/features",
     r"/api/storage", r"/api/storage/(measure|preview|cleanup|limit|compact|stop|settings)",
+    r"/api/gpu", r"/api/gpu/(on|off|pause|resume|stop|test|clear-halt|converter|models|remove-install|ollama)",
+    r"/api/gpu/(workspace|log|units)", r"/api/gpu/units/{}", r"/api/gpu/jobs/{}/{}/cancel",
 ]
 API_ROUTE_RES = [re.compile("^" + r.replace("{}", r"\{\}") + "$") for r in API_ROUTES]
 
@@ -355,7 +357,12 @@ class ApiContractTests(unittest.TestCase):
                        "/api/brain/shared/{}/audience", "/api/host", "/api/settings", "/api/transcribe",
                        "/api/update", "/api/update/check", "/api/update/apply", "/api/update/cancel",
                        "/api/update/status", "/api/storage", "/api/storage/measure", "/api/storage/preview", "/api/storage/cleanup",
-                       "/api/storage/limit", "/api/storage/compact", "/api/storage/stop", "/api/storage/settings"):
+                       "/api/storage/limit", "/api/storage/compact", "/api/storage/stop", "/api/storage/settings",
+                       "/api/gpu", "/api/gpu/on", "/api/gpu/off", "/api/gpu/pause",
+                       "/api/gpu/resume", "/api/gpu/stop", "/api/gpu/test", "/api/gpu/clear-halt",
+                       "/api/gpu/converter", "/api/gpu/models", "/api/gpu/remove-install", "/api/gpu/ollama",
+                       "/api/gpu/jobs/{}/{}/cancel", "/api/gpu/workspace", "/api/gpu/log", "/api/gpu/units",
+                       "/api/gpu/units/{}"):
             self.assertIn(needed, used, f"the UI never calls {needed}")
 
     def test_request_bodies_use_contract_field_names(self):
@@ -384,7 +391,7 @@ class ApiContractTests(unittest.TestCase):
         for event in ("program.updated", "program.deleted", "message.created", "message.delta", "message.updated", "message.deleted",
                       "approval.created", "approval.resolved", "grid.updated", "providers.updated",
                       "brain.updated", "resources.updated", "settings.updated", "storage.updated",
-                      "teams.updated", "team.chain", "team.message"):
+                      "teams.updated", "team.chain", "team.message", "gpu.updated"):
             self.assertIn(f"case '{event}':", store, f"store.js does not handle {event}")
 
     def test_rfb_usage_matches_novnc_13(self):

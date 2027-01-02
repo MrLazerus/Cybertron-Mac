@@ -415,3 +415,36 @@ dialog.storage-modal { width: min(580px, 96vw); }
 .storage-points { margin: 0; display: grid; gap: var(--s1); }
 .storage-points dt { font-weight: 600; color: var(--cyan); }
 .storage-points dd { margin: 0 0 var(--s2); }
+
+/* Settings > Use GPU, and the approval cards of GPU jobs. */
+dialog.gpu-modal { width: min(520px, 94vw); }
+.gpu-installs { display: grid; gap: var(--s2); min-width: 0; }
+.gpu-detail { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.gpu-progress { display: flex; align-items: center; gap: var(--s2) var(--s3); flex-wrap: wrap; }
+.gpu-progress > .gpu-bar { flex: 1 1 160px; width: auto; }
+.gpu-bar { width: 100%; min-width: 0; }
+.gpu-list { display: grid; gap: var(--s3); min-width: 0; }
+.gpu-row { display: grid; gap: var(--s2); justify-items: start; min-width: 0; }
+.gpu-row + .gpu-row { padding-top: var(--s3); border-top: 1px dashed var(--line-soft); }
+.gpu-row > .advanced, .gpu-row > .hint { width: 100%; overflow-wrap: anywhere; }
+.gpu-row-head { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; width: 100%; }
+.gpu-name { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.gpu-hours-row { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; width: 100%; }
+.gpu-hours-row > input.gpu-hours { flex: 0 0 80px; width: 80px; }
+.gpu-table { overflow-x: auto; }
+.gpu-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.gpu-table th, .gpu-table td { padding: 5px var(--s3) 5px 0; text-align: left; border-bottom: 1px solid var(--line-soft); }
+.gpu-table th { font-size: 10.5px; color: var(--muted); font-weight: 600; }
+.gpu-log { max-height: 320px; overflow: auto; }
+.gpu-log > li { display: flex; gap: var(--s1) var(--s3); flex-wrap: wrap; overflow-wrap: anywhere; }
+.gpu-approval { display: grid; gap: var(--s3); min-width: 0; }
+.gpu-approval-title { display: flex; align-items: flex-start; gap: var(--s2); font-weight: 600; overflow-wrap: anywhere; }
+.gpu-approval-title > .icon { flex: none; margin-top: 2px; color: var(--yellow); }
+.gpu-approval-title > span, .gpu-warnings span { min-width: 0; }
+.gpu-warnings { display: grid; gap: var(--s2); color: var(--orange); overflow-wrap: anywhere; }
+.gpu-warnings > li { display: flex; align-items: flex-start; gap: var(--s2); }
+.gpu-warnings .icon { flex: none; margin-top: 2px; }
+@media (forced-colors: active) {
+  /* The bars draw themselves with backgrounds, which this mode takes away. */
+  .gpu-bar { appearance: auto; height: 12px; forced-color-adjust: auto; }
+}

@@ -116,18 +116,19 @@ class EverySwitchTests(unittest.TestCase):
             switches = text.count("class: 'switch-track'")
             if switches:
                 # (the switches that are built, the calls that give one a button; definitions do not count)
-                buttons = len(re.findall(r"(?<!function )\b(?:withInfo|infoButton)\(", text))
+                buttons = len(re.findall(r"(?<!function )\b(?:withInfo|infoButton|infoIcon)\(", text))
                 found[name] = (switches, buttons)
         self.assertEqual(found, {
             "feature-toggle.js": (1, 2),            # one in each of withInfo() and featureToggle()
             "info.js": (1, 1),                      # infoToggle(), the switches of Settings > Storage
+            "views/teams-parts.js": (1, 2),         # one in each of withInfo() and switchRow()
             "views/brain.js": (1, 1), "views/resources.js": (4, 4), "views/routines.js": (1, 1),
             "views/settings.js": (1, 1), "wizard.js": (2, 2)})
 
     def test_the_texts(self):
         text = (WEB / "js" / "switch-texts.js").read_text(encoding="utf-8")
         names = re.findall(r"^  (\w+): \{$", text, re.M)
-        self.assertEqual(len(names), 12)
+        self.assertEqual(len(names), 15)           # three of them for Use GPU, built with featureToggle()
         used = " ".join(source for name, source in self.sources() if name != "switch-texts.js")
         for name in names:
             self.assertIn("SWITCH_INFO.%s" % name, used)

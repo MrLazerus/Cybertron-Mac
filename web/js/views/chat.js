@@ -18,7 +18,8 @@ import { state, getProgram, scope, on } from '../store.js';
 import { timeline, loadLatest, loadOlder, dropTimeline, addLocal } from '../messages.js';
 import { setMarkdown } from '../markdown.js';
 import { act, openModal, confirmDialog, toast, toastError } from '../modal.js';
-import { approvalActions, originNote } from '../approvals.js';
+import { approvalActions, gpuApproval, originNote } from '../approvals.js';
+import { isGpuTool } from '../gpu-texts.js';
 import { holdText, teamsHash, unitPauseText, wakeLine } from '../teams-model.js';
 import { kindBadge, setText } from './teams-parts.js';
 import { toolIcon, toolLabel, toolSummary, toolStatusLabel, toolImageNoun, prettyArgs } from '../tools.js';
@@ -159,7 +160,7 @@ function renderMessage(message, program, prev = null) {
     const tool = message.tool || {};
     const status = tool.status || 'running';
     const card = h('details', { class: ['tool-card', `ts-${status}`, tool.trimmed ? 'is-trimmed' : ''] });
-    card.open = wasOpen('.tool-card') ?? status === 'awaiting_approval';
+    card.open = wasOpen('.tool-card') ?? (status === 'awaiting_approval' && !isGpuTool(tool.name)); // a GPU card says it in words below
     add(card, h('summary', null,
       h('span', { class: 'tool-icon' }, icon(toolIcon(tool.name))),
       h('span', { class: 'tool-name', text: toolLabel(tool.name) }),
@@ -184,8 +185,9 @@ function renderMessage(message, program, prev = null) {
     el = h('article', { class: 'msg msg-program msg-tool' }, whoHeader(program, message), card);
     if (status === 'awaiting_approval' && tool.approval_id != null) {
       add(el, h('div', { class: 'approval-card' },
-        h('p', { class: 'approval-text' }, icon('shield'),
-          h('span', { text: `${program?.name || 'The program'} wants to run ${tool.name}. Allow it?` })),
+        isGpuTool(tool.name) ? gpuApproval(tool.gpu, tool.args, program?.name, wasOpen('.approval-detail'))
+          : h('p', { class: 'approval-text' }, icon('shield'),
+            h('span', { text: `${program?.name || 'The program'} wants to run ${tool.name}. Allow it?` })),
         originNote(message.origin),
         approvalActions(tool.approval_id, tool.name, message.origin)));
     }

@@ -62,4 +62,19 @@ export const SWITCH_INFO = {
     changes: 'It changes none of your files. Archives you uploaded are unpacked. The review uses your model provider once.',
     off: 'Switch it off here, before you create the program.',
   },
+  useGpu: {
+    does: 'Lets programs you allow train AI models on the graphics chip (GPU) of this computer. Every training job asks you first.',
+    changes: 'The first time, Cybertron downloads its training tools into its own folder on this computer. You see the list first.',
+    off: 'Switch it off here. Running and waiting jobs end; the last save is kept as a result. The tools stay until you press "Remove the training tools".',
+  },
+  pauseGpu: {
+    does: 'Stops the running job for now and frees its memory.',
+    changes: 'Installs and changes nothing. No new job starts while it is on.',
+    off: 'Switch it off. The job goes on from its last save, or from the start if nothing was saved yet.',
+  },
+  gpuTools: {
+    does: 'Lets this program ask to train models on the GPU of this computer. Every job still asks you first.',
+    changes: 'Installs nothing. It works only while Use GPU is on in Settings.',
+    off: 'Switch it off here. Jobs you already approved go on; cancel them in Settings, under Use GPU.',
+  },
 };
