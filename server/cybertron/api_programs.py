@@ -321,7 +321,7 @@ async def post_model_test(request: web.Request) -> web.Response:
     out = {
         "ok": bool(result.get("ok")),
         "tools_ok": bool(result.get("tools_ok")),
-        "detail": str(result.get("detail") or ""),
+        "detail": ctx.guard.text(str(result.get("detail") or ""), row["id"]),
         "latency_ms": int(result.get("latency_ms") or 0),
         "provider_id": int(provider_id) if provider_id is not None else None,
         "provider_name": str(result.get("provider_name") or ""),

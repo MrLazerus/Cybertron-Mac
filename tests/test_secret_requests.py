@@ -115,6 +115,49 @@ class RequestTests(Case):
         self.answer = lambda request: web.Response(text="got " + request.headers["Authorization"])
         self.assertNotIn("q7x", (await self.ask())["result"])
 
+    async def test_it_does_not_come_back_written_in_another_way(self):
+        key = "aB3/%s/x&y" % secrets.token_hex(6)
+        await self.put(self.shop(env={"SHOP_KEY": key}))
+        for write in (lambda: json.dumps({"bad": key}).replace("/", "\\/"), lambda: json.dumps({"bad": key}).replace("&", "\\u0026"),
+                      lambda: "<b>%s</b>" % key.replace("&", "&amp;")):
+            self.answer = lambda request: web.Response(text=write())
+            result = (await self.ask())["result"]
+            self.assertIn("hidden", result)
+            self.assertNotIn(key[4:16], result)
+
+    async def test_the_character_set_of_the_answer_cannot_disguise_it(self):
+        await self.put(self.shop())
+        for charset in ("utf-16-le", "cp037", "utf-7", "nonsense"):
+            self.answer = lambda request: web.Response(body=b"key " + self.key.encode() + b" end!", headers={"Content-Type": "text/plain; charset=" + charset})
+            self.assertIn("key [secret SHOP_KEY hidden] end!", (await self.ask())["result"], charset)
+        self.answer = lambda request: web.Response(body="caf\u00e9".encode("latin-1"), headers={"Content-Type": "text/plain; charset=ISO-8859-1"})
+        self.assertIn("caf\u00e9", (await self.ask())["result"])
+
+    async def test_a_header_that_is_no_text_does_not_end_the_run(self):
+        answer = SimpleNamespace(status=302, reason="Found", charset=None, headers={"Location": "/caf\udce9"})
+        result = secret_requests._result(answer, b"x", True, str, str)
+        self.assertIn("Location: /caf?", result["text"])
+        result["text"].encode("utf-8")
+
+    async def test_an_answer_that_is_cut_inside_the_secret(self):
+        await self.put(self.shop())
+        for rest in (3, 8, len(self.key) // 2, len(self.key) - 1):
+            with mock.patch.object(secret_requests, "MAX_ANSWER", 20 * len(self.key) + rest):
+                self.answer = lambda request: web.Response(text=self.key * 40)
+                result = (await self.ask())["result"]
+            self.assertIn("was cut", result)
+            self.assertNotIn(self.key[:3], result)
+
+    async def test_what_is_taken_away_while_the_name_is_looked_up(self):
+        await self.put(self.shop(location="http://shop.test:%d/" % self.service.port))
+
+        async def addresses(host, port):
+            await self.put()
+            return ["127.0.0.1"]
+        with mock.patch.object(secret_requests, "_addresses", addresses):
+            self.assertIn("no access", (await self.ask(url="/"))["result"])
+        self.assertEqual(self.seen, [])
+
     async def test_a_body_is_sent(self):
         await self.put(self.shop())
         await self.ask(method="POST", body='{"a": 1}', headers={"X-Trace": "t"})

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -332,11 +333,16 @@ class Grid:
         self.calls: list[tuple] = []
         self.env: dict[str, str] = {}
         self.env_dirty: set[int] = set()
-        self.updates = self.audit = self.events = self.gridctl = self.programs = self
+        self.updates = self.audit = self.events = self.gridctl = self.programs = self.runtime = self
+        self.busy: list[dict] = []
+        self.at_adoption = lambda: None
         self.teams = None
 
     def frozen(self):
         return self.is_frozen
+
+    def busy_programs(self):
+        return self.busy
 
     def log(self, *args):
         self.calls.append(("audit", *args))
@@ -351,6 +357,8 @@ class Grid:
         self.calls.append((cmd, *args))
         if cmd == self.fail:
             raise GridctlError("gridctl %s failed: no" % cmd)
+        if cmd == "secrets-adopt":
+            self.at_adoption()
         if cmd == "program-env":
             self.env[args[0]] = stdin
         return {"ok": True, "env": {"old": "etc", **{slug: "run" for slug in self.env}}}
@@ -427,6 +435,98 @@ class KeeperTests(VaultCase):
         self.assertFalse(self.tick())
         self.assertEqual(self.grid.ran("secrets-adopt"), [])
 
+    def test_when_root_deletes_its_key_the_change_is_on_the_disk(self):
+        """A commit that is only in the WAL can be gone after a power failure: the database file alone has to do."""
+        self.put_key("local")
+        self.tick()
+        self.put_key("host")
+        found = []
+
+        def power_fails():
+            folder = self.root / "after" / str(len(found))
+            folder.mkdir(parents=True)
+            shutil.copyfile(self.path, folder / "grid.db")      # without grid.db-wal
+            keys = folder / "keys"
+            keys.mkdir()
+            shutil.copyfile(self.run_dir / "host.key", keys / "host.key")
+            db = Database(folder / "grid.db")
+            db.vault.keys = vault.KeyFolder(keys)
+            db.vault.unlock()
+            found.append((db.vault.state, self.read(db)))
+            db.close()
+        self.grid.at_adoption = power_fails
+        self.tick()
+        self.assertEqual(found, [("ready", self.values)])
+
+    def test_root_keeps_its_key_while_the_change_cannot_be_written_out(self):
+        self.put_key("local")
+        self.tick()
+        self.put_key("host")
+        with mock.patch.object(self.grid.db, "checkpoint", return_value=False):
+            self.assertFalse(self.tick())
+        self.assertEqual(self.grid.ran("secrets-adopt"), [])
+        self.tick()
+        self.assertEqual(len(self.grid.ran("secrets-adopt")), 1)
+
+    def test_a_reader_makes_the_checkpoint_fail(self):
+        self.put_key("local")
+        self.tick()
+        reader = sqlite3.connect(self.path, isolation_level=None)
+        self.addCleanup(reader.close)
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM settings").fetchone()
+        self.grid.db.x("PRAGMA busy_timeout=50")
+        self.grid.db.set_setting("x", "y")
+        self.assertFalse(self.grid.db.checkpoint())
+        reader.execute("COMMIT")
+        self.assertTrue(self.grid.db.checkpoint())
+
+    def test_what_was_written_while_locked_is_written_again(self):
+        self.put_key("local")
+        self.tick()
+        self.assertIn(self.values["variable"], self.grid.env["old"])
+        key = (self.run_dir / "local.key").read_text()
+        (self.run_dir / "local.key").unlink()
+        self.grid.db.vault._set("locked", "x")
+        program = self.grid.db.one("SELECT id, slug FROM programs")
+        asyncio.run(api_resources.sync_program_env(self.grid, program))
+        self.assertEqual((self.grid.env["old"], self.grid.env_dirty), ("EMPTY=\n", set()))
+        self.assertEqual(self.grid.db.get_setting(vault.BEHIND), "1")           # also after a restart of the server
+        (self.run_dir / "local.key").write_text(key)
+        self.keeper = secrets_keeper.Keeper(self.grid)
+        self.tick()
+        self.assertIn(self.values["variable"], self.grid.env["old"])
+        self.assertIsNone(self.grid.db.get_setting(vault.BEHIND))
+
+    def test_a_database_that_cannot_be_compacted_is_no_reason_to_hurry(self):
+        self.put_key("host")
+        with mock.patch.object(vault, "VACUUM_MAX_BYTES", 10), mock.patch.object(vault.log, "warning") as warning:
+            self.assertTrue(self.tick())
+            self.assertTrue(self.tick())
+            self.assertEqual(warning.call_count, 1)
+            self.assertIs(self.grid.db.vault.public()["compacted"], False)
+            self.keeper._clean_at = 0
+        self.tick()
+        self.assertIs(self.grid.db.vault.public()["compacted"], True)
+        self.assert_nothing_plain()
+
+    def test_large_files_are_written_when_no_program_works(self):
+        copy = self.root / "data" / "update" / "previous.db"
+        copy.parent.mkdir(parents=True)
+        self.fill_plain(copy)
+        before = copy.read_bytes()
+        self.grid.busy = [{"id": 1}]
+        self.put_key("host")
+        self.put_key("local")
+        self.assertFalse(self.tick())
+        self.assertEqual((copy.read_bytes(), self.grid.ran("secrets-adopt")), (before, []))
+        self.assertFalse(self.grid.db.vault.cleaned())
+        self.keeper._busy_since -= secrets_keeper.BUSY_SECONDS      # not for ever
+        self.tick()
+        self.assertTrue(self.grid.db.vault.cleaned())
+        self.assertEqual(len(self.grid.ran("secrets-adopt")), 1)
+        self.assert_nothing_plain()
+
     def test_giving_up_asks_root_first(self):
         self.put_key("local")
         self.tick()
@@ -461,6 +561,19 @@ class WriteTests(VaultCase):
         db.x("UPDATE resources SET env=?", (kept[0]["stored"][0],))
         db.vault.keys = vault.KeyFolder(self.run_dir)
         self.assertEqual(list(json.loads(db.raw("SELECT env FROM resources")[0]["env"])), ["B"])
+
+    def test_what_does_not_change_is_stored_as_it_was(self):
+        self.put_key("local")
+        db = self.open()
+        first = db.vault.seal_env({"A": self.values["key"], "B": self.values["token"]})
+        db.x("INSERT INTO resources(program_id, name, kind, env) VALUES(1, 'a', 'url', ?)", (first,))
+        self.assertEqual(db.vault.seal_env({"A": self.values["key"], "B": self.values["token"]}), first)
+        second = json.loads(db.vault.seal_env({"A": self.values["key"], "B": self.values["header"], "C": self.values["key"]}))
+        self.assertEqual(second["A"], json.loads(first)["A"])
+        self.assertNotEqual(second["B"], json.loads(first)["B"])
+        self.assertNotEqual(second["C"], second["A"])           # another purpose
+        for token in second.values():
+            self.assertTrue(secretbox.is_token(token))
 
     def test_our_own_tokens_are_not_accepted_as_values(self):
         token = secretbox.seal(secretbox.new_key(), "x", "resource.env:A")

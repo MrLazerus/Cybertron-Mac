@@ -2815,7 +2815,7 @@ class Runtime:
             mid = self._add_message(program_id, run_id, "tool", "tool_call", tool=tool, source=source)["id"]
         else:
             self._update_message(mid, tool=tool)
-        await self._set_status(state, "working", tool_summary(name, args))
+        await self._set_status(state, "working", tool_summary(name, self._redactor(state.program_id).value(args)))    # before it is cut
         behind = _behind(origin)
         if name in team_tools.TEAM_TOOL_NAMES or gpu is not None:
             pass                                # team_messages.py and gpu_tools.py write the entries, without any text
@@ -2947,7 +2947,7 @@ class Runtime:
                  "rule": tool.get("rule")}
         self._note("approval", status="pending", ms=0, **facts)
         self._publish("approval.created", {"approval": self._approval(row)})
-        await self._set_status(state, "waiting_approval", tool_summary(name, args))
+        await self._set_status(state, "waiting_approval", tool_summary(name, self._redactor(program_id).value(args)))
         began, decision = time.monotonic(), "cancelled"
         try:
             decision = await self._interruptible(state, asyncio.wait_for(future, APPROVAL_TTL_S))

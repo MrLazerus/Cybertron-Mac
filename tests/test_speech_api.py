@@ -7,6 +7,7 @@ import asyncio
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_foundation_support import H, Harness  # noqa: E402
@@ -190,6 +191,11 @@ class TranscribeTests(SpeechCase):
         status, body = await self.post_audio()
         self.assertEqual(status, 502)          # never 401: that would mean "your session is gone"
         self.assertIn("API key", body["error"])
+
+    async def test_a_locked_key(self):
+        await self.use_provider()
+        with mock.patch.object(llm, "transcribe", side_effect=llm.LLMError("The stored API keys are locked")):
+            self.assertEqual(await self.post_audio(), (503, {"error": "The stored API keys are locked"}))
 
     async def test_unreachable_provider(self):
         await self.use_provider(base_url="http://127.0.0.1:9/v1")

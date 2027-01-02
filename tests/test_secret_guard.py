@@ -18,6 +18,7 @@ import test_programd_tools as tools  # noqa: E402
 import test_runtime_support as S  # noqa: E402
 
 from cybertron import runtime, secret_guard  # noqa: E402
+from cybertron_common.redact import Redactor  # noqa: E402
 
 GONE = "[secret SHOP_KEY hidden]"
 
@@ -125,6 +126,49 @@ class TextTests(Case):
         self.assertIn("1234567", (await self.shell("echo 1234567"))["result"])
 
 
+class DetailTests(Case):
+    async def test_arguments_stay_json(self):
+        """With a new line before it, the rest of the secret is completed by what JSON writes for that."""
+        value = "n" + self.key
+        red = Redactor({value: "K"})
+        call = {"id": "c", "type": "function", "function": {"name": "file_write", "arguments": json.dumps({"content": "a\n" + self.key, "b": value})}}
+        msg = secret_guard.clean_message({"role": "assistant", "tool_calls": [call]}, red)
+        text = msg["tool_calls"][0]["function"]["arguments"]
+        self.assertIsInstance(json.loads(text), dict)
+        self.assertNotIn(value, text)
+
+    async def test_the_line_about_what_it_does_is_cleaned_before_it_is_cut(self):
+        await self.shell("echo %s %s" % ("x" * 70, self.key))
+        self.assertIn("working", json.dumps(self.events))
+        self.nowhere(self.key[:8])
+
+    async def test_offsets_of_the_pieces_fit_the_text_that_is_stored(self):
+        self.stub.script.append({"content": "Your key is %s. And then some more text." % self.key, "piece": 4})
+        await self.say()
+        text, joined = (await self.messages())[-1]["content"], ""
+        for data in [data for kind, data in self.events if kind == "message.delta" and data["field"] == "content"]:
+            self.assertEqual(data["offset"], len(joined))
+            joined += data["text"]
+        self.assertTrue(joined)
+        self.assertTrue(text.startswith(joined))
+
+    async def test_a_save_that_changes_no_secret_starts_nothing_again(self):
+        scrubber = secret_guard.Scrubber(self.ctx.db, self.ctx.guard)
+        await scrubber.run(lambda: False)
+        await self.put({**env("SHOP_KEY", ""), "notes": "new"})
+        self.assertEqual(self.ctx.db.one("SELECT notes FROM resources")["notes"], "new")
+        self.assertTrue(scrubber.done())
+        await self.put({**env("SHOP_KEY", self.key), "notes": "newer"})     # typed again, but the same
+        self.assertTrue(scrubber.done())
+
+    async def test_the_test_of_a_model(self):
+        async def answer(program_id):
+            return {"ok": False, "detail": "bad key " + self.key}
+        self.ctx.runtime.test_program_model = answer
+        reply = await self.call("POST", self.url + "/model-test", {})
+        self.assertEqual(reply["detail"], "bad key " + GONE)
+
+
 class WhoseTests(Case):
     async def test_secrets_of_others(self):
         other = await self.make_program("Other")
@@ -137,6 +181,15 @@ class WhoseTests(Case):
         mine = (await self.shell("echo %s %s" % (self.key, short)))["result"]
         self.assertIn(GONE, mine)
         self.assertIn("[secret SHORT_KEY hidden]", mine)
+
+    async def test_guessing_a_short_secret_that_is_kept_from_the_program(self):
+        short = "k9" + secrets.token_hex(4)
+        kept = {"kind": "api", "location": "https://shop.example", "delivery": "server"}
+        await self.put({"name": "A", "env": {"SHORT_KEY": short}, **kept}, {"name": "B", "env": {"SHOP_KEY": self.key}, **kept})
+        result = (await self.shell("echo %s %s" % (short, self.key)))["result"]
+        self.assertIn(short, result)
+        self.assertIn(GONE, result)
+        self.assertNotIn(short, self.ctx.guard.text("x " + short))              # the log is not for programs
 
     async def test_the_keys_of_providers(self):
         key = fake_key()

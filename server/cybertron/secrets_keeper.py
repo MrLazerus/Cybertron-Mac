@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,8 @@ log = logging.getLogger("cybertron.secrets")
 
 LOOK_SECONDS = 4.0              # while a key is missing, or a better one may come
 SETTLED_SECONDS = 60.0
+CLEAN_AGAIN_SECONDS = 3600.0    # after the disk was too full to compact the database, or it was too large
+BUSY_SECONDS = 3600.0           # so long it waits for a moment in which no program works
 
 
 def key_folder(fake: bool, data_dir: Path, run_dir: Path) -> vault.KeyFolder:
@@ -49,6 +52,8 @@ class Keeper:
         self._copies: dict[str, tuple] = {}     # copies of the database that are done, by their place and state
         self._env_due = True                    # the env files are still to be looked at
         self._told = ""                         # the last failure that was written to the log
+        self._clean_at = 0.0                    # not before this moment (time.monotonic)
+        self._busy_since: float | None = None
 
     def start(self) -> None:
         self._task = asyncio.get_running_loop().create_task(self._run())
@@ -88,16 +93,30 @@ class Keeper:
         if frozen or box.state != "ready":
             return False
         done = await self._env_files() if self._env_due else True
-        done = box.clean() and done
+        if not box.cleaned() and time.monotonic() >= self._clean_at and self._quiet() and not box.clean():
+            self._clean_at = time.monotonic() + CLEAN_AGAIN_SECONDS
         copies = self._seal_copies()
         if copies and box.store == "host" and box.keys is not None and "local" in box.keys.get():
             ring = box._ring() or {}
+            # Root deletes its key now. That the data key is encrypted with the other one has to be on the disk before.
+            if not ctx.db.checkpoint():
+                return False
             try:
                 await ctx.gridctl.run("secrets-adopt", ring["kek_id"])
             except GridctlError as exc:
                 self._note("the key of this machine could not be retired yet: %s" % exc)
                 return False
         return done and copies and box.store != "local"
+
+    def _quiet(self) -> bool:
+        """A moment in which a large file can be written in one piece: the server does nothing else meanwhile."""
+        runtime = getattr(self.ctx, "runtime", None)
+        if runtime is None or not runtime.busy_programs():
+            self._busy_since = None
+            return True
+        if self._busy_since is None:
+            self._busy_since = time.monotonic()
+        return time.monotonic() - self._busy_since >= BUSY_SECONDS
 
     async def scrub(self) -> bool:
         """Take the values of secrets out of the conversations and logs that are stored already, here and in the copies
@@ -112,6 +131,8 @@ class Keeper:
                 work = secret_guard.Scrubber(copy, ctx.guard)
                 if work.done():
                     continue
+                if not self._quiet():
+                    return False
                 if not await work.run(frozen):
                     return False
                 copy.finish()
@@ -132,6 +153,7 @@ class Keeper:
         the disk; and while the secrets were locked some were written without them."""
         ctx = self.ctx
         programs = ctx.db.q("SELECT id, slug FROM programs ORDER BY id")
+        behind = ctx.db.get_setting(vault.BEHIND) is not None
         if not programs:
             self._env_due = False
             return True
@@ -143,14 +165,16 @@ class Keeper:
         done = True
         for program in programs:
             text = api_resources.program_env_text(ctx, program["id"])
-            if program["id"] not in ctx.env_dirty and (where.get(program["slug"]) == "run" or
-                                                       (not text and where.get(program["slug"]) != "etc")):
+            if not behind and program["id"] not in ctx.env_dirty and (where.get(program["slug"]) == "run" or
+                                                                      (not text and where.get(program["slug"]) != "etc")):
                 continue
             try:
                 await api_resources.sync_program_env(ctx, program)
             except GridctlError as exc:
                 self._note("the env file of %s could not be written: %s" % (program["slug"], exc))
                 done = False
+        if done and behind and ctx.db.vault.state == "ready":
+            ctx.db.set_setting(vault.BEHIND, None)
         self._env_due = not done
         return done
 
@@ -171,7 +195,9 @@ class Keeper:
                 continue
             if self._copies.get(str(path)) == before:
                 continue
-            if self.ctx.db.vault.seal_copy(path):
+            if not self._quiet():
+                good = False
+            elif self.ctx.db.vault.seal_copy(path):
                 self._copies[str(path)] = self._stamp(path)
             else:
                 self._note("the secrets in %s could not be encrypted yet" % path.name)

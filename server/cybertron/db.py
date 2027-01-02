@@ -435,10 +435,11 @@ class Database:
         """Changes nothing. After everything was copied back, a write is what makes the write-ahead file small."""
         self.x("UPDATE settings SET value=value WHERE key='schema_version'")
 
-    def checkpoint(self) -> None:
-        """Everything from the log into the database, and the log emptied."""
+    def checkpoint(self) -> bool:
+        """Everything from the log into the database, and the log emptied. True when that is done, and then it is on
+        the disk: with ``synchronous=NORMAL`` a commit alone can still be lost when the power fails."""
         with self._lock:
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
 
     def vacuum(self) -> None:
         """Write the file anew, without what is left over in it."""

@@ -183,6 +183,22 @@ class KeyTests(unittest.TestCase):
     def test_a_grid_that_refuses_it_does_not_stop_the_start(self):
         self.assertIn("did not take the key", self.give(STUB_REFUSE="1"))
 
+    def test_started_twice_at_the_same_moment(self):
+        """The other one was faster: its key is used from now on, and the one made here is removed again."""
+        number, key = self.put_item()
+        status = json.loads(self.status.read_text())
+        self.status.write_text(json.dumps({**status, "host_id": number}))
+        self.assertEqual(self.give(STUB_REFUSE="1"), "")
+        self.assertEqual((self.items(), self.id_file.read_text().strip()), ({number: key}, number))
+        self.give()
+        self.assertEqual(self.got(), [key])
+
+    def test_a_refused_key_stays_when_no_other_one_is_here(self):
+        for host_id in (None, "0123456789abcdef", "$(touch x)"):
+            self.status.write_text(json.dumps({**json.loads(self.status.read_text()), "host_id": host_id}))
+            self.assertIn("did not take the key", self.give(STUB_REFUSE="1"))
+            self.assertEqual(list(self.items()), [self.id_file.read_text().strip()])
+
     def test_every_way_to_start_hands_it_over_after_the_ui_is_up(self):
         quiet = "wait_ui() { echo up >> \"$STUB_LOG\"; }; ui_up() { echo up >> \"$STUB_LOG\"; }; vm_boot() { :; }; open_ui() { :; }; " \
                 "copy_code() { :; }; provision() { :; }; find_repo() { REPO=/x; }; install_cli() { :; }; install_app() { :; }; " \
@@ -218,7 +234,7 @@ class TextTests(unittest.TestCase):
     def test_the_tool_is_called_by_its_full_path_and_in_few_places(self):
         text = cli_text()
         self.assertIn('SECURITY="${CYBERTRON_SECURITY:-/usr/bin/security}"', text)
-        self.assertEqual(len(re.findall(r'"\$SECURITY" ', text)), 3)
+        self.assertEqual(len(re.findall(r'"\$SECURITY" ', text)), 4)
         self.assertNotRegex(text, r"(?m)^\s*security ")
 
     def test_every_launcher_test_stays_away_from_the_real_keychain(self):

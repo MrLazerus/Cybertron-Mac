@@ -54,9 +54,10 @@ export function infoButton(about, rows) {
 
 /**
  * "Keep the secrets from the program" of one resource. draft: {location, keep}. onChange runs after a confirmed change.
- * Returns {node, refresh()}; refresh after the location changed.
+ * hold(work) runs the question so that the list is not loaded anew meanwhile; current() says if the draft is still the
+ * one on the page. Returns {node, refresh()}; refresh after the location changed.
  */
-export function keepSwitch(draft, onChange) {
+export function keepSwitch(draft, onChange, { hold = (work) => work(), current = () => true } = {}) {
   const input = h('input', { type: 'checkbox', checked: draft.keep, id: nextId('keep') });
   const hint = h('span', { class: 'hint', id: `${input.id}-hint` });
   input.setAttribute('aria-describedby', hint.id);
@@ -66,11 +67,15 @@ export function keepSwitch(draft, onChange) {
     input.disabled = !possible && !draft.keep;
     hint.textContent = draft.keep && possible ? `Used only for requests to ${webOrigin(draft.location)}.` : KEEP_HINT;
   }
-  input.addEventListener('change', async () => {
+  input.addEventListener('change', () => hold(async () => {
     const wanted = input.checked;
     input.checked = draft.keep; // until it is confirmed
     if (!(await confirmDialog(keepQuestion(wanted, draft.location)))) {
       input.focus();
+      return;
+    }
+    if (!current()) {
+      toast('Nothing was changed, because the list was saved or loaded again in the meantime. Please switch it once more.', { kind: 'error' });
       return;
     }
     draft.keep = wanted;
@@ -78,7 +83,7 @@ export function keepSwitch(draft, onChange) {
     refresh();
     onChange();
     input.focus();
-  });
+  }));
   refresh();
   const node = h('div', { class: 'keep-block' },
     h('div', { class: 'keep-row' },
@@ -148,15 +153,15 @@ export function mountSecrets(container) {
 
   add(container, h('div', { class: 'secrets-view scroll-view stack' },
     h('div', { class: 'card stack' }, h('h2', { text: 'Stored secrets' }),
-      h('p', { class: 'hint', text: 'API keys of providers, secret variables of resources, and headers of MCP servers. They are encrypted by themselves; there is nothing to set up.' }),
+      h('p', { class: 'hint', text: 'API keys of providers, secret variables of resources, and headers of MCP servers. Cybertron encrypts them without any setup. How it stands:' }),
       status),
     todo,
     h('div', { class: 'card stack' }, h('h3', { text: 'Good to know' }),
       h('ul', { class: 'secret-notes' }, [
         'No page shows a stored secret again. You can only replace or remove it.',
-        'A copy of the database does not contain readable secrets. On another computer they have to be entered again.',
+        'Once they are encrypted, a copy of the database does not contain readable secrets. On another computer they have to be entered again.',
         'A program can read the secret variables of its resources, because its commands need them. For a resource with a web address you can switch on "Keep the secrets from the program" there.',
-        'Where the value of a stored secret would show up in a chat, a log or the audit log, it says "[secret NAME hidden]" instead. Secrets of fewer than 8 characters are not looked for.',
+        'Where the value of a stored secret would show up in a chat, it says "[secret NAME hidden]" instead, and "[secret hidden]" in logs and the audit log. Not looked for: values of fewer than 8 characters, and ones that look like a word, a path, a web address or a user name.',
       ].map((text) => h('li', { text }))))));
   subs.on('secrets', render);
   render();

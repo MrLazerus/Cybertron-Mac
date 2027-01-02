@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
 import random
 import secrets
@@ -49,6 +50,16 @@ class FindTests(unittest.TestCase):
             self.assertRegex(red.text(text), r"\[secret PW hidden(, encoded)?\]")
         self.assertEqual(json.loads(red.text(json.dumps({"a": value}))), {"a": "[secret PW hidden, encoded]"})
 
+    def test_how_other_languages_write_it(self):
+        value = "aB3/%s/x&y<z>'\"q" % secrets.token_hex(4)
+        red = Redactor({value: "PW"})
+        go = json.dumps(value).replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        for text in (json.dumps(value).replace("/", "\\/"), go, html.escape(value), html.escape(value, quote=False),
+                     html.escape(value).replace("&#x27;", "&#39;").replace("&quot;", "&#34;"), html.escape(value).replace("&#x27;", "&#039;"),
+                     quote(value, safe="").replace("%2F", "%2f").replace("%3C", "%3c").replace("%3E", "%3e")):
+            self.assertRegex(red.text(text), r"\[secret PW hidden, encoded\]")
+            self.assertNotIn(value[4:12], red.text(text))
+
     def test_one_inside_another(self):
         red = Redactor({self.key: "SHORT", self.key + "tail-of-it": "LONG"})
         self.assertEqual(red.text(self.key + "tail-of-it " + self.key), "[secret LONG hidden] [secret SHORT hidden]")
@@ -64,6 +75,17 @@ class FindTests(unittest.TestCase):
             self.assertEqual(self.red.whole.text(text), text)
         same = "nothing here\n[... 20 characters cut ...]\nor there"
         self.assertEqual(self.red.text(same), same)
+
+    def test_cuts_that_somebody_else_wrote_cost_little(self):
+        for key in (self.key, "zz" + secrets.token_hex(3999), "ab" * 20 + "c"):
+            red = Redactor({key: "K"}, cut=[key])
+            for text in ("[...]" * 400_000, "[... cut]" * 200_000, "[... cut] " * 200_000, "\u2026 [cut" * 200_000, "[... " * 400_000,
+                         ("[... cut]" + key[:200]) * 2000, "[... cut]" + " " * 1_000_000 + "[... cut]", ("[... cut]" + key[:6] * 1500) * 60):
+                start = time.perf_counter()
+                red.text(text)
+                self.assertLess(time.perf_counter() - start, 2, text[:20])
+        noise = "[... cut] " * 1000                             # the real ones are at the beginning or at the end
+        self.assertNotIn(self.key[:20], self.red.text(noise + self.key[:20] + "\n[... 20 characters cut ...]\n"))
 
     def test_structures(self):
         data = {self.key: [1, None, {"x": "a" + self.key}], "ok": "ok"}

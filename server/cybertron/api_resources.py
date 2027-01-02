@@ -190,6 +190,8 @@ class EnvChange:
                 last.append((program_id, writing.pop(program_id).text))
         try:
             with ctx.db.tx():
+                if ctx.db.vault.state == "locked":      # without the values: written again when they can be read (Keeper)
+                    ctx.db.set_setting(vault.BEHIND, "1")
                 for program_id, text in last:
                     if self._whose(program_id) is None or text == program_env_text(ctx, program_id):
                         _env_dirty(ctx).discard(program_id)

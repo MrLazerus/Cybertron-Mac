@@ -77,7 +77,7 @@ print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
 | `desktop-start|desktop-stop|desktop-restart <slug>` | start/stop/restart both units (desktop then programd) |
 | `program-status <slug>` | `{"desktop":"active|inactive|failed|activating","programd":"...","display":N}` |
 | `program-env <slug>` | replace `<slug>.env` with stdin (validated `^[A-Z_][A-Z0-9_]*=.*$` lines), restart programd |
-| `secrets-status` | read-only: `{"store":"host|local|none|unknown","key_id","local":bool,"host":bool,"env":{slug:"run|etc|none"}}` (§13) |
+| `secrets-status` | read-only: `{"store":"host|local|none|unknown","key_id","local":bool,"host":bool,"host_id","env":{slug:"run|etc|none"}}` (§13) |
 | `secrets-key` | takes the key of the user's keystore from stdin into `/run` |
 | `secrets-adopt <key id>` | the stored secrets use that key now: the one of this machine is deleted |
 | `secrets-forget` | a new key, after the user gave up what cannot be read |
@@ -1983,12 +1983,13 @@ with pip and the standard library has none. It is checked against the vectors of
 |---|---|
 | started by the Mac launcher | an item of the login keychain, service `io.github.mrlazerus.cybertron.secrets` |
 | started by `Start-Cybertron.ps1` in WSL mode | a file below `%LOCALAPPDATA%\Cybertron`, encrypted with DPAPI for the Windows user |
-| anywhere else (Linux without a launcher, a VM in ssh mode) | `systemd-creds`, which uses the TPM when there is one, else the host key of systemd on the same disk |
+| anywhere else (Linux without a launcher, a VM in ssh mode) | `systemd-creds` with the host key of systemd, which only root can read and which is on the same disk. A TPM is not used |
 
 The server is the user `cybertron` in the VM and reaches no keystore of the host. The launcher hands the key over through stdin
 after each start (`gridctl secrets-key`), root puts it into `/run/cybertron-secrets`, which is memory, and the server reads it there.
 A new grid begins with a key of `systemd-creds`; when the launcher's has come, the data key is encrypted with that one, and root's
-is deleted (`secrets-adopt`).
+is deleted (`secrets-adopt`), after the change has reached the disk. Until then the first key that arrives counts: another one is refused, so
+that two launchers started together cannot each leave a different one.
 
 | State (`GET /api/secrets`) | |
 |---|---|
@@ -2000,8 +2001,9 @@ Nothing makes a new key while encrypted values exist. Only `POST /api/secrets/re
 what cannot be read. Names of what has to be entered again are then in `lost`.
 
 **Migration.** At the start and whenever a key arrives; in one transaction, so an interruption leaves all or nothing; again and
-again without an effect. Afterwards the database is compacted and its WAL emptied (`secure_delete` is on). When the disk is too full for
-that, it is tried again later. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
+again without an effect. Afterwards the database is compacted and its WAL emptied (`secure_delete` is on), when no program is working or after an
+hour. When the disk is too full for that or the file is larger than 1 GiB, it is tried again every hour, and `compacted` in `GET /api/secrets` stays
+false: unused parts of the file can then still hold older values. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
 API keys have to be entered again. The rollback of an upgrade does not need that, because it restores the database of that version.
 
 **Copies.** A database that is copied has tokens in it. The copy that the updater makes before an upgrade (§12) is never changed while the
@@ -2026,14 +2028,19 @@ http(s) location and variables, but not in a run that another program may only a
 - Access is looked up for every call, and again after an approval.
 - In "ask" mode every call is asked about. ALWAYS ALLOW is stored as `secret_http_request@<resource id>-<mark>`; the mark covers the name, owner
   and address of the resource. It goes when one of them changes.
-- The answer comes back without the value, also when that is short. `Set-Cookie` is left out.
+- The answer comes back without the value, also when that is short (from 3 characters). `Set-Cookie` is left out. A service that repeats what it was sent
+  can therefore be used to test guesses for a short secret, so these secrets should be long and random. Only UTF-8, Latin-1 and Windows-1252 are decoded as declared.
 
 MCP servers over HTTP and model providers are contacted by the server as before. A command MCP server gets its `env` and can read it.
 
 **In texts** (`common/cybertron_common/redact.py`, `secret_guard.py`). The values of stored secrets are replaced by `[secret NAME hidden]` in the chat, the
 history, events, approvals, the audit log, the log of the server, answers with errors, results of tools and `terminal.log`. Also found: base64 at any offset, hex,
-URL and JSON escapes, a token behind `Bearer`, the password in a URL, lines of a PEM key. Values of fewer than 8 characters are left alone, they could be
-words. Secrets that the program does not have are replaced in its texts from 16 characters on, without the name. What was stored earlier is gone through once,
+URL, JSON and HTML escapes, a token behind `Bearer`, the password in a URL, lines of a PEM key. The log and the audit log do not say the name:
+`[secret hidden]`. Left alone, because replacing them would damage other text: values of fewer than 8 characters; everyday words such as `production`;
+paths; addresses, except for the password in them or when the name of the variable says that it is a secret; variables that are called like a user, host,
+region or id (`*_USER`, `*_HOST`, `*_ID`); and a single word under a name that does not sound like a secret (`NAS=correcthorse` is not replaced,
+`NAS_PASSWORD=correcthorse` is). Secrets that the program does not have, or may use but not see, are replaced in its texts from 16 characters on, those of others
+without the name: otherwise it could print a list of guesses and see which one disappears. What was stored earlier is gone through once,
 and again after a new secret. When the model writes the marker in `file_write`, `file_edit`, `browser_type` or `desktop_type`, the program's own value is put
 in; in a shell command it is refused, because there the variable does it.
 

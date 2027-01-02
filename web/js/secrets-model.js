@@ -11,6 +11,7 @@ export function normalizeSecrets(raw) {
     message: String(r.message || ''),
     unreadable: list(r.unreadable),
     lost: list(r.lost),
+    compacted: r.compacted !== false,
   };
 }
 
@@ -27,9 +28,12 @@ const WHERE = {
   local: 'Their key is kept by the system of this machine, outside the database and readable by its administrator only.',
 };
 
+const LEFTOVERS = 'Unused parts of the database file can still hold older values. Cybertron clears them by itself when no program is working; it needs free disk space for that, and a database of more than 1 GB stays as it is.';
+
 export function secretsSummary(secrets) {
   if (secrets.state === 'ready') {
-    return { kind: 'ok', title: 'Encrypted', text: WHERE[secrets.store] || 'Their key is not stored in the database.' };
+    const where = WHERE[secrets.store] || 'Their key is not stored in the database.';
+    return { kind: 'ok', title: 'Encrypted', text: secrets.compacted ? where : `${where} ${LEFTOVERS}` };
   }
   if (secrets.state === 'locked') return { kind: 'error', title: 'Locked', text: secrets.message };
   if (secrets.state === 'plain') return { kind: 'warn', title: 'Not encrypted yet', text: secrets.message };
@@ -62,7 +66,7 @@ export const KEEP_HINT = 'Only for a resource whose location is a web address.';
 /** The explanation behind the ⓘ. */
 export const KEEP_INFO = [
   ['What it does', 'The program can use these secrets, but never sees them. It asks Cybertron to send a request, and Cybertron puts the secret in.'],
-  ['What it changes', 'The secrets are no longer variables in the program\'s shell, so its own scripts and command line tools cannot use them. They are sent only to the address of this resource, and never on to another address.'],
+  ['What it changes', 'The secrets are no longer variables in the program\'s shell, so its own scripts and command line tools cannot use them. They are sent only to the address of this resource, and never on to another address. Use long ones: a program could recognise a short secret by trying, if the service repeats it in an answer.'],
   ['How to undo it', 'Switch it off, enter the secrets again and save. They have to be entered again so that nobody can get at a stored secret just by switching this off.'],
 ];
 

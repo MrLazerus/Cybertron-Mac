@@ -161,6 +161,8 @@ async def post_transcribe(request: web.Request) -> web.Response:
         text = await llm.transcribe(row, audio, mime, speech["model"], speech["language"])
     except llm.TranscriptionError as exc:
         raise ApiError(exc.reply_status, str(exc))
+    except llm.LLMError as exc:             # its key is locked
+        raise ApiError(503, str(exc))
     return json_response({"text": text})
 
 

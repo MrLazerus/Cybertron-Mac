@@ -1,6 +1,5 @@
 """Settings > Stored secrets and the switch "Keep the secrets from the program" (web/js/secrets-model.js,
-web/js/resource-model.js, tools.js as real ES modules under Node >= 22, skipped otherwise), and where they are wired in.
-The pages themselves were checked by hand in a browser against the fake grid."""
+web/js/resource-model.js, tools.js as real ES modules under Node >= 22, skipped otherwise), and where they are wired in."""
 
 from __future__ import annotations
 
@@ -27,11 +26,17 @@ const results = {};
 function check(name, cond, detail = '') { results[name] = cond ? true : `FAILED ${detail}`; }
 const norm = s.normalizeSecrets;
 
+const stored = (over = {}) => model.toDraft({ id: 3, name: 'Shop', kind: 'api', location: 'https://shop.example/v1', env_keys: ['SHOP_KEY'],
+  delivery: 'server', ...over });
 check('alert', s.secretsAlert(norm({ state: 'locked' })) === 'Secrets locked' && s.secretsAlert(norm({ state: 'ready' })) === ''
   && s.secretsAlert(norm({ state: 'ready', lost: [{}] })) === 'Re-enter secrets' && s.secretsAlert(norm({ state: 'plain' })) !== '');
 check('old_server', s.secretsAlert(norm(null)) === '' && s.secretsAlert(norm({ error: 'x' })) === '' && !norm('x').known);
 check('summary', s.secretsSummary(norm({ state: 'ready', store: 'host' })).kind === 'ok'
   && s.secretsSummary(norm({ state: 'locked', message: 'M' })).text === 'M' && s.secretsSummary(norm({})).kind === 'warn');
+check('leftovers', /older values/.test(s.secretsSummary(norm({ state: 'ready', store: 'host', compacted: false })).text)
+  && ![true, undefined].some((compacted) => /older values/.test(s.secretsSummary(norm({ state: 'ready', compacted })).text)));
+check('reenter', model.reenter(stored()).length === 0 && model.reenter(Object.assign(stored(), { keep: false })).length === 1
+  && model.reenter(Object.assign(stored(), { location: 'https://other.example/' })).length === 1);
 check('place', s.secretPlace({ kind: 'provider', id: 1, name: 'P', fields: ['API key'] }) === 'Provider P: API key'
   && s.secretPlace({ kind: 'resource', id: 4 }) === 'Resource 4');
 check('origin', s.webOrigin(' https://Shop.example/v1 ') === 'https://shop.example' && s.webOrigin('http://a:8080/') === 'http://a:8080'
@@ -41,8 +46,6 @@ check('question', s.keepQuestion(true, 'https://shop.example/x').message.include
 check('grant', s.grantResource('secret_http_request@12-abcdef012345') === 12 && s.grantResource('secret_http_request') === null
   && s.grantResource('shell_exec') === null);
 
-const stored = (over = {}) => model.toDraft({ id: 3, name: 'Shop', kind: 'api', location: 'https://shop.example/v1', env_keys: ['SHOP_KEY'],
-  delivery: 'server', ...over });
 check('round_trip', model.toPayload(stored()).delivery === 'server' && !('delivery' in model.toPayload(stored({ delivery: undefined })))
   && !('delivery' in model.toPayload(model.toDraft({}))));
 check('unchanged_is_fine', model.validateDrafts([stored()]) === '');
@@ -103,6 +106,12 @@ class WiringTests(unittest.TestCase):
         label = re.search(r"h\('label', \{ class: 'toggle-row' \},.*?hint\)\),", text, re.S).group()
         self.assertNotIn("info", label)
         self.assertIn("confirmDialog(keepQuestion(wanted", text)
+
+    def test_a_question_keeps_the_list_from_being_replaced(self):
+        text = self.read("js/views/resources.js")
+        self.assertIn("{ hold, current: () => !destroyed && drafts.includes(draft) }", text)
+        self.assertIn("hold(async () => {", self.read("js/views/secrets.js"))
+        self.assertIn("again: () => reenter(draft)", text)
 
     def test_no_markup_is_built_from_text(self):
         for name in ("js/views/secrets.js", "js/secrets-model.js"):

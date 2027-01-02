@@ -785,7 +785,7 @@ set up: an existing installation is changed over at the first start after the up
 
 - **Where the key is.** In the keystore of your computer: the macOS Keychain, or a file that Windows protects for your user (DPAPI).
   The launcher hands it over each time it starts Cybertron; in the VM it is in memory only. On a Linux machine or in a VM that is reached over ssh, `systemd-creds`
-  keeps it. Without a TPM its own key is on the same disk, so there it protects a copied database, not a copied disk.
+  keeps it. Its own key is on the same disk, so there it protects a copied database, not a copied disk.
 - **Start Cybertron with its launcher.** When only the VM was started, or the Mac's keychain is locked (for example after a login over ssh), the secrets
   stay *locked*: programs cannot reach their model until Cybertron has been opened on the computer. Nothing is lost, and nothing is overwritten.
 - **Backups.** A copy of the database has no readable secrets in it, and neither has the copy that an upgrade keeps, once that upgrade has ended. On another computer
@@ -793,8 +793,9 @@ set up: an existing installation is changed over at the first start after the up
 - **Using a secret without seeing it.** For a resource with a web address, a program can ask Cybertron to send the request (`secret_http_request`). The secret goes only
   to that address, not to where it redirects. With *Keep the secrets from the program* this is the only way. Without it the program can still read the variables, and for
   ssh, databases, file shares and command line tools it has to.
-- **In chats and logs** the value of a stored secret is replaced by `[secret NAME hidden]`. Values of fewer than 8 characters are not, and a program that has a value can
-  disguise it. Treat this as a safety net.
+- **In chats and logs** the value of a stored secret is replaced by `[secret NAME hidden]` (in logs by `[secret hidden]`). Not replaced are values of fewer than 8
+  characters and ones that look like a word, a path, a web address or a user name. Give a variable a name that says what it is: `NAS_PASSWORD=correcthorse` is
+  replaced, `NAS=correcthorse` is not. A program that has a value can also disguise it. Treat this as a safety net.
 
 What can still read them: a program with *allow sudo* and anyone who is root in the VM, and every process of your own user on the Mac or PC.
 

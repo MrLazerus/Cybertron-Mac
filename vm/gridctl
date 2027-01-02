@@ -2841,8 +2841,9 @@ def cmd_secrets_status() -> dict:
     store, recorded = secrets_record()
     if store == "none" and os.path.lexists(P(SECRETS_ETC + "/local.cred")):
         store = "local"
+    host = read_run_key("host")
     return {"ok": True, "store": store, "key_id": recorded, "local": read_run_key("local") is not None,
-            "host": read_run_key("host") is not None, "env": {slug: env_place(slug) for slug, _ in all_confs()}}
+            "host": host is not None, "host_id": secrets_key_id(host) if host else None, "env": {slug: env_place(slug) for slug, _ in all_confs()}}
 
 
 def cmd_secrets_key() -> dict:
@@ -2859,6 +2860,10 @@ def cmd_secrets_key() -> dict:
             raise GridError("the record of the key for the stored secrets is damaged")
         if recorded is not None and recorded != secrets_key_id(key):
             raise GridError("the stored secrets of this grid are encrypted with another key")
+        # Two launchers at the same time, each with a key it has just made: the first one counts, and the other one
+        # learns from secrets-status (host_id) which one that is.
+        if recorded is None and read_run_key("host") not in (None, key):
+            raise GridError("another key was handed over already")
         put_run_key("host", key)
     return {"ok": True, "key_id": secrets_key_id(key)}
 

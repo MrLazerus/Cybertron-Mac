@@ -143,6 +143,15 @@ class HostKeyTests(KeyCase):
         self.assertEqual((self.run / "host.key").read_text().strip(), self.key)
         self.assertIn("another key", self.refused("secrets-adopt", "0" * 16))
 
+    def test_of_two_launchers_the_first_one_counts(self):
+        self.call("secrets-load")
+        self.assertIsNone(self.call("secrets-status")["host_id"])
+        self.deliver()
+        self.assertIn("already", self.refused("secrets-key", stdin=secrets.token_hex(32).encode()))
+        self.assertEqual((self.run / "host.key").read_text().strip(), self.key)
+        self.assertEqual(self.call("secrets-status")["host_id"], self.id)
+        self.assertTrue(self.deliver()["ok"])                   # the same one is no other one
+
     def test_adopting_needs_the_key_to_be_here(self):
         self.call("secrets-load")
         self.assertIn("not here", self.refused("secrets-adopt", self.id))

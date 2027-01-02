@@ -315,6 +315,7 @@ API_ROUTES = [
     r"/api/templates", r"/api/templates/(file|file/reset|teams|trial|trial/stop)",
     r"/api/templates/{}/(files|trial|{})",  # the last one: urlOf() in teams-gallery-setup.js, checked below
     r"/api/programs/{}/instructions", r"/api/programs/{}/instructions/{}(/reset)?",
+    r"/api/secrets", r"/api/secrets/(reset|seen)",
     r"/api/storage", r"/api/storage/(measure|preview|cleanup|limit|compact|stop|settings)",
     r"/api/gpu", r"/api/gpu/(on|off|pause|resume|stop|test|clear-halt|converter|models|remove-install|ollama)",
     r"/api/gpu/(workspace|log|units)", r"/api/gpu/units/{}", r"/api/gpu/jobs/{}/{}/cancel",

@@ -915,7 +915,7 @@ keychain_new() {
 # the key the grid runs, keeps its secrets encrypted, and says in the UI what is missing.
 give_key() {
     { set +x; } 2>/dev/null
-    local status store id key rc
+    local status store id key rc made=0
     status="$(guest sudo "$GUEST_GRIDCTL" secrets-status 2>/dev/null </dev/null | tail -n 1)"
     store="$(printf '%s' "$status" | plutil -extract store raw -o - - 2>/dev/null)" || return 0    # an older grid
     [ "$(printf '%s' "$status" | plutil -extract host raw -o - - 2>/dev/null)" = true ] && return 0
@@ -934,7 +934,7 @@ give_key() {
         local|none)
             id="$(head -n 1 "$KEY_ID_FILE" 2>/dev/null)"
             if is_key_id "$id"; then key="$(keychain_get "$id")"; rc=$?; fi
-            if [ "$rc" -eq 1 ]; then key="$(keychain_new)" || rc=3; [ "$rc" -eq 3 ] || rc=0; fi
+            if [ "$rc" -eq 1 ]; then key="$(keychain_new)" || rc=3; [ "$rc" -eq 3 ] || { rc=0; made=1; }; fi
             if [ "$rc" -ne 0 ]; then
                 info "the key for stored secrets stays in the grid for now: this Mac's keychain did not take or give one (is it locked?)"
                 return 0
@@ -947,8 +947,16 @@ give_key() {
         warn "this Mac's keychain is locked, so Cybertron's stored API keys and passwords stay locked too. Nothing is lost. Log in at the Mac itself and open Cybertron there: that hands over the key."
         return 0
     fi
-    printf '%s\n' "$key" | guest sudo "$GUEST_GRIDCTL" secrets-key >/dev/null 2>&1 ||
-        warn "the grid did not take the key for its stored secrets. They may stay locked; Settings > Stored secrets in the UI says what to do."
+    printf '%s\n' "$key" | guest sudo "$GUEST_GRIDCTL" secrets-key >/dev/null 2>&1 && return 0
+    # Started twice at the same moment, and the other one was faster: its key is the one that counts.
+    status="$(guest sudo "$GUEST_GRIDCTL" secrets-status 2>/dev/null </dev/null | tail -n 1)"
+    id="$(printf '%s' "$status" | plutil -extract host_id raw -o - - 2>/dev/null)" || id=""
+    if is_key_id "$id" && [ "$id" != "$(key_id_of "$key")" ] && keychain_get "$id" >/dev/null; then
+        [ "$made" -eq 0 ] || "$SECURITY" delete-generic-password -s "$KEY_SERVICE" -a "$(key_id_of "$key")" >/dev/null 2>&1
+        printf '%s\n' "$id" > "$KEY_ID_FILE"
+        return 0
+    fi
+    warn "the grid did not take the key for its stored secrets. They may stay locked; Settings > Stored secrets in the UI says what to do."
     return 0
 }
 

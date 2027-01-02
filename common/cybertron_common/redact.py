@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import html
 import json
 import re
 from typing import Any, Iterable, Mapping
@@ -22,6 +23,7 @@ MIN_LINE = 16               # one line of a longer secret (a private key)
 MIN_PIECE = 10              # of base64: the characters at both ends depend on what is next to the secret
 PART = " part"
 MIN_CUT = 6                 # so much of a secret right next to a place where a text was cut is taken out too
+MAX_CUTS = 32               # from both ends of a text; the server makes a few, and somebody else could write thousands
 
 _SECRET_NAME = re.compile(r"SECRET|TOKEN|KEY|PASS|PWD|PW$|PIN$|CREDENTIAL|CREDS|AUTH|PRIVATE|SIGNATURE|SALT|WEBHOOK|DSN|COOKIE|SESSION|CERT|OTP|SEED|BEARER")
 _PLAIN_NAME = re.compile(
@@ -38,7 +40,9 @@ _EVERYDAY = frozenset((
     "external", "administrator", "anonymous", "readonly", "read-only", "read-write", "utf-8", "us-east-1", "eu-west-1"))
 _PATH = re.compile(r"(?:~|/(?:home|root|etc|opt|var|usr|run|tmp|srv|mnt|media|data))(?:/[^/\s]+)+/?")
 # What the server and programd write where they have cut a text (the same marks as in team_tools.py).
-_CUT = re.compile(r"(?:\[\.\.\.|\u2026 \[)[^\n\]]{0,400}\]")
+_CUT = re.compile(r"(?:\[\.\.\.|\u2026 \[)[^\n\[\]]{0,400}\]")
+_CUT_WORDS = re.compile(r"cut|clipped|dropped|omitted|truncated|not shown")
+_SPACE = re.compile(r"\s*")
 _WORD = re.compile(r"[a-z]+|[A-Z]+|[A-Z][a-z]+|\d{1,9}")
 
 
@@ -140,11 +144,25 @@ def _base64_pieces(data: bytes) -> Iterable[str]:
             yield text[first:last]
 
 
+def escapes(value: str) -> set[str]:
+    """As it is, and as it looks where some of its characters cannot stand as they are."""
+    out = {value}
+    for text in (json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]):
+        marked = text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        for one in (text, marked):                               # what PHP, Go and others do by themselves
+            out |= {one, one.replace("/", "\\/")}
+    out |= {json.dumps(one)[1:-1] for one in tuple(out)}          # JSON in a field of JSON
+    for text in (quote(value, safe=""), quote(value), quote_plus(value)):
+        out |= {text, re.sub(r"%[0-9A-F]{2}", lambda m: m.group().lower(), text)}
+    marked = html.escape(value, quote=False)
+    out |= {marked, html.escape(value), marked.replace('"', "&#34;").replace("'", "&#39;"), marked.replace('"', "&quot;").replace("'", "&#39;"),
+            marked.replace('"', "&quot;").replace("'", "&#039;"), marked.replace('"', "&quot;")}
+    return out
+
+
 def forms(value: str) -> set[str]:
     data = value.encode("utf-8", "replace")
-    out = {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], quote(value, safe=""), quote(value),
-           quote_plus(value), data.hex(), data.hex().upper()}
-    out.add(json.dumps(json.dumps(value)[1:-1])[1:-1])          # JSON in a field of JSON
+    out = escapes(value) | {data.hex(), data.hex().upper()}
     for piece in _base64_pieces(data):
         out |= {piece, piece.replace("+", "-").replace("/", "_")}
     return out
@@ -153,6 +171,10 @@ def forms(value: str) -> set[str]:
 def marker(name: str, encoded: bool = False) -> str:
     name = re.sub(r"[^\w.-]+", "_", name)[:80].strip("_")
     return "[secret %shidden%s]" % (name + " " if name else "", ", encoded" if encoded else "")
+
+
+def closed(text: str, marks: Iterable[str]) -> str:
+    return text[:Stream(dict.fromkeys(sorted(marks, key=len, reverse=True), ""))._open_from(text)]
 
 
 class Redactor:
@@ -181,6 +203,10 @@ class Redactor:
         new._marks = self._marks
         return new
 
+    def closed(self, text: str) -> str:
+        """Of a text that goes on where nobody sees it: without what could be the beginning of a secret at its end."""
+        return closed(text, self._marks)
+
     def found_in(self, text: str) -> bool:
         return any(form in text for form in self._marks)
 
@@ -193,13 +219,19 @@ class Redactor:
         return self._next_to_cuts(text) if self._cut and ("[..." in text or "\u2026 [" in text) else text
 
     def _next_to_cuts(self, text: str) -> str:
+        cuts = [cut for cut in _CUT.finditer(text) if _CUT_WORDS.search(cut.group())]
+        if len(cuts) > 2 * MAX_CUTS:
+            cuts = cuts[:MAX_CUTS] + cuts[-MAX_CUTS:]
         out, at = [], 0
-        for cut in _CUT.finditer(text):
-            before, end = text[at:cut.start()], len(text[at:cut.start()].rstrip())
+        for cut in cuts:
+            if cut.start() < at:
+                continue
+            before = text[at:cut.start()]
+            end = len(before.rstrip())
             size = max((self._overlap(before[:end], value) for value in self._cut), default=0)
             out += [before[:end - size] + "[secret hidden]" + before[end:] if size else before, cut.group()]
             at = cut.end()
-            start = at + len(text[at:]) - len(text[at:].lstrip())
+            start = _SPACE.match(text, at).end()        # type: ignore[union-attr]
             size = max((self._overlap(value, text[start:start + len(value)]) for value in self._cut), default=0)
             if size:
                 out += [text[at:start], "[secret hidden]"]
@@ -209,9 +241,14 @@ class Redactor:
     @staticmethod
     def _overlap(left: str, right: str) -> int:
         """How many characters at the end of ``left`` are the beginning of ``right``, from MIN_CUT on."""
-        for size in range(min(len(left), len(right)), MIN_CUT - 1, -1):
-            if left.endswith(right[:size]):
-                return size
+        first = right[:MIN_CUT]
+        if len(first) < MIN_CUT:
+            return 0
+        at = left.find(first, max(0, len(left) - len(right)))
+        while at >= 0:
+            if right.startswith(left[at:]):
+                return len(left) - at
+            at = left.find(first, at + 1)
         return 0
 
     def value(self, value: Any) -> Any:
@@ -269,7 +306,7 @@ class Stream:
         """Where the earliest beginning of a secret starts that is not complete yet."""
         for at in range(max(0, len(text) - self._longest + 1), len(text)):
             size = len(text) - at
-            if any(len(form) > size and form.startswith(text[at:]) for form in self._by_first.get(text[at], ())):
+            if any(len(form) > size and text.startswith(form[:min(size, 8)], at) and form.startswith(text[at:]) for form in self._by_first.get(text[at], ())):
                 return at
         return len(text)
 

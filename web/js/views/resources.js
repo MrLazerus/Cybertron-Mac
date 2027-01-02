@@ -16,7 +16,7 @@ import { isOn } from '../gpu-texts.js';
 import { audienceChip, editAudience, LATER_HINT, normalizeAudience } from '../audience.js';
 import {
   KINDS, kindLabel, toDraft, toPayload, validateDrafts, mcpState, mcpFacts, MCP_STATUS_LABEL,
-  TIMEOUT_MIN, TIMEOUT_MAX, pickTestProgram, keepTestPrograms, localPortRisk,
+  TIMEOUT_MIN, TIMEOUT_MAX, pickTestProgram, keepTestPrograms, localPortRisk, reenter,
 } from '../resource-model.js';
 
 import { keepSwitch } from './secrets.js';
@@ -30,6 +30,7 @@ const LOCATION_HINT = {
   note: '(optional)',
 };
 const STORED_HINT = '•••••••• stored — leave blank to keep';
+const REENTER_HINT = 'enter it again';
 
 /** What the server sent, without the parts that change on their own (connection state). */
 function signature(resources) {
@@ -126,8 +127,10 @@ export function mountResourceEditor(container, options) {
 
   // --- secret name/value rows (env variables, HTTP headers) ---------------------------------
 
-  function secretBlock(rows, { label, addLabel, hintText = '', namePlaceholder, valuePlaceholder = 'secret value', upper = false, what }) {
+  function secretBlock(rows, { label, addLabel, hintText = '', namePlaceholder, valuePlaceholder = 'secret value', upper = false, what, again = () => [], onReady = () => {} }) {
     const list = h('div', { class: 'env-list' });
+    const values = new Map(); // entry → its input
+    const placeholder = (entry) => (!entry.stored ? valuePlaceholder : again().includes(entry) ? REENTER_HINT : STORED_HINT);
     function row(entry) {
       const nameInput = h('input', {
         type: 'text', class: upper ? 'env-name' : 'secret-name', value: entry.name, placeholder: namePlaceholder, spellcheck: false,
@@ -144,12 +147,13 @@ export function mountResourceEditor(container, options) {
       });
       const valueInput = h('input', {
         type: 'password', class: 'env-value', value: entry.value, spellcheck: false, autocomplete: 'new-password',
-        placeholder: entry.stored ? STORED_HINT : valuePlaceholder, 'aria-label': `Value of ${entry.name || what.toLowerCase()}`,
+        placeholder: placeholder(entry), 'aria-label': `Value of ${entry.name || what.toLowerCase()}`,
         onInput: (e) => {
           entry.value = e.currentTarget.value;
           markDirty();
         },
       });
+      values.set(entry, valueInput);
       const node = h('div', { class: 'env-row' }, icon('key'), nameInput, valueInput,
         button(`Remove ${what.toLowerCase()}`, { icon: 'close', iconOnly: true, cls: 'ghost small', onClick: () => {
           rows.splice(rows.indexOf(entry), 1);
@@ -159,6 +163,9 @@ export function mountResourceEditor(container, options) {
       return node;
     }
     add(list, rows.map(row));
+    onReady(() => values.forEach((input, entry) => {
+      input.placeholder = placeholder(entry);
+    }));
     return h('div', { class: 'env-block' },
       h('div', { class: 'env-head' },
         h('span', { class: 'label', text: label }),
@@ -405,8 +412,15 @@ export function mountResourceEditor(container, options) {
       const location = h('input', {
         type: 'text', value: draft.location, placeholder: LOCATION_HINT[draft.kind] || '', spellcheck: false, onInput: bind(draft, 'location'),
       });
-      const keep = isMcp ? null : keepSwitch(draft, markDirty);
-      if (keep) location.addEventListener('input', keep.refresh);
+      let refreshHints = () => {};
+      const keep = isMcp ? null : keepSwitch(draft, () => {
+        markDirty();
+        refreshHints();
+      }, { hold, current: () => !destroyed && drafts.includes(draft) });
+      location.addEventListener('input', () => {
+        keep?.refresh();
+        refreshHints();
+      });
       const mcp = isMcp ? mcpBlock(draft, fill, refreshHead) : null;
       view = { refreshState() {
         refreshHead();
@@ -435,6 +449,10 @@ export function mountResourceEditor(container, options) {
         !isMcp || draft.env.length ? secretBlock(draft.env, {
           label: 'Secret environment variables', addLabel: 'Add variable', what: 'Variable', namePlaceholder: 'NAS_PASSWORD', upper: true,
           hintText: isMcp ? 'Set in the shell of the program, like those of any resource.' : '',
+          again: () => reenter(draft),
+          onReady: (refreshAll) => {
+            refreshHints = refreshAll;
+          },
         }) : null,
         keep ? keep.node : null,
         h('div', { class: 'card-actions' },
@@ -545,6 +563,16 @@ export function mountResourceEditor(container, options) {
     if (!inFlight && refreshWanted) refresh();
   }
 
+  /** While the user is asked something about a draft, the list is not replaced by a fresh one. */
+  async function hold(work) {
+    inFlight += 1;
+    try {
+      await work();
+    } finally {
+      settle();
+    }
+  }
+
   /** Save the list. Returns true when it was stored. */
   async function save({ quiet = false } = {}) {
     const problem = validateDrafts(drafts);
@@ -639,7 +667,11 @@ export function mountResourceEditor(container, options) {
     } catch {
       return; // the next event or a reload will catch up
     }
-    if (destroyed || inFlight) return;
+    if (destroyed) return;
+    if (inFlight) { // something began while it was loading
+      refreshWanted = true;
+      return;
+    }
     const own = listOf(res, 'resources');
     if (!isShared && Array.isArray(res.shared)) {
       shared = res.shared.map(toDraft);

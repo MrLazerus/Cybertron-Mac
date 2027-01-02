@@ -42,6 +42,7 @@ log = logging.getLogger("cybertron.vault")
 
 RING = "secrets_keyring"            # settings: {"v", "store", "kek_id", "dek", "dek_id"}
 CLEANED = "secrets_cleaned"         # settings: "1" once what was there before encryption is out of the file
+BEHIND = "secrets_env_behind"       # settings: "1" when env files were written while the secrets were locked
 LOST = "secrets_lost"               # settings: what a reset has removed and the user has to enter again
 RING_PURPOSE = "keyring.data-key"
 STORES = ("host", "local", "fake")
@@ -138,6 +139,7 @@ class Copy:
 
     def __init__(self, path: Path):
         # A log that belongs to it is read and then removed. Never creates a file.
+        self.path = path
         self.conn = sqlite3.connect("%s?mode=rw" % path.resolve().as_uri(), uri=True, timeout=5, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         self.conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
@@ -169,7 +171,8 @@ class Copy:
         """For ``Scrubber``; ``finish`` does more."""
 
     def finish(self) -> None:
-        self.conn.execute("VACUUM")
+        if os.path.getsize(self.path) <= VACUUM_MAX_BYTES:
+            self.conn.execute("VACUUM")
         self.conn.execute("PRAGMA journal_mode=DELETE")
 
     def close(self) -> None:
@@ -384,17 +387,24 @@ class Vault:
         return row
 
     def _sealer(self) -> Change:
-        """Tokens stay: those are values that could not be read. Before there is a key, a value that is stored
-        already stays too, so that everything but a new secret can be saved."""
+        """Tokens stay: those are values that could not be read. What is stored already stays as it is stored. Before
+        there is a key, everything but a new secret can be saved that way; and with one, a save that changes no
+        secret is none for ``Guard.stamp`` either, so the old conversations are not gone through again."""
         key = self._key if self.state == "ready" else None
-        known: set[tuple[str, str]] = set()
-        if key is None:
-            for _ in self._walk(self.db.raw, lambda value, purpose: known.add((value, purpose)) or value):
-                pass
+        known: dict[tuple[str, str], str] = {}
+
+        def note(value: str, purpose: str) -> str:
+            known.setdefault((self._opened(value, purpose), purpose), value)
+            return value
+        for _ in self._walk(self.db.raw, note):
+            pass
 
         def change(value: str, purpose: str) -> str:
-            if is_token(value) or (key is None and (value, purpose) in known):
+            if is_token(value):
                 return value
+            old = known.get((value, purpose))
+            if old is not None and (key is None or is_token(old)):
+                return old
             if key is None:
                 raise SecretsLocked(self.reason)
             return secretbox.seal(key, value, purpose)
@@ -464,10 +474,14 @@ class Vault:
         self.db.set_setting(LOST, None)
 
     # -- what was there before -------------------------------------------------------------------------
+    def cleaned(self) -> bool:
+        return self.state != "ready" or self.db.get_setting(CLEANED) == "1"
+
     def clean(self) -> bool:
         """After encrypting: what SQLite has only marked as free can still hold the old values, and so can its log.
-        True when that is done. ``secure_delete`` is on for every connection, so this is about older leftovers."""
-        if self.state != "ready" or self.db.get_setting(CLEANED) == "1":
+        True when that is done. ``secure_delete`` is on for every connection, so this is about older leftovers.
+        Nothing else gets at the database until it has ended, so ``Keeper`` chooses a quiet moment."""
+        if self.cleaned():
             return True
         try:
             if self.db.path != ":memory:":
@@ -511,4 +525,5 @@ class Vault:
     def public(self) -> dict:
         """``GET /api/secrets``."""
         problems = self.problems()
-        return {"state": self.state, "store": self.store, "message": self.reason, "unreadable": problems, "lost": self.lost()}
+        return {"state": self.state, "store": self.store, "message": self.reason, "unreadable": problems, "lost": self.lost(),
+                "compacted": self.state == "ready" and self.cleaned()}

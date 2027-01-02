@@ -28,6 +28,7 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 import aiohttp
 
 from cybertron_common import localnet
+from cybertron_common.redact import MIN_VALUE, closed, escapes, forms
 
 from . import __version__, api_resources, portguard, serialize, vault
 
@@ -44,6 +45,8 @@ _NOT_YOURS = frozenset(("host", "content-length", "transfer-encoding", "connecti
                         "accept-encoding", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
                         "x-http-method-override", "x-method-override", "x-original-url", "x-rewrite-url"))
 _SHOWN_HEADERS = re.compile(r"content-type|location|link|retry-after|etag|last-modified|x-request-id|(?:x-)?ratelimit-[a-z-]+|x-total-count")
+# Of other character sets the same bytes could be read as something else, and turned back by the program.
+_CHARSETS = frozenset(("utf-8", "utf8", "us-ascii", "ascii", "iso-8859-1", "latin-1", "latin1", "windows-1252", "cp1252"))
 _BLOCKED = [ipaddress.ip_network(net) for net in localnet.BLOCKED_V4 + localnet.BLOCKED_V6]
 
 TOOL = {"type": "function", "function": {
@@ -297,20 +300,30 @@ def _with_secret(request: Plan, env: dict) -> tuple[str, dict[str, str], list[st
     return url, headers, [value, *hide]
 
 
-def _cleaner(hide: list[str], more: Callable[[str], str]) -> Callable[[str], str]:
+def _hidden_forms(hide: list[str]) -> list[str]:
     """The secret that was sent goes also when it is too short for a ``Redactor``: this answer can have it in it."""
+    found = {form for value in hide if len(value) >= 3 for form in (forms(value) if len(value) >= MIN_VALUE else escapes(value))}
+    return sorted(found, key=len, reverse=True)
+
+
+def _cleaner(hidden: list[str], more: Callable[[str], str]) -> Callable[[str], str]:
     def clean(text: str) -> str:
         text = more(text)
-        for value in sorted(hide, key=len, reverse=True):
-            if len(value) >= 3:
-                text = text.replace(value, "[secret hidden]")
+        for form in hidden:
+            text = text.replace(form, "[secret hidden]")
         return text
     return clean
 
 
 async def send(ctx: Any, program: dict, request: Plan) -> dict:
     """The result of the tool. Raises RequestRefused when nothing was sent."""
-    # Once more, because the user may have been asked in between, and that can take a day.
+    _, host, port = request.origin
+    try:
+        addresses = await asyncio.wait_for(_addresses(host, port), 15)
+    except (OSError, UnicodeError, asyncio.TimeoutError):
+        addresses = []
+    # Once more, because the user may have been asked in between, and that can take a day. After the name was looked up,
+    # which takes seconds: from here to the request nothing is waited for, so what was taken away is not used.
     row = ctx.db.one("SELECT * FROM resources WHERE id=?", (request.resource["id"],))
     now = next((one for one in _resources(ctx, program["id"]) if row is not None and one["id"] == row["id"]), None)
     if now is None or grant_of(now, origin(now["location"]) or request.origin) != request.grant:
@@ -318,11 +331,6 @@ async def send(ctx: Any, program: dict, request: Plan) -> dict:
     env = serialize.loads(now["env"], {})
     _auth({**request.auth}, env)
     program = ctx.db.one("SELECT * FROM programs WHERE id=?", (program["id"],)) or {}
-    _, host, port = request.origin
-    try:
-        addresses = await asyncio.wait_for(_addresses(host, port), 15)
-    except (OSError, UnicodeError, asyncio.TimeoutError):
-        addresses = []
     if not addresses:
         raise RequestRefused("Not sent: the name %s was not found." % host)
     for address in addresses:
@@ -330,8 +338,12 @@ async def send(ctx: Any, program: dict, request: Plan) -> dict:
         if why:
             raise RequestRefused("Not sent to %s: %s." % (host, why))
     url, headers, hide = _with_secret(request, env)
-    guard = getattr(ctx, "guard", None)
-    clean = _cleaner(hide, (lambda text: guard.text(text, program["id"])) if guard is not None else (lambda text: text))
+    guard, hidden = getattr(ctx, "guard", None), _hidden_forms(hide)
+    clean = _cleaner(hidden, (lambda text: guard.text(text, program["id"])) if guard is not None else (lambda text: text))
+
+    def clean_open(text: str) -> str:       # an answer that was not read to its end can end in the middle of a secret
+        text = closed(clean(text), hidden)
+        return guard.of(program["id"]).closed(text) if guard is not None else text
     headers.setdefault("User-Agent", "cybertron/%s" % __version__)
     headers["Accept-Encoding"] = "identity"
     connector = aiohttp.TCPConnector(resolver=_Pinned(addresses), use_dns_cache=False, force_close=True)
@@ -340,7 +352,7 @@ async def send(ctx: Any, program: dict, request: Plan) -> dict:
             async with session.request(request.method, url, data=request.body, headers=headers, allow_redirects=False,
                                        timeout=aiohttp.ClientTimeout(total=request.timeout)) as answer:
                 data, complete = await _read(answer)
-                return _result(answer, data, complete, clean)
+                return _result(answer, data, complete, clean, clean if complete else clean_open)
     except asyncio.TimeoutError:
         return {"ok": False, "text": "%s did not answer within %d seconds. The request may have arrived." % (host, request.timeout)}
     except aiohttp.ClientConnectorCertificateError:
@@ -358,7 +370,8 @@ async def _read(answer: aiohttp.ClientResponse) -> tuple[bytes, bool]:
     return bytes(data), True
 
 
-def _result(answer: aiohttp.ClientResponse, data: bytes, complete: bool, clean: Callable[[str], str]) -> dict:
+def _result(answer: aiohttp.ClientResponse, data: bytes, complete: bool, clean: Callable[[str], str],
+            clean_body: Callable[[str], str]) -> dict:
     lines = ["HTTP %d %s" % (answer.status, clean(answer.reason or ""))]
     lines += ["%s: %s" % (name, clean(value)[:1000]) for name, value in answer.headers.items() if _SHOWN_HEADERS.fullmatch(name.lower())]
     if 300 <= answer.status < 400 and "Location" in answer.headers:
@@ -366,11 +379,11 @@ def _result(answer: aiohttp.ClientResponse, data: bytes, complete: bool, clean: 
     if b"\0" in data[:4096]:
         body = "(%d bytes that are not text)" % len(data)
     else:
-        try:
-            text = data.decode(answer.charset or "utf-8", "replace")
-        except LookupError:
-            text = data.decode("utf-8", "replace")
-        body = clean(text)
+        charset = (answer.charset or "utf-8").lower()
+        text = data.decode(charset if charset in _CHARSETS else "utf-8", "replace")
+        body = clean_body(text)
         if len(body) > MAX_SHOWN or not complete:
             body = body[:MAX_SHOWN] + "\n\n[... the rest of the answer was cut; ask for less at a time ...]"
-    return {"ok": answer.status < 400, "text": "\n".join(lines) + "\n\n" + (body if body.strip() else "(no body)")}
+    text = "\n".join(lines) + "\n\n" + (body if body.strip() else "(no body)")
+    # Headers can have bytes in them that are no text, and the database takes none of those.
+    return {"ok": answer.status < 400, "text": text.encode("utf-8", "replace").decode("utf-8")}

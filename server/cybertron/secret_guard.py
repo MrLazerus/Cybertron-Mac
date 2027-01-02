@@ -3,7 +3,8 @@
 ``Guard`` knows every secret that can be read at the moment and hands out a ``Redactor`` (cybertron_common/redact.py):
 for one program, which names its own secrets, and for everything else, which names none. Of secrets that a program does
 not have, only long ones are looked for in its texts, and their names are not said: a short one could be a word, and
-the place where it disappears would tell the program something about it.
+the place where it disappears would tell the program something about it. Of those that it may use but not see
+(``delivery`` "server") also only long ones: it could print a list of passwords and look which one disappears.
 
 ``Scrubber`` goes once over what was stored before: after the upgrade to this version, and whenever a secret is added.
 In small steps, and it goes on where it was after a restart.
@@ -100,7 +101,7 @@ class Guard:
             own = program_id is not None and resource is not None and (
                 owner == program_id or (owner == 0 and audience.visible(rules, resource, program_id)))
             for value, name in found.items():
-                if own:
+                if own and (raw or len(value) >= FOREIGN_MIN):
                     named.setdefault(value, name)
                     if raw:
                         cut.add(value)
@@ -140,7 +141,9 @@ def _clean_call(call: Any, red: Redactor) -> Any:
         return call
     try:                                    # what goes back to the model has to stay valid JSON
         fresh = json.dumps(red.value(json.loads(text)), ensure_ascii=False)
-        fresh = fresh if not red.found_in(fresh) else red.text(fresh)
+        if red.found_in(fresh):             # in the name of a field, or put together by what JSON writes for a new line
+            fresh = red.text(fresh)
+            json.loads(fresh)
     except (ValueError, RecursionError):
         fresh = "{}"
     return {**call, "function": {**function, "arguments": fresh}}
